@@ -62,6 +62,9 @@ interface GuestOption {
   full_name_ar: string;
   phone: string;
   id_number: string;
+  /** Guest flags (migration 049) ride on GET /api/guests (g.*). */
+  is_blacklisted?: number | boolean;
+  blacklist_reason?: string;
 }
 
 interface PricingPreview {
@@ -196,6 +199,10 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
   const [guests, setGuests] = useState<GuestOption[]>([]);
   const [guestSearch, setGuestSearch] = useState('');
   const [primaryGuestId, setPrimaryGuestId] = useState<number | null>(null);
+  /** Blacklist two-step (same pattern as check-in): first «التالي» tap
+   * with a blacklisted guest only arms + warns; the second proceeds.
+   * Warn, never hard-block. */
+  const [armedBlacklistGuestId, setArmedBlacklistGuestId] = useState<number | null>(null);
 
   const [ratePlanId, setRatePlanId] = useState<number | null>(null);
   const [halfDayMode, setHalfDayMode] = useState<'NONE' | 'BEFORE' | 'AFTER' | 'BOTH'>('NONE');
@@ -331,6 +338,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
       setGuests([]);
       setGuestSearch('');
       setPrimaryGuestId(null);
+      setArmedBlacklistGuestId(null);
       setRatePlanId(null);
       setHalfDayMode('NONE');
       setBookingSourceId(null);
@@ -1065,6 +1073,12 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
 
   const handleConfirm = async () => {
     if (!primaryGuestId) { setError(ar ? 'اختر النزيل الرئيسي' : 'Select primary guest'); return; }
+    if (selectedGuest?.is_blacklisted && armedBlacklistGuestId !== selectedGuest.id) {
+      setArmedBlacklistGuestId(selectedGuest.id);
+      setStep(2);
+      setError(ar ? '⚠ هذا الضيف في القائمة السوداء — راجع السبب، واضغط «التالي» مرة أخرى للمتابعة رغم التحذير.' : '⚠ This guest is blacklisted — check the reason, then press Next again to continue.');
+      return;
+    }
     if (stays.length === 0) { setError(ar ? 'اختر غرفة واحدة على الأقل' : 'Select at least one room'); return; }
     if (discountIssue) { setError(discountIssueText); return; }
     if (!previewsReady) { setError(ar ? 'الأسعار لسه بتتحسب — استنى لحظة ثم أكّد' : 'Prices are still calculating — wait a moment, then confirm'); return; }
@@ -1544,14 +1558,28 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                 {selectedGuest && (
                   <div className="mb-2 px-3 py-2 rounded-xl bg-emerald-50 dark:bg-emerald-900/30 border border-emerald-200 dark:border-emerald-800 flex items-center justify-between gap-2">
                     <span className="font-bold text-emerald-800 dark:text-emerald-200">{ar ? 'النزيل المختار:' : 'Selected guest:'} {selectedGuest.full_name_ar || selectedGuest.full_name}{selectedGuest.phone ? ` • ${selectedGuest.phone}` : ''}</span>
-                    <button type="button" onClick={() => setPrimaryGuestId(null)} className="text-[11px] font-bold text-emerald-700 dark:text-emerald-300 cursor-pointer shrink-0">{ar ? 'تغيير' : 'Change'}</button>
+                    <button type="button" onClick={() => { setPrimaryGuestId(null); setArmedBlacklistGuestId(null); }} className="text-[11px] font-bold text-emerald-700 dark:text-emerald-300 cursor-pointer shrink-0">{ar ? 'تغيير' : 'Change'}</button>
                   </div>
                 )}
+                {selectedGuest?.is_blacklisted ? (
+                  <div className="mb-2 p-3 rounded-xl border border-red-300 dark:border-red-700 bg-red-50 dark:bg-red-950/50 text-red-800 dark:text-red-200">
+                    <div className="font-extrabold">⚠ {ar ? 'تحذير: هذا الضيف في القائمة السوداء' : 'Warning: this guest is blacklisted'}</div>
+                    <div className="mt-0.5">{ar ? 'السبب: ' : 'Reason: '}{selectedGuest.blacklist_reason || (ar ? 'بدون سبب مسجل — راجع المدير' : 'No reason on file — check with the manager')}</div>
+                    <div className="mt-1 font-bold">
+                      {armedBlacklistGuestId === selectedGuest.id
+                        ? (ar ? 'اضغط «التالي» مرة أخرى للمتابعة رغم التحذير.' : 'Press Next again to continue despite the warning.')
+                        : (ar ? 'راجع المدير قبل إتمام الحجز — المتابعة تحتاج تأكيدًا ثانيًا.' : 'Check with the manager before booking — continuing needs a second confirmation.')}
+                    </div>
+                  </div>
+                ) : null}
                 <div className="grid grid-cols-2 gap-2 max-h-[100px] overflow-y-auto">
                   {guests.map(g => (
-                    <button key={g.id} type="button" onClick={() => setPrimaryGuestId(g.id)}
-                      className={`p-2 rounded-xl border text-start cursor-pointer min-w-0 ${primaryGuestId === g.id ? 'border-blue-600 bg-blue-50 dark:bg-blue-900/30' : 'border-slate-200 dark:border-slate-700'}`}>
-                      <div className="font-bold truncate">{g.full_name_ar || g.full_name}</div>
+                    <button key={g.id} type="button" onClick={() => { setPrimaryGuestId(g.id); setArmedBlacklistGuestId(null); }}
+                      className={`p-2 rounded-xl border text-start cursor-pointer min-w-0 ${primaryGuestId === g.id ? 'border-blue-600 bg-blue-50 dark:bg-blue-900/30' : g.is_blacklisted ? 'border-red-300 dark:border-red-700' : 'border-slate-200 dark:border-slate-700'}`}>
+                      <div className="font-bold truncate">
+                        {g.full_name_ar || g.full_name}
+                        {g.is_blacklisted ? <span className="ms-1 px-1.5 py-0.5 rounded-full bg-red-100 dark:bg-red-950/60 text-red-700 dark:text-red-300 font-extrabold text-[10px] whitespace-nowrap">⚠ {ar ? 'قائمة سوداء' : 'Blacklist'}</span> : null}
+                      </div>
                       <div className="text-[11px] text-slate-500 truncate">{g.guest_code} • {g.phone}</div>
                     </button>
                   ))}
@@ -2327,6 +2355,13 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                 onClick={() => {
                   if (!primaryGuestId) { setError(ar ? 'اختر النزيل الرئيسي' : 'Select primary guest'); return; }
                   if (discountIssue) { setError(discountIssueText); return; }
+                  // Blacklist two-step (check-in pattern): warn first,
+                  // proceed on the second tap — never a hard block.
+                  if (selectedGuest?.is_blacklisted && armedBlacklistGuestId !== selectedGuest.id) {
+                    setArmedBlacklistGuestId(selectedGuest.id);
+                    setError(ar ? '⚠ هذا الضيف في القائمة السوداء — راجع السبب أعلاه، واضغط «التالي» مرة أخرى للمتابعة رغم التحذير.' : '⚠ This guest is blacklisted — check the reason above, then press Next again to continue.');
+                    return;
+                  }
                   setError('');
                   setStep(3);
                 }}

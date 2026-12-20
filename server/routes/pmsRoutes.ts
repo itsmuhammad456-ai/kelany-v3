@@ -90,6 +90,8 @@ import { emitNotification } from '../services/notificationService.ts';
 import { createPaymentRecord, resolvePaymentFx } from './financeRoutes.ts';
 import { getGuestCreditBalance } from '../services/guestCreditService.ts';
 import { listHandoversToday } from '../services/custodyService.ts';
+import { canonicalPhoneDigits, matchesGuestSearch } from '../../src/lib/guestSearch.ts';
+import { egyptianIdError, normalizeIdNumber } from '../../src/lib/ocrReview.ts';
 
 /** SQLite 'YYYY-MM-DD HH:MM:SS' (UTC, same as datetime('now')). */
 function nowSql(): string {
@@ -1372,7 +1374,13 @@ pmsRouter.get('/guests', requireAuth, requirePermission('guests.view'), async (r
   const db = getDb();
   const pid = req.user!.propertyId;
   const q = String(req.query.q || '').trim();
-  const like = `%${q}%`;
+  // Audit fix (2026-12-20): Arabic-aware search — ة/ه، ي/ى، أإآ/ا،
+  // diacritics, Eastern digits and +20-vs-0 phones all fold to one
+  // canonical form (src/lib/guestSearch.ts), guest_code is searchable,
+  // and % / _ are literal characters, never LIKE wildcards. Matching
+  // runs in JS so SQLite and Postgres behave identically; the list
+  // still caps at 100 rows (server pagination beyond that is a
+  // separate owner proposal).
   const guests = await db
     .prepare(
       `SELECT g.*,
@@ -1394,11 +1402,13 @@ pmsRouter.get('/guests', requireAuth, requirePermission('guests.view'), async (r
        FROM guests g
        LEFT JOIN users u ON u.id = g.created_by
        WHERE g.property_id = ? AND g.merged_into_guest_id IS NULL
-         AND (? = '' OR lower(g.full_name) LIKE lower(?) OR lower(g.full_name_ar) LIKE lower(?) OR lower(g.id_number) LIKE lower(?) OR lower(g.phone) LIKE lower(?) OR lower(g.email) LIKE lower(?))
-       ORDER BY g.id DESC LIMIT 100`
+       ORDER BY g.id DESC${q ? '' : ' LIMIT 100'}`
     )
-    .all(pid, q, like, like, like, like, like);
-  res.json({ guests });
+    .all(pid) as Array<Record<string, unknown>>;
+  const matched = q
+    ? guests.filter((g) => matchesGuestSearch(g as Parameters<typeof matchesGuestSearch>[0], q)).slice(0, 100)
+    : guests;
+  res.json({ guests: matched });
 });
 
 // Program item 11 (GAP §11): pending OCR drafts ("مسودات معلقة") for the
@@ -1493,10 +1503,10 @@ pmsRouter.post('/guests', requireAuth, requirePermission('guests.manage'), async
   // Duplicate prevention check by ID number or phone
   if (b.idNumber) {
     const dup = await db
-      .prepare('SELECT id, full_name, full_name_ar, id_number FROM guests WHERE property_id = ? AND id_number = ? AND merged_into_guest_id IS NULL LIMIT 1')
-      .get(pid, String(b.idNumber).trim());
+      .prepare('SELECT id, guest_code, full_name, full_name_ar, id_number FROM guests WHERE property_id = ? AND id_number = ? AND merged_into_guest_id IS NULL LIMIT 1')
+      .get(pid, normalizeIdNumber(String(b.idNumber)));
     if (dup && !b.forceCreate) {
-      res.status(409).json({ error: 'DUPLICATE_GUEST', message: 'Guest with same ID number already exists', existingGuest: dup });
+      res.status(409).json({ error: 'DUPLICATE_GUEST', message: 'يوجد ملف نزيل بنفس الرقم القومي بالفعل — افتح الملف الموجود بدل إنشاء ملف مكرر.', existingGuest: dup });
       return;
     }
   }
@@ -2001,13 +2011,16 @@ pmsRouter.post('/ocr/scan', requireAuth, requirePermission('ocr.scan'), upload.s
   const ins = await db
     .prepare(
       `INSERT INTO ocr_documents (
-        property_id, booking_id, document_type, image_path, raw_text, extracted_json,
+        property_id, booking_id, guest_id, document_type, image_path, raw_text, extracted_json,
         confidence_json, overall_confidence, status, requires_human_review, scanned_by
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_REVIEW', true, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_REVIEW', true, ?)`
     )
     .run(
       pid,
       req.body?.bookingId ? Number(req.body.bookingId) : null,
+      // Audit fix: a scan opened from a guest file links to that guest
+      // immediately (was booking_id only), so it shows in the file.
+      req.body?.guestId ? Number(req.body.guestId) : null,
       extraction.documentType,
       storedPath,
       extraction.rawText,
@@ -2019,6 +2032,9 @@ pmsRouter.post('/ocr/scan', requireAuth, requirePermission('ocr.scan'), upload.s
       JSON.stringify({
         fields: extraction.fields,
         template: extraction.template,
+        // Audit fix: warnings persist with the draft so re-opening it
+        // shows the same Arabic banner as the fresh scan.
+        warnings: extraction.warnings || [],
         ...(extraction.marriage ? { marriage: extraction.marriage } : {}),
         ...(extraction.idBack ? { idBack: extraction.idBack } : {}),
         ...(extraction.zones ? { zones: extraction.zones } : {})
@@ -2036,6 +2052,31 @@ pmsRouter.post('/ocr/scan', requireAuth, requirePermission('ocr.scan'), upload.s
     );
 
   const docId = Number(ins.lastInsertRowid);
+  // Audit fix (re-scan duplicates): when the modal re-scans / takes a
+  // new photo in the SAME session, it names the previous pending draft
+  // it created; that draft is auto-rejected as superseded (audited)
+  // instead of piling up in the OCR list. Only the same user's own
+  // still-pending draft in this property can be superseded this way.
+  const supersedesId = req.body?.supersedesDocumentId ? Number(req.body.supersedesDocumentId) : null;
+  if (supersedesId && supersedesId !== docId) {
+    const prev = await db
+      .prepare("SELECT id FROM ocr_documents WHERE id = ? AND property_id = ? AND status = 'PENDING_REVIEW' AND scanned_by = ?")
+      .get(supersedesId, pid, req.user!.id) as { id: number } | undefined;
+    if (prev) {
+      await db.prepare(
+        "UPDATE ocr_documents SET status = 'REJECTED', reviewed_by = ?, reviewed_at = ?, notes = ? WHERE id = ?"
+      ).run(req.user!.id, nowSql(), `Superseded by re-scan in the same session (document #${docId})`, supersedesId);
+      await writeAuditLog(db, {
+        propertyId: pid,
+        userId: req.user!.id,
+        username: req.user!.username,
+        action: 'OCR_SUPERSEDED',
+        entityType: 'OCR_DOCUMENT',
+        entityId: supersedesId,
+        after: { supersededByDocumentId: docId }
+      });
+    }
+  }
   await writeAuditLog(db, {
     propertyId: pid,
     userId: req.user!.id,
@@ -2161,15 +2202,25 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
         .replace(/\?+/g, ' ')
         .replace(/\s+/g, ' ')
         .trim();
-    // G1: a national ID has no Latin name — the Arabic name IS the name.
-    // Accept fullNameAr as the required name instead of 400ing.
-    const fullName = cleanName(fields.fullName) || cleanName(fields.fullNameAr);
+    // Muhammad (2026-12-20): the Latin/English name is FULLY OPTIONAL
+    // — «الاسم عربي، الاسم إنجليزي على حساب البطاقة أو الباسبود». It
+    // is stored only when the document actually carries it (passport
+    // MRZ); approval never blocks on it and no transliteration is
+    // forced. The Arabic name is the required primary (a passport
+    // with only a Latin name still approves on that name).
+    const latinNameRaw = cleanName(fields.fullName);
+    const latinName = /[\u0600-\u06FF]/.test(latinNameRaw) ? '' : latinNameRaw;
+    const fullName = latinName || cleanName(fields.fullNameAr);
     // G3: full_name_ar is Arabic only. Never duplicate the Latin name
     // into it (the old `fullNameAr || fullName` fallback stored the
     // garbled Latin MRZ string as the "Arabic" name); leave it empty
     // when no clean Arabic name exists.
     const fullNameAr = cleanName(fields.fullNameAr);
-    const idNumber = String(fields.idNumber || '').trim();
+    // Audit fix: Eastern Arabic digits + spaces normalize before any
+    // validation or matching (٠١٢… typed by reception = 012…).
+    const idNumber = normalizeIdNumber(String(fields.idNumber || ''));
+    const isEgyptianIdDoc = storedTemplate === 'EGY_ID_FRONT' || fields.template === 'EGY_ID_FRONT'
+      || isMarriageDoc || String(fields.documentType || doc.document_type || '') === 'NATIONAL_ID';
     if (isBackDoc) {
       // A back scan carries no name or ID number — it supplements an
       // existing guest (the front scan created the record). Crop-first
@@ -2179,37 +2230,68 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
       // address) stay on the document record (corrected_json) for
       // review/audit, but no longer gate approval.
       const linkId = linkGuestId ? Number(linkGuestId) : null;
-      const hasBackField = Boolean(String(fields.husbandName || '').trim());
       if (!linkId) {
         throw new ReservationError(
           'MISSING_OCR_FIELDS',
-          'Link the back scan to an existing guest before approval (scan the front first, or open it from the guest booking)'
+          'اربط ظهر البطاقة بملف نزيل موجود قبل الاعتماد — امسح الوجه أولًا أو افتح المسح من ملف النزيل.'
         );
       }
-      if (!hasBackField) {
+      // Audit fix: a back scan approves WITHOUT a husband name (a
+      // man's card, or an unreadable one) — address/expiry still
+      // record on the guest. Husband name is required only when the
+      // marital status actually indicates a married woman.
+      const marital = String(fields.maritalStatus || '').trim();
+      const marriedFemale = /متزوجة/.test(marital) || (/married/i.test(marital) && /female|أنثى|انثى/i.test(String(fields.gender || '')));
+      if (marriedFemale && !String(fields.husbandName || '').trim()) {
         throw new ReservationError(
           'MISSING_OCR_FIELDS',
-          'No husband name was read — enter the husband name before approval'
+          'الحالة الاجتماعية «متزوجة» — اكتب اسم الزوج من ظهر البطاقة قبل الاعتماد.'
         );
       }
-    } else if (!fullName || !idNumber) {
-      throw new ReservationError('MISSING_OCR_FIELDS', 'Full name and ID number must be verified before approval');
+    } else {
+      if (!fullName) {
+        throw new ReservationError('MISSING_OCR_FIELDS', 'الاسم العربي مطلوب قبل الاعتماد — الاسم اللاتيني اختياري ولا يوقف الاعتماد.');
+      }
+      if (!idNumber) {
+        throw new ReservationError('MISSING_OCR_FIELDS', 'رقم الهوية مطلوب قبل الاعتماد.');
+      }
+      // Audit fix: an Egyptian national ID is exactly 14 digits.
+      if (isEgyptianIdDoc) {
+        const idErr = egyptianIdError(idNumber);
+        if (idErr) throw new ReservationError('INVALID_ID_NUMBER', idErr);
+      }
     }
     // Crop-first scope: on a back doc the husband's name IS the linked
     // guest's spouse name (the wife's record) — write it to
     // spouse_full_name on approval. Marriage certificates still use
     // spouseFullName (the wife) as before.
     const spouseFullName = cleanName(fields.spouseFullName) || (isBackDoc ? cleanName(fields.husbandName) : '');
-    const spouseIdNumber = String(fields.spouseIdNumber || '').trim();
+    const spouseIdNumber = normalizeIdNumber(String(fields.spouseIdNumber || ''));
 
     // One update path for every approve that lands on an EXISTING guest
     // (duplicate match or explicit link): corrected fields are applied,
     // empty ones preserve the stored value. Linking used to skip all
     // guest updates entirely, so corrections on a linked guest were lost.
     const applyCorrectedToGuest = async (gid: number) => {
+      // Audit fix: a corrected national ID actually lands on the guest
+      // (it used to be silently dropped) — but never over another
+      // guest who already owns that number.
+      if (idNumber) {
+        const owner = await db
+          .prepare('SELECT id, guest_code FROM guests WHERE property_id = ? AND id_number = ? AND id != ? AND merged_into_guest_id IS NULL LIMIT 1')
+          .get(pid, idNumber, gid) as { id: number; guest_code: string } | undefined;
+        if (owner) {
+          throw new ReservationError(
+            'ID_NUMBER_CONFLICT',
+            `الرقم القومي مسجل بالفعل على ملف نزيل آخر (${owner.guest_code}) — لم يتم الاعتماد. راجع الرقم أو افتح الملف الموجود.`,
+            409
+          );
+        }
+      }
       await db.prepare(
         `UPDATE guests SET
            full_name = COALESCE(NULLIF(?, ''), full_name),
+           id_number = COALESCE(NULLIF(?, ''), id_number),
            full_name_ar = COALESCE(NULLIF(?, ''), full_name_ar),
            nationality = COALESCE(NULLIF(?, ''), nationality),
            date_of_birth = COALESCE(NULLIF(?, ''), date_of_birth),
@@ -2222,7 +2304,10 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
            updated_at = ?
          WHERE id = ?`
       ).run(
-        fullName,
+        // Latin name optional: empty preserves the stored value, the
+        // Arabic name never overwrites a real Latin name.
+        latinName,
+        idNumber,
         fullNameAr,
         fields.nationality || '',
         fields.dateOfBirth || '',
@@ -2238,20 +2323,39 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
     };
 
     let guestId = linkGuestId ? Number(linkGuestId) : null;
+    // Audit fix: the response states what ACTUALLY happened — created
+    // a new file vs linked to the existing one — even when the
+    // reviewer chose «new file» but the number already had a guest.
+    let guestAction: 'created' | 'linked' = 'linked';
     if (guestId) {
       const linked = await db
         .prepare('SELECT id FROM guests WHERE property_id = ? AND id = ? AND merged_into_guest_id IS NULL')
         .get(pid, guestId) as { id: number } | undefined;
-      if (!linked) throw new ReservationError('NOT_FOUND', 'Linked guest not found', 404);
+      if (!linked) throw new ReservationError('NOT_FOUND', 'ملف النزيل المرتبط غير موجود — أعد اختيار النزيل.', 404);
       await applyCorrectedToGuest(guestId);
     } else {
-      const existing = await db
-        .prepare('SELECT id FROM guests WHERE property_id = ? AND id_number = ? AND merged_into_guest_id IS NULL LIMIT 1')
-        .get(pid, idNumber) as { id: number } | undefined;
+      let existing = idNumber
+        ? await db
+            .prepare('SELECT id FROM guests WHERE property_id = ? AND id_number = ? AND merged_into_guest_id IS NULL LIMIT 1')
+            .get(pid, idNumber) as { id: number } | undefined
+        : undefined;
+      // Muhammad (2026-12-20): link by phone too when the ID finds no
+      // file — only on an unambiguous single canonical-phone match.
+      if (!existing && String(fields.phone || '').trim()) {
+        const phoneCanon = canonicalPhoneDigits(String(fields.phone));
+        if (phoneCanon.length >= 10) {
+          const candidates = await db
+            .prepare("SELECT id, phone FROM guests WHERE property_id = ? AND merged_into_guest_id IS NULL AND phone != ''")
+            .all(pid) as Array<{ id: number; phone: string }>;
+          const phoneMatches = candidates.filter((c) => canonicalPhoneDigits(c.phone) === phoneCanon);
+          if (phoneMatches.length === 1) existing = { id: phoneMatches[0].id };
+        }
+      }
       if (existing) {
         guestId = existing.id;
         await applyCorrectedToGuest(guestId);
       } else {
+        guestAction = 'created';
         const gCode = await nextSequenceNumber(db, 'guests', 'guest_code', 'GST', pid);
         const gIns = await db
           .prepare(
@@ -2291,14 +2395,16 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
     // certificate number) are present — otherwise the primary guest is
     // still created with the spouse fields, and the wife is linked later.
     let spouseGuestId: number | null = null;
-    if (
-      isMarriageDoc &&
-      spouseIdNumber &&
-      (String(fields.marriageDate || '').trim() || String(fields.certificateNumber || '').trim())
-    ) {
-      if (!spouseFullName) {
-        throw new ReservationError('MISSING_OCR_FIELDS', 'Wife full name is required to link the second guest');
+    let spouseGuestAction: 'created' | 'linked' | null = null;
+    // Audit fix: the wife's file is created/linked on her name + ID
+    // alone — a missing marriage date / certificate number used to
+    // silently skip her file entirely.
+    if (isMarriageDoc && (spouseIdNumber || spouseFullName)) {
+      if (!spouseFullName || !spouseIdNumber) {
+        throw new ReservationError('MISSING_OCR_FIELDS', 'اسم الزوجة ورقمها القومي مطلوبان لإنشاء ملفها من قسيمة الزواج.');
       }
+      const wifeIdErr = egyptianIdError(spouseIdNumber);
+      if (wifeIdErr) throw new ReservationError('INVALID_ID_NUMBER', `الرقم القومي للزوجة: ${wifeIdErr}`);
       const spouseNameAr = /[\u0600-\u06FF]/.test(spouseFullName) ? spouseFullName : '';
       const spouseDob = String(fields.spouseDateOfBirth || '').trim();
       const spouseNat = String(fields.spouseNationality || '').trim();
@@ -2307,6 +2413,7 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
         .get(pid, spouseIdNumber) as { id: number } | undefined;
       if (existingSpouse) {
         spouseGuestId = existingSpouse.id;
+        spouseGuestAction = 'linked';
         await db.prepare(
           `UPDATE guests SET
              full_name = COALESCE(NULLIF(?, ''), full_name),
@@ -2342,6 +2449,7 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
             req.user!.id
           );
         spouseGuestId = Number(sIns.lastInsertRowid);
+        spouseGuestAction = 'created';
       }
     }
 
@@ -2363,7 +2471,13 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
       after: { guestId, idNumber, fullName, ...(spouseGuestId ? { spouseGuestId } : {}) }
     });
 
-    return { status: 'APPROVED', guestId, ...(spouseGuestId ? { spouseGuestId } : {}) };
+    return {
+      status: 'APPROVED',
+      guestId,
+      guestAction,
+      linkedToExistingGuest: guestAction === 'linked',
+      ...(spouseGuestId ? { spouseGuestId, spouseGuestAction } : {})
+    };
   });
 
   res.json(outcome);

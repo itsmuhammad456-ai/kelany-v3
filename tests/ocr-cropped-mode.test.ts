@@ -170,7 +170,7 @@ async function loginAs(api: ReturnType<typeof makeApi>, username: string): Promi
   return String(res.json.token);
 }
 
-test('route: back review gate requires husband name + linked guest, then writes spouse_full_name and ?guestId= filters', async () => {
+test('route: back review gate requires linked guest (husband name only when married-female), then writes spouse_full_name and ?guestId= filters', async () => {
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
@@ -195,11 +195,12 @@ test('route: back review gate requires husband name + linked guest, then writes 
     assert.equal(scan.json.status, 'PENDING_REVIEW');
     const docId = Number(scan.json.documentId);
 
-    // Approve with no husband name -> 400 (the gate).
+    // Audit fix 2026-12-20: a back approves WITHOUT a husband name;
+    // the gate remains only when marital status says married-female.
     const noName = await api(`/api/ocr/documents/${docId}/review`, {
       method: 'POST',
       token: mgrToken,
-      body: { decision: 'APPROVE', correctedFields: {}, linkGuestId: guestId }
+      body: { decision: 'APPROVE', correctedFields: { maritalStatus: 'متزوجة' }, linkGuestId: guestId }
     });
     assert.equal(noName.status, 400);
     assert.equal(noName.json.error, 'MISSING_OCR_FIELDS');

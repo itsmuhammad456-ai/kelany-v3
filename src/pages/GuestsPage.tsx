@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Users, Plus, GitMerge, MessageSquarePlus, ScanText, Printer, FileWarning, FileCheck } from 'lucide-react';
 import type { Lang, RouteKey, UserSession } from '../types';
-import { apiFetch, apiUrl, getStoredToken } from '../lib/api';
+import { apiFetch, apiUrl, getStoredToken, ApiError } from '../lib/api';
 import { Pagination, paginate, usePagination, useViewportPerPage } from '../components/Pagination';
 import { OcrScanModal, type OcrConfirmedGuest } from '../components/OcrScanModal';
 import { StayDocumentsModal } from '../components/StayDocumentsModal';
@@ -78,6 +78,29 @@ interface PendingDocRow {
   scanned_by_name: string;
 }
 
+/* Audit fix (2026-12-20): Arabic labels — no raw English enum values
+ * in front of reception. */
+const STAY_STATUS_AR: Record<string, string> = {
+  CONFIRMED: 'مؤكد', TENTATIVE: 'قيد الانتظار', CHECKED_IN: 'مقيم حاليًا',
+  CHECKED_OUT: 'غادر', CANCELLED: 'ملغي', NO_SHOW: 'لم يحضر', IN_HOUSE: 'مقيم حاليًا'
+};
+const DOC_TYPE_AR: Record<string, string> = {
+  NATIONAL_ID: 'بطاقة قومية', PASSPORT: 'جواز سفر', OTHER: 'مستند آخر'
+};
+const DOC_STATUS_AR: Record<string, string> = {
+  PENDING_REVIEW: 'بانتظار المراجعة', APPROVED: 'معتمد', REJECTED: 'مرفوض'
+};
+const NOTE_TYPE_AR: Record<string, string> = {
+  NOTE: 'ملاحظة', PREFERENCE: 'تفضيل', COMPLAINT: 'شكوى', REQUEST: 'طلب'
+};
+/** '2026-12-20' / '2026-12-20 14:30:00' → '20/12/2026' (+ time). */
+function fmtDate(v: string | null | undefined): string {
+  if (!v) return '—';
+  const m = String(v).match(/^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}:\d{2}))?/);
+  if (!m) return String(v);
+  return `${m[3]}/${m[2]}/${m[1]}${m[4] ? ` ${m[4]}` : ''}`;
+}
+
 /**
  * Guest flags editor (migration 049) — manager only. The parent gates
  * rendering on `approvals.view`; the server enforces it again on
@@ -138,6 +161,15 @@ const GuestFlagsForm: React.FC<{ guest: GuestRow; lang: Lang; onSaved: () => voi
 export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal: number; focusGuestId?: number | null; onClearFocusGuest?: () => void; initialAction?: string | null; onActionConsumed?: () => void; onNavigate?: (route: RouteKey, action?: string) => void }> = ({ lang, user, refreshSignal, focusGuestId, onClearFocusGuest, initialAction, onActionConsumed, onNavigate }) => {
   const [guests, setGuests] = useState<GuestRow[]>([]);
   const [q, setQ] = useState('');
+  const [debouncedQ, setDebouncedQ] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState('');
+  const loadSeq = useRef(0);
+  const qRef = useRef('');
+  /** Duplicate-guest response from the server (existingGuest) — shown
+   * with an «افتح الملف الموجود» button instead of a dead error. */
+  const [dupGuest, setDupGuest] = useState<{ id: number; guest_code?: string; full_name_ar?: string; full_name?: string } | null>(null);
+  const canManageGuests = user.permissions.includes('guests.manage');
   // Program item 11 (GAP §11): "من بلا وثيقة؟" — filter the directory by
   // identity-document status (client-side; the status rides on each row).
   const [docFilter, setDocFilter] = useState<GuestDocStatusFilter>('ALL');
@@ -191,9 +223,21 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
       server-side PATCH /api/guests/:id/flags. */
   const canSetFlags = user.permissions.includes('approvals.view');
 
-  const load = async () => {
-    const res = await apiFetch<{ guests: GuestRow[] }>(`/api/guests?q=${encodeURIComponent(q)}`);
-    setGuests(res.guests);
+  const load = async (query?: string) => {
+    const term = query ?? qRef.current;
+    const seq = ++loadSeq.current;
+    setLoading(true);
+    try {
+      const res = await apiFetch<{ guests: GuestRow[] }>(`/api/guests?q=${encodeURIComponent(term)}`);
+      if (loadSeq.current !== seq) return; // stale response — a newer search owns the list
+      setGuests(res.guests || []);
+      setLoadError('');
+    } catch {
+      if (loadSeq.current !== seq) return;
+      setLoadError(lang === 'ar' ? 'تعذّر تحميل قائمة النزلاء — تحقق من الاتصال وحاول مرة أخرى.' : 'Could not load the guest list — check the connection and retry.');
+    } finally {
+      if (loadSeq.current === seq) setLoading(false);
+    }
   };
 
   /** Pending drafts: counted by the same query that returns the rows. */
@@ -208,9 +252,17 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
     }
   };
 
+  // Debounced search (~300ms): typing does not fire a request per key.
   useEffect(() => {
-    load();
-  }, [q, refreshSignal]);
+    qRef.current = q;
+    const t = setTimeout(() => setDebouncedQ(q), 300);
+    return () => clearTimeout(t);
+  }, [q]);
+
+  useEffect(() => {
+    load(debouncedQ);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [debouncedQ, refreshSignal]);
 
   useEffect(() => {
     loadPending();
@@ -239,7 +291,13 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
   }, [initialAction, onActionConsumed]);
 
   const openDetail = async (id: number) => {
-    const res = await apiFetch<NonNullable<typeof selected>>(`/api/guests/${id}`);
+    let res: NonNullable<typeof selected>;
+    try {
+      res = await apiFetch<NonNullable<typeof selected>>(`/api/guests/${id}`);
+    } catch {
+      setMsg(lang === 'ar' ? 'تعذّر فتح ملف النزيل — حاول مرة أخرى.' : 'Could not open the guest file — try again.');
+      return;
+    }
     setSelected(res);
     setGuestDocs([]);
     try {
@@ -253,6 +311,7 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
   const createGuest = async (e: React.FormEvent) => {
     e.preventDefault();
     setMsg('');
+    setDupGuest(null);
     try {
       await apiFetch('/api/guests', {
         method: 'POST',
@@ -264,19 +323,33 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
       setPhone('');
       load();
     } catch (err) {
-      setMsg((err as Error).message);
+      const existing = err instanceof ApiError
+        ? (err.data as { existingGuest?: { id: number; guest_code?: string; full_name_ar?: string; full_name?: string } } | undefined)?.existingGuest
+        : undefined;
+      if (existing) {
+        setDupGuest(existing);
+        setMsg(lang === 'ar'
+          ? `يوجد ملف نزيل بنفس الرقم القومي بالفعل${existing.guest_code ? ` (${existing.guest_code})` : ''} — ${existing.full_name_ar || existing.full_name || ''}. لم يتم إنشاء ملف مكرر.`
+          : 'A guest with this ID number already exists — no duplicate was created.');
+      } else {
+        setMsg(lang === 'ar' ? 'تعذّرت إضافة النزيل — راجع البيانات وحاول مرة أخرى.' : (err as Error).message);
+      }
     }
   };
 
   const addNote = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selected) return;
-    await apiFetch(`/api/guests/${selected.guest.id}/notes`, {
-      method: 'POST',
-      body: JSON.stringify({ noteType, title: noteTitle })
-    });
-    setNoteTitle('');
-    openDetail(selected.guest.id);
+    try {
+      await apiFetch(`/api/guests/${selected.guest.id}/notes`, {
+        method: 'POST',
+        body: JSON.stringify({ noteType, title: noteTitle })
+      });
+      setNoteTitle('');
+      openDetail(selected.guest.id);
+    } catch {
+      setMsg(lang === 'ar' ? 'تعذّرت إضافة الملاحظة — حاول مرة أخرى.' : 'Could not add the note — try again.');
+    }
   };
 
   const doMerge = async (e: React.FormEvent) => {
@@ -346,18 +419,40 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
         )}
       </div>
 
-      {msg && <div className="p-2.5 rounded-lg bg-amber-50 text-amber-800 text-xs font-semibold">{msg}</div>}
+      {msg && (
+        <div className="p-2.5 rounded-lg bg-amber-50 text-amber-800 text-xs font-semibold flex flex-wrap items-center gap-2">
+          <span>{msg}</span>
+          {dupGuest && (
+            <button
+              onClick={() => { openDetail(dupGuest.id); setDupGuest(null); setMsg(''); }}
+              className="px-3 py-1 rounded-lg bg-amber-500 text-slate-950 font-extrabold cursor-pointer"
+            >
+              {lang === 'ar' ? 'افتح الملف الموجود' : 'Open the existing file'}
+            </button>
+          )}
+        </div>
+      )}
+      {loadError && (
+        <div className="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 text-rose-800 dark:text-rose-200 text-xs font-bold flex flex-wrap items-center gap-2">
+          <span>{loadError}</span>
+          <button onClick={() => load()} className="px-3 py-1 rounded-lg bg-rose-600 text-white font-extrabold cursor-pointer">
+            {lang === 'ar' ? 'إعادة المحاولة' : 'Retry'}
+          </button>
+        </div>
+      )}
 
+      {canManageGuests && (
       <form onSubmit={createGuest} className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-3 grid grid-cols-1 sm:grid-cols-6 gap-2 text-xs">
         <input ref={guestNameArRef} type="text" value={fullNameAr} onChange={(e) => setFullNameAr(e.target.value)} placeholder={lang === 'ar' ? 'الاسم بالعربية' : 'Arabic Name'} className="px-2.5 py-1.5 rounded-lg border bg-white dark:bg-slate-800" required />
         <input type="text" value={fullName} onChange={(e) => setFullName(e.target.value)} placeholder={lang === 'ar' ? 'الاسم بالإنجليزية' : 'English Name'} className="px-2.5 py-1.5 rounded-lg border bg-white dark:bg-slate-800" />
-        <input type="text" value={idNumber} onChange={(e) => setIdNumber(e.target.value)} placeholder={lang === 'ar' ? 'رقم الهوية / الجواز' : 'ID / Passport #'} className="px-2.5 py-1.5 rounded-lg border bg-white dark:bg-slate-800" />
+        <input type="text" dir="ltr" inputMode="numeric" value={idNumber} onChange={(e) => setIdNumber(e.target.value)} placeholder={lang === 'ar' ? 'رقم الهوية / الجواز' : 'ID / Passport #'} className="px-2.5 py-1.5 rounded-lg border bg-white dark:bg-slate-800" />
         <input type="text" value={nationality} onChange={(e) => setNationality(e.target.value)} placeholder={lang === 'ar' ? 'الجنسية' : 'Nationality'} className="px-2.5 py-1.5 rounded-lg border bg-white dark:bg-slate-800" />
-        <input type="text" value={phone} onChange={(e) => setPhone(e.target.value)} placeholder={lang === 'ar' ? 'الهاتف' : 'Phone'} className="px-2.5 py-1.5 rounded-lg border bg-white dark:bg-slate-800" />
+        <input type="text" dir="ltr" inputMode="tel" value={phone} onChange={(e) => setPhone(e.target.value)} placeholder={lang === 'ar' ? 'الهاتف' : 'Phone'} className="px-2.5 py-1.5 rounded-lg border bg-white dark:bg-slate-800" />
         <button className="px-3 py-1.5 rounded-lg bg-amber-500 text-slate-950 font-bold flex items-center justify-center gap-1">
           <Plus className="w-3.5 h-3.5" /> {lang === 'ar' ? 'إضافة نزيل' : 'Add Guest'}
         </button>
       </form>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
         <div className={`${selected ? 'lg:col-span-7' : 'lg:col-span-12'} bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 overflow-x-auto`}>
@@ -374,6 +469,16 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+              {loading && (
+                <tr><td colSpan={6} className="p-4 text-center text-slate-500 font-bold">{lang === 'ar' ? 'جارٍ التحميل…' : 'Loading…'}</td></tr>
+              )}
+              {!loading && pageGuests.length === 0 && (
+                <tr><td colSpan={6} className="p-4 text-center text-slate-500 font-bold">
+                  {q.trim()
+                    ? (lang === 'ar' ? 'لا يوجد نزيل مطابق لهذا البحث — جرّب الاسم أو الرقم القومي أو الهاتف أو كود النزيل.' : 'No guest matches this search.')
+                    : (lang === 'ar' ? 'لا يوجد نزلاء بعد.' : 'No guests yet.')}
+                </td></tr>
+              )}
               {pageGuests.map((g) => {
                 const docMeta = GUEST_DOC_STATUS_META[g.doc_status ?? 'NO_DOC'];
                 return (
@@ -391,8 +496,8 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
                       </span>
                     ) : null}
                   </td>
-                  <td className="p-2.5 font-mono">{g.id_number}</td>
-                  <td className="p-2.5">{g.phone}</td>
+                  <td className="p-2.5 font-mono" dir="ltr">{g.id_number}</td>
+                  <td className="p-2.5" dir="ltr">{g.phone}</td>
                   <td className="p-2.5">
                     <span className={`px-2 py-0.5 rounded-full font-bold whitespace-nowrap ${docMeta.cls}`}>
                       {g.doc_status === 'HAS_DOC' && <FileCheck className="w-3 h-3 inline -mt-0.5" />}{' '}
@@ -406,7 +511,7 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
             </tbody>
           </table>
           <div className="p-2 border-t border-slate-200 dark:border-slate-800">
-            <Pagination page={guestsPager.page} totalPages={guestsPager.totalPages} onPage={guestsPager.setPage} total={guests.length} perPage={guestsPerPage} lang={lang} />
+            <Pagination page={guestsPager.page} totalPages={guestsPager.totalPages} onPage={guestsPager.setPage} total={visibleGuests.length} perPage={guestsPerPage} lang={lang} />
           </div>
         </div>
 
@@ -415,7 +520,7 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
             <div className="flex justify-between items-center border-b pb-2">
               <div>
                 <div className="font-extrabold text-sm">{selected.guest.full_name_ar || selected.guest.full_name}</div>
-                <div className="text-slate-500">{selected.guest.guest_code} • {selected.guest.nationality} • {selected.guest.id_number}</div>
+                <div className="text-slate-500">{selected.guest.guest_code} • {selected.guest.nationality} • <span dir="ltr">{selected.guest.id_number}</span></div>
                 {/* Program item 11 (GAP §11): same document status as the directory column, recomputed from the guest's saved documents. */}
                 {(() => {
                   const detailMeta = GUEST_DOC_STATUS_META[computeGuestDocStatus(guestDocs.map((d) => d.status))];
@@ -473,7 +578,7 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
               </div>
               <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800 text-center">
                 <div className="text-slate-500">{lang === 'ar' ? 'آخر زيارة' : 'Last visit'}</div>
-                <div className="font-extrabold text-sm pt-0.5" dir="ltr">{selected.guest.last_visit ?? '—'}</div>
+                <div className="font-extrabold text-sm pt-0.5" dir="ltr">{fmtDate(selected.guest.last_visit)}</div>
               </div>
               <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800 text-center">
                 <div className="text-slate-500">{lang === 'ar' ? 'أنشأ السجل' : 'Created by'}</div>
@@ -497,7 +602,7 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
             {selected.stays.map((s) => (
               <div key={s.id} className="p-2 rounded bg-slate-50 dark:bg-slate-800 flex justify-between">
                 <span>{s.booking_number} — #{s.room_number}</span>
-                <span>{s.check_in_date} → {s.check_out_date} ({s.status})</span>
+                <span><span dir="ltr">{fmtDate(s.check_in_date)} → {fmtDate(s.check_out_date)}</span> ({lang === 'ar' ? (STAY_STATUS_AR[s.status] || s.status) : s.status})</span>
               </div>
             ))}
             <div className="font-bold pt-1">{lang === 'ar' ? 'مستندات النزيل (البطاقات المقصوصة المحفوظة):' : 'Guest documents (saved cropped cards):'}</div>
@@ -506,27 +611,30 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
             ) : (
               guestDocs.map((d) => (
                 <div key={d.id} className="p-2 rounded bg-slate-50 dark:bg-slate-800 flex justify-between items-center gap-2">
-                  <span className="font-semibold">{d.document_type} — {d.status}</span>
-                  <span className="text-slate-500">{d.created_at}</span>
+                  <span className="font-semibold">{lang === 'ar' ? (DOC_TYPE_AR[d.document_type] || d.document_type) : d.document_type} — {lang === 'ar' ? (DOC_STATUS_AR[d.status] || d.status) : d.status}</span>
+                  <span className="text-slate-500" dir="ltr">{fmtDate(d.created_at)}</span>
                   {canViewPii && d.image_url && (
                     <GuestDocThumb docId={d.id} label={`${d.document_type} — ${d.status}`} onEnlarge={(url, label) => setDocLightbox({ url, label })} />
                   )}
                 </div>
               ))
             )}
+            {canManageGuests && (
             <form onSubmit={addNote} className="flex gap-2 pt-2">
               <select value={noteType} onChange={(e) => setNoteType(e.target.value)} className="px-2 py-1 rounded border bg-white dark:bg-slate-800">
-                <option value="NOTE">NOTE</option>
-                <option value="PREFERENCE">PREFERENCE</option>
-                <option value="COMPLAINT">COMPLAINT</option>
-                <option value="REQUEST">REQUEST</option>
+                <option value="NOTE">{lang === 'ar' ? NOTE_TYPE_AR.NOTE : 'NOTE'}</option>
+                <option value="PREFERENCE">{lang === 'ar' ? NOTE_TYPE_AR.PREFERENCE : 'PREFERENCE'}</option>
+                <option value="COMPLAINT">{lang === 'ar' ? NOTE_TYPE_AR.COMPLAINT : 'COMPLAINT'}</option>
+                <option value="REQUEST">{lang === 'ar' ? NOTE_TYPE_AR.REQUEST : 'REQUEST'}</option>
               </select>
               <input type="text" value={noteTitle} onChange={(e) => setNoteTitle(e.target.value)} placeholder={lang === 'ar' ? 'إضافة ملاحظة أو شكوى أو تفضيل...' : 'Add note/complaint...'} className="flex-1 px-2 py-1 rounded border bg-white dark:bg-slate-800" required />
               <button className="px-2.5 py-1 rounded bg-slate-900 text-white flex items-center gap-1"><MessageSquarePlus className="w-3.5 h-3.5" /></button>
             </form>
+            )}
             {selected.notes.map((n) => (
               <div key={n.id} className="p-2 rounded border border-slate-200 dark:border-slate-700">
-                <span className="font-bold text-amber-600">[{n.note_type}]</span> {n.title}
+                <span className="font-bold text-amber-600">[{lang === 'ar' ? (NOTE_TYPE_AR[n.note_type] || n.note_type) : n.note_type}]</span> {n.title}
+                <span className="text-slate-400 ms-2" dir="ltr">{fmtDate(n.created_at)}</span>
               </div>
             ))}
           </div>
@@ -577,10 +685,10 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
                   <div key={d.id} className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800 flex items-center justify-between gap-2">
                     <div className="min-w-0">
                       <div className="font-bold truncate">
-                        #{d.id} • {d.document_type} — {d.guest_name || (lang === 'ar' ? 'بدون نزيل' : 'No guest yet')}
+                        #{d.id} • {lang === 'ar' ? (DOC_TYPE_AR[d.document_type] || d.document_type) : d.document_type} — {d.guest_name || (lang === 'ar' ? 'بدون نزيل' : 'No guest yet')}
                       </div>
                       <div className="text-slate-500">
-                        {d.scanned_by_name} • {d.created_at} • {lang === 'ar' ? `ثقة ${d.overall_confidence}%` : `confidence ${d.overall_confidence}%`}
+                        {d.scanned_by_name} • <span dir="ltr">{fmtDate(d.created_at)}</span> • {lang === 'ar' ? `ثقة ${d.overall_confidence}%` : `confidence ${d.overall_confidence}%`}
                       </div>
                     </div>
                     {canReviewDocs && onNavigate && (

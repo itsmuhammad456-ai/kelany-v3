@@ -4,7 +4,8 @@ import {
   ShieldAlert, RotateCcw, Loader2, Trash2, User, Users, Printer
 } from 'lucide-react';
 import type { Lang, UserSession } from '../types';
-import { apiFetch, apiUrl, getStoredToken } from '../lib/api';
+import { apiFetch, apiUrl, getStoredToken, ApiError } from '../lib/api';
+import { egyptianIdError, nameLooksShort, normalizeIdNumber, translateOcrWarnings } from '../lib/ocrReview';
 import { OcrCropper } from './OcrCropper';
 import { OcrCameraCapture } from './OcrCameraCapture';
 import { OcrZoneSelector, ZoneOverlayPreview } from './OcrZoneSelector';
@@ -450,6 +451,17 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
   const [busy, setBusy] = useState(false);
   const [approvedGuestId, setApprovedGuestId] = useState<number | undefined>(undefined);
   const [approvedSpouseGuestId, setApprovedSpouseGuestId] = useState<number | undefined>(undefined);
+  /** What approval ACTUALLY did (server-reported): created a new guest
+   * file vs linked to the existing one — shown honestly on done. */
+  const [approvedGuestAction, setApprovedGuestAction] = useState<'created' | 'linked' | null>(null);
+  const [approvedSpouseAction, setApprovedSpouseAction] = useState<'created' | 'linked' | null>(null);
+  const [approvedWasMarriage, setApprovedWasMarriage] = useState(false);
+  /** Approval error shown NEXT TO the approve button (the top banner
+   * scrolls out of view — a failed approval must never look silent). */
+  const [reviewError, setReviewError] = useState('');
+  /** Pending draft created in THIS modal session — a re-scan/new photo
+   * supersedes it server-side so duplicates don't pile up. */
+  const sessionDraftRef = useRef<number | null>(null);
   // Stay documents print from the done step (single-guest reprint).
   const [docsGuestId, setDocsGuestId] = useState<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -473,6 +485,11 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
     setBackLinkGuest(null);
     setApprovedGuestId(undefined);
     setApprovedSpouseGuestId(undefined);
+    setApprovedGuestAction(null);
+    setApprovedSpouseAction(null);
+    setApprovedWasMarriage(false);
+    setReviewError('');
+    sessionDraftRef.current = null;
     setScanMode('full');
     if (existingDoc) {
       setScanResult({ documentId: existingDoc.documentId, status: 'PENDING_REVIEW', requiresHumanReview: true, extraction: existingDoc.extraction, duplicateGuest: existingDoc.duplicateGuest || null });
@@ -518,6 +535,9 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
       }
       setFile(null);
     } else {
+      // Audit fix: every fresh open starts on the card FRONT — a stale
+      // «back» selection from the previous guest is a hazard.
+      setTemplateId('EGY_ID_FRONT');
       setStep('pick');
       setScanResult(null);
       setForm({});
@@ -545,7 +565,10 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
   if (!open) return null;
 
   const setField = (key: string, value: string) => {
-    setForm((prev) => ({ ...prev, [key]: value }));
+    // Eastern Arabic digits typed by reception become Western digits
+    // immediately, spaces stripped — the counter and validation agree.
+    const v = key === 'idNumber' || key === 'spouseIdNumber' ? normalizeIdNumber(value) : value;
+    setForm((prev) => ({ ...prev, [key]: v }));
     setTouched((prev) => ({ ...prev, [key]: true }));
     // Focus track: editing a confirmed field un-locks it — a lock that
     // survives an edit would be dishonest. (The approval gate is
@@ -636,10 +659,12 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
       }
       if (bookingId) fd.append('bookingId', String(bookingId));
       if (guestId) fd.append('guestId', String(guestId));
+      if (sessionDraftRef.current) fd.append('supersedesDocumentId', String(sessionDraftRef.current));
       setScanStage(ar ? 'جارٍ رفع الصورة…' : 'Uploading image…');
       await new Promise((r) => setTimeout(r, 150));
       setScanStage(ar ? 'جارٍ قراءة النص على الخادم…' : 'Reading text on the server…');
       const res = await apiFetch<ScanResponse>('/api/ocr/scan', { method: 'POST', body: fd });
+      sessionDraftRef.current = res.documentId;
       setScanResult(res);
       setForm(buildFormFromExtraction(res.extraction));
       setConfirmedFields({});
@@ -734,6 +759,17 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
       || (key === 'fullNameAr' ? scanResult?.extraction.fields?.fullName : undefined)
       || (key === 'fullName' ? scanResult?.extraction.fields?.fullName : undefined);
     if (value.includes('?')) return 'check';
+    // Audit fix: a FLAGGED field (server needsReview / low confidence /
+    // confidence <70) must NEVER show green «مؤكد» — not even when the
+    // ID structure parses. Only a manual edit or an explicit manual
+    // confirmation clears the flag.
+    const flagged = extractionField && (
+      extractionField.needsReview === true ||
+      extractionField.lowConfidence === true ||
+      (typeof extractionField.confidence === 'number' && extractionField.confidence < 70)
+    );
+    const manuallyResolved = confirmedFields[key] || (touched[key] && extractionField && extractionField.value !== value);
+    if (flagged && !manuallyResolved) return 'check';
     // Server-verified: MRZ check digit passed / ID structure valid.
     if (extractionField?.verified === true) return 'verified';
     // Manual entry by the receptionist counts as confirmed by a human.
@@ -795,7 +831,9 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
     const f = scanResult?.extraction.fields || {};
     if (f[key]) return f[key];
     if (key === 'fullNameAr') return f.fullNameAr || f.fullName;
-    if (key === 'fullName') return f.fullNameLat || f.fullName;
+    // Latin name is optional and separate: never borrow the Arabic
+    // name's extraction record (its flags would block the Latin field).
+    if (key === 'fullName') return f.fullNameLat || (f.fullName && !hasArabic(f.fullName.value) ? f.fullName : undefined);
     return undefined;
   };
   /** Numeric confidence clamped to 0–100, or null when the server sent none. */
@@ -938,9 +976,9 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
    * settled (non-empty + confirmed or edited) and the target is empty
    * or still needs review and is not already resolved. */
   const showFocusButton = (target: 'fullNameAr' | 'idNumber'): boolean => {
-    const sibling = target === 'idNumber' ? 'fullNameAr' : 'idNumber';
-    if (!(form[sibling] || '').trim()) return false;
-    if (!fieldReviewResolved(sibling)) return false;
+    // Audit fix: offer the focused re-read for ANY empty or flagged
+    // field — the old sibling-settled condition hid it exactly when
+    // both fields needed help.
     if (!(form[target] || '').trim()) return true;
     return fieldNeedsManualReview(target) && !fieldReviewResolved(target);
   };
@@ -1018,29 +1056,43 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
   const missingRequired: string[] = [];
   if (isIdBack) {
     // A back scan has no name or ID number — it supplements an existing
-    // guest. Crop-first scope (2026-12-05): the ONLY back field is the
-    // husband's name (wife's card).
-    const hasBackField = Boolean((form.husbandName || '').trim());
-    if (!hasBackField) {
-      missingRequired.push(ar ? 'اسم الزوج (من ظهر البطاقة)' : "Husband's name (from card back)");
+    // guest. Audit fix: approval does NOT require a husband name (a
+    // man's card has none); it is required only when the marital
+    // status indicates a married woman. Address/expiry still record.
+    const marital = (form.maritalStatus || '').trim();
+    const marriedFemale = /متزوجة/.test(marital) || (/married/i.test(marital) && /female|أنثى|انثى/i.test(form.gender || ''));
+    if (marriedFemale && !(form.husbandName || '').trim()) {
+      missingRequired.push(ar ? 'اسم الزوج (الحالة: متزوجة)' : "Husband's name (marital status: married)");
     }
     if (!backLinkTarget) {
       missingRequired.push(ar ? 'ربط بملف نزيل موجود (ابحث بالاسم أو الرقم القومي)' : 'Link to an existing guest (search by name or national ID)');
     }
   } else {
-    if (nameMissing) missingRequired.push(ar ? 'الاسم الكامل' : 'Full name');
+    // Muhammad: Arabic name is the required primary; the Latin name
+    // is fully optional and never blocks approval.
+    if (nameMissing) missingRequired.push(ar ? 'الاسم العربي' : 'Arabic name');
     if (idMissing) missingRequired.push(ar ? 'رقم الهوية / الجواز' : 'ID / Passport number');
+    // Audit fix: Egyptian national ID must be exactly 14 digits.
+    const isEgyptianId = templateId === 'EGY_ID_FRONT' || templateId === 'MARRIAGE_CERT' || template.documentType === 'NATIONAL_ID';
+    if (!idMissing && isEgyptianId) {
+      const idErr = egyptianIdError(form.idNumber || '');
+      if (idErr) missingRequired.push(idErr);
+    }
     if (templateId === 'MARRIAGE_CERT') {
       // The wife is the point of the template — her name + ID are
       // required so the server can create/link her guest record.
       if (!(form.spouseFullName || '').trim()) missingRequired.push(ar ? 'اسم الزوجة' : 'Wife full name');
       if (!(form.spouseIdNumber || '').trim()) missingRequired.push(ar ? 'الرقم القومي للزوجة' : 'Wife national ID');
+      else {
+        const wifeErr = egyptianIdError(form.spouseIdNumber || '');
+        if (wifeErr) missingRequired.push(ar ? `الرقم القومي للزوجة: ${wifeErr}` : wifeErr);
+      }
     }
   }
   /* Focus track — mandatory manual-review gate: approval is BLOCKED
    * while the name or the national number still needs review and the
    * receptionist has neither edited it nor confirmed it explicitly. */
-  const blockedPriority = PRIORITY_KEYS.filter((k) => fieldBlocked(k));
+  const blockedPriority = PRIORITY_KEYS.filter((k) => k !== 'fullName' && fieldBlocked(k));
   const blockedPriorityLabels = blockedPriority.map((k) => {
     const def = REVIEW_FIELDS.find((d) => d.key === k);
     return def ? (ar ? def.labelAr : def.labelEn) : k;
@@ -1054,12 +1106,13 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
     // second lock, so no path approves an unreviewed name/number).
     if (decision === 'APPROVE' && !canSubmitReview) return;
     setMsg('');
+    setReviewError('');
     setBusy(true);
     try {
       const correctedFields = {
         fullName: (form.fullName || '').trim(),
         fullNameAr: (form.fullNameAr || '').trim(),
-        idNumber: (form.idNumber || '').trim(),
+        idNumber: normalizeIdNumber(form.idNumber || ''),
         nationality: (form.nationality || '').trim(),
         dateOfBirth: (form.dateOfBirth || '').trim(),
         issueDate: (form.issueDate || '').trim(),
@@ -1071,7 +1124,7 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
         template: scanResult.extraction.template || templateId,
         factoryNumber: (form.factoryNumber || '').trim(),
         spouseFullName: (form.spouseFullName || '').trim(),
-        spouseIdNumber: (form.spouseIdNumber || '').trim(),
+        spouseIdNumber: normalizeIdNumber(form.spouseIdNumber || ''),
         spouseDateOfBirth: (form.spouseDateOfBirth || '').trim(),
         spouseNationality: (form.spouseNationality || '').trim(),
         marriageDate: (form.marriageDate || '').trim(),
@@ -1081,21 +1134,28 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
         maritalStatus: (form.maritalStatus || '').trim(),
         husbandName: (form.husbandName || '').trim()
       };
-      const res = await apiFetch<{ status: string; guestId?: number; spouseGuestId?: number }>(
+      const res = await apiFetch<{ status: string; guestId?: number; spouseGuestId?: number; guestAction?: 'created' | 'linked'; spouseGuestAction?: 'created' | 'linked' }>(
         `/api/ocr/documents/${scanResult.documentId}/review`,
         {
           method: 'POST',
           body: JSON.stringify({
             decision,
             correctedFields,
-            linkGuestId: decision === 'APPROVE' && (linkChoice === 'link' || isIdBack)
-              ? (scanResult.duplicateGuest?.id || guestId || backLinkGuest?.id || null)
+            // A scan opened from a guest file links to THAT guest;
+            // otherwise the duplicate-match choice decides. The
+            // server still links by national ID / phone when no
+            // explicit target is sent, and reports what it did.
+            linkGuestId: decision === 'APPROVE'
+              ? (guestId || (linkChoice === 'link' || isIdBack
+                  ? (scanResult.duplicateGuest?.id || backLinkGuest?.id || null)
+                  : null))
               : null,
             bookingId: bookingId || null,
             notes: decision === 'REJECT' ? (rejectReason || 'Rejected by reviewer') : ''
           })
         }
       );
+      sessionDraftRef.current = null;
       if (decision === 'REJECT') {
         setStep('done');
         return;
@@ -1129,10 +1189,27 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
       };
       setApprovedGuestId(res.guestId);
       setApprovedSpouseGuestId(res.spouseGuestId);
+      setApprovedGuestAction(res.guestAction || (res.guestId ? 'linked' : null));
+      setApprovedSpouseAction(res.spouseGuestAction || null);
+      setApprovedWasMarriage(isMarriage);
       setStep('done');
       onLinked(linked);
     } catch (err) {
-      setMsg((err as Error).message);
+      // Arabic, next to the button — never a silent failure and never
+      // raw English technical text in front of reception.
+      const code = err instanceof ApiError ? err.code : '';
+      const serverMsg = (err as Error).message || '';
+      const arabic = /[\u0600-\u06FF]/.test(serverMsg)
+        ? serverMsg
+        : code === 'ALREADY_REVIEWED'
+          ? 'هذا المستند تمت مراجعته بالفعل — أغلق النافذة وحدّث القائمة.'
+          : code === 'NOT_FOUND'
+            ? 'المستند أو ملف النزيل غير موجود — أغلق النافذة وحاول من جديد.'
+            : decision === 'APPROVE'
+              ? 'تعذّر اعتماد المستند — لم يتم الحفظ. راجع البيانات وحاول مرة أخرى، وإن تكرر الخطأ أبلغ المشرف.'
+              : 'تعذّر رفض المستند — حاول مرة أخرى.';
+      setReviewError(ar ? arabic : serverMsg || arabic);
+      setMsg(ar ? arabic : serverMsg || arabic);
     } finally {
       setBusy(false);
     }
@@ -1364,6 +1441,23 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                 </span>
               </div>
 
+              {(() => {
+                const bannerWarnings = translateOcrWarnings([
+                  ...(scanResult.extraction.warnings || []),
+                  ...(scanResult.extraction.marriage?.warnings || []),
+                  ...(scanResult.extraction.idBack?.warnings || [])
+                ]);
+                return bannerWarnings.length > 0 ? (
+                  <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 text-amber-900 dark:text-amber-200 space-y-1 font-semibold">
+                    <div className="font-extrabold flex items-center gap-1.5">
+                      <AlertTriangle className="w-4 h-4" />
+                      {ar ? 'تنبيهات القراءة — راجعها قبل الاعتماد:' : 'Reading warnings — check before approving:'}
+                    </div>
+                    {bannerWarnings.map((w, i) => <div key={i}>⚠ {w}</div>)}
+                  </div>
+                ) : null;
+              })()}
+
               <div className="flex flex-wrap items-center gap-2">
                 <span className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 font-bold">
                   {ar ? 'متوسط الثقة: ' : 'Confidence: '}{overall}%
@@ -1401,34 +1495,56 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                     ? 'المصدر الأساسي للاسم والرقم هو PaddleOCR، وTesseract تحقق متقاطع — عند اختلاف المحركين أو انخفاض الثقة تُراجع القيمة يدوياً قبل الاعتماد.'
                     : 'PaddleOCR is the primary source for name & number, Tesseract is the cross-check — when the engines disagree or confidence is low, the value must be reviewed manually before approval.'}
                 </div>
-                {PRIORITY_KEYS.map((key) => {
+                {PRIORITY_KEYS.filter((key) => {
+                  // Muhammad: Latin name fully optional — shown only
+                  // when the document carries it (passport) or it was
+                  // already filled; never a required-looking empty box
+                  // on an Egyptian ID.
+                  if (key !== 'fullName') return true;
+                  return Boolean((form.fullName || '').trim()) || templateId === 'PASSPORT' || Boolean(extractionFieldFor('fullName')?.value);
+                }).map((key) => {
                   const def = REVIEW_FIELDS.find((d) => d.key === key)!;
                   const state = fieldState(key);
                   const meta = STATE_META[state];
                   const needs = fieldNeedsManualReview(key);
                   const resolved = fieldReviewResolved(key);
-                  const blocked = fieldBlocked(key);
+                  const blocked = key !== 'fullName' && fieldBlocked(key);
+                  const flaggedNumber = key === 'idNumber' && state === 'check' && needs && !resolved;
                   return (
                     <div key={key}>
                       <div className="flex flex-wrap justify-between items-center mb-1 gap-2">
                         <label className="font-extrabold text-sm">
-                          {ar ? def.labelAr : def.labelEn}
-                          <span className="text-rose-600"> *</span>
+                          {key === 'fullName'
+                            ? (ar ? 'الاسم اللاتيني (اختياري — إن وُجد على المستند)' : 'Latin name (optional — only if on the document)')
+                            : (ar ? def.labelAr : def.labelEn)}
+                          {key !== 'fullName' && <span className="text-rose-600"> *</span>}
+                          {key === 'idNumber' && (
+                            <span dir="ltr" className={`ms-2 text-[11px] font-extrabold ${normalizeIdNumber(form.idNumber || '').length === 14 ? 'text-emerald-600' : 'text-rose-600'}`}>
+                              {normalizeIdNumber(form.idNumber || '').length}/14
+                            </span>
+                          )}
                         </label>
                         <span className="flex items-center gap-1">
                           {confBadge(key)}
-                          <span className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold ${meta.badge}`}>
-                            {state === 'verified' ? '✓ ' : state === 'check' ? '⚠ ' : '○ '}
-                            {ar ? meta.labelAr : meta.labelEn}
-                          </span>
+                          {key === 'fullName' && state === 'missing' ? (
+                            <span className="px-1.5 py-0.5 rounded text-[10px] font-extrabold bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400">
+                              {ar ? 'اختياري' : 'Optional'}
+                            </span>
+                          ) : (
+                            <span className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold ${flaggedNumber ? 'bg-rose-100 text-rose-800 dark:bg-rose-900/40 dark:text-rose-300' : meta.badge}`}>
+                              {state === 'verified' ? '✓ ' : state === 'check' ? '⚠ ' : '○ '}
+                              {flaggedNumber ? (ar ? 'راجِع الرقم' : 'Check the number') : (ar ? meta.labelAr : meta.labelEn)}
+                            </span>
+                          )}
                         </span>
                       </div>
                       <input
                         type="text"
                         value={form[key] || ''}
                         onChange={(e) => setField(key, e.target.value)}
-                        dir={key === 'fullNameAr' ? 'rtl' : undefined}
-                        placeholder={state === 'missing' ? (ar ? 'اكتب القيمة يدوياً…' : 'Type the value manually…') : ''}
+                        dir={key === 'fullNameAr' ? 'rtl' : 'ltr'}
+                        inputMode={key === 'idNumber' ? 'numeric' : undefined}
+                        placeholder={state === 'missing' && key !== 'fullName' ? (ar ? 'اكتب القيمة يدوياً…' : 'Type the value manually…') : ''}
                         className={`w-full px-3 py-2 rounded-lg border text-sm font-bold ${blocked ? 'border-rose-400 bg-rose-50/60 dark:bg-rose-950/20' : meta.ring}`}
                       />
                       {renderFieldMeta(key, true)}
@@ -1470,6 +1586,12 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                   );
                 })}
               </div>
+              )}
+
+              {!isIdBack && nameLooksShort(form.fullNameAr || form.fullName || '') && (
+                <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 text-amber-900 dark:text-amber-200 font-bold">
+                  ⚠ {ar ? 'الاسم يبدو ناقصًا (أقل من 3 كلمات) — تأكد من الاسم الكامل على البطاقة. يمكنك الاعتماد رغم ذلك إن كان الاسم هكذا فعلًا.' : 'The name looks incomplete (fewer than 3 words) — check the full name on the card. You may still approve if that is really the name.'}
+                </div>
               )}
 
               {focusMsg && (
@@ -1560,13 +1682,6 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                     <Users className="w-4 h-4 text-amber-500" />
                     {ar ? 'الشخص الثاني — الزوجة (قسيمة الزواج مستند لشخصين)' : 'Second person — wife (a marriage certificate covers two people)'}
                   </div>
-                  {(scanResult.extraction.marriage?.warnings || scanResult.extraction.warnings || []).length > 0 && (
-                    <div className="p-2 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 text-amber-900 dark:text-amber-200 font-semibold space-y-0.5">
-                      {(scanResult.extraction.marriage?.warnings || scanResult.extraction.warnings || []).map((w, i) => (
-                        <div key={i}>⚠ {w}</div>
-                      ))}
-                    </div>
-                  )}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                       <label className="font-bold block mb-1">{ar ? 'اسم الزوجة' : 'Wife full name'} <span className="text-rose-600">*</span></label>
@@ -1579,9 +1694,13 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                       {extractionFieldFor('spouseFullName') && renderFieldMeta('spouseFullName', false, true)}
                     </div>
                     <div>
-                      <label className="font-bold block mb-1">{ar ? 'الرقم القومي للزوجة' : 'Wife national ID'} <span className="text-rose-600">*</span></label>
+                      <label className="font-bold block mb-1">{ar ? 'الرقم القومي للزوجة' : 'Wife national ID'} <span className="text-rose-600">*</span>
+                        <span dir="ltr" className={`ms-2 text-[11px] font-extrabold ${normalizeIdNumber(form.spouseIdNumber || '').length === 14 ? 'text-emerald-600' : 'text-rose-600'}`}>{normalizeIdNumber(form.spouseIdNumber || '').length}/14</span>
+                      </label>
                       <input
                         type="text"
+                        dir="ltr"
+                        inputMode="numeric"
                         value={form.spouseIdNumber || ''}
                         onChange={(e) => setField('spouseIdNumber', e.target.value)}
                         className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs"
@@ -1739,40 +1858,50 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                 </div>
               )}
 
-              {canApprove ? (
-                <div className="flex flex-wrap gap-2 pt-1">
-                  <button
-                    onClick={() => handleReview('APPROVE')}
-                    disabled={!canSubmitReview || busy}
-                    className="px-4 py-2 rounded-lg bg-emerald-600 text-white font-bold flex items-center gap-1 disabled:opacity-50 cursor-pointer"
-                  >
-                    <CheckCircle2 className="w-4 h-4" /> {ar ? 'اعتماد وربط بملف النزيل' : 'Approve & link guest'}
-                  </button>
-                  <button
-                    onClick={() => setShowReject((v) => !v)}
-                    className="px-4 py-2 rounded-lg bg-rose-600 text-white font-bold cursor-pointer"
-                  >
-                    {ar ? 'رفض القراءة' : 'Reject scan'}
-                  </button>
-                  <button
-                    onClick={() => void handleRescan()}
-                    disabled={busy}
-                    className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 font-bold flex items-center gap-1 disabled:opacity-50 cursor-pointer"
-                  >
-                    <RotateCcw className="w-4 h-4" /> {ar ? 'إعادة المسح' : 'Re-scan'}
-                  </button>
-                  <button
-                    onClick={() => { setStep('pick'); setScanResult(null); }}
-                    className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 font-bold flex items-center gap-1 cursor-pointer"
-                  >
-                    <Camera className="w-4 h-4" /> {ar ? 'صورة جديدة' : 'New image'}
-                  </button>
+              {reviewError && (
+                <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-300 text-rose-800 dark:text-rose-200 font-bold">
+                  ⚠ {reviewError}
                 </div>
-              ) : (
+              )}
+              {/* Audit fix: re-scan / new photo stay available even
+                  without approve permission — only approve/reject gate. */}
+              <div className="flex flex-wrap gap-2 pt-1">
+                {canApprove && (
+                  <>
+                    <button
+                      onClick={() => handleReview('APPROVE')}
+                      disabled={!canSubmitReview || busy}
+                      className="px-4 py-2 rounded-lg bg-emerald-600 text-white font-bold flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+                    >
+                      <CheckCircle2 className="w-4 h-4" /> {busy ? (ar ? 'جارٍ الاعتماد…' : 'Approving…') : (ar ? 'اعتماد وربط بملف النزيل' : 'Approve & link guest')}
+                    </button>
+                    <button
+                      onClick={() => setShowReject((v) => !v)}
+                      className="px-4 py-2 rounded-lg bg-rose-600 text-white font-bold cursor-pointer"
+                    >
+                      {ar ? 'رفض القراءة' : 'Reject scan'}
+                    </button>
+                  </>
+                )}
+                <button
+                  onClick={() => void handleRescan()}
+                  disabled={busy}
+                  className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 font-bold flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+                >
+                  <RotateCcw className="w-4 h-4" /> {ar ? 'إعادة المسح' : 'Re-scan'}
+                </button>
+                <button
+                  onClick={() => { setStep('pick'); setScanResult(null); }}
+                  className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 font-bold flex items-center gap-1 cursor-pointer"
+                >
+                  <Camera className="w-4 h-4" /> {ar ? 'صورة جديدة' : 'New image'}
+                </button>
+              </div>
+              {!canApprove && (
                 <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-semibold text-slate-600 dark:text-slate-300">
                   {ar
-                    ? 'تم حفظ المستند بانتظار مراجعة واعتماد المشرف المختص (صلاحية ocr.approve). أغلق النافذة وسيظهر المستند في قائمة مستندات OCR للمراجعة.'
-                    : 'The document is saved pending supervisor review (ocr.approve permission). Close this window — it will appear in the OCR documents list for review.'}
+                    ? 'تم حفظ المستند بانتظار مراجعة واعتماد المشرف المختص. يمكنك إعادة المسح أو التقاط صورة جديدة الآن، وسيظهر المستند في قائمة مستندات OCR للمراجعة.'
+                    : 'The document is saved pending supervisor review. You can re-scan or take a new photo now; it will appear in the OCR documents list for review.'}
                 </div>
               )}
 
@@ -1804,14 +1933,22 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
               <CheckCircle2 className="w-10 h-10 text-emerald-500" />
               <div className="font-extrabold text-sm">
                 {approvedGuestId
-                  ? (ar ? `تم اعتماد المستند وربطه بملف النزيل #${approvedGuestId}` : `Document approved and linked to guest #${approvedGuestId}`)
+                  ? approvedGuestAction === 'created'
+                    ? (ar ? `تم اعتماد المستند وإنشاء ملف نزيل جديد #${approvedGuestId} وربط المستند به` : `Document approved — new guest file #${approvedGuestId} created and the document linked to it`)
+                    : (ar ? `تم اعتماد المستند ورُبط بالملف الموجود #${approvedGuestId}` : `Document approved and linked to the existing guest file #${approvedGuestId}`)
                   : (ar ? 'تم رفض قراءة المستند' : 'Document scan rejected')}
               </div>
-              {approvedSpouseGuestId && (
+              {approvedSpouseGuestId ? (
                 <div className="font-bold text-sm text-emerald-700 dark:text-emerald-300">
-                  {ar ? `وتم إنشاء / ربط ملف الزوجة #${approvedSpouseGuestId}` : `Wife profile created / linked as guest #${approvedSpouseGuestId}`}
+                  {approvedSpouseAction === 'created'
+                    ? (ar ? `وتم إنشاء ملف جديد للزوجة #${approvedSpouseGuestId}` : `A new wife profile #${approvedSpouseGuestId} was created`)
+                    : (ar ? `ورُبطت الزوجة بملفها الموجود #${approvedSpouseGuestId}` : `The wife was linked to her existing profile #${approvedSpouseGuestId}`)}
                 </div>
-              )}
+              ) : approvedWasMarriage && approvedGuestId ? (
+                <div className="font-bold text-sm text-amber-700 dark:text-amber-300">
+                  {ar ? 'لم يُنشأ ملف للزوجة في هذه المسحة.' : 'No wife profile was created from this scan.'}
+                </div>
+              ) : null}
               <div className="text-slate-500 font-semibold flex items-center gap-1.5">
                 <User className="w-4 h-4" />
                 {approvedGuestId
