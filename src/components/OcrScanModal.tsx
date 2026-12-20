@@ -1292,7 +1292,10 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
               onAccept={(blob) => {
                 const f = new File([blob], 'camera-capture.jpg', { type: 'image/jpeg' });
                 onFileSelect(f);
-                void handleScan(blob);
+                // The camera blob IS the guide-box crop — tell the
+                // server it is already cropped (crop-first path),
+                // like the manual cropper does.
+                void handleScan(blob, undefined, true);
               }}
               onBack={() => setStep('pick')}
             />

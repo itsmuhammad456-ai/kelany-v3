@@ -5,7 +5,7 @@
   "functions": {
     "api/index.js": {
       "excludeFiles": "{node_modules/onnxruntime-node/bin/napi-v6/{darwin/**,win32/**,linux/arm64/**,linux/x64/libonnxruntime_providers_{cuda,tensorrt}.so},node_modules/@img/sharp*linuxmusl-x64/**,node_modules/@img/sharp-wasm32/**}",
-      "includeFiles": "{server/assets/**,server/db/migrations-pg/**,node_modules/tesseract.js/**,node_modules/tesseract.js-core/**}",
+      "includeFiles": "{server/assets/**,server/db/migrations-pg/**,node_modules/tesseract.js/**,node_modules/tesseract.js-core/**,node_modules/onnxruntime-node/bin/napi-v6/linux/x64/libonnxruntime.so.1}",
       "maxDuration": 300
     }
   },

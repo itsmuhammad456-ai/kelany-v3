@@ -242,6 +242,13 @@ export interface OcrScanDiagnostics {
    */
   union?: { lines: number; dropped: number; variants: number; filledFields: string[] };
   /**
+   * Engine failures swallowed by the zone pass (2026-12-20): engine +
+   * zone + reason strings, never PII. Present only when a zone engine
+   * or the digit reader threw — the signal that was missing when the
+   * Paddle native library was absent from the Vercel bundle.
+   */
+  engineFailures?: string[];
+  /**
    * Score-based template classification (depth-2 track 3): how the
    * template was decided and, when a Paddle classification pass ran,
    * how long it took (ms). Absent on old callers that build the
@@ -364,6 +371,28 @@ export function resolveOcrEngine(opts: { engine?: 'paddle' | 'tesseract' } = {})
   const env = (process.env.OCR_ENGINE || '').trim().toLowerCase();
   if (env === 'paddle') return 'paddle';
   return 'tesseract';
+}
+
+/**
+ * Wrong-side warning (2026-12-20): the receptionist picked the card
+ * FRONT but photographed the BACK (or vice versa). Back detection
+ * overrides the client template, so the scan silently returned the
+ * other side's fields — name + national number empty with no hint
+ * why (Muhammad's phone test: frame on the back, UI said الوجه).
+ * Returns an Arabic retake warning, or null when sides agree.
+ * Pure — unit-tested.
+ */
+export function sideMismatchWarning(
+  clientTemplateId: string | undefined,
+  detectedTemplate: OcrTemplate
+): string | null {
+  if (clientTemplateId === 'EGY_ID_FRONT' && detectedTemplate === 'EGY_ID_BACK') {
+    return 'يبدو أن الصورة لظهر البطاقة بينما اخترت الوجه — الاسم والرقم القومي على الوجه. أعد التصوير بوجه البطاقة، أو غيّر نوع المستند إلى ظهر البطاقة.';
+  }
+  if (clientTemplateId === 'EGY_ID_BACK' && detectedTemplate === 'EGY_ID_FRONT') {
+    return 'يبدو أن الصورة لوجه البطاقة بينما اخترت الظهر — الحالة الاجتماعية واسم الزوج على الظهر. أعد التصوير بظهر البطاقة، أو غيّر نوع المستند إلى وجه البطاقة.';
+  }
+  return null;
 }
 
 /**
@@ -1561,16 +1590,45 @@ export interface FrontZoneData {
   /** True when the lazy path ran (false = reader or ladder already had a number, or no photo). */
   lazyNidAttempted: boolean;
   zoneMs: number;
+  /**
+   * Engine failures swallowed by the zone pass (2026-12-20): a zone
+   * engine that throws reads as empty text so the scan survives, but
+   * the failure must be VISIBLE — on Vercel the Paddle native library
+   * was missing from the function bundle and every zone silently
+   * degraded to Tesseract-only (incomplete name, no strip cross-check)
+   * with nothing in the logs or diagnostics. Entries are
+   * `engine:zone: reason` strings, never PII.
+   */
+  engineFailures?: string[];
 }
 
-/** Run both engines on one zone crop; a failed engine reads as empty text. */
+/**
+ * Run both engines on one zone crop; a failed engine reads as empty
+ * text so the scan survives — but the failure is logged and returned
+ * (2026-12-20: silent allSettled rejections hid a missing Paddle
+ * native library on Vercel for days; extraction degraded with no
+ * signal anywhere). Failure strings carry engine + zone + reason
+ * only, never image content.
+ */
 async function recognizeZoneWithBothEngines(
-  crop: Buffer
-): Promise<{ paddle: ZoneEngineText; tesseract: ZoneEngineText }> {
+  crop: Buffer,
+  zoneLabel = 'zone'
+): Promise<{ paddle: ZoneEngineText; tesseract: ZoneEngineText; failures: string[] }> {
   const [p, t] = await Promise.allSettled([
     getPaddleEngine().recognize(crop, { languageSet: 'core', psm: '6' }),
     getOcrPool().recognize(crop, { languageSet: 'core', psm: '6' })
   ]);
+  const failures: string[] = [];
+  if (p.status === 'rejected') {
+    const reason = (p.reason as Error)?.message || String(p.reason);
+    failures.push(`paddle:${zoneLabel}: ${reason}`);
+    console.log(`[ocr] zone engine failed engine=paddle zone=${zoneLabel} reason=${reason}`);
+  }
+  if (t.status === 'rejected') {
+    const reason = (t.reason as Error)?.message || String(t.reason);
+    failures.push(`tesseract:${zoneLabel}: ${reason}`);
+    console.log(`[ocr] zone engine failed engine=tesseract zone=${zoneLabel} reason=${reason}`);
+  }
   return {
     paddle:
       p.status === 'fulfilled'
@@ -1579,7 +1637,8 @@ async function recognizeZoneWithBothEngines(
     tesseract:
       t.status === 'fulfilled'
         ? { text: t.value.text, confidence: t.value.confidence }
-        : { text: '', confidence: 0 }
+        : { text: '', confidence: 0 },
+    failures
   };
 }
 
@@ -1617,10 +1676,15 @@ export async function collectFrontZoneData(
   const topNameCrop =
     opts.multiCard && isPortraitUnion ? await cropZone(original, EGY_ID_FRONT_TOP_NAME_ZONE) : null;
   const [nameEngines, stripEngines, topNameEngines] = await Promise.all([
-    recognizeZoneWithBothEngines(nameCrop),
-    recognizeZoneWithBothEngines(strip),
-    topNameCrop ? recognizeZoneWithBothEngines(topNameCrop) : Promise.resolve(null)
+    recognizeZoneWithBothEngines(nameCrop, 'name'),
+    recognizeZoneWithBothEngines(strip, 'strip'),
+    topNameCrop ? recognizeZoneWithBothEngines(topNameCrop, 'top-name') : Promise.resolve(null)
   ]);
+  const engineFailures: string[] = [
+    ...nameEngines.failures,
+    ...stripEngines.failures,
+    ...(topNameEngines?.failures ?? [])
+  ];
   const summarize = (r: DigitReadResult): DigitReadSummary => ({
     number: r.number,
     confidence: digitReadConfidence(r),
@@ -1634,7 +1698,10 @@ export async function collectFrontZoneData(
   let digitReadFlat: DigitReadSummary | null = null;
   try {
     digitReadFlat = summarize(await readIdStrip(strip));
-  } catch {
+  } catch (err) {
+    const reason = (err as Error)?.message || String(err);
+    engineFailures.push(`digit-reader:strip: ${reason}`);
+    console.log(`[ocr] digit reader failed strip=flat reason=${reason}`);
     digitReadFlat = null;
   }
   let digitReadUnwarped: DigitReadSummary | null = null;
@@ -1642,7 +1709,10 @@ export async function collectFrontZoneData(
   if (opts.unwarpedStrip) {
     try {
       digitReadUnwarped = summarize(await readIdStrip(opts.unwarpedStrip));
-    } catch {
+    } catch (err) {
+      const reason = (err as Error)?.message || String(err);
+      engineFailures.push(`digit-reader:unwarped: ${reason}`);
+      console.log(`[ocr] digit reader failed strip=unwarped reason=${reason}`);
       digitReadUnwarped = null;
     }
   }
@@ -1658,7 +1728,10 @@ export async function collectFrontZoneData(
   if (ladderAttempted && ladderBuf) {
     try {
       digitLadder = await runDigitLadder(ladderBuf, opts.ladderStrip1x ?? null);
-    } catch {
+    } catch (err) {
+      const reason = (err as Error)?.message || String(err);
+      engineFailures.push(`digit-ladder: ${reason}`);
+      console.log(`[ocr] digit ladder failed reason=${reason}`);
       digitLadder = null;
     }
   }
@@ -1674,7 +1747,10 @@ export async function collectFrontZoneData(
   if (lazyNidAttempted && lazyPhoto) {
     try {
       lazyNid = await runLazyNidPath(lazyPhoto);
-    } catch {
+    } catch (err) {
+      const reason = (err as Error)?.message || String(err);
+      engineFailures.push(`lazy-nid: ${reason}`);
+      console.log(`[ocr] lazy NID path failed reason=${reason}`);
       lazyNid = null;
     }
   }
@@ -1694,7 +1770,8 @@ export async function collectFrontZoneData(
     digitLadderAttempted: ladderAttempted,
     lazyNid,
     lazyNidAttempted,
-    zoneMs: Date.now() - t0
+    zoneMs: Date.now() - t0,
+    engineFailures
   };
 }
 
@@ -1978,6 +2055,12 @@ async function applyFrontZonePass(
   }
   const dobRaw = parsed.fields.dateOfBirth.value;
   const dobPrefix = /^\d{4}-\d{2}-\d{2}$/.test(dobRaw) ? dobPrefixFromDob(dobRaw) : null;
+  if (data.engineFailures && data.engineFailures.length > 0) {
+    parsed.warnings.push(
+      `OCR engine unavailable (${data.engineFailures.join('; ')}) — extraction ran degraded; fields may be incomplete, confirm in review.`
+    );
+    parsed.requiresHumanReview = true;
+  }
   const { name, number } = mergeFrontZones(data, { dobPrefix });
 
   if (name.value) {
@@ -2158,9 +2241,16 @@ async function applyBackZonePass(original: Buffer, parsed: OcrExtractionResult):
     return;
   }
   const [maritalEngines, husbandEngines] = await Promise.all([
-    recognizeZoneWithBothEngines(maritalCrop),
-    recognizeZoneWithBothEngines(husbandCrop)
+    recognizeZoneWithBothEngines(maritalCrop, 'marital-status'),
+    recognizeZoneWithBothEngines(husbandCrop, 'husband-name')
   ]);
+  const backFailures = [...maritalEngines.failures, ...husbandEngines.failures];
+  if (backFailures.length > 0) {
+    parsed.warnings.push(
+      `OCR engine unavailable (${backFailures.join('; ')}) — extraction ran degraded; fields may be incomplete, confirm in review.`
+    );
+    parsed.requiresHumanReview = true;
+  }
   const paddleText = [maritalEngines.paddle.text, husbandEngines.paddle.text].filter(Boolean).join('\n');
   const tesseractText = [maritalEngines.tesseract.text, husbandEngines.tesseract.text].filter(Boolean).join('\n');
   if (!paddleText && !tesseractText) {
@@ -3364,6 +3454,8 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   // Digit-strip comparison evidence (depth-2 track): set by the front
   // zone pass or the legacy fallback; null when neither ran.
   let digitStrip: ReturnType<typeof digitStripEvidence> | null = null;
+  // Zone engine failures (2026-12-20): surfaced in diagnostics + log.
+  let engineFailures: string[] = [];
   // The buffer the passes actually read. Normally the preprocessed
   // image; replaced by the near-original when the retry wins (below).
   let scanBuffer = preprocessed.buffer;
@@ -3755,7 +3847,12 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
         cropped ? null : photoBeforeFlatten,
         cropped ? false : cardDetectInfo.multiCard
       );
-      if (zoneData) digitStrip = digitStripEvidence(zoneData);
+      if (zoneData) {
+        digitStrip = digitStripEvidence(zoneData);
+        if (zoneData.engineFailures && zoneData.engineFailures.length > 0) {
+          engineFailures = zoneData.engineFailures;
+        }
+      }
     } else if (!parsed.fields.idNumber.value) {
       digitStrip = await applyLegacyDigitReaderFallback(original, parsed, cropped ? null : unwarpedStripBuf);
     }
@@ -3818,6 +3915,14 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   // name + number (front) / husband's name (back) only. Runs LAST,
   // after every pass filled its fields — the DOB cross-check and the
   // zone merges above already used the full fields.
+  // Wrong-side guard (2026-12-20): front selected but back
+  // photographed (or vice versa) — say so plainly instead of
+  // returning the other side's empty fields without a hint.
+  const sideWarning = sideMismatchWarning(opts.templateId, parsed.template);
+  if (sideWarning) {
+    parsed.warnings.push(sideWarning);
+    parsed.requiresHumanReview = true;
+  }
   narrowIdCardScope(parsed);
   parsed.processingMs = Date.now() - started;
   // The engine that produced the final text (the parse function itself
@@ -3870,6 +3975,7 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
     sharpness: sharpness ?? undefined,
     digitStrip: digitStrip ?? undefined,
     union: unionDiagnostics ? { ...unionDiagnostics, filledFields: unionFilledFields } : undefined,
+    engineFailures: engineFailures.length > 0 ? engineFailures : undefined,
     templateClassification: parsed.templateClassification,
     templateClassMs,
     preprocessedBlank: preprocessedLooksBlank(preprocessed.stats),
@@ -3887,6 +3993,7 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
       `digitStrip=${digitStrip ? `${digitStrip.source}(flat:${digitStrip.flat.hasNumber ? 'read' : digitStrip.flat.gateReason}${digitStrip.unwarped ? `,unwarped:${digitStrip.unwarped.hasNumber ? 'read' : digitStrip.unwarped.gateReason}` : ',unwarped:n/a'},ladder:${digitStrip.ladder.attempted ? (digitStrip.ladder.found ? 'read' : `best${digitStrip.ladder.bestLen}`) : 'n/a'},lazy:${digitStrip.lazy.attempted ? (digitStrip.lazy.found ? 'read' : `best${digitStrip.lazy.bestLen}`) : 'n/a'})` : 'n/a'} ` +
       `union=${unionDiagnostics ? `${unionDiagnostics.lines}lines/${unionDiagnostics.dropped}dup/${unionDiagnostics.variants}var filled:${unionFilledFields.length}` : 'n/a'} ` +
       `firstChars=${firstChars} retry=${retry}${retryChars === null ? '' : `(${retryChars})`} retryWinner=${retryWinner} rawTextLen=${(parsed.rawText || '').length} ` +
+      `engines=${engineFailures.length > 0 ? `FAILED(${engineFailures.join(';')})` : 'ok'} ` +
       `fields=${fieldsFilled}/8 conf=${parsed.overallConfidence}`
   );
   return parsed;
