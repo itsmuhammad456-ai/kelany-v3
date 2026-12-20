@@ -90,6 +90,7 @@ import { emitNotification } from '../services/notificationService.ts';
 import { createPaymentRecord, resolvePaymentFx } from './financeRoutes.ts';
 import { getGuestCreditBalance } from '../services/guestCreditService.ts';
 import { listHandoversToday } from '../services/custodyService.ts';
+import { buildGuestMergePreview, executeGuestMerge, GuestMergeError, maskGuestRow, maskNationalId, canViewFullNationalId } from '../services/guestMergeService.ts';
 import { canonicalPhoneDigits, matchesGuestSearch } from '../../src/lib/guestSearch.ts';
 import { egyptianIdError, normalizeIdNumber, parseGuestDate } from '../../src/lib/ocrReview.ts';
 
@@ -1423,7 +1424,11 @@ pmsRouter.get('/guests', requireAuth, requirePermission('guests.view'), async (r
   const matched = q
     ? guests.filter((g) => matchesGuestSearch(g as Parameters<typeof matchesGuestSearch>[0], q)).slice(0, 100)
     : guests;
-  res.json({ guests: matched });
+  // Batch A: national ID masked server-side unless guests.manage
+  // (manager/reception). Search above ran on the full value, so a
+  // buffet user can still find a guest by a number the guest reads out,
+  // but the response never carries more than the last 4 digits.
+  res.json({ guests: matched.map((g) => maskGuestRow(g, req.user!.permissions)) });
 });
 
 // Program item 11 (GAP §11): pending OCR drafts ("مسودات معلقة") for the
@@ -1504,7 +1509,7 @@ pmsRouter.get('/guests/:id', requireAuth, requirePermission('guests.view'), asyn
   const payments = await db
     .prepare('SELECT * FROM payments WHERE guest_id = ? AND property_id = ? ORDER BY created_at DESC')
     .all(gid, pid);
-  res.json({ guest, stays, notes, payments });
+  res.json({ guest: maskGuestRow(guest as Record<string, unknown>, req.user!.permissions), stays, notes, payments });
 });
 
 pmsRouter.post('/guests', requireAuth, requirePermission('guests.manage'), async (req: AuthedRequest, res) => {
@@ -1521,7 +1526,7 @@ pmsRouter.post('/guests', requireAuth, requirePermission('guests.manage'), async
       .prepare('SELECT id, guest_code, full_name, full_name_ar, id_number FROM guests WHERE property_id = ? AND id_number = ? AND merged_into_guest_id IS NULL LIMIT 1')
       .get(pid, normalizeIdNumber(String(b.idNumber)));
     if (dup && !b.forceCreate) {
-      res.status(409).json({ error: 'DUPLICATE_GUEST', message: 'يوجد ملف نزيل بنفس الرقم القومي بالفعل — افتح الملف الموجود بدل إنشاء ملف مكرر.', existingGuest: dup });
+      res.status(409).json({ error: 'DUPLICATE_GUEST', message: 'يوجد ملف نزيل بنفس الرقم القومي بالفعل — افتح الملف الموجود بدل إنشاء ملف مكرر.', existingGuest: maskGuestRow(dup as Record<string, unknown>, req.user!.permissions) });
       return;
     }
   }
@@ -1559,7 +1564,7 @@ pmsRouter.post('/guests', requireAuth, requirePermission('guests.manage'), async
       req.user!.id
     );
   const guest = await db.prepare('SELECT * FROM guests WHERE id = ?').get(Number(r.lastInsertRowid));
-  res.status(201).json({ guest });
+  res.status(201).json({ guest: maskGuestRow(guest as Record<string, unknown>, req.user!.permissions) });
 });
 
 pmsRouter.post('/guests/:id/notes', requireAuth, requirePermission('guests.manage'), async (req: AuthedRequest, res) => {
@@ -1640,44 +1645,101 @@ pmsRouter.patch('/guests/:id/flags', requireAuth, requirePermission('guests.mana
   res.json({ ok: true, flags: after });
 });
 
+// Guest merge (Batch A, approved 2026-12-20): preview first, explicit
+// confirmation, every guest-linked record moves (credit ledger,
+// payments, folio, invoices, approvals, buffet/laundry/tours, journal
+// party rows, documents, notes, companion links), and a blacklist on
+// either profile survives on the merged profile. See
+// server/services/guestMergeService.ts for the full table audit.
+pmsRouter.post('/guests/merge/preview', requireAuth, requirePermission('guests.merge'), async (req: AuthedRequest, res) => {
+  const { sourceGuestId, targetGuestId } = req.body || {};
+  try {
+    const preview = await buildGuestMergePreview(
+      getDb(), req.user!.propertyId, Number(sourceGuestId), Number(targetGuestId), req.user!.permissions
+    );
+    res.json({ preview });
+  } catch (e) {
+    if (e instanceof GuestMergeError) {
+      res.status(e.statusCode).json({ error: e.code, message: e.message });
+      return;
+    }
+    throw e;
+  }
+});
+
 pmsRouter.post('/guests/merge', requireAuth, requirePermission('guests.merge'), async (req: AuthedRequest, res) => {
-  const db = getDb();
   const pid = req.user!.propertyId;
-  const { sourceGuestId, targetGuestId, reason } = req.body || {};
-  if (!sourceGuestId || !targetGuestId || sourceGuestId === targetGuestId || !reason) {
-    res.status(400).json({ error: 'INVALID_MERGE', message: 'Distinct sourceGuestId, targetGuestId, and reason are required' });
+  const { sourceGuestId, targetGuestId, reason, confirmed } = req.body || {};
+  if (!sourceGuestId || !targetGuestId || Number(sourceGuestId) === Number(targetGuestId) || !String(reason || '').trim()) {
+    res.status(400).json({ error: 'INVALID_MERGE', message: 'اختر ملفين مختلفين واكتب سبب الدمج' });
     return;
   }
-  await withTransaction(async () => {
-    const db = getDb();
-    const src = await db.prepare('SELECT * FROM guests WHERE id = ? AND property_id = ?').get(Number(sourceGuestId), pid);
-    const tgt = await db.prepare('SELECT * FROM guests WHERE id = ? AND property_id = ?').get(Number(targetGuestId), pid);
-    if (!src || !tgt) throw new ReservationError('NOT_FOUND', 'Guest not found', 404);
-
-    await db.prepare('UPDATE bookings SET primary_guest_id = ? WHERE primary_guest_id = ?').run(Number(targetGuestId), Number(sourceGuestId));
-    await db.prepare('UPDATE stay_guests SET guest_id = ? WHERE guest_id = ? AND NOT EXISTS (SELECT 1 FROM stay_guests sg2 WHERE sg2.stay_id = stay_guests.stay_id AND sg2.guest_id = ?)').run(Number(targetGuestId), Number(sourceGuestId), Number(targetGuestId));
-    await db.prepare('DELETE FROM stay_guests WHERE guest_id = ?').run(Number(sourceGuestId));
-    await db.prepare('UPDATE payments SET guest_id = ? WHERE guest_id = ?').run(Number(targetGuestId), Number(sourceGuestId));
-    await db.prepare('UPDATE guest_notes SET guest_id = ? WHERE guest_id = ?').run(Number(targetGuestId), Number(sourceGuestId));
-    await db.prepare('UPDATE ocr_documents SET guest_id = ? WHERE guest_id = ?').run(Number(targetGuestId), Number(sourceGuestId));
-    await db.prepare('UPDATE guests SET merged_into_guest_id = ? WHERE id = ?').run(Number(targetGuestId), Number(sourceGuestId));
-
-    await db.prepare(
-      'INSERT INTO guest_merge_logs (property_id, source_guest_id, target_guest_id, merged_by, reason, snapshot_json) VALUES (?, ?, ?, ?, ?, ?)'
-    ).run(pid, Number(sourceGuestId), Number(targetGuestId), req.user!.id, String(reason), JSON.stringify(src));
-
-    await writeAuditLog(db, {
-      propertyId: pid,
-      userId: req.user!.id,
-      username: req.user!.username,
-      action: 'GUEST_MERGED',
-      entityType: 'GUEST',
-      entityId: targetGuestId,
-      reason: String(reason),
-      before: src
+  // Explicit confirmation is mandatory: the caller must have seen the
+  // preview (what moves, balances, blacklist) and confirmed it. An
+  // unconfirmed call changes nothing and returns the preview instead.
+  if (confirmed !== true) {
+    try {
+      const preview = await buildGuestMergePreview(getDb(), pid, Number(sourceGuestId), Number(targetGuestId), req.user!.permissions);
+      res.status(400).json({
+        error: 'CONFIRMATION_REQUIRED',
+        message: 'راجع معاينة الدمج ثم أكّد التنفيذ صراحة — لم يتغير أي شيء',
+        preview,
+      });
+    } catch (e) {
+      if (e instanceof GuestMergeError) {
+        res.status(e.statusCode).json({ error: e.code, message: e.message });
+        return;
+      }
+      throw e;
+    }
+    return;
+  }
+  try {
+    let result: Awaited<ReturnType<typeof executeGuestMerge>> | null = null;
+    await withTransaction(async () => {
+      const db = getDb();
+      result = await executeGuestMerge(db, pid, Number(sourceGuestId), Number(targetGuestId), req.user!.permissions);
+      await db.prepare(
+        'INSERT INTO guest_merge_logs (property_id, source_guest_id, target_guest_id, merged_by, reason, snapshot_json) VALUES (?, ?, ?, ?, ?, ?)'
+      ).run(pid, Number(sourceGuestId), Number(targetGuestId), req.user!.id, String(reason), JSON.stringify({
+        source: result.sourceSnapshot,
+        targetBefore: result.targetBefore,
+        movedCounts: result.movedCounts,
+        credit: result.preview.credit,
+        blacklist: result.preview.blacklist,
+      }));
+      await writeAuditLog(db, {
+        propertyId: pid,
+        userId: req.user!.id,
+        username: req.user!.username,
+        action: 'GUEST_MERGED',
+        entityType: 'GUEST',
+        entityId: targetGuestId,
+        reason: String(reason),
+        before: { source: result.sourceSnapshot, target: result.targetBefore },
+        after: {
+          survivor: result.survivor,
+          movedCounts: result.movedCounts,
+          combinedCreditBalance: result.preview.credit.combinedBalance,
+          blacklistResult: result.preview.blacklist.result,
+        },
+      });
     });
-  });
-  res.json({ ok: true });
+    const credit = await getGuestCreditBalance(getDb(), pid, Number(targetGuestId));
+    res.json({
+      ok: true,
+      movedCounts: result!.movedCounts,
+      survivor: maskGuestRow(result!.survivor, req.user!.permissions),
+      creditBalance: credit,
+      blacklist: result!.preview.blacklist,
+    });
+  } catch (e) {
+    if (e instanceof GuestMergeError) {
+      res.status(e.statusCode).json({ error: e.code, message: e.message });
+      return;
+    }
+    throw e;
+  }
 });
 
 // ===== OCR DOCUMENTS =====
@@ -3401,8 +3463,13 @@ pmsRouter.get('/reservations/bookings/:id', requireAuth, requirePermission('rese
   // Guest credit (migration 041): the primary guest's balance, so the
   // booking card / room page can show it next to the folio due.
   const guestCredit = await getGuestCreditBalance(db, pid, (booking as { primary_guest_id: number }).primary_guest_id);
+  // Batch A: booking payloads carry the primary guest's national ID —
+  // same masking rule as the guest file (full only for guests.manage).
+  const bookingOut = canViewFullNationalId(req.user!.permissions)
+    ? booking
+    : { ...(booking as Record<string, unknown>), id_number: maskNationalId((booking as Record<string, unknown>).id_number), national_id_masked: true };
 
-  res.json({ booking, stays: extra.stays, charges, payments, history, financials, guestCredit, channel: extra.channel, pendingRateRequests: extra.pendingRateRequests, dailySchedule: extra.dailySchedule });
+  res.json({ booking: bookingOut, stays: extra.stays, charges, payments, history, financials, guestCredit, channel: extra.channel, pendingRateRequests: extra.pendingRateRequests, dailySchedule: extra.dailySchedule });
 });
 
 // ===== STAY DOCUMENTS (print "طباعة وثائق النزلاء") =====
@@ -3447,7 +3514,8 @@ async function stayDocGuestEntry(
   pid: number,
   guest: Record<string, unknown>,
   isPrimary: number,
-  canViewPii: boolean
+  canViewPii: boolean,
+  permissions: string[] = []
 ): Promise<StayDocGuestEntry> {
   const docs = await db.prepare(
     `SELECT id, document_type, extracted_json FROM ocr_documents
@@ -3466,7 +3534,8 @@ async function stayDocGuestEntry(
     full_name: guest.full_name as string,
     full_name_ar: guest.full_name_ar as string,
     document_type: (guest.document_type as string | null) ?? null,
-    id_number: (guest.id_number as string | null) ?? null,
+    // Batch A masking: full national ID only for guests.manage.
+    id_number: canViewFullNationalId(permissions) ? ((guest.id_number as string | null) ?? null) : maskNationalId(guest.id_number),
     nationality: (guest.nationality as string | null) ?? null,
     date_of_birth: (guest.date_of_birth as string | null) ?? null,
     gender: (guest.gender as string | null) ?? null,
@@ -3504,7 +3573,7 @@ pmsRouter.get('/reservations/bookings/:id/stay-documents', requireAuth, requireP
       `SELECT g.*, sg.is_primary FROM stay_guests sg JOIN guests g ON g.id = sg.guest_id
        WHERE sg.stay_id = ? AND g.property_id = ? ORDER BY sg.is_primary DESC, g.id ASC`
     ).all(Number(s.id), pid) as Array<Record<string, unknown>>;
-    return { ...s, guests: await Promise.all(guests.map(async (g) => await stayDocGuestEntry(db, pid, g, Number(g.is_primary || 0), canViewPii))) };
+    return { ...s, guests: await Promise.all(guests.map(async (g) => await stayDocGuestEntry(db, pid, g, Number(g.is_primary || 0), canViewPii, req.user!.permissions))) };
   }));
   res.json({ booking, stays: staysOut, canViewPii });
 });
@@ -3527,7 +3596,7 @@ pmsRouter.get('/guests/:id/stay-documents', requireAuth, requirePermission('gues
   ).all(gid, pid) as Array<Record<string, unknown>>;
   const canViewPii = req.user!.permissions.includes('ocr.view_pii');
   // Per-guest sheet: each stay section shows only this guest.
-  const staysOut = await Promise.all(stays.map(async (s) => ({ ...s, guests: [await stayDocGuestEntry(db, pid, guest, 1, canViewPii)] })));
+  const staysOut = await Promise.all(stays.map(async (s) => ({ ...s, guests: [await stayDocGuestEntry(db, pid, guest, 1, canViewPii, req.user!.permissions)] })));
   res.json({
     guest: {
       id: guest.id,

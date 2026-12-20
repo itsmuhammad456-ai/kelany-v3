@@ -158,6 +158,19 @@ const GuestFlagsForm: React.FC<{ guest: GuestRow; lang: Lang; onSaved: () => voi
   );
 };
 
+interface MergePreview {
+  source: { guest_code: string; full_name_ar: string; full_name: string; is_blacklisted: boolean };
+  target: { guest_code: string; full_name_ar: string; full_name: string; is_blacklisted: boolean };
+  moves: Array<{ key: string; labelAr: string; count: number; amount: number | null }>;
+  stayGuests: { count: number; duplicates: number };
+  credit: { combinedBalance: number; source: { balance: number; currency: string }; target: { balance: number } };
+  blacklist: { source: boolean; target: boolean; result: boolean; resultReason: string; warningAr: string | null };
+  vip: { source: string; target: string; result: string };
+  conflicts: Array<{ field: string; labelAr: string; source: string; target: string; resolutionAr: string }>;
+  fills: Array<{ field: string; labelAr: string }>;
+  warningsAr: string[];
+}
+
 export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal: number; focusGuestId?: number | null; onClearFocusGuest?: () => void; initialAction?: string | null; onActionConsumed?: () => void; onNavigate?: (route: RouteKey, action?: string) => void }> = ({ lang, user, refreshSignal, focusGuestId, onClearFocusGuest, initialAction, onActionConsumed, onNavigate }) => {
   const [guests, setGuests] = useState<GuestRow[]>([]);
   const [q, setQ] = useState('');
@@ -202,6 +215,12 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
   const [mergeSrc, setMergeSrc] = useState('');
   const [mergeTgt, setMergeTgt] = useState('');
   const [mergeReason, setMergeReason] = useState('');
+  // Batch A merge safety: preview popup first (exactly what moves,
+  // credit balances, blacklist outcome, conflicts), explicit confirm
+  // checkbox, only then the merge executes.
+  const [mergePreview, setMergePreview] = useState<MergePreview | null>(null);
+  const [mergeConfirmed, setMergeConfirmed] = useState(false);
+  const [mergeBusy, setMergeBusy] = useState(false);
   const [msg, setMsg] = useState('');
   // Track 4 OCR (WP-6): scan an ID/passport into a guest profile.
   const [ocrOpen, setOcrOpen] = useState(false);
@@ -355,16 +374,42 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
   const doMerge = async (e: React.FormEvent) => {
     e.preventDefault();
     setMsg('');
+    setMergeBusy(true);
     try {
-      await apiFetch('/api/guests/merge', {
+      const res = await apiFetch<{ preview: MergePreview }>('/api/guests/merge/preview', {
         method: 'POST',
-        body: JSON.stringify({ sourceGuestId: Number(mergeSrc), targetGuestId: Number(mergeTgt), reason: mergeReason })
+        body: JSON.stringify({ sourceGuestId: Number(mergeSrc), targetGuestId: Number(mergeTgt) })
       });
-      setMsg(lang === 'ar' ? 'تم دمج ملفات النزلاء بنجاح' : 'Guest profiles merged');
+      setMergeConfirmed(false);
+      setMergePreview(res.preview);
+    } catch (err) {
+      setMsg((err as Error).message);
+    } finally {
+      setMergeBusy(false);
+    }
+  };
+
+  const confirmMerge = async () => {
+    if (!mergePreview || !mergeConfirmed) return;
+    setMergeBusy(true);
+    setMsg('');
+    try {
+      const res = await apiFetch<{ creditBalance: { balance: number; currency: string }; blacklist: { result: boolean } }>('/api/guests/merge', {
+        method: 'POST',
+        body: JSON.stringify({ sourceGuestId: Number(mergeSrc), targetGuestId: Number(mergeTgt), reason: mergeReason, confirmed: true })
+      });
+      setMsg(lang === 'ar'
+        ? `تم الدمج بنجاح — الرصيد الائتماني للملف الأساسي الآن ${res.creditBalance.balance} ${res.creditBalance.currency}${res.blacklist.result ? ' — والملف الأساسي في القائمة السوداء كما هو موضح في المعاينة' : ''}`
+        : 'Guest profiles merged');
+      setMergePreview(null);
       setMergeReason('');
+      setMergeSrc('');
+      setMergeTgt('');
       load();
     } catch (err) {
       setMsg((err as Error).message);
+    } finally {
+      setMergeBusy(false);
     }
   };
 
@@ -654,8 +699,81 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
             {guests.map((g) => <option key={g.id} value={g.id}>{g.guest_code} — {g.full_name_ar}</option>)}
           </select>
           <input type="text" value={mergeReason} onChange={(e) => setMergeReason(e.target.value)} placeholder={lang === 'ar' ? 'سبب الدمج' : 'Merge reason'} className="px-2.5 py-1.5 rounded border bg-white dark:bg-slate-800" required />
-          <button className="px-3 py-1.5 rounded bg-rose-600 text-white font-bold">{lang === 'ar' ? 'تنفيذ الدمج' : 'Merge'}</button>
+          <button disabled={mergeBusy} className="px-3 py-1.5 rounded bg-rose-600 text-white font-bold disabled:opacity-50">{lang === 'ar' ? 'معاينة الدمج قبل التنفيذ' : 'Preview merge'}</button>
         </form>
+      )}
+
+      {/* Batch A: merge preview popup — nothing moves until the
+          explicit confirmation below is checked and pressed. */}
+      {mergePreview && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4" onClick={() => setMergePreview(null)}>
+          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-xl max-w-lg w-full max-h-[85vh] flex flex-col text-xs" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between p-3 border-b border-slate-200 dark:border-slate-800">
+              <div className="font-extrabold text-sm">{lang === 'ar' ? 'معاينة الدمج — راجع قبل التنفيذ' : 'Merge preview'}</div>
+              <button onClick={() => setMergePreview(null)} className="px-2 py-1 rounded border font-bold cursor-pointer">✕</button>
+            </div>
+            <div className="overflow-y-auto p-3 space-y-2">
+              <div className="font-bold">
+                {mergePreview.source.guest_code} — {mergePreview.source.full_name_ar || mergePreview.source.full_name}
+                {' ← '}
+                {mergePreview.target.guest_code} — {mergePreview.target.full_name_ar || mergePreview.target.full_name}
+                <span className="text-slate-500 font-semibold"> {lang === 'ar' ? '(المصدر يختفي ويبقى الأساسي)' : ''}</span>
+              </div>
+              {mergePreview.warningsAr.map((w) => (
+                <div key={w} className="p-2 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200 font-bold">{w}</div>
+              ))}
+              <div className="font-extrabold">{lang === 'ar' ? 'الذي سينتقل للملف الأساسي:' : 'What moves:'}</div>
+              <div className="grid grid-cols-2 gap-1">
+                {mergePreview.moves.filter((m) => m.count > 0).map((m) => (
+                  <div key={m.key} className="p-1.5 rounded bg-slate-50 dark:bg-slate-800">
+                    {m.labelAr}: <b>{m.count}</b>{m.amount !== null ? ` (${m.amount})` : ''}
+                  </div>
+                ))}
+                {mergePreview.stayGuests.count > 0 && (
+                  <div className="p-1.5 rounded bg-slate-50 dark:bg-slate-800">
+                    {lang === 'ar' ? 'روابط إقامة/مرافقين' : 'Stay links'}: <b>{mergePreview.stayGuests.count}</b>
+                    {mergePreview.stayGuests.duplicates > 0 ? ` (${mergePreview.stayGuests.duplicates} مكررة ستُدمج)` : ''}
+                  </div>
+                )}
+              </div>
+              <div className="p-2 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 font-bold">
+                {lang === 'ar'
+                  ? `الرصيد الائتماني: المصدر ${mergePreview.credit.source.balance} + الأساسي ${mergePreview.credit.target.balance} = ${mergePreview.credit.combinedBalance} ${mergePreview.credit.source.currency} بعد الدمج`
+                  : `Credit after merge: ${mergePreview.credit.combinedBalance}`}
+              </div>
+              <div className={mergePreview.blacklist.result ? 'font-extrabold text-rose-600' : 'font-semibold'}>
+                {mergePreview.blacklist.result
+                  ? (lang === 'ar' ? `القائمة السوداء: الملف الأساسي سيبقى محظورًا بعد الدمج${mergePreview.blacklist.resultReason ? ` — السبب: ${mergePreview.blacklist.resultReason}` : ''}` : 'Blacklist survives the merge')
+                  : (lang === 'ar' ? 'القائمة السوداء: لا يوجد حظر على أي من الملفين' : 'No blacklist')}
+              </div>
+              {mergePreview.conflicts.length > 0 && (
+                <div>
+                  <div className="font-extrabold">{lang === 'ar' ? 'تعارضات (تبقى قيمة الأساسي):' : 'Conflicts:'}</div>
+                  {mergePreview.conflicts.map((c) => (
+                    <div key={c.field} className="p-1.5 rounded bg-slate-50 dark:bg-slate-800 mt-1">
+                      {c.labelAr}: المصدر «{c.source}» / الأساسي «{c.target}» — {c.resolutionAr}
+                    </div>
+                  ))}
+                </div>
+              )}
+              {mergePreview.fills.length > 0 && (
+                <div className="font-semibold">{lang === 'ar' ? 'حقول فارغة في الأساسي ستُملأ من المصدر: ' : 'Filled from source: '}{mergePreview.fills.map((f) => f.labelAr).join('، ')}</div>
+              )}
+              <label className="flex items-center gap-2 font-extrabold cursor-pointer pt-1">
+                <input type="checkbox" checked={mergeConfirmed} onChange={(e) => setMergeConfirmed(e.target.checked)} className="w-4 h-4 accent-rose-600" />
+                {lang === 'ar' ? 'راجعت المعاينة وأؤكد تنفيذ الدمج' : 'I reviewed the preview and confirm the merge'}
+              </label>
+            </div>
+            <div className="flex gap-2 p-3 border-t border-slate-200 dark:border-slate-800">
+              <button disabled={!mergeConfirmed || mergeBusy} onClick={confirmMerge} className="px-3 py-1.5 rounded bg-rose-600 text-white font-bold disabled:opacity-40 cursor-pointer">
+                {lang === 'ar' ? 'تنفيذ الدمج الآن' : 'Execute merge'}
+              </button>
+              <button onClick={() => setMergePreview(null)} className="px-3 py-1.5 rounded border font-bold cursor-pointer">
+                {lang === 'ar' ? 'إلغاء — لا تغيّر شيئًا' : 'Cancel'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Program item 11 (GAP §11): pending-drafts popup list. Clicking

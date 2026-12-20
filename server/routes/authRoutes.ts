@@ -14,6 +14,7 @@ import { nextMonthStart, nowSql } from '../services/hrService.ts';
 import { getBaseCurrency, sumInBaseCurrency } from '../services/fxService.ts';
 import { getAvailableRooms, getBookingFinancialSummary } from '../services/reservationService.ts';
 import { computeCashTotals, enrichCashBoxes } from './financeRoutes.ts';
+import { canViewFullNationalId, maskNationalId } from '../services/guestMergeService.ts';
 
 export const authRouter = Router();
 
@@ -426,7 +427,11 @@ authRouter.get('/search', requireAuth, async (req: AuthedRequest, res) => {
       .prepare('SELECT id, full_name, full_name_ar, phone, id_number FROM guests WHERE property_id = ? AND merged_into_guest_id IS NULL AND (lower(full_name) LIKE lower(?) OR lower(full_name_ar) LIKE lower(?) OR lower(phone) LIKE lower(?) OR lower(id_number) LIKE lower(?)) LIMIT 5')
       .all(pid, like, like, like, like) as Array<{ id: number; full_name: string; full_name_ar: string; phone: string; id_number: string }>;
     for (const g of guests) {
-      results.push({ type: 'GUEST', id: g.id, title: g.full_name_ar || g.full_name, subtitle: `${g.phone} ${g.id_number}`, route: '/guests' });
+      // Batch A: global search subtitle masks the national ID unless
+      // guests.manage (manager/reception) — buffet/laundry/tours see
+      // only the last 4 digits, same rule as the guest file itself.
+      const shownId = canViewFullNationalId(req.user!.permissions) ? g.id_number : maskNationalId(g.id_number);
+      results.push({ type: 'GUEST', id: g.id, title: g.full_name_ar || g.full_name, subtitle: `${g.phone} ${shownId}`, route: '/guests' });
     }
   }
 
