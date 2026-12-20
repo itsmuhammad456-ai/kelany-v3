@@ -173,6 +173,8 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
   const [detailsRefresh, setDetailsRefresh] = useState(0);
   const [wizardOpen, setWizardOpen] = useState(false);
   const [wizardGroupId, setWizardGroupId] = useState<number | null>(null);
+  /** Batch C: guest-card «حجز جديد» preselects that guest in the wizard. */
+  const [wizardGuestId, setWizardGuestId] = useState<number | null>(null);
   const [wizardDraft, setWizardDraft] = useState<{ checkIn: string; checkOut: string; roomId: number } | null>(null);
   const [paymentBooking, setPaymentBooking] = useState<BookingRow | null>(null);
   const [editBooking, setEditBooking] = useState<BookingRow | null>(null);
@@ -266,8 +268,12 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
   // The wizard button itself is gated by reservations.create, so the
   // action is honoured only for a user who may create bookings.
   useEffect(() => {
-    if (initialAction === 'new-booking' && canCreate) {
+    if ((initialAction === 'new-booking' || initialAction?.startsWith('new-booking:guest:')) && canCreate) {
       setWizardGroupId(null);
+      const gid = initialAction.startsWith('new-booking:guest:')
+        ? Number(initialAction.slice('new-booking:guest:'.length)) || null
+        : null;
+      setWizardGuestId(gid);
       setWizardOpen(true);
       onActionConsumed?.();
     }
@@ -969,6 +975,7 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
         initialCheckInDate={wizardDraft?.checkIn}
         initialCheckOutDate={wizardDraft?.checkOut}
         initialRoomId={wizardDraft?.roomId ?? null}
+        initialGuestId={wizardGuestId}
         onClose={() => setWizardOpen(false)}
         onCreated={(newId, action) => { loadBookings(); loadGroups(); if (action !== 'refresh') setDetailsBookingId(newId); }}
       />

@@ -139,9 +139,10 @@ export const HomePage: React.FC<{
     apiFetch<{ roles: Array<unknown> }>('/api/admin/roles')
       .then((r) => setRolesCount(r.roles?.length ?? null))
       .catch(() => setRolesCount(null));
-    // Guests count for the Guests card (endpoint caps at 100 rows).
-    apiFetch<{ guests: Array<unknown> }>('/api/guests?q=')
-      .then((r) => setGuestsCount(r.guests?.length ?? null))
+    // Guests count for the Guests card — the honest directory total
+    // (Batch C: the endpoint paginates, `total` is the real count).
+    apiFetch<{ guests: Array<unknown>; total?: number }>('/api/guests?q=&perPage=1')
+      .then((r) => setGuestsCount(typeof r.total === 'number' ? r.total : (r.guests?.length ?? null)))
       .catch(() => setGuestsCount(null));
     // Containers count for the Containers Management card.
     apiFetch<{ containers: Array<{ is_shared: number }> }>('/api/cash/containers')

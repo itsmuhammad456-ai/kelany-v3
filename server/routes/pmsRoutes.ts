@@ -92,6 +92,15 @@ import { getGuestCreditBalance } from '../services/guestCreditService.ts';
 import { listHandoversToday } from '../services/custodyService.ts';
 import { buildGuestMergePreview, executeGuestMerge, GuestMergeError, maskGuestRow, maskNationalId, canViewFullNationalId } from '../services/guestMergeService.ts';
 import { canonicalPhoneDigits, matchesGuestSearch } from '../../src/lib/guestSearch.ts';
+import {
+  aggregateGuestMoney,
+  countGuestDirectory,
+  matchesGuestDirectoryFilters,
+  paginateGuestDirectory,
+  parseGuestFlag,
+  type GuestMoneyBookingLine
+} from '../../src/lib/guestDirectory.ts';
+import type { GuestDocStatusFilter } from '../../src/lib/guestDocStatus.ts';
 import { egyptianIdError, normalizeIdNumber, parseGuestDate } from '../../src/lib/ocrReview.ts';
 
 /** SQLite 'YYYY-MM-DD HH:MM:SS' (UTC, same as datetime('now')). */
@@ -1386,49 +1395,105 @@ pmsRouter.delete('/rooms/suites/:id/rooms/:roomId', requireAuth, requirePermissi
 });
 
 // ===== GUESTS & CRM =====
+// Batch C (approved 2026-12-20): server-side pagination + filtering —
+// the silent 100-guest cap is gone. Every guest is reachable by
+// paging; the response carries the honest filtered `total` and chip
+// `counts` (over the search-matched set, before the other filters).
+// Query: q (Arabic-normalized search, guestSearch.ts), page, perPage
+// (alias: limit — the booking wizard already sends limit=40),
+// docStatus=ALL|HAS_DOC|NO_DOC|NEEDS_REVIEW, vip=1, blacklist=1,
+// resident=1 (currently checked in). Filters combine with search.
+// Matching/filtering runs in JS so SQLite and Postgres behave
+// identically; only the requested page's full rows leave the server,
+// so the weak reception device never downloads the whole directory.
 pmsRouter.get('/guests', requireAuth, requirePermission('guests.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const q = String(req.query.q || '').trim();
-  // Audit fix (2026-12-20): Arabic-aware search — ة/ه، ي/ى، أإآ/ا،
-  // diacritics, Eastern digits and +20-vs-0 phones all fold to one
-  // canonical form (src/lib/guestSearch.ts), guest_code is searchable,
-  // and % / _ are literal characters, never LIKE wildcards. Matching
-  // runs in JS so SQLite and Postgres behave identically; the list
-  // still caps at 100 rows (server pagination beyond that is a
-  // separate owner proposal).
-  const guests = await db
+  const docStatusRaw = String(req.query.docStatus || 'ALL').trim().toUpperCase();
+  if (!['ALL', 'HAS_DOC', 'NO_DOC', 'NEEDS_REVIEW'].includes(docStatusRaw)) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'docStatus must be ALL, HAS_DOC, NO_DOC or NEEDS_REVIEW' });
+    return;
+  }
+  const filters = {
+    docStatus: docStatusRaw as GuestDocStatusFilter,
+    vipOnly: parseGuestFlag(req.query.vip),
+    blacklistOnly: parseGuestFlag(req.query.blacklist),
+    residentOnly: parseGuestFlag(req.query.resident)
+  };
+  // Lightweight scan: only the fields search + filters + counts need.
+  const light = await db
     .prepare(
-      `SELECT g.*,
-              (SELECT COUNT(*) FROM stays s JOIN stay_guests sg ON sg.stay_id = s.id WHERE sg.guest_id = g.id) AS total_stays,
-              -- Program item 16 (GAP §16): last visit = latest stay
-              -- check-in; created-by name from the audit field already on
-              -- the guest row (guests.created_by). NULL last_visit means
-              -- the guest has no stays yet — the card shows "—".
-              (SELECT MAX(s.check_in_date) FROM stays s JOIN stay_guests sg ON sg.stay_id = s.id WHERE sg.guest_id = g.id) AS last_visit,
-              u.full_name AS created_by_name,
-              -- Program item 11 (GAP §11): identity-document status, from the
-              -- OCR documents actually on file — same rule as
-              -- computeGuestDocStatus in src/lib/guestDocStatus.ts. A pending
-              -- scan always wins; a rejected-only guest has no document.
+      `SELECT g.id, g.guest_code, g.full_name, g.full_name_ar, g.id_number, g.phone, g.email,
+              g.vip_level, g.is_blacklisted,
               (SELECT CASE
                  WHEN EXISTS (SELECT 1 FROM ocr_documents o WHERE o.guest_id = g.id AND o.property_id = g.property_id AND o.status = 'PENDING_REVIEW') THEN 'NEEDS_REVIEW'
                  WHEN EXISTS (SELECT 1 FROM ocr_documents o WHERE o.guest_id = g.id AND o.property_id = g.property_id AND o.status = 'APPROVED') THEN 'HAS_DOC'
-                 ELSE 'NO_DOC' END) AS doc_status
+                 ELSE 'NO_DOC' END) AS doc_status,
+              (CASE WHEN EXISTS (
+                 SELECT 1 FROM stay_guests sg JOIN stays s ON s.id = sg.stay_id
+                 WHERE sg.guest_id = g.id AND s.property_id = g.property_id
+                   AND s.status IN ('CHECKED_IN', 'IN_HOUSE')
+               ) THEN 1 ELSE 0 END) AS is_resident
        FROM guests g
-       LEFT JOIN users u ON u.id = g.created_by
        WHERE g.property_id = ? AND g.merged_into_guest_id IS NULL
-       ORDER BY g.id DESC${q ? '' : ' LIMIT 100'}`
+       ORDER BY g.id DESC`
     )
     .all(pid) as Array<Record<string, unknown>>;
-  const matched = q
-    ? guests.filter((g) => matchesGuestSearch(g as Parameters<typeof matchesGuestSearch>[0], q)).slice(0, 100)
-    : guests;
+  const searched = q
+    ? light.filter((g) => matchesGuestSearch(g as Parameters<typeof matchesGuestSearch>[0], q))
+    : light;
+  const counts = countGuestDirectory(searched as Parameters<typeof countGuestDirectory>[0]);
+  const filtered = searched.filter((g) =>
+    matchesGuestDirectoryFilters(g as Parameters<typeof matchesGuestDirectoryFilters>[0], filters)
+  );
+  const perPageRaw = req.query.perPage ?? req.query.limit ?? 25;
+  const page = paginateGuestDirectory(filtered, req.query.page ?? 1, perPageRaw);
+  // Full rows for this page only, in the directory's stable order.
+  const pageIds = page.rows.map((g) => Number(g.id));
+  let guests: Array<Record<string, unknown>> = [];
+  if (pageIds.length > 0) {
+    const placeholders = pageIds.map(() => '?').join(',');
+    const full = await db
+      .prepare(
+        `SELECT g.*,
+                (SELECT COUNT(*) FROM stays s JOIN stay_guests sg ON sg.stay_id = s.id WHERE sg.guest_id = g.id) AS total_stays,
+                (SELECT MAX(s.check_in_date) FROM stays s JOIN stay_guests sg ON sg.stay_id = s.id WHERE sg.guest_id = g.id) AS last_visit,
+                u.full_name AS created_by_name,
+                (SELECT CASE
+                   WHEN EXISTS (SELECT 1 FROM ocr_documents o WHERE o.guest_id = g.id AND o.property_id = g.property_id AND o.status = 'PENDING_REVIEW') THEN 'NEEDS_REVIEW'
+                   WHEN EXISTS (SELECT 1 FROM ocr_documents o WHERE o.guest_id = g.id AND o.property_id = g.property_id AND o.status = 'APPROVED') THEN 'HAS_DOC'
+                   ELSE 'NO_DOC' END) AS doc_status,
+                (CASE WHEN EXISTS (
+                   SELECT 1 FROM stay_guests sg JOIN stays s ON s.id = sg.stay_id
+                   WHERE sg.guest_id = g.id AND s.property_id = g.property_id
+                     AND s.status IN ('CHECKED_IN', 'IN_HOUSE')
+                 ) THEN 1 ELSE 0 END) AS is_resident,
+                (SELECT r.room_number FROM stay_guests sg
+                   JOIN stays s ON s.id = sg.stay_id JOIN rooms r ON r.id = s.room_id
+                  WHERE sg.guest_id = g.id AND s.property_id = g.property_id
+                    AND s.status IN ('CHECKED_IN', 'IN_HOUSE')
+                  ORDER BY s.id DESC LIMIT 1) AS current_room_number
+         FROM guests g
+         LEFT JOIN users u ON u.id = g.created_by
+         WHERE g.property_id = ? AND g.id IN (${placeholders})`
+      )
+      .all(pid, ...pageIds) as Array<Record<string, unknown>>;
+    const byId = new Map(full.map((g) => [Number(g.id), g]));
+    guests = pageIds.map((id) => byId.get(id)).filter((g): g is Record<string, unknown> => Boolean(g));
+  }
   // Batch A: national ID masked server-side unless guests.manage
   // (manager/reception). Search above ran on the full value, so a
   // buffet user can still find a guest by a number the guest reads out,
   // but the response never carries more than the last 4 digits.
-  res.json({ guests: matched.map((g) => maskGuestRow(g, req.user!.permissions)) });
+  res.json({
+    guests: guests.map((g) => maskGuestRow(g, req.user!.permissions)),
+    total: page.total,
+    page: page.page,
+    perPage: page.perPage,
+    totalPages: page.totalPages,
+    counts
+  });
 });
 
 // Program item 11 (GAP §11): pending OCR drafts ("مسودات معلقة") for the
@@ -1484,7 +1549,21 @@ pmsRouter.get('/guests/:id', requireAuth, requirePermission('guests.view'), asyn
       `SELECT g.*,
               (SELECT COUNT(*) FROM stays s JOIN stay_guests sg ON sg.stay_id = s.id WHERE sg.guest_id = g.id) AS total_stays,
               (SELECT MAX(s.check_in_date) FROM stays s JOIN stay_guests sg ON sg.stay_id = s.id WHERE sg.guest_id = g.id) AS last_visit,
-              u.full_name AS created_by_name
+              u.full_name AS created_by_name,
+              (SELECT CASE
+                 WHEN EXISTS (SELECT 1 FROM ocr_documents o WHERE o.guest_id = g.id AND o.property_id = g.property_id AND o.status = 'PENDING_REVIEW') THEN 'NEEDS_REVIEW'
+                 WHEN EXISTS (SELECT 1 FROM ocr_documents o WHERE o.guest_id = g.id AND o.property_id = g.property_id AND o.status = 'APPROVED') THEN 'HAS_DOC'
+                 ELSE 'NO_DOC' END) AS doc_status,
+              (CASE WHEN EXISTS (
+                 SELECT 1 FROM stay_guests sg JOIN stays s ON s.id = sg.stay_id
+                 WHERE sg.guest_id = g.id AND s.property_id = g.property_id
+                   AND s.status IN ('CHECKED_IN', 'IN_HOUSE')
+               ) THEN 1 ELSE 0 END) AS is_resident,
+              (SELECT r.room_number FROM stay_guests sg
+                 JOIN stays s ON s.id = sg.stay_id JOIN rooms r ON r.id = s.room_id
+                WHERE sg.guest_id = g.id AND s.property_id = g.property_id
+                  AND s.status IN ('CHECKED_IN', 'IN_HOUSE')
+                ORDER BY s.id DESC LIMIT 1) AS current_room_number
        FROM guests g
        LEFT JOIN users u ON u.id = g.created_by
        WHERE g.id = ? AND g.property_id = ?`
@@ -1494,22 +1573,92 @@ pmsRouter.get('/guests/:id', requireAuth, requirePermission('guests.view'), asyn
     res.status(404).json({ error: 'NOT_FOUND', message: 'Guest not found' });
     return;
   }
+  // Batch C: stays history is server-paginated (weak-device safe) —
+  // the popup pages through it instead of downloading every stay.
+  const staysPerPage = Math.min(50, Math.max(1, Math.floor(Number(req.query.staysPerPage)) || 10));
+  const staysTotalRow = await db
+    .prepare(
+      `SELECT COUNT(*) AS c FROM stays s JOIN stay_guests sg ON sg.stay_id = s.id
+       WHERE sg.guest_id = ? AND s.property_id = ?`
+    )
+    .get(gid, pid) as { c: number };
+  const staysTotal = Number(staysTotalRow.c || 0);
+  const staysTotalPages = Math.max(1, Math.ceil(staysTotal / staysPerPage));
+  const staysPage = Math.min(staysTotalPages, Math.max(1, Math.floor(Number(req.query.staysPage)) || 1));
   const stays = await db
     .prepare(
-      `SELECT s.*, r.room_number, bk.booking_number
+      `SELECT s.*, r.room_number, bk.booking_number, bk.status AS booking_status, bk.currency AS booking_currency
        FROM stays s
        JOIN stay_guests sg ON sg.stay_id = s.id
        JOIN rooms r ON r.id = s.room_id
        JOIN bookings bk ON bk.id = s.booking_id
        WHERE sg.guest_id = ? AND s.property_id = ?
-       ORDER BY s.check_in_date DESC`
+       ORDER BY s.check_in_date DESC, s.id DESC LIMIT ? OFFSET ?`
     )
+    .all(gid, pid, staysPerPage, (staysPage - 1) * staysPerPage);
+  const notesTotalRow = await db
+    .prepare('SELECT COUNT(*) AS c FROM guest_notes WHERE guest_id = ? AND property_id = ?')
+    .get(gid, pid) as { c: number };
+  const notes = await db
+    .prepare('SELECT * FROM guest_notes WHERE guest_id = ? AND property_id = ? ORDER BY created_at DESC, id DESC LIMIT 20')
     .all(gid, pid);
-  const notes = await db.prepare('SELECT * FROM guest_notes WHERE guest_id = ? ORDER BY created_at DESC').all(gid);
+  const paymentsTotalRow = await db
+    .prepare('SELECT COUNT(*) AS c FROM payments WHERE guest_id = ? AND property_id = ?')
+    .get(gid, pid) as { c: number };
   const payments = await db
-    .prepare('SELECT * FROM payments WHERE guest_id = ? AND property_id = ? ORDER BY created_at DESC')
+    .prepare('SELECT * FROM payments WHERE guest_id = ? AND property_id = ? ORDER BY created_at DESC, id DESC LIMIT 50')
     .all(gid, pid);
-  res.json({ guest: maskGuestRow(guest as Record<string, unknown>, req.user!.permissions), stays, notes, payments });
+  // Batch C money tab: due/credit breakdown from the SAME source as
+  // the booking card (getBookingFinancialSummary per primary-guest
+  // booking; cancelled/no-show excluded, tentative included and
+  // labelled by its status). Pending (معلّق) reduces the guest's
+  // collectable due, never counts as collected; totals group by
+  // currency — different currencies are never added 1:1. The credit
+  // balance is the guest-level 2304 account (base currency).
+  const moneyBookings = await db
+    .prepare(
+      `SELECT id, booking_number, status, currency FROM bookings
+       WHERE property_id = ? AND primary_guest_id = ? AND status NOT IN ('CANCELLED', 'NO_SHOW')
+       ORDER BY id DESC`
+    )
+    .all(pid, gid) as Array<{ id: number; booking_number: string; status: string; currency: string }>;
+  const moneyLines: GuestMoneyBookingLine[] = [];
+  for (const b of moneyBookings) {
+    const fin = await getBookingFinancialSummary(db, Number(b.id));
+    moneyLines.push({
+      bookingId: Number(b.id),
+      bookingNumber: b.booking_number,
+      status: b.status,
+      currency: fin.currency,
+      totalAmount: fin.totalAmount,
+      approvedCollected: fin.netCollected,
+      pendingAmount: fin.pendingApprovalAmount,
+      pendingCoveredDue: fin.pendingCoveredDue,
+      creditSpendApproved: fin.creditSpendApproved,
+      creditSpendPending: fin.creditSpendPending,
+      officialDue: fin.balanceDue,
+      guestDue: fin.guestDue,
+      overpayment: fin.overpayment
+    });
+  }
+  const credit = await getGuestCreditBalance(db, pid, gid);
+  res.json({
+    guest: maskGuestRow(guest as Record<string, unknown>, req.user!.permissions),
+    stays,
+    staysPage,
+    staysPerPage,
+    staysTotal,
+    staysTotalPages,
+    notes,
+    notesTotal: Number(notesTotalRow.c || 0),
+    payments,
+    paymentsTotal: Number(paymentsTotalRow.c || 0),
+    money: {
+      bookings: moneyLines,
+      byCurrency: aggregateGuestMoney(moneyLines),
+      credit
+    }
+  });
 });
 
 pmsRouter.post('/guests', requireAuth, requirePermission('guests.manage'), async (req: AuthedRequest, res) => {

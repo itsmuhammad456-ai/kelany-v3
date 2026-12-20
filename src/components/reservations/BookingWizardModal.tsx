@@ -123,6 +123,8 @@ interface BookingWizardModalProps {
   initialCheckInDate?: string;
   initialCheckOutDate?: string;
   initialRoomId?: number | null;
+  /** Batch C: guest-card «حجز جديد» — this guest starts as primary. */
+  initialGuestId?: number | null;
   /** Passed through to OcrScanModal for permission gating (ocr.scan / ocr.approve). */
   user?: UserSession;
   onClose: () => void;
@@ -149,7 +151,7 @@ const Collapsible: React.FC<{ title: string; summary?: string; children: React.R
 };
 
 export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
-  open, lang, baseCurrency, ratePlans, bookingSources, corporateAccounts, groups, initialGroupId, initialCheckInDate, initialCheckOutDate, initialRoomId, user, onClose, onCreated
+  open, lang, baseCurrency, ratePlans, bookingSources, corporateAccounts, groups, initialGroupId, initialCheckInDate, initialCheckOutDate, initialRoomId, initialGuestId, user, onClose, onCreated
 }) => {
   const ar = lang === 'ar';
   // Track 4 OCR: the wizard may not be passed a session (callers are out
@@ -387,6 +389,18 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
       const storage = bookingWizardDraftStorage();
       setPendingDraft(storage ? loadBookingWizardDraft(storage) : null);
       apiFetch<{ guests: GuestOption[] }>('/api/guests?limit=40').then(d => setGuests(d.guests || [])).catch(() => {});
+      // Batch C preselect: fetch the one guest (he may not be in the
+      // first 40) and start him as primary; blacklist warning still
+      // applies at the guest step exactly as a manual pick.
+      if (initialGuestId) {
+        apiFetch<{ guest: GuestOption }>(`/api/guests/${initialGuestId}`)
+          .then(d => {
+            if (!d.guest) return;
+            setGuests(prev => (prev.some(g => g.id === d.guest.id) ? prev : [d.guest, ...prev]));
+            setPrimaryGuestId(d.guest.id);
+          })
+          .catch(() => {});
+      }
       apiFetch<{ property?: { tax_rate?: number; service_charge_rate?: number }; taxPolicy?: { taxEnabled: boolean; serviceEnabled: boolean }; bookingPolicy?: { depositPercent: number; tentativeHoldHours?: number } }>('/api/settings')
         .then(d => {
           setTaxRates({ tax: d.property?.tax_rate ?? 0, service: d.property?.service_charge_rate ?? 0, taxEnabled: d.taxPolicy?.taxEnabled ?? false, serviceEnabled: d.taxPolicy?.serviceEnabled ?? false });
@@ -395,7 +409,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
         })
         .catch(() => { setTaxRates(null); setDepositPercent(0); });
     }
-  }, [open, initialGroupId, initialCheckInDate, initialCheckOutDate, initialRoomId, baseCurrency]);
+  }, [open, initialGroupId, initialCheckInDate, initialCheckOutDate, initialRoomId, initialGuestId, baseCurrency]);
 
   useEffect(() => {
     if (!open || stays.length === 0) return;
