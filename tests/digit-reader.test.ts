@@ -108,6 +108,13 @@ test('decideDigitCandidate: checksum mismatch rejects, never selects', () => {
   assert.match(d.gateReason, /checksum/);
   const good: CandidateRecord = { ...strong, num: '29205150102316', top1: '29205150102316', checksumOk: true };
   assert.equal(decideDigitCandidate(good, null).number, '29205150102316');
+  // Strong evidence (agree 14, low MSE) + checksum mismatch: surfaced
+  // FLAGGED for review, not empty (2026-12-20 real scans: identical
+  // candidate across 5 photos rejected by unofficial checksum alone).
+  const flagged: CandidateRecord = { ...strong, num: '29205150102317', top1: '29205150102317', agree: 14, meanMse: 0.055 };
+  const fd = decideDigitCandidate(flagged, null);
+  assert.equal(fd.number, '29205150102317');
+  assert.equal(fd.gateReason, 'checksum-mismatch-flagged');
   const noRow = decideDigitCandidate(null, null);
   assert.equal(noRow.number, null);
   assert.match(noRow.gateReason, /no 14-digit row/);
@@ -128,6 +135,7 @@ test('digitReadConfidence: evidence-based, DOB-capped, 0 on abstention', () => {
     dobPrefix: '2900517',
     dobKnown: 7,
     dobMismatch: false,
+        checksumMismatch: false,
     gateReason: '',
     attempts: 6,
     skewDeg: 0,

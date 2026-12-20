@@ -1407,6 +1407,17 @@ export interface DigitReadResult {
    * reviewer must verify it against the card. Always false otherwise.
    */
   dobMismatch: boolean;
+  /**
+   * True when the surfaced number failed the UNOFFICIAL mod-11 checksum
+   * but passed every evidence gate (confidence, structure, DOB). Real
+   * scans 2026-12-20: the identical candidate (agree 14/14, DOB prefix
+   * matched) across 5 photos of one card was checksum-rejected every
+   * time, leaving the field empty — the header's v6 lesson (checksum
+   * flips/rejects correct readings; display only, never a gate). Such
+   * a number is surfaced FLAGGED for receptionist review at capped
+   * confidence, never auto-accepted (merge always needsReview).
+   */
+  checksumMismatch: boolean;
   gateReason: string;
   attempts: number;
   skewDeg: number;
@@ -1433,12 +1444,21 @@ export function decideDigitCandidate(
   if (!rec) return { number: null, gateReason: 'no 14-digit row found' };
   const gateReason = gateFailReason(rec, opts.minMargin ?? 0.002);
   if (gateReason) return { number: null, gateReason };
-  if (!rec.checksumOk) {
-    return { number: null, gateReason: 'candidate failed unofficial mod-11 checksum (reject-only gate)' };
-  }
   const parsed = parseEgyptianNationalId(rec.num);
   if (!parsed || !parsed.structureOk || (dobPrefix && !dobPrefixMatches(dobPrefix, rec.num))) {
     return { number: null, gateReason: 'candidate failed structure / DOB cross-check' };
+  }
+  if (!rec.checksumOk) {
+    // Unofficial checksum mismatch with STRONG evidence (agree >= 13,
+    // mean MSE <= 0.08, structure + DOB already passed above): surface
+    // flagged for review instead of empty (2026-12-20 real scans: same
+    // candidate across 5 photos, agree 14/14, DOB matched, checksum
+    // rejected every time). Weak evidence still abstains. The number
+    // is never auto-accepted: merge needsReview + confidence cap.
+    if (rec.agree >= 13 && rec.meanMse <= 0.08) {
+      return { number: rec.num, gateReason: 'checksum-mismatch-flagged' };
+    }
+    return { number: null, gateReason: 'candidate failed unofficial mod-11 checksum (reject-only gate)' };
   }
   return { number: rec.num, gateReason: '' };
 }
@@ -1459,7 +1479,7 @@ export function digitReadConfidence(r: DigitReadResult): number {
   const mseTerm = 30 * Math.max(0, (DIGIT_GATE_MSE - r.meanMse) / DIGIT_GATE_MSE);
   const marginTerm = 15 * Math.min(r.minMargin, 0.05) / 0.05;
   const dobTerm = r.dobKnown === 7 ? 15 : r.dobKnown >= 4 ? 7 : 0;
-  const cap = !r.dobPrefix ? 45 : r.dobKnown === 7 ? 80 : 65;
+  const cap = r.checksumMismatch ? 40 : !r.dobPrefix ? 45 : r.dobKnown === 7 ? 80 : 65;
   return Math.min(Math.round(agreeTerm + mseTerm + marginTerm + dobTerm), cap);
 }
 
@@ -1477,7 +1497,25 @@ export function digitReadConfidence(r: DigitReadResult): number {
 export async function readIdStrip(stripBuffer: Buffer): Promise<DigitReadResult> {
   const t0 = Date.now();
   const bank = loadTemplateBank();
-  const grey = await decodeGrey(stripBuffer);
+  // Small-strip upscale (2026-12-20 real scans): phone guide-box crops
+  // arrive ~922px wide, so strip digits are ~15-20px tall and template
+  // margins collapse. A 2x Lanczos upscale before classification
+  // measurably improved margins/agreement on the real set (one card
+  // went abstain -> checksum-pass; another found its candidate only
+  // upscaled). Server-side sharp only; weak device unaffected.
+  let workBuffer = stripBuffer;
+  try {
+    const meta = await sharp(stripBuffer).metadata();
+    if (meta.width && meta.width < 1600) {
+      workBuffer = await sharp(stripBuffer)
+        .resize(meta.width * 2, (meta.height || 1) * 2, { kernel: 'lanczos3' })
+        .png()
+        .toBuffer();
+    }
+  } catch {
+    workBuffer = stripBuffer;
+  }
+  const grey = await decodeGrey(workBuffer);
   const dob = readDobBoxGrey(grey, bank);
   const dobPrefix = dob ? dob.prefix : null;
   const search = searchStripGrey(grey, dobPrefix, bank);
@@ -1524,6 +1562,7 @@ export async function readIdStrip(stripBuffer: Buffer): Promise<DigitReadResult>
     dobPrefix,
     dobKnown: dob ? dob.known : 0,
     dobMismatch,
+    checksumMismatch: gateReason === 'checksum-mismatch-flagged',
     gateReason,
     attempts,
     skewDeg: search.skewDeg,

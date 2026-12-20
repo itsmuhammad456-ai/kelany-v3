@@ -1614,9 +1614,24 @@ async function recognizeZoneWithBothEngines(
   crop: Buffer,
   zoneLabel = 'zone'
 ): Promise<{ paddle: ZoneEngineText; tesseract: ZoneEngineText; failures: string[] }> {
+  // Small zone upscale (2026-12-20 real scans): phone guide-box crops
+  // ~922px wide make name-zone text tiny for both engines (incomplete
+  // name, conf 50-68). 2x Lanczos server-side before recognition.
+  let workCrop = crop;
+  try {
+    const meta = await sharp(crop).metadata();
+    if (meta.width && meta.width < 1200) {
+      workCrop = await sharp(crop)
+        .resize(meta.width * 2, (meta.height || 1) * 2, { kernel: 'lanczos3' })
+        .png()
+        .toBuffer();
+    }
+  } catch {
+    workCrop = crop;
+  }
   const [p, t] = await Promise.allSettled([
-    getPaddleEngine().recognize(crop, { languageSet: 'core', psm: '6' }),
-    getOcrPool().recognize(crop, { languageSet: 'core', psm: '6' })
+    getPaddleEngine().recognize(workCrop, { languageSet: 'core', psm: '6' }),
+    getOcrPool().recognize(workCrop, { languageSet: 'core', psm: '6' })
   ]);
   const failures: string[] = [];
   if (p.status === 'rejected') {
@@ -1691,6 +1706,7 @@ export async function collectFrontZoneData(
     dobPrefix: r.dobPrefix,
     dobKnown: r.dobKnown,
     dobMismatch: r.dobMismatch,
+    checksumMismatch: r.checksumMismatch,
     meanMse: r.meanMse,
     agree: r.agree,
     gateReason: r.gateReason
@@ -2178,7 +2194,10 @@ async function applyFrontZonePass(
             ? ' DOB box DISAGREES with the number — the printed birth-date reading may be wrong; verify the number against the card.'
             : data.digitRead.dobPrefix
               ? ' DOB cross-check matched.'
-              : ' DOB box unreadable — no cross-check.')
+              : ' DOB box unreadable — no cross-check.') +
+          (data.digitRead.checksumMismatch
+            ? ' Unofficial checksum MISMATCH — verify every digit against the card.'
+            : '')
       );
     } else if (number.source === 'digit-ladder' && data.digitLadder?.number) {
       parsed.warnings.push(
@@ -2308,6 +2327,7 @@ async function applyLegacyDigitReaderFallback(
       dobPrefix: r.dobPrefix,
       dobKnown: r.dobKnown,
       dobMismatch: r.dobMismatch,
+    checksumMismatch: r.checksumMismatch,
       meanMse: r.meanMse,
       agree: r.agree,
       gateReason: r.gateReason
@@ -2553,6 +2573,7 @@ export async function runUserZonesOcr(
     dobPrefix: r.dobPrefix,
     dobKnown: r.dobKnown,
     dobMismatch: r.dobMismatch,
+    checksumMismatch: r.checksumMismatch,
     meanMse: r.meanMse,
     agree: r.agree,
     gateReason: r.gateReason
@@ -3108,6 +3129,7 @@ export async function refocusOcrField(
           dobPrefix: r.dobPrefix,
           dobKnown: r.dobKnown,
           dobMismatch: r.dobMismatch,
+    checksumMismatch: r.checksumMismatch,
           meanMse: r.meanMse,
           agree: r.agree,
           gateReason: r.gateReason

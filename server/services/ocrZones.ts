@@ -845,6 +845,8 @@ export interface DigitReadSummary {
    * against the card (number-strip track, 2026-12-05).
    */
   dobMismatch: boolean;
+  /** Number surfaced despite unofficial-checksum mismatch — flagged review. */
+  checksumMismatch?: boolean;
   /** Mean template MSE of the chosen candidate (warning provenance). */
   meanMse: number;
   /** Top-1/beam agreement out of 14. */

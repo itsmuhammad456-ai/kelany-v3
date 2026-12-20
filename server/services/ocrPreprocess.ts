@@ -65,7 +65,7 @@ export class PreprocessError extends Error {
   }
 }
 
-export const MIN_LONG_EDGE = 800;
+export const MIN_LONG_EDGE = 600; // 2026-12-20: 650px real card read fine flagged; attempt beats reject
 
 /** Estimate text-line skew (degrees, + = lines slope down to the right).
  * Returns the full evidence, not just the argmax: the caller must decide
