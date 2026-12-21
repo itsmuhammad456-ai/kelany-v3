@@ -378,12 +378,12 @@ export async function getEffectiveSettings(db: Db, propertyId: number) {
       hr_shift_end_SPLIT: settings.hr_shift_end_SPLIT ?? '12:00',
       hr_shift_start2_SPLIT: settings.hr_shift_start2_SPLIT ?? '16:00',
       hr_shift_end2_SPLIT: settings.hr_shift_end2_SPLIT ?? '20:00',
-      hr_shift_grace_MORNING: settings.hr_shift_grace_MORNING ?? '15',
-      hr_shift_grace_DAY: settings.hr_shift_grace_DAY ?? '15',
-      hr_shift_grace_EVENING: settings.hr_shift_grace_EVENING ?? '15',
-      hr_shift_grace_NIGHT: settings.hr_shift_grace_NIGHT ?? '15',
-      hr_shift_grace_SAHAR: settings.hr_shift_grace_SAHAR ?? '15',
-      hr_shift_grace_SPLIT: settings.hr_shift_grace_SPLIT ?? '15',
+      hr_shift_grace_MORNING: settings.hr_shift_grace_MORNING ?? '',
+      hr_shift_grace_DAY: settings.hr_shift_grace_DAY ?? '',
+      hr_shift_grace_EVENING: settings.hr_shift_grace_EVENING ?? '',
+      hr_shift_grace_NIGHT: settings.hr_shift_grace_NIGHT ?? '',
+      hr_shift_grace_SAHAR: settings.hr_shift_grace_SAHAR ?? '',
+      hr_shift_grace_SPLIT: settings.hr_shift_grace_SPLIT ?? '',
       hr_default_leave_policy: settings.hr_default_leave_policy ?? 'WEEKLY',
       hr_default_monthly_leave_days: settings.hr_default_monthly_leave_days ?? '4',
       hr_default_weekly_rest_days: settings.hr_default_weekly_rest_days ?? '1',
@@ -394,6 +394,27 @@ export async function getEffectiveSettings(db: Db, propertyId: number) {
       hr_extra_shift_flat_amount: settings.hr_extra_shift_flat_amount ?? '0',
       hr_night_differential_percent: settings.hr_night_differential_percent ?? '0',
       hr_max_daily_hours_flag: settings.hr_max_daily_hours_flag ?? '16',
+      // Editable attendance/payroll policies (2026-12-21).
+      hr_min_rest_hours: settings.hr_min_rest_hours ?? '8',
+      hr_no_rest_streak_days: settings.hr_no_rest_streak_days ?? '7',
+      hr_standard_shift_hours: settings.hr_standard_shift_hours ?? '8',
+      hr_device_open_session_max_hours: settings.hr_device_open_session_max_hours ?? '18',
+      hr_extra_shift_detect_min_hours: settings.hr_extra_shift_detect_min_hours ?? '2',
+      hr_extra_shift_window_before_minutes: settings.hr_extra_shift_window_before_minutes ?? '45',
+      hr_extra_shift_window_after_minutes: settings.hr_extra_shift_window_after_minutes ?? '120',
+      hr_default_rest_weekday: settings.hr_default_rest_weekday ?? '5',
+      hr_overtime_threshold_minutes: settings.hr_overtime_threshold_minutes ?? '0',
+      hr_overtime_rounding_minutes: settings.hr_overtime_rounding_minutes ?? '0',
+      hr_early_departure_enabled: settings.hr_early_departure_enabled ?? '0',
+      hr_early_departure_grace_minutes: settings.hr_early_departure_grace_minutes ?? '15',
+      hr_early_departure_per_minute: settings.hr_early_departure_per_minute ?? '0.5',
+      hr_early_departure_max_per_day: settings.hr_early_departure_max_per_day ?? '200',
+      hr_salary_rounding: settings.hr_salary_rounding ?? 'cent',
+      hr_min_worked_hours_present: settings.hr_min_worked_hours_present ?? '0',
+      hr_risk_absent_threshold: settings.hr_risk_absent_threshold ?? '3',
+      hr_risk_late_threshold: settings.hr_risk_late_threshold ?? '3',
+      hr_risk_high_threshold: settings.hr_risk_high_threshold ?? '5',
+      hr_auto_checkout_mode: settings.hr_auto_checkout_mode ?? 'shift_end',
       // Employee board + geofence (migration 039) — the hotel location
       // stays EMPTY until the manager sets it; an unset location denies
       // board check-in (never implicitly allows).
@@ -458,6 +479,7 @@ const KV_FIELDS = ['half_day_percent', 'extra_bed_price', 'tentative_hold_hours'
   'hr_default_leave_policy', 'hr_default_monthly_leave_days', 'hr_default_weekly_rest_days',
   'hr_extra_shift_pay_mode', 'hr_extra_shift_multiplier', 'hr_extra_shift_flat_amount',
   'hr_night_differential_percent', 'hr_max_daily_hours_flag',
+  'hr_min_rest_hours', 'hr_no_rest_streak_days', 'hr_standard_shift_hours', 'hr_device_open_session_max_hours', 'hr_extra_shift_detect_min_hours', 'hr_extra_shift_window_before_minutes', 'hr_extra_shift_window_after_minutes', 'hr_default_rest_weekday', 'hr_overtime_threshold_minutes', 'hr_overtime_rounding_minutes', 'hr_early_departure_enabled', 'hr_early_departure_grace_minutes', 'hr_early_departure_per_minute', 'hr_early_departure_max_per_day', 'hr_salary_rounding', 'hr_min_worked_hours_present', 'hr_risk_absent_threshold', 'hr_risk_late_threshold', 'hr_risk_high_threshold', 'hr_auto_checkout_mode',
   // Employee board + geofence (migration 039) — without these, PUT
   // /api/settings silently drops the keys and the Settings page is a no-op.
   'hotel_latitude', 'hotel_longitude', 'hotel_geofence_radius_m', 'hr_employee_sees_own_salary',
@@ -605,7 +627,7 @@ export async function updateEffectiveSettings(
     if (kv[k] !== undefined && kv[k] !== '') kv[k] = validateTime(kv[k], k);
   }
   for (const k of ['hr_shift_grace_MORNING', 'hr_shift_grace_DAY', 'hr_shift_grace_EVENING', 'hr_shift_grace_NIGHT', 'hr_shift_grace_SAHAR', 'hr_shift_grace_SPLIT']) {
-    if (kv[k] !== undefined) kv[k] = String(clamp(Math.round(Number(kv[k])), 0, 240, k));
+    if (kv[k] !== undefined && kv[k] !== '') kv[k] = String(clamp(Math.round(Number(kv[k])), 0, 240, k));
   }
   if (kv.hr_default_leave_policy !== undefined && !['WEEKLY', 'MONTHLY_DAYS', 'NONE'].includes(kv.hr_default_leave_policy)) throw new Error('INVALID_SETTING_hr_default_leave_policy');
   if (kv.hr_default_monthly_leave_days !== undefined) kv.hr_default_monthly_leave_days = String(clamp(Math.round(Number(kv.hr_default_monthly_leave_days)), 0, 31, 'hr_default_monthly_leave_days'));
@@ -617,6 +639,30 @@ export async function updateEffectiveSettings(
   if (kv.hr_extra_shift_flat_amount !== undefined) kv.hr_extra_shift_flat_amount = String(clamp(Number(kv.hr_extra_shift_flat_amount), 0, 100000, 'hr_extra_shift_flat_amount'));
   if (kv.hr_night_differential_percent !== undefined) kv.hr_night_differential_percent = String(clamp(Number(kv.hr_night_differential_percent), 0, 100, 'hr_night_differential_percent'));
   if (kv.hr_max_daily_hours_flag !== undefined) kv.hr_max_daily_hours_flag = String(clamp(Number(kv.hr_max_daily_hours_flag), 1, 24, 'hr_max_daily_hours_flag'));
+  // Editable policies (2026-12-21): clamp every rule so a typo in
+  // «سياسات الحضور والمرتبات» cannot break payroll.
+  const hrNum = (k: string, min: number, max: number, round = false) => {
+    if (kv[k] !== undefined) kv[k] = String(clamp(round ? Math.round(Number(kv[k])) : Number(kv[k]), min, max, k));
+  };
+  hrNum('hr_min_rest_hours', 0, 24); hrNum('hr_no_rest_streak_days', 1, 31, true);
+  hrNum('hr_standard_shift_hours', 1, 24); hrNum('hr_device_open_session_max_hours', 1, 48);
+  hrNum('hr_extra_shift_detect_min_hours', 0, 24); hrNum('hr_extra_shift_window_before_minutes', 0, 720, true);
+  hrNum('hr_extra_shift_window_after_minutes', 0, 720, true); hrNum('hr_default_rest_weekday', 0, 6, true);
+  hrNum('hr_overtime_threshold_minutes', 0, 1440, true); hrNum('hr_overtime_rounding_minutes', 0, 240, true);
+  hrNum('hr_early_departure_grace_minutes', 0, 240, true); hrNum('hr_early_departure_per_minute', 0, 100);
+  hrNum('hr_early_departure_max_per_day', 0, 10000); hrNum('hr_min_worked_hours_present', 0, 24);
+  hrNum('hr_risk_absent_threshold', 1, 31, true); hrNum('hr_risk_late_threshold', 1, 31, true);
+  hrNum('hr_risk_high_threshold', 1, 31, true);
+  if (kv.hr_salary_rounding !== undefined && !['cent', 'pound', 'five'].includes(kv.hr_salary_rounding)) throw new Error('INVALID_SETTING_hr_salary_rounding');
+  if (kv.hr_auto_checkout_mode !== undefined && !['shift_end', 'fixed_time'].includes(kv.hr_auto_checkout_mode)) throw new Error('INVALID_SETTING_hr_auto_checkout_mode');
+  for (const k of ['hr_overtime_enabled', 'hr_advance_allow_multiple', 'hr_self_scan_enabled', 'hr_early_departure_enabled']) {
+    if (kv[k] !== undefined) {
+      const v = String(kv[k]).trim().toLowerCase();
+      if (['1', 'true'].includes(v)) kv[k] = '1';
+      else if (['0', 'false'].includes(v)) kv[k] = '0';
+      else throw new Error(`INVALID_SETTING_${k}`);
+    }
+  }
   // Employee board + geofence (migration 039): latitude/longitude may
   // be EMPTY (unset = geofence denies); otherwise a real coordinate.
   // Radius 10–5000 m; salary visibility is strictly '0'/'1'.
@@ -666,6 +712,8 @@ export async function updateEffectiveSettings(
       propertyId
     );
   }
+  const kvBefore: Record<string, string> = {};
+  for (const k of Object.keys(kv)) kvBefore[k] = await getSetting(db, propertyId, k, '');
   for (const [k, v] of Object.entries(kv)) {
     await setSetting(db, propertyId, k, v, user.id);
   }
@@ -697,8 +745,8 @@ export async function updateEffectiveSettings(
     action: 'SETTINGS_UPDATED',
     entityType: 'PROPERTY',
     entityId: propertyId,
-    before,
-    after
+    before: { ...before, settings: kvBefore },
+    after: { ...after, settings: kv }
   });
   return await getEffectiveSettings(db, propertyId);
 }

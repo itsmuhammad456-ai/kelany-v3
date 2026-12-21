@@ -189,7 +189,8 @@ async function insertDevicePunch(
   device: { id: number; name: string } | null,
   punchAt: Date,
   authType: string,
-  duplicateWindowMinutes: number
+  duplicateWindowMinutes: number,
+  openSessionMaxHours = 18
 ): Promise<{ eventId: number; eventType: 'IN' | 'OUT'; isDuplicate: boolean }> {
   const punchIso = punchAt.toISOString();
   const prev = await db
@@ -204,7 +205,7 @@ async function insertDevicePunch(
     return { eventId: prev.id, eventType: prev.event_type === 'OUT' ? 'OUT' : 'IN', isDuplicate: true };
   }
   const eventType: 'IN' | 'OUT' =
-    prev && prev.event_type === 'IN' && gapMs <= 18 * 3600000 ? 'OUT' : 'IN';
+    prev && prev.event_type === 'IN' && gapMs <= openSessionMaxHours * 3600000 ? 'OUT' : 'IN';
   const eventDate = cairoDateString(punchAt);
   const authLabel = AUTH_LABEL_AR[authType.trim().toLowerCase()] || authType.trim();
   const res = await db
@@ -298,7 +299,7 @@ export async function ingestDevicePunches(
     }
 
     const out = await insertDevicePunch(
-      db, device.property_id, emp.id, device, p.at, p.authType, settings.duplicateWindowMinutes
+      db, device.property_id, emp.id, device, p.at, p.authType, settings.duplicateWindowMinutes, settings.deviceOpenSessionMaxHours
     );
     await db
       .prepare(
@@ -388,7 +389,7 @@ export async function mapDevicePerson(
     }
     const out = await insertDevicePunch(
       db, propertyId, employeeId, device, new Date(row.event_at), row.auth_type || '',
-      settings.duplicateWindowMinutes
+      settings.duplicateWindowMinutes, settings.deviceOpenSessionMaxHours
     );
     await db
       .prepare(

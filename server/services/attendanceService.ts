@@ -101,6 +101,8 @@ export interface MonthAttendance {
   paidLeaveDays: number;
   unpaidLeaveDays: number;
   lateDays: Array<{ date: string; minutes: number }>;
+  earlyDays: Array<{ date: string; minutes: number }>;
+  earlyMinutesTotal: number;
   lateMinutesTotal: number;
   overtimeHoursTotal: number;
   restDays: number;
@@ -238,6 +240,7 @@ export async function computeMonthAttendance(
 
   const byDay = new Map<string, DayAttendance & { sessionCount: number }>();
   const lateDays: Array<{ date: string; minutes: number }> = [];
+  const earlyDays: Array<{ date: string; minutes: number }> = [];
   let overtimeHoursTotal = 0;
   let nightHoursTotal = 0;
   for (const sess of sessions) {
@@ -259,6 +262,7 @@ export async function computeMonthAttendance(
         lateMinutes = Math.max(0, inMin - (timeToMinutes(tpl.secondStart) + grace));
       }
     }
+    let earlyMinutes = 0;
     let overtimeHours = 0;
     let autoCheckout = false;
     let checkOutAt: string | null = null;
@@ -267,13 +271,24 @@ export async function computeMonthAttendance(
       checkOutAt = sess.outEvent.event_at;
       autoCheckout = sess.outEvent.notes === 'AUTO_CHECKOUT';
       workedHours = roundMoney(Math.max(0, (Date.parse(sess.outEvent.event_at) - Date.parse(sess.inEvent.event_at)) / 3600000));
+      if (s.earlyDepartureEnabled && !autoCheckout && !tpl.flexible && tpl.end) {
+        const endTpl2 = tpl.secondEnd || tpl.end;
+        let endMin2 = timeToMinutes(endTpl2);
+        if (endMin2 <= timeToMinutes(tpl.start)) endMin2 += 24 * 60;
+        const outDayDiff2 = Math.round((Date.parse(`${sess.outEvent.event_date}T00:00:00Z`) - Date.parse(`${day}T00:00:00Z`)) / 86400000);
+        const outMin2 = cairoMinutesOfDay(sess.outEvent.event_at) + outDayDiff2 * 24 * 60;
+        earlyMinutes = Math.max(0, endMin2 - (s.earlyDepartureGraceMinutes ?? 15) - outMin2);
+      }
       if (s.overtimeEnabled && !autoCheckout && !tpl.flexible && tpl.end) {
         const endTpl = tpl.secondEnd || tpl.end;
         let endMin = timeToMinutes(endTpl);
         if (endMin <= timeToMinutes(tpl.start)) endMin += 24 * 60;
         const outDayDiff = Math.round((Date.parse(`${sess.outEvent.event_date}T00:00:00Z`) - Date.parse(`${day}T00:00:00Z`)) / 86400000);
         const outMin = cairoMinutesOfDay(sess.outEvent.event_at) + outDayDiff * 24 * 60;
-        overtimeHours = roundMoney(Math.max(0, (outMin - endMin) / 60));
+        const otMinutes = Math.max(0, outMin - endMin - (s.overtimeThresholdMinutes ?? 0));
+        const otRounded = (s.overtimeRoundingMinutes ?? 0) > 0
+          ? Math.floor(otMinutes / s.overtimeRoundingMinutes) * s.overtimeRoundingMinutes : otMinutes;
+        overtimeHours = roundMoney(otRounded / 60);
       }
     }
     overtimeHoursTotal = roundMoney(overtimeHoursTotal + overtimeHours);
@@ -283,6 +298,7 @@ export async function computeMonthAttendance(
       nightHoursTotal = roundMoney(nightHoursTotal + workedHours);
     }
     if (lateMinutes > 0) lateDays.push({ date: day, minutes: lateMinutes });
+    if (earlyMinutes > 0) earlyDays.push({ date: day, minutes: earlyMinutes });
     if (existing) {
       existing.checkOutAt = checkOutAt ?? existing.checkOutAt;
       existing.lateMinutes += lateMinutes;
@@ -341,7 +357,10 @@ export async function computeMonthAttendance(
     const sch = schedOn(date);
     const sess = byDay.get(date);
     const blank = { checkInAt: null, checkOutAt: null, lateMinutes: 0, overtimeHours: 0, workedHours: 0, shiftName: sch.shiftName, missingCheckout: false, autoCheckout: false, method: '', flags: [] as string[] };
-    if (sess) {
+    if (sess && (s.minWorkedHoursPresent ?? 0) > 0 && sess.workedHours < s.minWorkedHoursPresent && !sess.missingCheckout) {
+      days.push({ date, status: 'ABSENT', ...blank, checkInAt: sess.checkInAt, checkOutAt: sess.checkOutAt, workedHours: sess.workedHours });
+      absentDays++;
+    } else if (sess) {
       const { sessionCount: _sc, ...day } = sess;
       days.push(day);
       presentDays++;
@@ -383,13 +402,13 @@ export async function computeMonthAttendance(
     if (day.workedHours > maxDaily) day.flags.push('LONG_DAY');
     if (day.checkInAt && prevOutMs !== null) {
       const restHours = (Date.parse(day.checkInAt) - prevOutMs) / 3600000;
-      if (restHours >= 0 && restHours < 8) day.flags.push('SHORT_REST');
+      if (restHours >= 0 && restHours < (s.minRestHours ?? 8)) day.flags.push('SHORT_REST');
     }
     if (day.checkOutAt) prevOutMs = Date.parse(day.checkOutAt);
     else if (!day.checkInAt) prevOutMs = null;
     if (day.checkInAt) {
       workedStreak++;
-      if (workedStreak >= 7) day.flags.push('NO_WEEKLY_REST');
+      if (workedStreak >= (s.noRestStreakDays ?? 7)) day.flags.push('NO_WEEKLY_REST');
     } else {
       workedStreak = 0;
     }
@@ -404,6 +423,8 @@ export async function computeMonthAttendance(
     unpaidLeaveDays: [...unpaidLeave].filter((d) => d >= start && d <= end).length,
     lateDays,
     lateMinutesTotal: lateDays.reduce((sum, l) => sum + l.minutes, 0),
+    earlyDays,
+    earlyMinutesTotal: earlyDays.reduce((sum, l) => sum + l.minutes, 0),
     overtimeHoursTotal,
     restDays,
     workedHoursTotal,
@@ -800,7 +821,9 @@ export async function autoCheckoutOpenSessions(
   const closedIds: number[] = [];
   for (const row of rows) {
     const shiftStart = settings.shiftStarts[row.shift_name] || settings.shiftStarts.MORNING || '08:00';
-    const shiftEnd = settings.shiftEnds[row.shift_name] || settings.shiftEnds.MORNING || '16:00';
+    const shiftEnd = settings.autoCheckoutMode === 'fixed_time'
+      ? (settings.autoCheckoutTime || '23:59')
+      : (settings.shiftEnds[row.shift_name] || settings.shiftEnds.MORNING || '16:00');
     // Auto OUT uses the scheduled shift end, never midnight-plus-overtime.
     // A shift ending at/before its start (e.g. NIGHT 22:00–06:00, EVENING
     // 16:00–00:00) ends the NEXT calendar day.

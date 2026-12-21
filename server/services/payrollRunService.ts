@@ -228,6 +228,7 @@ export async function computeRunLines(
       allowances: allowancesTotal(salary.allowancesJson),
       overtimeHours,
       lateDays: att.lateDays,
+      earlyDays: att.earlyDays,
       absentDays: att.absentDays,
       advanceInstallment: advance?.installment ?? 0,
       buffetBalance,
@@ -241,7 +242,7 @@ export async function computeRunLines(
       overtimeAmount: line.overtimeAmount,
       overtimeHours,
       lateMinutes: line.lateMinutes,
-      lateDeduction: line.lateDeduction,
+      lateDeduction: roundMoney(line.lateDeduction + line.earlyDepartureDeduction),
       absentDays: att.absentDays,
       absenceDeduction: line.absenceDeduction,
       buffetDeduction: line.buffetDeduction,
@@ -335,7 +336,14 @@ export async function recomputeRun(db: Db, propertyId: number, runId: number, ac
   if (run.status !== 'DRAFT') {
     throw hrError('INVALID_RUN_STATE', `لا يمكن إعادة حساب مسير ${run.voucher_number} — حالته ${run.status} (إعادة الحساب للمسودة فقط)`, 409);
   }
-  await computeRunLines(db, propertyId, run, await getHrSettings(db, propertyId));
+  // DRAFT recompute is the manager's explicit refresh: it adopts the
+  // CURRENT policies and rewrites the snapshot to match the new lines.
+  // Approved/paid runs never recompute (state guard above), so editing
+  // policies can never change a run that was already approved.
+  const settings = await getHrSettings(db, propertyId);
+  await db.prepare('UPDATE payroll_runs SET settings_snapshot = ? WHERE id = ?')
+    .run(JSON.stringify(settings), runId);
+  await computeRunLines(db, propertyId, run, settings);
   return await getRunOrThrow(db, propertyId, runId);
 }
 

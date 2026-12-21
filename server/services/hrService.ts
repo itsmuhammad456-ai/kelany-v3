@@ -89,6 +89,28 @@ export interface HrSettings {
   /** Guardrail flag threshold: worked hours in one day above this
    *  raise a warning (never a block). Default 16. */
   maxDailyHoursFlag: number;
+  /** Editable policies (2026-12-21): every attendance/payroll rule
+   *  that used to be a hard-coded number. Defaults = old behaviour. */
+  minRestHours: number;
+  noRestStreakDays: number;
+  standardShiftHours: number;
+  deviceOpenSessionMaxHours: number;
+  extraShiftDetectMinHours: number;
+  extraShiftWindowBeforeMinutes: number;
+  extraShiftWindowAfterMinutes: number;
+  defaultRestWeekday: number;
+  overtimeThresholdMinutes: number;
+  overtimeRoundingMinutes: number;
+  earlyDepartureEnabled: boolean;
+  earlyDepartureGraceMinutes: number;
+  earlyDeparturePerMinute: number;
+  earlyDepartureMaxPerDay: number;
+  salaryRounding: 'cent' | 'pound' | 'five';
+  minWorkedHoursPresent: number;
+  riskAbsentThreshold: number;
+  riskLateThreshold: number;
+  riskHighThreshold: number;
+  autoCheckoutMode: 'shift_end' | 'fixed_time';
 }
 
 export type LeavePolicy = 'WEEKLY' | 'MONTHLY_DAYS' | 'NONE';
@@ -183,7 +205,28 @@ export async function getHrSettings(db: Db, propertyId: number): Promise<HrSetti
     extraShiftMultiplier: Math.max(0, await num('hr_extra_shift_multiplier', 1)),
     extraShiftFlatAmount: Math.max(0, await num('hr_extra_shift_flat_amount', 0)),
     nightDifferentialPercent: Math.max(0, await num('hr_night_differential_percent', 0)),
-    maxDailyHoursFlag: Math.max(1, await num('hr_max_daily_hours_flag', 16))
+    maxDailyHoursFlag: Math.max(1, await num('hr_max_daily_hours_flag', 16)),
+    minRestHours: Math.max(0, await num('hr_min_rest_hours', 8)),
+    noRestStreakDays: Math.max(1, Math.round(await num('hr_no_rest_streak_days', 7))),
+    standardShiftHours: Math.max(1, await num('hr_standard_shift_hours', 8)),
+    deviceOpenSessionMaxHours: Math.max(1, await num('hr_device_open_session_max_hours', 18)),
+    extraShiftDetectMinHours: Math.max(0, await num('hr_extra_shift_detect_min_hours', 2)),
+    extraShiftWindowBeforeMinutes: Math.max(0, await num('hr_extra_shift_window_before_minutes', 45)),
+    extraShiftWindowAfterMinutes: Math.max(0, await num('hr_extra_shift_window_after_minutes', 120)),
+    defaultRestWeekday: Math.min(6, Math.max(0, Math.round(await num('hr_default_rest_weekday', 5)))),
+    overtimeThresholdMinutes: Math.max(0, await num('hr_overtime_threshold_minutes', 0)),
+    overtimeRoundingMinutes: Math.max(0, await num('hr_overtime_rounding_minutes', 0)),
+    earlyDepartureEnabled: await getSetting(db, propertyId, 'hr_early_departure_enabled', '0') === '1',
+    earlyDepartureGraceMinutes: Math.max(0, await num('hr_early_departure_grace_minutes', 15)),
+    earlyDeparturePerMinute: Math.max(0, await num('hr_early_departure_per_minute', 0.5)),
+    earlyDepartureMaxPerDay: Math.max(0, await num('hr_early_departure_max_per_day', 200)),
+    salaryRounding: (['cent', 'pound', 'five'].includes(await getSetting(db, propertyId, 'hr_salary_rounding', 'cent'))
+      ? await getSetting(db, propertyId, 'hr_salary_rounding', 'cent') : 'cent') as 'cent' | 'pound' | 'five',
+    minWorkedHoursPresent: Math.max(0, await num('hr_min_worked_hours_present', 0)),
+    riskAbsentThreshold: Math.max(1, Math.round(await num('hr_risk_absent_threshold', 3))),
+    riskLateThreshold: Math.max(1, Math.round(await num('hr_risk_late_threshold', 3))),
+    riskHighThreshold: Math.max(1, Math.round(await num('hr_risk_high_threshold', 5))),
+    autoCheckoutMode: await getSetting(db, propertyId, 'hr_auto_checkout_mode', 'shift_end') === 'fixed_time' ? 'fixed_time' : 'shift_end'
   };
 }
 
@@ -312,7 +355,7 @@ export function normalizeSchedule(input: ScheduleInput, base?: Partial<EmployeeR
     shiftName: (SHIFT_CODES as readonly string[]).includes(shiftRaw) ? shiftRaw : 'MORNING',
     leavePolicy,
     leaveWeeklyRestDays: Math.max(0, Math.min(6, Math.round(Number(input.leaveWeeklyRestDays ?? base?.leave_weekly_rest_days ?? settings?.defaultWeeklyRestDays ?? 1)) || 0)),
-    leaveRestWeekday: ((Math.round(Number(input.leaveRestWeekday ?? base?.leave_rest_weekday ?? 5)) % 7) + 7) % 7,
+    leaveRestWeekday: ((Math.round(Number(input.leaveRestWeekday ?? base?.leave_rest_weekday ?? settings?.defaultRestWeekday ?? 5)) % 7) + 7) % 7,
     leaveRestRotating: input.leaveRestRotating !== undefined ? (input.leaveRestRotating ? 1 : 0) : Number(base?.leave_rest_rotating || 0),
     leaveMonthlyDays: Math.max(0, Math.min(31, Math.round(Number(input.leaveMonthlyDays ?? base?.leave_monthly_days ?? settings?.defaultMonthlyLeaveDays ?? 4)) || 0))
   };
@@ -676,6 +719,8 @@ export interface SalaryLineInput {
   /** Sum of APPROVED extra shifts (الورديات الإضافية) this month.
    *  Pending/rejected never reach payroll. */
   extraShiftsAmount?: number;
+  /** Chargeable early-departure minutes per day (beyond grace). */
+  earlyDays?: Array<{ minutes: number }>;
   /** Night differential amount (0 unless the % setting is on). */
   nightDifferentialAmount?: number;
   settings: HrSettings;
@@ -686,6 +731,8 @@ export interface SalaryLineResult {
   absenceDeduction: number;
   lateMinutes: number;
   lateDeduction: number;
+  earlyDepartureMinutes: number;
+  earlyDepartureDeduction: number;
   overtimeAmount: number;
   extraShiftsAmount: number;
   nightDifferentialAmount: number;
@@ -721,23 +768,37 @@ export function computeSalaryLine(input: SalaryLineInput): SalaryLineResult {
     else dayAmount = roundMoney(s.lateFlat);
     lateDeduction = roundMoney(lateDeduction + Math.min(dayAmount, s.lateMaxPerDay));
   }
+  let earlyDepartureDeduction = 0;
+  const earlyDepartureMinutes = (input.earlyDays ?? []).reduce((sum, d) => sum + Math.max(0, d.minutes), 0);
+  if (s.earlyDepartureEnabled) {
+    for (const d of input.earlyDays ?? []) {
+      const mins = Math.max(0, d.minutes);
+      if (mins > 0) earlyDepartureDeduction = roundMoney(earlyDepartureDeduction + Math.min(roundMoney(mins * s.earlyDeparturePerMinute), s.earlyDepartureMaxPerDay));
+    }
+  }
   const overtimeAmount = s.overtimeEnabled ? roundMoney(input.overtimeHours * s.overtimeRatePerHour) : 0;
   const extraShiftsAmount = roundMoney(Math.max(0, input.extraShiftsAmount ?? 0));
   const nightDifferentialAmount = roundMoney(Math.max(0, input.nightDifferentialAmount ?? 0));
   // Gross never goes below 0: deductions (absence + late) cannot exceed
   // earnings — otherwise the gross = net + advance + buffet identity
   // breaks and the approve guard rightly refuses the run.
-  const gross = roundMoney(Math.max(0, base + allowances + overtimeAmount + extraShiftsAmount + nightDifferentialAmount - absenceDeduction - lateDeduction));
+  const gross = roundMoney(Math.max(0, base + allowances + overtimeAmount + extraShiftsAmount + nightDifferentialAmount - absenceDeduction - lateDeduction - earlyDepartureDeduction));
   // Deduction order is fixed: advance first, then buffet; net never < 0.
   const advanceInstallment = roundMoney(Math.min(Math.max(0, input.advanceInstallment), Math.max(0, gross)));
   const afterAdvance = roundMoney(gross - advanceInstallment);
   const buffetDeduction = roundMoney(Math.min(Math.max(0, input.buffetBalance), Math.max(0, afterAdvance)));
-  const net = roundMoney(Math.max(0, afterAdvance - buffetDeduction));
+  let net = roundMoney(Math.max(0, afterAdvance - buffetDeduction));
+  // Salary rounding policy: cent (default, old behaviour), whole
+  // pound, or nearest 5 — applied once to the final net.
+  if (s.salaryRounding === 'pound') net = Math.round(net);
+  else if (s.salaryRounding === 'five') net = Math.round(net / 5) * 5;
   return {
     dailyRate,
     absenceDeduction,
     lateMinutes,
     lateDeduction,
+    earlyDepartureMinutes,
+    earlyDepartureDeduction,
     overtimeAmount,
     extraShiftsAmount,
     nightDifferentialAmount,

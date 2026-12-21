@@ -68,7 +68,7 @@ export function extraShiftPayAmount(settings: HrSettings, baseSalary: number): n
 /** Template length in hours (split shifts sum both periods). */
 export function templateHours(settings: HrSettings, code: string): number {
   const tpl = settings.shiftTemplates?.[code];
-  if (!tpl || !tpl.start || !tpl.end) return 8;
+  if (!tpl || !tpl.start || !tpl.end) return settings.standardShiftHours ?? 8;
   const span = (start: string, end: string) => {
     let mins = timeToMinutes(end) - timeToMinutes(start);
     if (mins <= 0) mins += 24 * 60;
@@ -268,7 +268,7 @@ export async function guardrailFlags(
     const cur = sorted[i];
     if (!prev.outMs) continue;
     const gapHours = (cur.inMs - prev.outMs) / 3600000;
-    if (gapHours >= 0 && gapHours < 8 && (cur.inDate === workDate || prev.inDate === workDate)) {
+    if (gapHours >= 0 && gapHours < (settings.minRestHours ?? 8) && (cur.inDate === workDate || prev.inDate === workDate)) {
       // Back-to-back coverage (own shift then the covered one) is the
       // normal case here — a gap of minutes between the two blocks is
       // one continuous stretch, already judged by LONG_DAY. Flag only
@@ -279,7 +279,7 @@ export async function guardrailFlags(
   }
   const workedDates = new Set(sessions.map((s) => s.inDate));
   let allSeven = true;
-  for (let i = 0; i < 7; i++) {
+  for (let i = 0; i < (settings.noRestStreakDays ?? 7); i++) {
     const d = new Date(`${workDate}T00:00:00Z`);
     d.setUTCDate(d.getUTCDate() - i);
     if (!workedDates.has(d.toISOString().slice(0, 10))) { allSeven = false; break; }
@@ -393,7 +393,7 @@ export async function detectExtraShifts(
       for (const sess of daySessions) {
         if (!sess.outAt) continue;
         const hours = (Date.parse(sess.outAt) - Date.parse(sess.inAt)) / 3600000;
-        if (hours < 2) continue;
+        if (hours < (settings.extraShiftDetectMinHours ?? 2)) continue;
         const inMin = cairoMinutesOfDay(sess.inAt);
         const clockDiff = (fromMin: number) => {
           let diff = inMin - fromMin;
@@ -408,18 +408,18 @@ export async function detectExtraShifts(
         const ownTpl = settings.shiftTemplates?.[ownCode];
         if (ownTpl?.start) {
           const d = clockDiff(timeToMinutes(ownTpl.start));
-          if (d >= -45 && d <= 120) continue;
+          if (d >= -(settings.extraShiftWindowBeforeMinutes ?? 45) && d <= (settings.extraShiftWindowAfterMinutes ?? 120)) continue;
         }
         if (ownCode === 'SPLIT' && ownTpl?.secondStart) {
           const d = clockDiff(timeToMinutes(ownTpl.secondStart));
-          if (d >= -45 && d <= 120) continue;
+          if (d >= -(settings.extraShiftWindowBeforeMinutes ?? 45) && d <= (settings.extraShiftWindowAfterMinutes ?? 120)) continue;
         }
         for (const code of SHIFT_CODES) {
           if (code === ownCode || code === 'FLEXIBLE' || code === 'SPLIT') continue;
           const tpl = settings.shiftTemplates?.[code];
           if (!tpl || !tpl.start) continue;
           const diff = clockDiff(timeToMinutes(tpl.start));
-          if (diff < -45 || diff > 120) continue;
+          if (diff < -(settings.extraShiftWindowBeforeMinutes ?? 45) || diff > (settings.extraShiftWindowAfterMinutes ?? 120)) continue;
           const absentColleague = employees.find(
             (c) => c.id !== emp.id && (c.shift_name || 'MORNING') === code && !punchedOn.has(`${c.id}|${date}`)
           );
@@ -484,6 +484,6 @@ export async function approvedExtraShiftsForMonth(
 export function nightDifferentialAmount(settings: HrSettings, baseSalary: number, nightHours: number): number {
   const pct = settings.nightDifferentialPercent ?? 0;
   if (pct <= 0 || nightHours <= 0) return 0;
-  const hourly = baseSalary / (settings.workdaysPerMonth || 30) / 8;
+  const hourly = baseSalary / (settings.workdaysPerMonth || 30) / (settings.standardShiftHours || 8);
   return roundMoney(hourly * nightHours * (pct / 100));
 }

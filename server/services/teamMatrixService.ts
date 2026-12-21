@@ -165,15 +165,16 @@ export async function attendanceRisks(
   periodMonth: string
 ): Promise<{ periodMonth: string; items: RiskItem[] }> {
   const matrix = await teamMonthMatrix(db, propertyId, periodMonth);
+  const hrSettings = await getHrSettings(db, propertyId);
   const items: RiskItem[] = [];
   const today = matrix.today;
   const isCurrentMonth = periodMonth === today.slice(0, 7);
 
   for (const row of matrix.employees) {
-    if (row.absentDays >= RISK_ABSENT_THRESHOLD) {
+    if (row.absentDays >= (hrSettings.riskAbsentThreshold ?? RISK_ABSENT_THRESHOLD)) {
       items.push({
         kind: 'REPEATED_ABSENCE',
-        severity: row.absentDays >= 5 ? 'high' : 'warning',
+        severity: row.absentDays >= (hrSettings.riskHighThreshold ?? 5) ? 'high' : 'warning',
         employeeId: row.employeeId,
         fullName: row.fullName,
         employeeCode: row.employeeCode,
@@ -181,10 +182,10 @@ export async function attendanceRisks(
         detailAr: `غائب ${row.absentDays} ${row.absentDays === 1 ? 'يوم' : 'أيام'} في ${periodMonth} — راجع الحضور قبل مسير الشهر`
       });
     }
-    if (row.lateDays >= RISK_LATE_THRESHOLD) {
+    if (row.lateDays >= (hrSettings.riskLateThreshold ?? RISK_LATE_THRESHOLD)) {
       items.push({
         kind: 'REPEATED_LATE',
-        severity: row.lateDays >= 5 ? 'high' : 'warning',
+        severity: row.lateDays >= (hrSettings.riskHighThreshold ?? 5) ? 'high' : 'warning',
         employeeId: row.employeeId,
         fullName: row.fullName,
         employeeCode: row.employeeCode,
