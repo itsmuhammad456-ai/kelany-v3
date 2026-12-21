@@ -75,6 +75,14 @@ const FILES: PgMigrationFile[] = [
     name: 'schema-i.sql',
     ids: ['055'],
   },
+  {
+    // Migration 056 (device attendance / Hikvision) ships separately
+    // for the same reason: the live cloud ledger holds 001-055, so
+    // 056 must apply alone (see schema-j.sql header).
+    file: 'schema-j.sql',
+    name: 'schema-j.sql',
+    ids: ['056'],
+  },
 ];
 
 export async function runPgMigrations(): Promise<string[]> {

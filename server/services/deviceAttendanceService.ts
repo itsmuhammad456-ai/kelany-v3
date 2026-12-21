@@ -1,0 +1,407 @@
+import crypto from 'node:crypto';
+import type { Db } from '../db/database.ts';
+import { type AuthUser, writeAuditLog } from '../middleware/auth.ts';
+import { AccountingError } from './accountingService.ts';
+import { cairoDateString, getEmployeeOrThrow, getHrSettings } from './hrService.ts';
+import { syncAttendanceLogs } from './attendanceService.ts';
+
+/**
+ * Hikvision attendance terminal integration (migration 056).
+ *
+ * Architecture: the terminal lives on the hotel LAN, Kelany runs in
+ * the cloud and cannot reach it. A small sync agent on the hotel PC
+ * (tools/hikvision-sync) polls the device over ISAPI and pushes
+ * punches here with a per-device Bearer token. Only the token's
+ * sha256 hash is stored; the plaintext is shown to the manager
+ * exactly once at creation/regeneration.
+ *
+ * Every delivered punch lands in device_punch_inbox first — MAPPED
+ * (turned into an attendance_events row), UNMAPPED (person number
+ * not linked to an employee yet; backfilled when the manager maps
+ * it) or FAILED (device refused the auth; never an attendance
+ * event). Nothing is silently dropped. dedup_key makes agent
+ * retries and watermark overlap safe.
+ *
+ * Method CHECK: attendance_events.method only allows
+ * QR/FINGERPRINT/MANUAL/KIOSK_PIN in both dialects (SQLite cannot
+ * alter a CHECK without rebuilding the append-only log), so device
+ * punches are method='FINGERPRINT', source='hikvision', and the
+ * exact auth type (face/fingerprint/card/PIN) is kept in notes and
+ * in the inbox auth_type column. UI label: «جهاز البصمة».
+ */
+
+function devError(code: string, message: string, statusCode = 400): AccountingError {
+  return new AccountingError(code, message, statusCode);
+}
+
+export interface AttendanceDeviceRow {
+  id: number;
+  property_id: number;
+  name: string;
+  model: string;
+  serial: string;
+  token_hash: string;
+  last_seen_at: string | null;
+  created_at: string;
+}
+
+export interface PunchInput {
+  personId?: unknown;
+  timestamp?: unknown;
+  authType?: unknown;
+  result?: unknown;
+}
+
+export interface IngestCounts {
+  received: number;
+  inserted: number;
+  duplicates: number;
+  unmapped: number;
+  failed: number;
+}
+
+export function hashDeviceToken(token: string): string {
+  return crypto.createHash('sha256').update(String(token), 'utf8').digest('hex');
+}
+
+function newDeviceToken(): string {
+  return `kdev_${crypto.randomBytes(32).toString('base64url')}`;
+}
+
+/** Public shape — token_hash NEVER leaves the server. */
+function publicDevice(row: AttendanceDeviceRow): Record<string, unknown> {
+  return {
+    id: row.id,
+    name: row.name,
+    model: row.model,
+    serial: row.serial,
+    lastSeenAt: row.last_seen_at,
+    createdAt: row.created_at
+  };
+}
+
+export async function listDevices(db: Db, propertyId: number): Promise<Array<Record<string, unknown>>> {
+  const rows = await db
+    .prepare('SELECT * FROM attendance_devices WHERE property_id = ? ORDER BY id ASC')
+    .all(propertyId) as AttendanceDeviceRow[];
+  return rows.map(publicDevice);
+}
+
+export async function createDevice(
+  db: Db,
+  propertyId: number,
+  input: { name?: unknown; model?: unknown; serial?: unknown },
+  actor: AuthUser
+): Promise<{ device: Record<string, unknown>; token: string }> {
+  const name = String(input.name || '').trim();
+  if (!name) throw devError('VALIDATION_ERROR', 'اسم الجهاز مطلوب (مثال: جهاز بصمة الاستقبال)');
+  const token = newDeviceToken();
+  const res = await db
+    .prepare(
+      `INSERT INTO attendance_devices (property_id, name, model, serial, token_hash)
+       VALUES (?, ?, ?, ?, ?)`
+    )
+    .run(propertyId, name, String(input.model || '').trim(), String(input.serial || '').trim(), hashDeviceToken(token));
+  const id = Number(res.lastInsertRowid);
+  await writeAuditLog(db, {
+    propertyId, userId: actor.id, username: actor.username,
+    action: 'ATTENDANCE_DEVICE_CREATED', entityType: 'ATTENDANCE_DEVICE', entityId: id,
+    after: { name, model: String(input.model || '').trim() }
+  });
+  const row = await db.prepare('SELECT * FROM attendance_devices WHERE id = ?').get(id) as AttendanceDeviceRow;
+  return { device: publicDevice(row), token };
+}
+
+export async function regenerateDeviceToken(
+  db: Db,
+  propertyId: number,
+  deviceId: number,
+  actor: AuthUser
+): Promise<{ device: Record<string, unknown>; token: string }> {
+  const row = await db
+    .prepare('SELECT * FROM attendance_devices WHERE id = ? AND property_id = ?')
+    .get(deviceId, propertyId) as AttendanceDeviceRow | undefined;
+  if (!row) throw devError('NOT_FOUND', 'الجهاز غير موجود', 404);
+  const token = newDeviceToken();
+  await db.prepare('UPDATE attendance_devices SET token_hash = ? WHERE id = ?').run(hashDeviceToken(token), deviceId);
+  await writeAuditLog(db, {
+    propertyId, userId: actor.id, username: actor.username,
+    action: 'ATTENDANCE_DEVICE_TOKEN_REGENERATED', entityType: 'ATTENDANCE_DEVICE', entityId: deviceId,
+    after: { name: row.name }
+  });
+  return { device: publicDevice(row), token };
+}
+
+/**
+ * Resolve a Bearer token to its device, or null. Lookup is by hash;
+ * the stored hash is then compared timing-safe as belt-and-braces.
+ */
+export async function authenticateDevice(db: Db, token: string): Promise<AttendanceDeviceRow | null> {
+  const presented = String(token || '').trim();
+  if (!presented) return null;
+  const hash = hashDeviceToken(presented);
+  const row = await db
+    .prepare('SELECT * FROM attendance_devices WHERE token_hash = ?')
+    .get(hash) as AttendanceDeviceRow | undefined;
+  if (!row) return null;
+  const a = Buffer.from(hash, 'utf8');
+  const b = Buffer.from(String(row.token_hash || ''), 'utf8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  return row;
+}
+
+const AUTH_LABEL_AR: Record<string, string> = {
+  face: 'وجه',
+  fingerprint: 'بصمة إصبع',
+  card: 'كارت',
+  pin: 'رقم سري',
+  password: 'رقم سري'
+};
+
+function isSuccessResult(result: string): boolean {
+  return ['success', 'granted', 'ok', 'true', '1'].includes(result.trim().toLowerCase());
+}
+
+interface PrevEvent {
+  id: number;
+  event_type: string;
+  event_at: string;
+  event_date: string;
+}
+
+/**
+ * Turn one successful, mapped punch into an attendance_events row.
+ * IN/OUT: OUT only when the employee's latest event BEFORE this
+ * punch is an IN no more than 18h earlier (open session); otherwise
+ * IN (no event, last was OUT, or the open IN is stale — the
+ * employee forgot to punch out yesterday, so today starts fresh
+ * instead of closing a 30-hour "session").
+ *
+ * A punch inside the HR duplicate window after the previous event
+ * (same setting as QR scans) is a double-tap: no new event, the
+ * inbox row points at the existing one. This stops an accidental
+ * second punch flipping IN→OUT two minutes after arrival.
+ */
+async function insertDevicePunch(
+  db: Db,
+  propertyId: number,
+  employeeId: number,
+  device: { id: number; name: string } | null,
+  punchAt: Date,
+  authType: string,
+  duplicateWindowMinutes: number
+): Promise<{ eventId: number; eventType: 'IN' | 'OUT'; isDuplicate: boolean }> {
+  const punchIso = punchAt.toISOString();
+  const prev = await db
+    .prepare(
+      `SELECT id, event_type, event_at, event_date FROM attendance_events
+       WHERE property_id = ? AND employee_id = ? AND event_at < ?
+       ORDER BY event_at DESC, id DESC LIMIT 1`
+    )
+    .get(propertyId, employeeId, punchIso) as PrevEvent | undefined;
+  const gapMs = prev ? punchAt.getTime() - new Date(prev.event_at).getTime() : Number.POSITIVE_INFINITY;
+  if (prev && gapMs >= 0 && gapMs < duplicateWindowMinutes * 60000) {
+    return { eventId: prev.id, eventType: prev.event_type === 'OUT' ? 'OUT' : 'IN', isDuplicate: true };
+  }
+  const eventType: 'IN' | 'OUT' =
+    prev && prev.event_type === 'IN' && gapMs <= 18 * 3600000 ? 'OUT' : 'IN';
+  const eventDate = cairoDateString(punchAt);
+  const authLabel = AUTH_LABEL_AR[authType.trim().toLowerCase()] || authType.trim();
+  const res = await db
+    .prepare(
+      `INSERT INTO attendance_events
+         (property_id, employee_id, event_at, event_date, event_type, method, device_id, device_label, notes, source)
+       VALUES (?, ?, ?, ?, ?, 'FINGERPRINT', ?, ?, ?, 'hikvision')`
+    )
+    .run(
+      propertyId, employeeId, punchIso, eventDate, eventType,
+      device ? String(device.id) : '', device ? device.name : '',
+      authLabel ? `جهاز البصمة — ${authLabel}` : 'جهاز البصمة'
+    );
+  const eventId = Number(res.lastInsertRowid);
+  const months = new Set([eventDate.slice(0, 7)]);
+  if (prev && eventType === 'OUT') months.add(String(prev.event_date).slice(0, 7));
+  for (const m of months) await syncAttendanceLogs(db, propertyId, employeeId, m);
+  return { eventId, eventType, isDuplicate: false };
+}
+
+/**
+ * Ingest one batch from the sync agent. Caller owns the transaction.
+ * Malformed entries (no personId / unparseable timestamp) count as
+ * failed and are not stored — there is no honest event time to file
+ * them under; everything well-formed is stored whatever its fate.
+ */
+export async function ingestDevicePunches(
+  db: Db,
+  device: AttendanceDeviceRow,
+  events: PunchInput[]
+): Promise<IngestCounts> {
+  const counts: IngestCounts = { received: 0, inserted: 0, duplicates: 0, unmapped: 0, failed: 0 };
+  const list = Array.isArray(events) ? events.slice(0, 500) : [];
+  counts.received = list.length;
+  const settings = await getHrSettings(db, device.property_id);
+
+  const parsed = list
+    .map((e) => ({
+      personId: String(e?.personId ?? '').trim(),
+      at: new Date(String(e?.timestamp ?? '')),
+      authType: String(e?.authType ?? '').trim(),
+      result: String(e?.result ?? '').trim()
+    }))
+    .sort((a, b) => a.at.getTime() - b.at.getTime());
+
+  for (const p of parsed) {
+    if (!p.personId || Number.isNaN(p.at.getTime())) {
+      counts.failed += 1;
+      continue;
+    }
+    const punchIso = p.at.toISOString();
+    const dedupKey = `${device.id}|${p.personId}|${punchIso}`;
+    const existing = await db
+      .prepare('SELECT id FROM device_punch_inbox WHERE dedup_key = ?')
+      .get(dedupKey) as { id: number } | undefined;
+    if (existing) {
+      counts.duplicates += 1;
+      continue;
+    }
+
+    if (!isSuccessResult(p.result)) {
+      await db
+        .prepare(
+          `INSERT INTO device_punch_inbox
+             (property_id, device_id, person_id, event_at, auth_type, result, dedup_key, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'FAILED')`
+        )
+        .run(device.property_id, device.id, p.personId, punchIso, p.authType, p.result || 'failed', dedupKey);
+      counts.failed += 1;
+      continue;
+    }
+
+    const emp = await db
+      .prepare('SELECT id, employment_status, is_active FROM employees WHERE property_id = ? AND device_person_id = ?')
+      .get(device.property_id, p.personId) as
+      | { id: number; employment_status: string; is_active: number | boolean }
+      | undefined;
+
+    if (!emp || emp.employment_status !== 'ACTIVE' || !emp.is_active) {
+      // Unmapped (or mapped to an inactive employee): kept, visible
+      // in «بصمات غير مرتبطة», backfilled on mapping. Never dropped.
+      await db
+        .prepare(
+          `INSERT INTO device_punch_inbox
+             (property_id, device_id, person_id, event_at, auth_type, result, dedup_key, employee_id, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'UNMAPPED')`
+        )
+        .run(device.property_id, device.id, p.personId, punchIso, p.authType, p.result, dedupKey, emp ? emp.id : null);
+      counts.unmapped += 1;
+      continue;
+    }
+
+    const out = await insertDevicePunch(
+      db, device.property_id, emp.id, device, p.at, p.authType, settings.duplicateWindowMinutes
+    );
+    await db
+      .prepare(
+        `INSERT INTO device_punch_inbox
+           (property_id, device_id, person_id, event_at, auth_type, result, dedup_key, employee_id, attendance_event_id, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'MAPPED')`
+      )
+      .run(device.property_id, device.id, p.personId, punchIso, p.authType, p.result, dedupKey, emp.id, out.eventId);
+    if (out.isDuplicate) counts.duplicates += 1;
+    else counts.inserted += 1;
+  }
+
+  await db
+    .prepare('UPDATE attendance_devices SET last_seen_at = ? WHERE id = ?')
+    .run(new Date().toISOString(), device.id);
+  return counts;
+}
+
+/** Unmapped person numbers with punch counts, newest activity first. */
+export async function listUnmappedPunches(
+  db: Db,
+  propertyId: number
+): Promise<Array<{ personId: string; count: number; lastAt: string }>> {
+  const rows = await db
+    .prepare(
+      `SELECT person_id, COUNT(*) AS c, MAX(event_at) AS last_at
+       FROM device_punch_inbox
+       WHERE property_id = ? AND status = 'UNMAPPED'
+       GROUP BY person_id
+       ORDER BY MAX(event_at) DESC`
+    )
+    .all(propertyId) as Array<{ person_id: string; c: number; last_at: string }>;
+  return rows.map((r) => ({ personId: r.person_id, count: Number(r.c), lastAt: String(r.last_at) }));
+}
+
+/**
+ * Link a device person number to an employee and backfill that
+ * person's unmapped punches into attendance_events in chronological
+ * order (same IN/OUT + duplicate-window logic as live ingest).
+ * Caller owns the transaction.
+ */
+export async function mapDevicePerson(
+  db: Db,
+  propertyId: number,
+  personIdRaw: unknown,
+  employeeIdRaw: unknown,
+  actor: AuthUser
+): Promise<{ personId: string; employeeId: number; backfilled: number; duplicates: number }> {
+  const personId = String(personIdRaw ?? '').trim();
+  const employeeId = Number(employeeIdRaw);
+  if (!personId) throw devError('VALIDATION_ERROR', 'رقم الشخص على الجهاز مطلوب');
+  if (!employeeId) throw devError('VALIDATION_ERROR', 'اختر الموظف المراد الربط به');
+  const emp = await getEmployeeOrThrow(db, propertyId, employeeId);
+  const other = await db
+    .prepare('SELECT id, full_name FROM employees WHERE property_id = ? AND device_person_id = ? AND id != ?')
+    .get(propertyId, personId, employeeId) as { id: number; full_name: string } | undefined;
+  if (other) {
+    throw devError(
+      'DEVICE_PERSON_DUPLICATE',
+      `رقم الشخص ${personId} على جهاز البصمة مرتبط بالفعل بالموظف ${other.full_name} — لا يمكن ربطه بموظفين`,
+      409
+    );
+  }
+  await db
+    .prepare('UPDATE employees SET device_person_id = ? WHERE id = ? AND property_id = ?')
+    .run(personId, employeeId, propertyId);
+
+  const settings = await getHrSettings(db, propertyId);
+  const rows = await db
+    .prepare(
+      `SELECT * FROM device_punch_inbox
+       WHERE property_id = ? AND person_id = ? AND status = 'UNMAPPED'
+       ORDER BY event_at ASC, id ASC`
+    )
+    .all(propertyId, personId) as Array<{
+      id: number; device_id: number | null; event_at: string; auth_type: string;
+    }>;
+  let backfilled = 0;
+  let duplicates = 0;
+  for (const row of rows) {
+    let device: { id: number; name: string } | null = null;
+    if (row.device_id) {
+      const d = await db
+        .prepare('SELECT id, name FROM attendance_devices WHERE id = ?')
+        .get(row.device_id) as { id: number; name: string } | undefined;
+      if (d) device = d;
+    }
+    const out = await insertDevicePunch(
+      db, propertyId, employeeId, device, new Date(row.event_at), row.auth_type || '',
+      settings.duplicateWindowMinutes
+    );
+    await db
+      .prepare(
+        `UPDATE device_punch_inbox SET status = 'MAPPED', employee_id = ?, attendance_event_id = ? WHERE id = ?`
+      )
+      .run(employeeId, out.eventId, row.id);
+    if (out.isDuplicate) duplicates += 1;
+    else backfilled += 1;
+  }
+  await writeAuditLog(db, {
+    propertyId, userId: actor.id, username: actor.username,
+    action: 'DEVICE_PERSON_MAPPED', entityType: 'EMPLOYEE', entityId: employeeId,
+    after: { personId, employeeName: emp.full_name, backfilled, duplicates }
+  });
+  return { personId, employeeId, backfilled, duplicates };
+}

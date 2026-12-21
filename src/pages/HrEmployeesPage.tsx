@@ -330,6 +330,7 @@ function EmployeeFormModal({ lang, currency, editing, users, saving, linkedUserI
   const [jobTitle, setJobTitle] = useState(editing?.job_title || '');
   const [phone, setPhone] = useState(editing?.phone || '');
   const [nationalId, setNationalId] = useState(editing?.national_id || '');
+  const [devicePersonId, setDevicePersonId] = useState(editing?.device_person_id || '');
   const [hireDate, setHireDate] = useState(editing?.hire_date ? String(editing.hire_date).slice(0, 10) : new Date().toISOString().slice(0, 10));
   const [baseSalary, setBaseSalary] = useState(editing?.base_salary != null ? String(editing.base_salary) : '');
   const [shiftName, setShiftName] = useState(editing?.shift_name || 'MORNING');
@@ -349,7 +350,7 @@ function EmployeeFormModal({ lang, currency, editing, users, saving, linkedUserI
     try {
       await onSave({
         employeeCode: code.trim(), fullName: fullName.trim(), department, jobTitle: jobTitle.trim(),
-        phone: phone.trim(), nationalId: nationalId.trim(), hireDate,
+        phone: phone.trim(), nationalId: nationalId.trim(), devicePersonId: devicePersonId.trim(), hireDate,
         baseSalary: baseSalary === '' ? 0 : Number(baseSalary), shiftName,
         userId: userId ? Number(userId) : null,
         salaryEffectiveFrom: effectiveFrom,
@@ -376,6 +377,7 @@ function EmployeeFormModal({ lang, currency, editing, users, saving, linkedUserI
           {field(ar ? 'المسمى الوظيفي' : 'Job title', <input className={inputCls} value={jobTitle} onChange={(e) => setJobTitle(e.target.value)} />)}
           {field(ar ? 'الهاتف' : 'Phone', <input className={inputCls} value={phone} onChange={(e) => setPhone(e.target.value)} dir="ltr" />)}
           {field(ar ? 'الرقم القومي' : 'National ID', <input className={inputCls} value={nationalId} onChange={(e) => setNationalId(e.target.value)} dir="ltr" />)}
+          {field(ar ? 'رقم الشخص على جهاز البصمة (اختياري)' : 'Person number on fingerprint device (optional)', <input className={inputCls} value={devicePersonId} onChange={(e) => setDevicePersonId(e.target.value)} dir="ltr" placeholder={ar ? 'مثال: 1' : 'e.g. 1'} />)}
           {field(ar ? 'تاريخ التعيين' : 'Hire date', <input type="date" className={inputCls} value={hireDate} onChange={(e) => setHireDate(e.target.value)} />)}
           {field(ar ? 'الوردية' : 'Shift', (
             <select className={inputCls} value={shiftName} onChange={(e) => setShiftName(e.target.value)}>

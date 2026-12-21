@@ -84,6 +84,7 @@ export interface Employee {
   user_name?: string | null;
   username?: string | null;
   default_container_id?: number | null;
+  device_person_id?: string;
   qr_token_version?: number;
   terminated_at?: string | null;
   // computed (server-side, may be absent)

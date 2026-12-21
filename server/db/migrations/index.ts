@@ -53,6 +53,7 @@ import { migration052 } from './052_live_version.ts';
 import { migration053 } from './053_tentative_extra_bed.ts';
 import { migration054 } from './054_tentative_deadline.ts';
 import { migration055 } from './055_guest_marital_status.ts';
+import { migration056 } from './056_device_attendance.ts';
 
 export const ALL_MIGRATIONS = [
   migration001,
@@ -109,5 +110,6 @@ export const ALL_MIGRATIONS = [
   migration052,
   migration053,
   migration054,
-  migration055
+  migration055,
+  migration056
 ];

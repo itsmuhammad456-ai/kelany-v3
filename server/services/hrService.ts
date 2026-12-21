@@ -213,6 +213,7 @@ export interface EmployeeRow {
   terminated_at: string | null;
   qr_token_version: number;
   default_container_id: number | null;
+  device_person_id?: string;
 }
 
 export async function getEmployeeOrThrow(db: Db, propertyId: number, employeeId: number): Promise<EmployeeRow> {
@@ -255,6 +256,29 @@ async function assertUserLinkFree(db: Db, propertyId: number, userId: number | n
   }
 }
 
+/**
+ * Device person number (Hikvision employeeNoString, migration 056):
+ * optional, but unique per property when set — two employees sharing
+ * one device number would merge their punches into one person.
+ */
+async function assertDevicePersonFree(
+  db: Db, propertyId: number, devicePersonId: string, excludeEmployeeId?: number
+): Promise<void> {
+  if (!devicePersonId) return;
+  const other = await db
+    .prepare('SELECT id, full_name, employee_code FROM employees WHERE property_id = ? AND device_person_id = ? AND id != ?')
+    .get(propertyId, devicePersonId, excludeEmployeeId ?? -1) as
+    | { id: number; full_name: string; employee_code: string }
+    | undefined;
+  if (other) {
+    throw hrError(
+      'DEVICE_PERSON_DUPLICATE',
+      `رقم الشخص ${devicePersonId} على جهاز البصمة مرتبط بالفعل بالموظف ${other.full_name} (${other.employee_code}) — لا يمكن ربطه بموظفين`,
+      409
+    );
+  }
+}
+
 export async function createEmployee(
   db: Db,
   propertyId: number,
@@ -272,6 +296,7 @@ export async function createEmployee(
     salaryEffectiveFrom?: string | null;
     userId?: number | null;
     defaultContainerId?: number | null;
+    devicePersonId?: string;
   },
   actor: AuthUser
 ): Promise<EmployeeRow> {
@@ -287,19 +312,22 @@ export async function createEmployee(
   if (dup) throw hrError('EMPLOYEE_CODE_DUPLICATE', `كود الموظف ${code} مستخدم بالفعل`, 409);
   const userId = input.userId === undefined || input.userId === null ? null : Number(input.userId);
   await assertUserLinkFree(db, propertyId, userId);
+  const devicePersonId = String(input.devicePersonId || '').trim();
+  await assertDevicePersonFree(db, propertyId, devicePersonId);
   const allowances = parseAllowances(JSON.stringify(input.allowances || []));
   const hireDate = input.hireDate || formatDateISO();
   const res = await db
     .prepare(
-      `INSERT INTO employees (property_id, employee_code, user_id, full_name, department, job_title, phone, hire_date, base_salary, shift_name, national_id, allowances_json, salary_effective_from, default_container_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO employees (property_id, employee_code, user_id, full_name, department, job_title, phone, hire_date, base_salary, shift_name, national_id, allowances_json, salary_effective_from, default_container_id, device_person_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       propertyId, code, userId, name, String(input.department || ''), String(input.jobTitle || ''),
       String(input.phone || ''), hireDate, roundMoney(Number(input.baseSalary)), String(input.shiftName || 'MORNING'),
       String(input.nationalId || ''), JSON.stringify(allowances),
       input.salaryEffectiveFrom || hireDate,
-      input.defaultContainerId ? Number(input.defaultContainerId) : null
+      input.defaultContainerId ? Number(input.defaultContainerId) : null,
+      devicePersonId
     );
   const id = Number(res.lastInsertRowid);
   await db.prepare(
@@ -331,6 +359,7 @@ export async function updateEmployee(
     salaryEffectiveFrom?: string | null;
     userId?: number | null;
     defaultContainerId?: number | null;
+    devicePersonId?: string;
     salaryChangeReason?: string;
   },
   actor: AuthUser
@@ -339,6 +368,9 @@ export async function updateEmployee(
   if (input.userId !== undefined) {
     const userId = input.userId === null ? null : Number(input.userId);
     await assertUserLinkFree(db, propertyId, userId, employeeId);
+  }
+  if (input.devicePersonId !== undefined) {
+    await assertDevicePersonFree(db, propertyId, String(input.devicePersonId || '').trim(), employeeId);
   }
   const nextBase = input.baseSalary !== undefined ? roundMoney(Number(input.baseSalary)) : before.base_salary;
   if (!Number.isFinite(nextBase) || nextBase < 0) throw hrError('VALIDATION_ERROR', 'الراتب الأساسي يجب أن يكون رقمًا ≥ 0');
@@ -350,7 +382,7 @@ export async function updateEmployee(
     `UPDATE employees SET
        full_name = ?, department = ?, job_title = ?, phone = ?, hire_date = ?,
        base_salary = ?, shift_name = ?, national_id = ?, allowances_json = ?,
-       salary_effective_from = ?, user_id = ?, default_container_id = ?
+       salary_effective_from = ?, user_id = ?, default_container_id = ?, device_person_id = ?
      WHERE id = ? AND property_id = ?`
   ).run(
     input.fullName !== undefined ? String(input.fullName) : before.full_name,
@@ -365,6 +397,7 @@ export async function updateEmployee(
     salaryChanged ? effectiveFrom : before.salary_effective_from,
     input.userId !== undefined ? (input.userId === null ? null : Number(input.userId)) : before.user_id,
     input.defaultContainerId !== undefined ? (input.defaultContainerId ? Number(input.defaultContainerId) : null) : before.default_container_id,
+    input.devicePersonId !== undefined ? String(input.devicePersonId || '').trim() : (before.device_person_id || ''),
     employeeId, propertyId
   );
   if (salaryChanged) {

@@ -17,7 +17,7 @@ import {
 } from '../components/HrShared';
 import { fetchGeofenceAttempts, pick, friendlyErrorMessage } from '../lib/board';
 
-type SubTab = 'today' | 'month' | 'leaves' | 'geofence' | 'matrix' | 'risks' | 'bulk';
+type SubTab = 'today' | 'month' | 'leaves' | 'geofence' | 'matrix' | 'risks' | 'bulk' | 'devices';
 
 export const HrAttendancePage: React.FC<{
   lang: Lang;
@@ -34,6 +34,7 @@ export const HrAttendancePage: React.FC<{
   // receptionist even though he holds hr.attendance.manage (scan).
   const canDecide = canDecideApprovals(perms);
   const canCorrect = canCorrectAttendance(user);
+  const canDevices = perms.includes('hr.employees.manage') || perms.includes('hr.manage');
   const [subTab, setSubTab] = useState<SubTab>('today');
   const [rows, setRows] = useState<AttendanceRow[]>([]);
   const [counts, setCounts] = useState<AttendanceCounts | null>(null);
@@ -184,7 +185,8 @@ export const HrAttendancePage: React.FC<{
           // Geofence attempts (migration 039 track) — manager/HR only:
           // every check-in/out refused for being outside the hotel
           // radius, so a fake "I was at the hotel" claim is checkable.
-          ...(canCorrect ? [['geofence', ar ? 'محاولات خارج النطاق' : 'Out-of-range attempts'] as [SubTab, string]] : [])
+          ...(canCorrect ? [['geofence', ar ? 'محاولات خارج النطاق' : 'Out-of-range attempts'] as [SubTab, string]] : []),
+          ...(canDevices ? [['devices', ar ? 'أجهزة الحضور' : 'Attendance devices'] as [SubTab, string]] : [])
         ] as Array<[SubTab, string]>).map(([k, label]) => (
           <button key={k} onClick={() => setSubTab(k)} className={`px-3 py-1.5 rounded-lg text-xs font-bold ${subTab === k ? 'bg-[#0d2a45] text-white' : 'bg-white dark:bg-slate-900 border'}`}>{label}</button>
         ))}
@@ -247,7 +249,7 @@ export const HrAttendancePage: React.FC<{
                   <div className="text-[10px] text-slate-500">{ar ? 'خروج' : 'OUT'}</div>
                 </div>
                 <div className="shrink-0 hidden sm:block text-[11px] text-slate-500">
-                  {r.method ? (r.method === 'QR' ? 'QR' : r.method === 'FINGERPRINT' ? (ar ? 'بصمة' : 'Fingerprint') : r.method === 'KIOSK_PIN' ? (ar ? 'لوحة أرقام' : 'Kiosk PIN') : r.method === 'MANUAL' ? (ar ? 'يدوي' : 'Manual') : r.method) : '—'}
+                  {r.method ? (r.method === 'QR' ? 'QR' : r.method === 'FINGERPRINT' ? (ar ? 'جهاز البصمة' : 'Fingerprint device') : r.method === 'KIOSK_PIN' ? (ar ? 'لوحة أرقام' : 'Kiosk PIN') : r.method === 'MANUAL' ? (ar ? 'يدوي' : 'Manual') : r.method) : '—'}
                 </div>
                 <Chip cls={ATT_STATUS_CLS[r.status] || 'bg-slate-100 text-slate-600 border-slate-200'}>
                   {ATT_STATUS_AR[r.status] || r.status}
@@ -275,6 +277,8 @@ export const HrAttendancePage: React.FC<{
       {subTab === 'month' && <MonthView lang={lang} employees={employees} canCorrect={canCorrect} onCorrect={(row) => setCorrectOpen(row)} />}
 
       {subTab === 'geofence' && <GeofenceAttemptsView lang={lang} />}
+
+      {subTab === 'devices' && <DevicesView lang={lang} employees={employees} onMapped={loadToday} />}
 
       {subTab === 'leaves' && (
         <div className="flex-1 min-h-0 flex flex-col gap-2">
@@ -463,7 +467,7 @@ function MonthView({ lang, employees, canCorrect, onCorrect }: {
               <div className="font-bold">{d.date.slice(8)} <span className="text-slate-400 font-normal">{d.date.slice(0, 7)}</span></div>
               <div className="font-bold">{future ? '—' : d.status === 'PRESENT' ? 'حاضر' : d.status === 'LATE' ? `متأخر ${d.late_minutes || 0}د` : d.status === 'LEAVE' ? 'إجازة' : 'غائب'}</div>
               <div className="text-slate-500" dir="ltr">{d.in_at ? String(d.in_at).slice(11, 16) : '—'}{d.out_at ? ` – ${String(d.out_at).slice(11, 16)}` : ''}</div>
-              <div className="text-slate-500">{d.method ? (d.method === 'QR' ? 'QR' : d.method === 'FINGERPRINT' ? 'بصمة' : d.method === 'KIOSK_PIN' ? 'لوحة أرقام' : d.method === 'MANUAL' ? 'يدوي' : d.method) : ''}{d.is_correction ? ` • ${ar ? 'تصحيح' : 'correction'}` : ''}</div>
+              <div className="text-slate-500">{d.method ? (d.method === 'QR' ? 'QR' : d.method === 'FINGERPRINT' ? 'جهاز البصمة' : d.method === 'KIOSK_PIN' ? 'لوحة أرقام' : d.method === 'MANUAL' ? 'يدوي' : d.method) : ''}{d.is_correction ? ` • ${ar ? 'تصحيح' : 'correction'}` : ''}</div>
               {canCorrect && !future && (
                 <button
                   onClick={() => onCorrect({ employee_id: emp!.id, full_name: emp!.full_name, status: d.status, in_at: d.in_at, out_at: d.out_at })}
@@ -1039,5 +1043,248 @@ function BulkApprovalView({ lang }: { lang: Lang }) {
         </>
       )}
     </div>
+  );
+}
+
+// ===== Attendance devices (Hikvision terminal, migration 056) =====
+// Manager-only tab: registered terminals (name/model/serial/last
+// seen), add-device popup (token shown ONCE with copy + warning),
+// token regeneration, and «بصمات غير مرتبطة» — person numbers whose
+// punches arrived before they were linked to an employee. Mapping
+// backfills those punches into the attendance log.
+interface AttendanceDevice {
+  id: number; name: string; model: string; serial: string;
+  lastSeenAt: string | null; createdAt: string;
+}
+interface UnmappedPunch { personId: string; count: number; lastAt: string }
+
+function DevicesView({ lang, employees, onMapped }: {
+  lang: Lang; employees: Employee[]; onMapped: () => void;
+}) {
+  const ar = lang === 'ar';
+  const [devices, setDevices] = useState<AttendanceDevice[]>([]);
+  const [unmapped, setUnmapped] = useState<UnmappedPunch[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [err, setErr] = useState('');
+  const [msg, setMsg] = useState('');
+  const [addOpen, setAddOpen] = useState(false);
+  const [tokenOnce, setTokenOnce] = useState<{ deviceName: string; token: string } | null>(null);
+  const [mapChoice, setMapChoice] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState(false);
+
+  const load = async () => {
+    setLoading(true);
+    setErr('');
+    try {
+      const [d, u] = await Promise.all([
+        apiFetch<{ devices: AttendanceDevice[] }>('/api/hr/attendance-devices'),
+        apiFetch<{ unmapped: UnmappedPunch[] }>('/api/hr/device-punches/unmapped')
+      ]);
+      setDevices(d.devices || []);
+      setUnmapped(u.unmapped || []);
+    } catch (e) {
+      setErr(errMessage(e));
+    } finally {
+      setLoading(false);
+    }
+  };
+  useEffect(() => { load(); }, []);
+
+  const regenerate = async (device: AttendanceDevice) => {
+    if (!window.confirm(ar
+      ? `تجديد رمز «${device.name}»؟ الرمز القديم سيتوقف فورًا ولازم تحدّثه في ملف .env على كمبيوتر الفندق.`
+      : `Regenerate the token for "${device.name}"? The old token stops immediately and must be updated in .env on the hotel PC.`)) return;
+    setBusy(true);
+    setErr('');
+    try {
+      const r = await apiFetch<{ token: string }>(`/api/hr/attendance-devices/${device.id}/regenerate-token`, { method: 'POST', body: JSON.stringify({}) });
+      setTokenOnce({ deviceName: device.name, token: r.token });
+      load();
+    } catch (e) {
+      setErr(errMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const mapPerson = async (personId: string) => {
+    const employeeId = Number(mapChoice[personId] || 0);
+    if (!employeeId) { setErr(ar ? 'اختر الموظف أولًا قبل الربط.' : 'Choose the employee before mapping.'); return; }
+    setBusy(true);
+    setErr('');
+    setMsg('');
+    try {
+      const r = await apiFetch<{ backfilled: number; duplicates: number }>('/api/hr/device-punches/map', {
+        method: 'POST', idempotent: true,
+        body: JSON.stringify({ personId, employeeId })
+      });
+      setMsg(ar
+        ? `تم الربط — دخلت ${r.backfilled} بصمة سابقة في سجل الحضور${r.duplicates ? ` (${r.duplicates} مكررة داخل نافذة التكرار لم تُنشئ حدثًا جديدًا)` : ''}.`
+        : `Mapped — ${r.backfilled} earlier punches entered the attendance log${r.duplicates ? ` (${r.duplicates} duplicates inside the duplicate window created no new event)` : ''}.`);
+      load();
+      onMapped();
+    } catch (e) {
+      setErr(errMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="flex-1 min-h-0 flex flex-col gap-2 overflow-y-auto">
+      <div className="flex items-center justify-between shrink-0">
+        <span className="text-xs font-bold text-slate-500">
+          {ar
+            ? 'جهاز البصمة على شبكة الفندق، ووكيل مزامنة صغير على كمبيوتر الفندق يرسل البصمات إلى كيلاني — تظهر هنا وفي حضور اليوم تلقائيًا.'
+            : 'The fingerprint terminal sits on the hotel network; a small sync agent on the hotel PC sends punches to Kelany — they appear here and in Today automatically.'}
+        </span>
+        <div className="flex gap-1.5 shrink-0">
+          <button onClick={load} className={btnGhost}>{ar ? 'تحديث' : 'Refresh'}</button>
+          <button onClick={() => setAddOpen(true)} className={btnGold + ' flex items-center gap-1'}><Plus className="w-3.5 h-3.5" />{ar ? 'إضافة جهاز' : 'Add device'}</button>
+        </div>
+      </div>
+      {msg && <div className="shrink-0 px-3 py-1.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200 text-xs font-semibold">{msg}</div>}
+      {err && <div className="shrink-0 px-3 py-1.5 rounded-lg bg-rose-50 text-rose-700 text-xs font-semibold">{err}</div>}
+      {loading && <div className="text-xs text-slate-500">{ar ? 'جاري التحميل…' : 'Loading…'}</div>}
+
+      {!loading && devices.length === 0 && (
+        <div className="rounded-xl border bg-white dark:bg-slate-900 px-3 py-3 text-sm text-slate-500">
+          {ar ? 'لا توجد أجهزة مسجلة بعد — اضغط «إضافة جهاز» وسجّل جهاز البصمة، وانسخ الرمز الذي سيظهر مرة واحدة إلى وكيل المزامنة على كمبيوتر الفندق.' : 'No devices registered yet — press "Add device", register the terminal, and copy the one-time token into the sync agent on the hotel PC.'}
+        </div>
+      )}
+      {devices.map((d) => (
+        <div key={d.id} className="flex items-center gap-2 px-3 py-2 rounded-xl border bg-white dark:bg-slate-900 shrink-0">
+          <ScanLine className="w-4 h-4 text-amber-500 shrink-0" />
+          <div className="min-w-0 flex-1">
+            <div className="text-sm font-extrabold truncate">{d.name}</div>
+            <div className="text-[11px] text-slate-500 truncate" dir="ltr">{[d.model, d.serial].filter(Boolean).join(' • ') || '—'}</div>
+          </div>
+          <div className="text-center shrink-0">
+            <div className="text-[11px] font-bold" dir="ltr">{d.lastSeenAt ? String(d.lastSeenAt).slice(0, 16).replace('T', ' ') : '—'}</div>
+            <div className="text-[10px] text-slate-500">{ar ? 'آخر اتصال' : 'Last seen'}</div>
+          </div>
+          <Chip cls={d.lastSeenAt ? 'bg-emerald-100 text-emerald-800 border-emerald-200' : 'bg-amber-100 text-amber-800 border-amber-200'}>
+            {d.lastSeenAt ? (ar ? 'متصل' : 'Connected') : (ar ? 'لم يتصل بعد' : 'Never connected')}
+          </Chip>
+          <button disabled={busy} onClick={() => regenerate(d)} className={btnGhost}>{ar ? 'تجديد الرمز' : 'Regenerate token'}</button>
+        </div>
+      ))}
+
+      <div className="shrink-0 pt-1">
+        <div className="text-sm font-extrabold">{ar ? 'بصمات غير مرتبطة' : 'Unmapped punches'}{unmapped.length > 0 ? ` (${unmapped.length})` : ''}</div>
+        <div className="text-[11px] text-slate-500">
+          {ar
+            ? 'أرقام أشخاص على الجهاز بصماتهم وصلت لكنهم غير مربوطين بموظف بعد — البصمات محفوظة ولا تضيع، وعند الربط تدخل كلها في سجل حضور الموظف.'
+            : 'Device person numbers whose punches arrived before being linked to an employee — punches are kept, never lost, and all enter the employee record once mapped.'}
+        </div>
+      </div>
+      {!loading && unmapped.length === 0 && (
+        <div className="rounded-xl border bg-white dark:bg-slate-900 px-3 py-3 text-sm text-slate-500">
+          {ar ? 'لا توجد بصمات غير مرتبطة — كل من بصم على الجهاز مربوط بموظف.' : 'No unmapped punches — everyone who punched is linked to an employee.'}
+        </div>
+      )}
+      {unmapped.map((u) => (
+        <div key={u.personId} className="flex flex-wrap items-center gap-2 px-3 py-2 rounded-xl border bg-white dark:bg-slate-900 shrink-0">
+          <div className="min-w-0 flex-1">
+            <div className="text-sm font-extrabold">{ar ? 'رقم الشخص على الجهاز' : 'Device person'} <span className="font-mono" dir="ltr">{u.personId}</span></div>
+            <div className="text-[11px] text-slate-500">
+              {u.count} {ar ? 'بصمة' : 'punches'} • {ar ? 'آخرها' : 'last'} <span dir="ltr">{String(u.lastAt).slice(0, 16).replace('T', ' ')}</span>
+            </div>
+          </div>
+          <select
+            value={mapChoice[u.personId] || ''}
+            onChange={(e) => setMapChoice((c) => ({ ...c, [u.personId]: e.target.value }))}
+            className="px-2 py-1.5 rounded-lg border bg-white dark:bg-slate-800 text-xs"
+          >
+            <option value="">{ar ? '— اختر الموظف —' : '— Choose employee —'}</option>
+            {employees.map((e) => <option key={e.id} value={e.id}>{e.full_name} ({e.employee_code})</option>)}
+          </select>
+          <button disabled={busy} onClick={() => mapPerson(u.personId)} className={btnGold}>{busy ? '…' : ar ? 'ربط وإدخال البصمات' : 'Map + backfill'}</button>
+        </div>
+      ))}
+
+      {addOpen && (
+        <AddDeviceModal
+          lang={lang}
+          onClose={() => setAddOpen(false)}
+          onCreated={(deviceName, token) => { setAddOpen(false); setTokenOnce({ deviceName, token }); load(); }}
+        />
+      )}
+      {tokenOnce && (
+        <ModalShell title={ar ? `رمز الجهاز — ${tokenOnce.deviceName}` : `Device token — ${tokenOnce.deviceName}`} onClose={() => setTokenOnce(null)}>
+          <div className="space-y-3">
+            <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-900/30 text-amber-800 dark:text-amber-200 text-xs font-bold">
+              {ar
+                ? 'الرمز ده بيظهر مرة واحدة بس — انسخه دلوقتي وحطه في ملف .env عند وكيل المزامنة على كمبيوتر الفندق (DEVICE_TOKEN). لو ضاع، جدّده من زر «تجديد الرمز». متبعتوش لحد.'
+                : 'This token is shown only once — copy it now into the sync agent .env on the hotel PC (DEVICE_TOKEN). If lost, regenerate it. Do not share it.'}
+            </div>
+            <div className="flex gap-2">
+              <input readOnly value={tokenOnce.token} dir="ltr" className={inputCls + ' font-mono text-xs'} onFocus={(e) => e.target.select()} />
+              <button
+                className={btnGold}
+                onClick={async () => {
+                  try { await navigator.clipboard.writeText(tokenOnce.token); setMsg(ar ? 'تم نسخ الرمز.' : 'Token copied.'); }
+                  catch { setErr(ar ? 'تعذر النسخ التلقائي — حدّد الرمز وانسخه يدويًا.' : 'Copy failed — select and copy manually.'); }
+                }}
+              >{ar ? 'نسخ' : 'Copy'}</button>
+            </div>
+            <div className="flex justify-end">
+              <button onClick={() => setTokenOnce(null)} className={btnGhost}>{ar ? 'نسخته — إغلاق' : 'Copied — close'}</button>
+            </div>
+          </div>
+        </ModalShell>
+      )}
+    </div>
+  );
+}
+
+function AddDeviceModal({ lang, onClose, onCreated }: {
+  lang: Lang; onClose: () => void; onCreated: (deviceName: string, token: string) => void;
+}) {
+  const ar = lang === 'ar';
+  const [name, setName] = useState(ar ? 'جهاز بصمة الاستقبال' : 'Reception fingerprint terminal');
+  const [model, setModel] = useState('DS-K1T321EFWX-B');
+  const [serial, setSerial] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!name.trim()) { setErr(ar ? 'اسم الجهاز مطلوب.' : 'Device name is required.'); return; }
+    setBusy(true);
+    setErr('');
+    try {
+      // No idempotent flag on purpose: the response carries the
+      // one-time token and must never be cached anywhere.
+      const r = await apiFetch<{ device: AttendanceDevice; token: string }>('/api/hr/attendance-devices', {
+        method: 'POST',
+        body: JSON.stringify({ name: name.trim(), model: model.trim(), serial: serial.trim() })
+      });
+      onCreated(r.device.name, r.token);
+    } catch (e2) {
+      setErr(errMessage(e2));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <ModalShell title={ar ? 'إضافة جهاز حضور' : 'Add attendance device'} onClose={onClose}>
+      <form onSubmit={submit} className="space-y-3">
+        {err && <div className="p-2.5 rounded-lg bg-rose-50 text-rose-700 text-xs font-semibold">{err}</div>}
+        {field(ar ? 'اسم الجهاز' : 'Device name', <input className={inputCls} value={name} onChange={(e) => setName(e.target.value)} required />)}
+        <div className="grid grid-cols-2 gap-3">
+          {field(ar ? 'الموديل' : 'Model', <input className={inputCls} value={model} onChange={(e) => setModel(e.target.value)} dir="ltr" />)}
+          {field(ar ? 'الرقم التسلسلي (اختياري)' : 'Serial (optional)', <input className={inputCls} value={serial} onChange={(e) => setSerial(e.target.value)} dir="ltr" />)}
+        </div>
+        <p className="text-[11px] text-slate-500">
+          {ar
+            ? 'بعد الحفظ هيظهر رمز الجهاز مرة واحدة — انسخه إلى وكيل المزامنة على كمبيوتر الفندق. كيلاني بيحفظ بصمة الرمز بس، مش الرمز نفسه.'
+            : 'After saving, the device token is shown once — copy it into the sync agent on the hotel PC. Kelany stores only the token hash, never the token itself.'}
+        </p>
+        <div className="flex justify-end gap-2">
+          <button type="button" onClick={onClose} className={btnGhost}>{ar ? 'إلغاء' : 'Cancel'}</button>
+          <button type="submit" disabled={busy} className={btnGold}>{busy ? '…' : ar ? 'حفظ وإظهار الرمز' : 'Save + show token'}</button>
+        </div>
+      </form>
+    </ModalShell>
   );
 }

@@ -55,6 +55,15 @@ import {
 } from '../services/payrollRunService.ts';
 import { getHrSettings, monthStart, nextMonthStart } from '../services/hrService.ts';
 import { listGeofenceAttempts } from '../services/myBoardService.ts';
+import {
+  authenticateDevice,
+  createDevice,
+  ingestDevicePunches,
+  listDevices,
+  listUnmappedPunches,
+  mapDevicePerson,
+  regenerateDeviceToken
+} from '../services/deviceAttendanceService.ts';
 
 export const hrRouter = Router();
 
@@ -125,7 +134,8 @@ hrRouter.post('/hr/employees', requireAuth, requirePermission('hr.employees.mana
       allowances: b.allowances,
       salaryEffectiveFrom: b.salaryEffectiveFrom,
       userId: b.userId,
-      defaultContainerId: b.defaultContainerId
+      defaultContainerId: b.defaultContainerId,
+      devicePersonId: b.devicePersonId ?? b.device_person_id
     }, req.user!);
     return { statusCode: 201, body: { id: emp.id, employee: emp } };
   });
@@ -153,6 +163,7 @@ hrRouter.put('/hr/employees/:id', requireAuth, requirePermission('hr.employees.m
       salaryEffectiveFrom: b.salaryEffectiveFrom,
       userId: b.userId,
       defaultContainerId: b.defaultContainerId,
+      devicePersonId: b.devicePersonId ?? b.device_person_id,
       salaryChangeReason: b.salaryChangeReason
     }, req.user!);
     return { body: { employee: emp } };
@@ -698,4 +709,71 @@ hrRouter.get('/hr/points/leaderboard', requireAuth, requirePermission('hr.view')
   }
   const board = await pointsLeaderboard(db, req.user!.propertyId, period as 'day' | 'week' | 'month' | 'all');
   res.json({ period, leaderboard: board });
+});
+
+// ===== ATTENDANCE DEVICES (Hikvision terminal, migration 056) =====
+// The terminal is on the hotel LAN; a sync agent on the hotel PC
+// (tools/hikvision-sync) pushes punches with a per-device Bearer
+// token. Manager endpoints manage devices + map unmapped person
+// numbers to employees (backfilling their punches).
+
+hrRouter.get('/hr/attendance-devices', requireAuth, requirePermission('hr.view', 'hr.employees.manage'), async (req: AuthedRequest, res) => {
+  const db = getDb();
+  res.json({ devices: await listDevices(db, req.user!.propertyId) });
+});
+
+// NOTE: create/regenerate deliberately do NOT use runIdempotent —
+// its response cache would persist the one-time plaintext token in
+// idempotency_keys. The token is returned exactly once, here.
+hrRouter.post('/hr/attendance-devices', requireAuth, requirePermission('hr.employees.manage'), async (req: AuthedRequest, res) => {
+  const out = await withTransaction(async () => {
+    const db = getDb();
+    return await createDevice(db, req.user!.propertyId, req.body || {}, req.user!);
+  });
+  res.status(201).json(out);
+});
+
+hrRouter.post('/hr/attendance-devices/:id/regenerate-token', requireAuth, requirePermission('hr.employees.manage'), async (req: AuthedRequest, res) => {
+  const out = await withTransaction(async () => {
+    const db = getDb();
+    return await regenerateDeviceToken(db, req.user!.propertyId, Number(req.params.id), req.user!);
+  });
+  res.json(out);
+});
+
+hrRouter.get('/hr/device-punches/unmapped', requireAuth, requirePermission('hr.view', 'hr.employees.manage'), async (req: AuthedRequest, res) => {
+  const db = getDb();
+  res.json({ unmapped: await listUnmappedPunches(db, req.user!.propertyId) });
+});
+
+hrRouter.post('/hr/device-punches/map', requireAuth, requirePermission('hr.employees.manage'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db) => {
+    const b = req.body || {};
+    const out = await mapDevicePerson(db, req.user!.propertyId, b.personId, b.employeeId, req.user!);
+    return { body: out };
+  });
+});
+
+// Agent ingest — no user session; the device Bearer token IS the
+// credential (sha256 hash compared timing-safe). Dedup keys make
+// agent retries safe, so no idempotency key is needed.
+hrRouter.post('/devices/attendance/events', async (req, res) => {
+  const header = String(req.headers.authorization || '');
+  const token = header.startsWith('Bearer ') ? header.slice('Bearer '.length) : '';
+  const db = getDb();
+  const device = await authenticateDevice(db, token);
+  if (!device) {
+    res.status(401).json({ error: 'DEVICE_UNAUTHORIZED', message: 'رمز الجهاز غير صحيح — راجع DEVICE_TOKEN في ملف .env عند وكيل المزامنة' });
+    return;
+  }
+  const events = Array.isArray(req.body?.events) ? req.body.events : null;
+  if (!events) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'body must be { events: [...] }' });
+    return;
+  }
+  const counts = await withTransaction(async () => {
+    const txDb = getDb();
+    return await ingestDevicePunches(txDb, device, events);
+  });
+  res.json(counts);
 });
