@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import * as XLSX from 'xlsx';
 import { getDb, withTransaction } from '../db/database.ts';
 import {
   type AuthedRequest,
@@ -776,4 +777,74 @@ hrRouter.post('/devices/attendance/events', async (req, res) => {
     return await ingestDevicePunches(txDb, device, events);
   });
   res.json(counts);
+});
+
+// Monthly attendance report (Excel, same XLSX mechanism as
+// /reports/export): summary sheet per employee + daily detail sheet,
+// computed by the SAME computeMonthAttendance the payroll run uses —
+// so the numbers Muhammad reads here are exactly the numbers his
+// salaries are built from, device punches included. Attendance only,
+// no money columns, so hr.attendance.view is enough.
+hrRouter.get('/hr/attendance/month-report/export', requireAuth, requirePermission('hr.attendance.view'), async (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const month = String(req.query.month || '');
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'month (YYYY-MM) is required' });
+    return;
+  }
+  const employeeId = req.query.employeeId ? Number(req.query.employeeId) : null;
+  const employees = (employeeId
+    ? [await getEmployeeOrThrow(db, pid, employeeId)]
+    : await db
+        .prepare(`SELECT * FROM employees WHERE property_id = ? AND is_active = true AND employment_status = 'ACTIVE' ORDER BY full_name ASC`)
+        .all(pid)) as Array<{ id: number; full_name: string; employee_code: string; department: string; shift_name: string }>;
+  const settings = await getHrSettings(db, pid);
+  const timeFmt = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Africa/Cairo', hour: '2-digit', minute: '2-digit', hour12: false
+  });
+  const statusAr: Record<string, string> = { PRESENT: 'حاضر', LATE: 'متأخر', ABSENT: 'غائب', LEAVE: 'إجازة' };
+  const methodAr: Record<string, string> = {
+    FINGERPRINT: 'جهاز البصمة', QR: 'QR', MANUAL: 'يدوي', KIOSK_PIN: 'لوحة أرقام'
+  };
+  const summary: Array<Record<string, string | number>> = [];
+  const daily: Array<Record<string, string | number>> = [];
+  for (const emp of employees) {
+    const att = await computeMonthAttendance(db, pid, emp.id, month, settings);
+    summary.push({
+      'الموظف': emp.full_name,
+      'الكود': emp.employee_code,
+      'القسم': emp.department || '',
+      'الوردية': emp.shift_name || '',
+      'أيام الحضور': att.presentDays,
+      'أيام الغياب': att.absentDays,
+      'إجازة مدفوعة': att.paidLeaveDays,
+      'إجازة بدون أجر': att.unpaidLeaveDays,
+      'أيام التأخير': att.lateDays.length,
+      'دقائق التأخير (بعد السماح)': att.lateMinutesTotal,
+      'ساعات إضافية': att.overtimeHoursTotal,
+      'أيام بلا بصمة خروج': att.days.filter((d) => d.missingCheckout).length
+    });
+    for (const d of att.days) {
+      daily.push({
+        'الموظف': emp.full_name,
+        'الكود': emp.employee_code,
+        'التاريخ': d.date,
+        'الحالة': statusAr[d.status] || d.status,
+        'الدخول': d.checkInAt ? timeFmt.format(new Date(d.checkInAt)) : '',
+        'الخروج': d.checkOutAt ? timeFmt.format(new Date(d.checkOutAt)) : '',
+        'تأخير (دقيقة بعد السماح)': d.lateMinutes || 0,
+        'ساعات إضافية': d.overtimeHours || 0,
+        'طريقة التسجيل': methodAr[d.method] || d.method || '',
+        'ملاحظة': d.missingCheckout ? 'لم يسجل خروجًا' : d.autoCheckout ? 'خروج تلقائي' : ''
+      });
+    }
+  }
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(summary), 'ملخص الشهر');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(daily), 'تفصيل يومي');
+  const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+  res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  res.setHeader('Content-Disposition', `attachment; filename="attendance-${month}.xlsx"`);
+  res.send(buf);
 });

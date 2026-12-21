@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Clock3, ScanLine, CalendarDays, Plus, Camera, Keyboard } from 'lucide-react';
 import type { HotelProperty, Lang, UserSession } from '../types';
-import { apiFetch } from '../lib/api';
+import { apiFetch, apiUrl, getStoredToken } from '../lib/api';
 import { usePagination, paginate, useViewportPerPage, Pagination } from '../components/Pagination';
 import {
   canAttendanceView, canAttendanceManage, canDecideApprovals, canCorrectAttendance,
@@ -438,6 +438,32 @@ function MonthView({ lang, employees, canCorrect, onCorrect }: {
       .finally(() => setLoading(false));
   }, [empId, month]);
   const emp = employees.find((e) => String(e.id) === empId);
+  const [exporting, setExporting] = useState(false);
+  // Monthly attendance Excel (summary + daily detail) from the same
+  // computation payroll uses — selected employee, or everyone when
+  // none is selected. Attendance only, no money columns.
+  const exportExcel = async () => {
+    setExporting(true);
+    setErr('');
+    try {
+      const qs = empId ? `month=${month}&employeeId=${empId}` : `month=${month}`;
+      const res = await fetch(apiUrl(`/api/hr/attendance/month-report/export?${qs}`), {
+        headers: { Authorization: `Bearer ${getStoredToken() || ''}` }
+      });
+      if (!res.ok) throw new Error(ar ? `تعذر التصدير (HTTP ${res.status})` : `Export failed (HTTP ${res.status})`);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `attendance-${month}.xlsx`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (e) {
+      setErr(errMessage(e));
+    } finally {
+      setExporting(false);
+    }
+  };
   // The server fills the whole month — future days are not absences.
   const todayStr = new Date().toISOString().slice(0, 10);
   const pastDays = days.filter((d) => d.date <= todayStr);
@@ -454,6 +480,9 @@ function MonthView({ lang, employees, canCorrect, onCorrect }: {
         </select>
         <input type="month" value={month} onChange={(e) => setMonth(e.target.value)} className="px-2 py-1.5 rounded-lg border bg-white dark:bg-slate-800 text-xs" />
         {emp && <span className="text-xs font-bold text-slate-500">{ar ? 'حاضر' : 'Present'} {present} • {ar ? 'متأخر' : 'Late'} {late} • {ar ? 'غائب' : 'Absent'} {absent} • {ar ? 'إجازة' : 'Leave'} {leave}</span>}
+        <button onClick={exportExcel} disabled={exporting} className={btnGhost + ' ms-auto'}>
+          {exporting ? '…' : ar ? (empId ? 'تصدير Excel — الموظف ده' : 'تصدير Excel — كل الموظفين') : (empId ? 'Export Excel — this employee' : 'Export Excel — all employees')}
+        </button>
       </div>
       {loading && <div className="text-xs text-slate-500">{ar ? 'جاري التحميل…' : 'Loading…'}</div>}
       {err && <div className="text-xs text-rose-600">{err}</div>}

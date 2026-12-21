@@ -286,3 +286,76 @@ test('sync agent parser: synthetic ISAPI AcsEvent fixture', () => {
   assert.deepEqual(parseAcsEvents(null).events, []);
   assert.deepEqual(parseAcsEvents({}).events, []);
 });
+
+test('payroll from fingerprint punches: present/absent/late feed the salary line', async () => {
+  const { baseUrl, close } = await bootFresh();
+  try {
+    const api = makeApi(baseUrl);
+    const login = await api('/api/auth/login', { method: 'POST', body: { username: 'manager', password: 'Kelany@2026' } });
+    assert.equal(login.status, 200, JSON.stringify(login.json));
+    const mgr = String(login.json.token);
+
+    const dev = await api('/api/hr/attendance-devices', {
+      method: 'POST', token: mgr, body: { name: 'جهاز اختبار مرتبات', model: 'DS-K1T321EFWX-B' }
+    });
+    assert.equal(dev.status, 201, JSON.stringify(dev.json));
+    const deviceToken = String(dev.json.token);
+
+    // Base 3000, MORNING shift (08:00–16:00 Cairo, 15-min grace).
+    const emp = await api('/api/hr/employees', {
+      method: 'POST', token: mgr,
+      body: {
+        employeeCode: 'TST-DEV-PAY', fullName: 'موظف اختبار مرتب', department: 'frontdesk',
+        jobTitle: 'اختبار', baseSalary: 3000, shiftName: 'MORNING', devicePersonId: '9100'
+      }
+    });
+    assert.equal(emp.status, 201, JSON.stringify(emp.json));
+    const empId = Number(emp.json.id);
+
+    // November 2026 (30 days): 26 days present, 4 absent. One day
+    // in at 08:45 Cairo = 30 chargeable late minutes (after grace).
+    const events: Array<Record<string, string>> = [];
+    for (let d = 1; d <= 26; d++) {
+      const day = String(d).padStart(2, '0');
+      const inAt = d === 10 ? `2026-11-${day}T06:45:00.000Z` : `2026-11-${day}T06:00:00.000Z`;
+      events.push({ personId: '9100', timestamp: inAt, authType: 'fingerprint', result: 'success' });
+      events.push({ personId: '9100', timestamp: `2026-11-${day}T14:00:00.000Z`, authType: 'fingerprint', result: 'success' });
+    }
+    const ingest = await api('/api/devices/attendance/events', {
+      method: 'POST', token: deviceToken, body: { events }
+    });
+    assert.equal(ingest.status, 200, JSON.stringify(ingest.json));
+    assert.equal(ingest.json.inserted, 52, JSON.stringify(ingest.json));
+
+    // The payroll run computes from the same attendance log.
+    const run = await api('/api/hr/payroll/runs', {
+      method: 'POST', token: mgr, body: { periodMonth: '2026-11' }
+    });
+    assert.equal(run.status, 201, JSON.stringify(run.json));
+    const detail = await api(`/api/hr/payroll/runs/${run.json.run.id}`, { token: mgr });
+    assert.equal(detail.status, 200, JSON.stringify(detail.json));
+    const line = (detail.json.lines as Array<Record<string, any>>).find((l) => Number(l.employee_id) === empId);
+    assert.ok(line, 'payroll line for the fingerprint employee exists');
+    assert.equal(Number(line.present_days), 26);
+    assert.equal(Number(line.absent_days), 4);
+    assert.equal(Number(line.late_minutes), 30);
+    // Defaults: absence = base/30 per day (4 × 100), late = 0.5/min (30 × 0.5).
+    assert.equal(Number(line.absence_deduction), 400);
+    assert.equal(Number(line.late_deduction), 15);
+    assert.equal(Number(line.overtime_amount), 0); // overtime off by default
+    assert.equal(Number(line.gross_salary), 2585);
+    assert.equal(Number(line.net_salary), 2585);
+
+    // Monthly attendance Excel export (same computation as payroll).
+    const res = await fetch(`${baseUrl}/api/hr/attendance/month-report/export?month=2026-11&employeeId=${empId}`, {
+      headers: { Authorization: `Bearer ${mgr}` }
+    });
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get('content-type') || '', /spreadsheetml/);
+    const buf = Buffer.from(await res.arrayBuffer());
+    assert.equal(buf.subarray(0, 2).toString(), 'PK'); // xlsx zip magic
+    assert.ok(buf.length > 1000);
+  } finally {
+    await close();
+  }
+});
