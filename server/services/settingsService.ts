@@ -369,6 +369,31 @@ export async function getEffectiveSettings(db: Db, propertyId: number) {
       hr_shift_end_DAY: settings.hr_shift_end_DAY ?? '17:00',
       hr_shift_end_EVENING: settings.hr_shift_end_EVENING ?? '00:00',
       hr_shift_end_NIGHT: settings.hr_shift_end_NIGHT ?? '06:00',
+      // Shift templates (migration 057) + leave defaults + coverage
+      // (migration 058). Without these rows the Settings page reads
+      // undefined and its controls look broken.
+      hr_shift_start_SAHAR: settings.hr_shift_start_SAHAR ?? '00:00',
+      hr_shift_end_SAHAR: settings.hr_shift_end_SAHAR ?? '08:00',
+      hr_shift_start_SPLIT: settings.hr_shift_start_SPLIT ?? '08:00',
+      hr_shift_end_SPLIT: settings.hr_shift_end_SPLIT ?? '12:00',
+      hr_shift_start2_SPLIT: settings.hr_shift_start2_SPLIT ?? '16:00',
+      hr_shift_end2_SPLIT: settings.hr_shift_end2_SPLIT ?? '20:00',
+      hr_shift_grace_MORNING: settings.hr_shift_grace_MORNING ?? '15',
+      hr_shift_grace_DAY: settings.hr_shift_grace_DAY ?? '15',
+      hr_shift_grace_EVENING: settings.hr_shift_grace_EVENING ?? '15',
+      hr_shift_grace_NIGHT: settings.hr_shift_grace_NIGHT ?? '15',
+      hr_shift_grace_SAHAR: settings.hr_shift_grace_SAHAR ?? '15',
+      hr_shift_grace_SPLIT: settings.hr_shift_grace_SPLIT ?? '15',
+      hr_default_leave_policy: settings.hr_default_leave_policy ?? 'WEEKLY',
+      hr_default_monthly_leave_days: settings.hr_default_monthly_leave_days ?? '4',
+      hr_default_weekly_rest_days: settings.hr_default_weekly_rest_days ?? '1',
+      // الوردية الإضافية: default multiplier 1.0 × daily rate; night
+      // differential OFF (0) until management sets it.
+      hr_extra_shift_pay_mode: settings.hr_extra_shift_pay_mode ?? 'multiplier',
+      hr_extra_shift_multiplier: settings.hr_extra_shift_multiplier ?? '1',
+      hr_extra_shift_flat_amount: settings.hr_extra_shift_flat_amount ?? '0',
+      hr_night_differential_percent: settings.hr_night_differential_percent ?? '0',
+      hr_max_daily_hours_flag: settings.hr_max_daily_hours_flag ?? '16',
       // Employee board + geofence (migration 039) — the hotel location
       // stays EMPTY until the manager sets it; an unset location denies
       // board check-in (never implicitly allows).
@@ -423,6 +448,16 @@ const KV_FIELDS = ['half_day_percent', 'extra_bed_price', 'tentative_hold_hours'
   'hr_buffet_settle_default',
   'hr_shift_start_MORNING', 'hr_shift_start_DAY', 'hr_shift_start_EVENING', 'hr_shift_start_NIGHT',
   'hr_shift_end_MORNING', 'hr_shift_end_DAY', 'hr_shift_end_EVENING', 'hr_shift_end_NIGHT',
+  // Shift templates + leave defaults (057) and coverage pay (058) —
+  // the Settings page already sent these; without listing them here
+  // PUT silently dropped every one.
+  'hr_shift_start_SAHAR', 'hr_shift_end_SAHAR', 'hr_shift_start_SPLIT', 'hr_shift_end_SPLIT',
+  'hr_shift_start2_SPLIT', 'hr_shift_end2_SPLIT',
+  'hr_shift_grace_MORNING', 'hr_shift_grace_DAY', 'hr_shift_grace_EVENING',
+  'hr_shift_grace_NIGHT', 'hr_shift_grace_SAHAR', 'hr_shift_grace_SPLIT',
+  'hr_default_leave_policy', 'hr_default_monthly_leave_days', 'hr_default_weekly_rest_days',
+  'hr_extra_shift_pay_mode', 'hr_extra_shift_multiplier', 'hr_extra_shift_flat_amount',
+  'hr_night_differential_percent', 'hr_max_daily_hours_flag',
   // Employee board + geofence (migration 039) — without these, PUT
   // /api/settings silently drops the keys and the Settings page is a no-op.
   'hotel_latitude', 'hotel_longitude', 'hotel_geofence_radius_m', 'hr_employee_sees_own_salary',
@@ -566,9 +601,22 @@ export async function updateEffectiveSettings(
   if (kv.hr_scan_duplicate_window_minutes !== undefined) kv.hr_scan_duplicate_window_minutes = String(clamp(Math.round(Number(kv.hr_scan_duplicate_window_minutes)), 0, 60, 'hr_scan_duplicate_window_minutes'));
   if (kv.hr_buffet_settle_default !== undefined && !['payroll', 'cash'].includes(kv.hr_buffet_settle_default)) throw new Error('INVALID_SETTING_hr_buffet_settle_default');
   if (kv.hr_auto_checkout_time !== undefined) kv.hr_auto_checkout_time = validateTime(kv.hr_auto_checkout_time, 'hr_auto_checkout_time');
-  for (const k of ['hr_shift_start_MORNING', 'hr_shift_start_DAY', 'hr_shift_start_EVENING', 'hr_shift_start_NIGHT', 'hr_shift_end_MORNING', 'hr_shift_end_DAY', 'hr_shift_end_EVENING', 'hr_shift_end_NIGHT']) {
-    if (kv[k] !== undefined) kv[k] = validateTime(kv[k], k);
+  for (const k of ['hr_shift_start_MORNING', 'hr_shift_start_DAY', 'hr_shift_start_EVENING', 'hr_shift_start_NIGHT', 'hr_shift_end_MORNING', 'hr_shift_end_DAY', 'hr_shift_end_EVENING', 'hr_shift_end_NIGHT', 'hr_shift_start_SAHAR', 'hr_shift_end_SAHAR', 'hr_shift_start_SPLIT', 'hr_shift_end_SPLIT', 'hr_shift_start2_SPLIT', 'hr_shift_end2_SPLIT']) {
+    if (kv[k] !== undefined && kv[k] !== '') kv[k] = validateTime(kv[k], k);
   }
+  for (const k of ['hr_shift_grace_MORNING', 'hr_shift_grace_DAY', 'hr_shift_grace_EVENING', 'hr_shift_grace_NIGHT', 'hr_shift_grace_SAHAR', 'hr_shift_grace_SPLIT']) {
+    if (kv[k] !== undefined) kv[k] = String(clamp(Math.round(Number(kv[k])), 0, 240, k));
+  }
+  if (kv.hr_default_leave_policy !== undefined && !['WEEKLY', 'MONTHLY_DAYS', 'NONE'].includes(kv.hr_default_leave_policy)) throw new Error('INVALID_SETTING_hr_default_leave_policy');
+  if (kv.hr_default_monthly_leave_days !== undefined) kv.hr_default_monthly_leave_days = String(clamp(Math.round(Number(kv.hr_default_monthly_leave_days)), 0, 31, 'hr_default_monthly_leave_days'));
+  if (kv.hr_default_weekly_rest_days !== undefined) kv.hr_default_weekly_rest_days = String(clamp(Math.round(Number(kv.hr_default_weekly_rest_days)), 0, 6, 'hr_default_weekly_rest_days'));
+  // Coverage pay (058): multiplier 0..5 (Egypt overtime caps at 200%
+  // on rest days — 5 leaves headroom without typo disasters).
+  if (kv.hr_extra_shift_pay_mode !== undefined && !['multiplier', 'flat'].includes(kv.hr_extra_shift_pay_mode)) throw new Error('INVALID_SETTING_hr_extra_shift_pay_mode');
+  if (kv.hr_extra_shift_multiplier !== undefined) kv.hr_extra_shift_multiplier = String(clamp(Number(kv.hr_extra_shift_multiplier), 0, 5, 'hr_extra_shift_multiplier'));
+  if (kv.hr_extra_shift_flat_amount !== undefined) kv.hr_extra_shift_flat_amount = String(clamp(Number(kv.hr_extra_shift_flat_amount), 0, 100000, 'hr_extra_shift_flat_amount'));
+  if (kv.hr_night_differential_percent !== undefined) kv.hr_night_differential_percent = String(clamp(Number(kv.hr_night_differential_percent), 0, 100, 'hr_night_differential_percent'));
+  if (kv.hr_max_daily_hours_flag !== undefined) kv.hr_max_daily_hours_flag = String(clamp(Number(kv.hr_max_daily_hours_flag), 1, 24, 'hr_max_daily_hours_flag'));
   // Employee board + geofence (migration 039): latitude/longitude may
   // be EMPTY (unset = geofence denies); otherwise a real coordinate.
   // Radius 10–5000 m; salary visibility is strictly '0'/'1'.

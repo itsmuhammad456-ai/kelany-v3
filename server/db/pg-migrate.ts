@@ -90,6 +90,13 @@ const FILES: PgMigrationFile[] = [
     name: 'schema-k.sql',
     ids: ['057'],
   },
+  {
+    // Migration 058 (extra shifts / shift coverage) ships separately:
+    // the live cloud ledger holds 001-057, so 058 must apply alone.
+    file: 'schema-l.sql',
+    name: 'schema-l.sql',
+    ids: ['058'],
+  },
 ];
 
 export async function runPgMigrations(): Promise<string[]> {

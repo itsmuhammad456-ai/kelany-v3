@@ -8,8 +8,9 @@ import {
   normalizeTodayRow, normalizeMonthDay,
   ATT_STATUS_AR, ATT_STATUS_CLS, LEAVE_TYPE_AR,
   MATRIX_CELL_AR, MATRIX_CELL_CLS, RISK_KIND_AR, RISK_SEVERITY_CLS, MONTH_AR, moneyOrHidden,
+  SHIFT_LABEL_AR, GUARDRAIL_FLAG_AR,
   type AttendanceRow, type AttendanceCounts, type MonthDay, type LeaveRequest, type Employee,
-  type TeamMatrix, type RiskItem, type PendingHrApproval, fmtTime
+  type TeamMatrix, type RiskItem, type PendingHrApproval, type ExtraShift, fmtTime
 } from '../lib/hr';
 import {
   ModalShell, inputCls, btnNavy, btnGold, btnGhost, btnDanger, btnGreen, field,
@@ -17,7 +18,7 @@ import {
 } from '../components/HrShared';
 import { fetchGeofenceAttempts, pick, friendlyErrorMessage } from '../lib/board';
 
-type SubTab = 'today' | 'month' | 'leaves' | 'geofence' | 'matrix' | 'risks' | 'bulk' | 'devices';
+type SubTab = 'today' | 'month' | 'leaves' | 'extra' | 'geofence' | 'matrix' | 'risks' | 'bulk' | 'devices';
 
 export const HrAttendancePage: React.FC<{
   lang: Lang;
@@ -50,6 +51,9 @@ export const HrAttendancePage: React.FC<{
   const [correctOpen, setCorrectOpen] = useState<AttendanceRow | null>(null);
   const [leaves, setLeaves] = useState<LeaveRequest[]>([]);
   const [leaveFormOpen, setLeaveFormOpen] = useState(false);
+  const [extraShifts, setExtraShifts] = useState<ExtraShift[]>([]);
+  const [extraFormOpen, setExtraFormOpen] = useState(false);
+  const [extraMonth, setExtraMonth] = useState(() => new Date().toISOString().slice(0, 7));
   const [employees, setEmployees] = useState<Employee[]>([]);
 
   const loadToday = async () => {
@@ -92,6 +96,14 @@ export const HrAttendancePage: React.FC<{
       setLeaves([]);
     }
   };
+  const loadExtraShifts = async (month = extraMonth) => {
+    try {
+      const res = await apiFetch<{ extraShifts: ExtraShift[] }>(`/api/hr/extra-shifts?month=${month}`);
+      setExtraShifts(res.extraShifts || []);
+    } catch {
+      setExtraShifts([]);
+    }
+  };
   const loadEmployees = async () => {
     try {
       const res = await apiFetch<{ employees: Employee[] }>('/api/hr/employees');
@@ -105,6 +117,7 @@ export const HrAttendancePage: React.FC<{
     setLoading(true);
     loadToday();
     loadLeaves();
+    loadExtraShifts();
     loadEmployees();
   }, [refreshSignal]);
   // Live clock (1s) + board auto-refresh every 60s while open.
@@ -147,6 +160,38 @@ export const HrAttendancePage: React.FC<{
   if (error) return <LoadError lang={lang} message={error} onRetry={loadToday} />;
 
   const pendingLeaves = leaves.filter((l) => l.status === 'PENDING');
+  const pendingExtra = extraShifts.filter((x) => x.status === 'PENDING');
+
+  const decideExtra = async (row: ExtraShift, approve: boolean) => {
+    const reason = approve ? '' : window.prompt(ar ? 'سبب الرفض:' : 'Rejection reason:') || '';
+    if (!approve && !reason) return;
+    try {
+      await apiFetch(`/api/hr/extra-shifts/${row.id}/decide`, {
+        method: 'POST', idempotent: true,
+        body: JSON.stringify({ decision: approve ? 'APPROVED' : 'REJECTED', reason })
+      });
+      setMsg(approve
+        ? (ar ? 'تم اعتماد الوردية الإضافية — ستظهر سطرًا مستقلًا في قسيمة الراتب.' : 'Extra shift approved — it will appear as its own payslip line.')
+        : (ar ? 'تم رفض الوردية الإضافية.' : 'Extra shift rejected.'));
+      loadExtraShifts();
+    } catch (err) {
+      setMsg(errMessage(err));
+    }
+  };
+
+  const detectExtra = async () => {
+    try {
+      const res = await apiFetch<{ created: number }>('/api/hr/extra-shifts/detect', {
+        method: 'POST', idempotent: true, body: JSON.stringify({ month: extraMonth })
+      });
+      setMsg(res.created > 0
+        ? (ar ? `تم اكتشاف ${res.created} وردية إضافية محتملة من البصمات — راجعها واعتمد أو ارفض، لا تُصرف تلقائياً.` : `Detected ${res.created} possible extra shifts — review before paying.`)
+        : (ar ? 'لا توجد ورديات إضافية جديدة في بصمات هذا الشهر.' : 'No new extra shifts in this month\'s punches.'));
+      loadExtraShifts();
+    } catch (err) {
+      setMsg(errMessage(err));
+    }
+  };
 
   return (
     <div className="h-full flex flex-col gap-2 text-slate-900 dark:text-slate-100">
@@ -177,6 +222,7 @@ export const HrAttendancePage: React.FC<{
           ['risks', ar ? 'قائمة المخاطر' : 'Risk list'],
           ['month', ar ? 'شهر موظف' : 'Employee month'],
           ['leaves', ar ? `الإجازات${pendingLeaves.length > 0 ? ` (${pendingLeaves.length})` : ''}` : `Leaves${pendingLeaves.length > 0 ? ` (${pendingLeaves.length})` : ''}`],
+          ['extra', ar ? `ورديات إضافية${pendingExtra.length > 0 ? ` (${pendingExtra.length})` : ''}` : `Extra shifts${pendingExtra.length > 0 ? ` (${pendingExtra.length})` : ''}`],
           // Bulk HR approval (GAP item 2): the manager decides every
           // pending payroll run / advance / leave in one action — each
           // item still goes through the Approvals Center rules (SoD,
@@ -280,6 +326,62 @@ export const HrAttendancePage: React.FC<{
 
       {subTab === 'devices' && <DevicesView lang={lang} employees={employees} onMapped={loadToday} />}
 
+      {subTab === 'extra' && (
+        <div className="flex-1 min-h-0 flex flex-col gap-2">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <span className="text-xs font-bold text-slate-500 flex-1 min-w-[220px]">
+              {ar
+                ? 'موظف غطّى وردية زميل غائب = وردية إضافية تُصرف له بعد الاعتماد. الغائب يظل غائبًا (إلا لو يوم راحته/إجازته المعتمدة) — التغطية لا تمسح الغياب.'
+                : 'Covering an absent colleague = an extra shift, paid after approval. The absent colleague still counts absent unless it is his rest/approved leave.'}
+            </span>
+            <input type="month" value={extraMonth} onChange={(e) => { setExtraMonth(e.target.value); loadExtraShifts(e.target.value); }} className="px-2 py-1.5 rounded-lg border bg-white dark:bg-slate-800 text-xs" />
+            {canManage && <button onClick={detectExtra} className={btnGhost}>{ar ? 'اكتشاف من البصمات' : 'Detect from punches'}</button>}
+            {canManage && <button onClick={() => setExtraFormOpen(true)} className={btnGold + ' flex items-center gap-1'}><Plus className="w-3.5 h-3.5" />{ar ? 'تغطية يدوية' : 'Manual coverage'}</button>}
+          </div>
+          <div className="flex-1 min-h-0 overflow-y-auto flex flex-col gap-1.5">
+            {extraShifts.length === 0 && <div className="flex-1 flex items-center justify-center rounded-xl border bg-white dark:bg-slate-900 text-sm text-slate-500">{ar ? 'لا توجد ورديات إضافية في هذا الشهر. جرّب «اكتشاف من البصمات» أو سجّل تغطية يدوية.' : 'No extra shifts this month.'}</div>}
+            {extraShifts.map((x) => (
+              <div key={x.id} className="flex items-center gap-2 px-3 py-2 rounded-xl border bg-white dark:bg-slate-900">
+                <CalendarDays className="w-4 h-4 text-amber-600 shrink-0" />
+                <div className="min-w-0 flex-1">
+                  <div className="text-sm font-extrabold truncate">
+                    {x.employee_name || `#${x.employee_id}`} — {ar ? 'غطّى' : 'covered'} {SHIFT_LABEL_AR[x.shift_code] || x.shift_code}
+                    {x.covered_for_name ? ` ${ar ? 'بدل' : 'for'} ${x.covered_for_name}` : ''}
+                  </div>
+                  <div className="text-[11px] text-slate-500 truncate">
+                    <span dir="ltr">{String(x.work_date).slice(0, 10)}</span>
+                    {' • '}{x.source === 'AUTO' ? (ar ? 'اكتشاف من البصمات' : 'Auto-detected') : (ar ? 'تغطية يدوية' : 'Manual')}
+                    {x.hours ? ` • ${x.hours} ${ar ? 'ساعة' : 'h'}` : ''}
+                    {x.reason ? ` • ${x.reason}` : ''}
+                  </div>
+                  {(x.flags || []).length > 0 && (
+                    <div className="text-[11px] font-bold text-rose-600 truncate">
+                      ⚠ {(x.flags || []).map((f) => GUARDRAIL_FLAG_AR[f] || f).join(' • ')}
+                    </div>
+                  )}
+                  {x.status === 'REJECTED' && x.decision_reason && (
+                    <div className="text-[11px] text-slate-500 truncate">{ar ? 'سبب الرفض' : 'Rejected'}: {x.decision_reason}</div>
+                  )}
+                </div>
+                <div className="text-center shrink-0">
+                  <div className="font-black text-sm">{x.pay_amount === null || x.pay_amount === undefined ? '—' : x.pay_amount}</div>
+                  <div className="text-[10px] text-slate-500">{ar ? 'التكلفة قبل الاعتماد' : 'Cost'}</div>
+                </div>
+                <Chip cls={x.status === 'APPROVED' ? 'bg-emerald-100 text-emerald-800 border-emerald-200' : x.status === 'REJECTED' ? 'bg-rose-100 text-rose-800 border-rose-200' : 'bg-amber-100 text-amber-800 border-amber-200'}>
+                  {x.status === 'APPROVED' ? (ar ? 'معتمدة' : 'Approved') : x.status === 'REJECTED' ? (ar ? 'مرفوضة' : 'Rejected') : (ar ? 'بانتظار الاعتماد' : 'Pending')}
+                </Chip>
+                {canDecide && x.status === 'PENDING' && (
+                  <div className="flex gap-1 shrink-0">
+                    <button onClick={() => decideExtra(x, true)} className={btnGreen}>{ar ? 'اعتماد' : 'Approve'}</button>
+                    <button onClick={() => decideExtra(x, false)} className={btnDanger}>{ar ? 'رفض' : 'Reject'}</button>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {subTab === 'leaves' && (
         <div className="flex-1 min-h-0 flex flex-col gap-2">
           <div className="flex items-center justify-between shrink-0">
@@ -319,6 +421,9 @@ export const HrAttendancePage: React.FC<{
       )}
       {leaveFormOpen && (
         <LeaveFormModal lang={lang} employees={employees} onClose={() => setLeaveFormOpen(false)} onDone={(m) => { setMsg(m); setLeaveFormOpen(false); loadLeaves(); }} />
+      )}
+      {extraFormOpen && (
+        <ExtraShiftFormModal lang={lang} employees={employees} onClose={() => setExtraFormOpen(false)} onDone={(m) => { setMsg(m); setExtraFormOpen(false); loadExtraShifts(); }} />
       )}
     </div>
   );
@@ -497,6 +602,9 @@ function MonthView({ lang, employees, canCorrect, onCorrect }: {
               <div className="font-bold">{future ? '—' : d.status === 'PRESENT' ? 'حاضر' : d.status === 'LATE' ? `متأخر ${d.late_minutes || 0}د` : d.status === 'LEAVE' ? 'إجازة' : 'غائب'}</div>
               <div className="text-slate-500" dir="ltr">{d.in_at ? String(d.in_at).slice(11, 16) : '—'}{d.out_at ? ` – ${String(d.out_at).slice(11, 16)}` : ''}</div>
               <div className="text-slate-500">{d.method ? (d.method === 'QR' ? 'QR' : d.method === 'FINGERPRINT' ? 'جهاز البصمة' : d.method === 'KIOSK_PIN' ? 'لوحة أرقام' : d.method === 'MANUAL' ? 'يدوي' : d.method) : ''}{d.is_correction ? ` • ${ar ? 'تصحيح' : 'correction'}` : ''}</div>
+              {!future && (d.flags || []).length > 0 && (
+                <div className="text-rose-600 font-bold">⚠ {(d.flags || []).map((f) => GUARDRAIL_FLAG_AR[f] || f).join(' • ')}</div>
+              )}
               {canCorrect && !future && (
                 <button
                   onClick={() => onCorrect({ employee_id: emp!.id, full_name: emp!.full_name, status: d.status, in_at: d.in_at, out_at: d.out_at })}
@@ -730,6 +838,83 @@ function CorrectionModal({ lang, row, onClose, onDone }: {
 }
 
 // ===== Leave request popup =====
+function ExtraShiftFormModal({ lang, employees, onClose, onDone }: {
+  lang: Lang; employees: Employee[]; onClose: () => void; onDone: (m: string) => void;
+}) {
+  const ar = lang === 'ar';
+  const [empId, setEmpId] = useState('');
+  const [coveredForId, setCoveredForId] = useState('');
+  const [date, setDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [shiftCode, setShiftCode] = useState('EVENING');
+  const [reason, setReason] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!empId) { setErr(ar ? 'اختر الموظف الذي غطّى الوردية.' : 'Choose the covering employee.'); return; }
+    if (!reason.trim()) { setErr(ar ? 'اكتب السبب: مين غاب وليه.' : 'Reason is required.'); return; }
+    setBusy(true);
+    try {
+      await apiFetch('/api/hr/extra-shifts', {
+        method: 'POST', idempotent: true,
+        body: JSON.stringify({
+          employeeId: Number(empId),
+          coveredForEmployeeId: coveredForId ? Number(coveredForId) : null,
+          workDate: date, shiftCode, reason: reason.trim()
+        })
+      });
+      onDone(ar ? 'تم تسجيل التغطية — بانتظار الاعتماد قبل الصرف في الراتب.' : 'Coverage recorded — pending approval before payroll.');
+    } catch (e2) {
+      setErr(errMessage(e2));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <ModalShell title={ar ? 'تغطية وردية (وردية إضافية)' : 'Shift coverage (extra shift)'} onClose={onClose}>
+      <form onSubmit={submit} className="space-y-3">
+        {err && <div className="p-2.5 rounded-lg bg-rose-50 text-rose-700 text-xs font-semibold">{err}</div>}
+        {field(ar ? 'الموظف الذي غطّى' : 'Covering employee', (
+          <select className={inputCls} value={empId} onChange={(e) => setEmpId(e.target.value)}>
+            <option value="">{ar ? '— اختر —' : '— Choose —'}</option>
+            {employees.map((e) => <option key={e.id} value={e.id}>{e.full_name} ({e.employee_code})</option>)}
+          </select>
+        ))}
+        {field(ar ? 'غطّى بدل مين؟ (اختياري)' : 'Covered for (optional)', (
+          <select className={inputCls} value={coveredForId} onChange={(e) => setCoveredForId(e.target.value)}>
+            <option value="">{ar ? '— بدون تحديد —' : '— Not specified —'}</option>
+            {employees.filter((e) => String(e.id) !== empId).map((e) => <option key={e.id} value={e.id}>{e.full_name} ({e.employee_code})</option>)}
+          </select>
+        ))}
+        <div className="grid grid-cols-2 gap-3">
+          {field(ar ? 'اليوم' : 'Date', (
+            <input type="date" className={inputCls} value={date} onChange={(e) => setDate(e.target.value)} />
+          ))}
+          {field(ar ? 'الوردية المغطاة' : 'Covered shift', (
+            <select className={inputCls} value={shiftCode} onChange={(e) => setShiftCode(e.target.value)}>
+              {Object.entries(SHIFT_LABEL_AR).filter(([k]) => k !== 'FLEXIBLE').map(([k, label]) => (
+                <option key={k} value={k}>{label}</option>
+              ))}
+            </select>
+          ))}
+        </div>
+        {field(ar ? 'السبب (مين غاب وليه)' : 'Reason', (
+          <input className={inputCls} value={reason} onChange={(e) => setReason(e.target.value)} placeholder={ar ? 'مثال: غياب موظف المسائي' : 'e.g. evening employee absent'} />
+        ))}
+        <div className="text-[11px] text-slate-500">
+          {ar
+            ? 'القيمة تُحسب من الإعدادات (افتراضي: أجر يوم كامل = الأساسي ÷ 30) وتظهر قبل الاعتماد. الغائب يظل غائبًا ما لم يكن يوم راحته أو إجازته المعتمدة.'
+            : 'Pay comes from settings (default: one day rate = base ÷ 30) and shows before approval.'}
+        </div>
+        <div className="flex gap-2 justify-end">
+          <button type="button" onClick={onClose} className={btnGhost}>{ar ? 'إلغاء' : 'Cancel'}</button>
+          <button type="submit" disabled={busy} className={btnNavy}>{busy ? '…' : (ar ? 'تسجيل التغطية' : 'Record coverage')}</button>
+        </div>
+      </form>
+    </ModalShell>
+  );
+}
+
 function LeaveFormModal({ lang, employees, onClose, onDone }: {
   lang: Lang; employees: Employee[]; onClose: () => void; onDone: (m: string) => void;
 }) {

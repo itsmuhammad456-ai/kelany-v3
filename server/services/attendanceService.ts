@@ -88,6 +88,8 @@ export interface DayAttendance {
   missingCheckout: boolean;
   autoCheckout: boolean;
   method: string;
+  /** Guardrail warnings (warn, never block): LONG_DAY | SHORT_REST | NO_WEEKLY_REST. */
+  flags: string[];
 }
 
 export interface MonthAttendance {
@@ -103,6 +105,8 @@ export interface MonthAttendance {
   overtimeHoursTotal: number;
   restDays: number;
   workedHoursTotal: number;
+  /** Hours worked on night/سهر templates (night differential base). */
+  nightHoursTotal: number;
   leavePolicy: string;
   shiftName: string;
   /** MONTHLY_DAYS balance: allowance used / remaining this month. */
@@ -235,6 +239,7 @@ export async function computeMonthAttendance(
   const byDay = new Map<string, DayAttendance & { sessionCount: number }>();
   const lateDays: Array<{ date: string; minutes: number }> = [];
   let overtimeHoursTotal = 0;
+  let nightHoursTotal = 0;
   for (const sess of sessions) {
     const day = sessionDay(sess);
     if (day < start || day > end) continue;
@@ -272,6 +277,11 @@ export async function computeMonthAttendance(
       }
     }
     overtimeHoursTotal = roundMoney(overtimeHoursTotal + overtimeHours);
+    // Night differential base: hours on the employee's own night/سهر
+    // template. Approved extra night shifts add theirs in payroll.
+    if (tpl.code === 'NIGHT' || tpl.code === 'SAHAR') {
+      nightHoursTotal = roundMoney(nightHoursTotal + workedHours);
+    }
     if (lateMinutes > 0) lateDays.push({ date: day, minutes: lateMinutes });
     if (existing) {
       existing.checkOutAt = checkOutAt ?? existing.checkOutAt;
@@ -295,6 +305,7 @@ export async function computeMonthAttendance(
         missingCheckout: !sess.outEvent,
         autoCheckout,
         method: sess.inEvent.method,
+        flags: [],
         sessionCount: 1
       });
     }
@@ -329,7 +340,7 @@ export async function computeMonthAttendance(
     const date = `${periodMonth}-${String(d).padStart(2, '0')}`;
     const sch = schedOn(date);
     const sess = byDay.get(date);
-    const blank = { checkInAt: null, checkOutAt: null, lateMinutes: 0, overtimeHours: 0, workedHours: 0, shiftName: sch.shiftName, missingCheckout: false, autoCheckout: false, method: '' };
+    const blank = { checkInAt: null, checkOutAt: null, lateMinutes: 0, overtimeHours: 0, workedHours: 0, shiftName: sch.shiftName, missingCheckout: false, autoCheckout: false, method: '', flags: [] as string[] };
     if (sess) {
       const { sessionCount: _sc, ...day } = sess;
       days.push(day);
@@ -362,6 +373,27 @@ export async function computeMonthAttendance(
       absentDays++;
     }
   }
+  // Guardrail flags (warn, never block — Egypt Labor Law 14/2025:
+  // 8h/day, 48h/week, 24h consecutive weekly rest; global scheduling
+  // systems flag these for the manager instead of silently paying).
+  const maxDaily = s.maxDailyHoursFlag ?? 16;
+  let workedStreak = 0;
+  let prevOutMs: number | null = null;
+  for (const day of days) {
+    if (day.workedHours > maxDaily) day.flags.push('LONG_DAY');
+    if (day.checkInAt && prevOutMs !== null) {
+      const restHours = (Date.parse(day.checkInAt) - prevOutMs) / 3600000;
+      if (restHours >= 0 && restHours < 8) day.flags.push('SHORT_REST');
+    }
+    if (day.checkOutAt) prevOutMs = Date.parse(day.checkOutAt);
+    else if (!day.checkInAt) prevOutMs = null;
+    if (day.checkInAt) {
+      workedStreak++;
+      if (workedStreak >= 7) day.flags.push('NO_WEEKLY_REST');
+    } else {
+      workedStreak = 0;
+    }
+  }
   return {
     employeeId,
     periodMonth,
@@ -375,6 +407,7 @@ export async function computeMonthAttendance(
     overtimeHoursTotal,
     restDays,
     workedHoursTotal,
+    nightHoursTotal,
     leavePolicy: monthSched.leavePolicy,
     shiftName: monthSched.shiftName,
     leaveAllowance: allowance,

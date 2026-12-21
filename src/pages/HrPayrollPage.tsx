@@ -407,6 +407,8 @@ function LineBreakdown({ lang, currency, line }: { lang: Lang; currency: string;
       {row(ar ? 'الراتب الأساسي' : 'Base salary', moneyOrHidden(line.base_salary, currency))}
       {row(ar ? 'البدلات' : 'Allowances', moneyOrHidden(line.allowances, currency))}
       {(line.overtime_hours || 0) > 0 && row(ar ? `إضافي (${line.overtime_hours} ساعة)` : `Overtime (${line.overtime_hours}h)`, moneyOrHidden(line.overtime_amount, currency))}
+      {(line.extra_shifts_count || 0) > 0 && row(ar ? `ورديات إضافية: ${line.extra_shifts_count} × ${line.extra_shifts_amount && line.extra_shifts_count ? Math.round((line.extra_shifts_amount / line.extra_shifts_count) * 100) / 100 : 0}` : `Extra shifts: ${line.extra_shifts_count}`, moneyOrHidden(line.extra_shifts_amount, currency))}
+      {(line.night_differential_amount || 0) > 0 && row(ar ? `بدل ليلي (${line.night_hours || 0} ساعة)` : `Night differential (${line.night_hours || 0}h)`, moneyOrHidden(line.night_differential_amount, currency))}
       {row(ar ? `خصم تأخير (${line.late_minutes || 0} دقيقة)` : `Late deduction (${line.late_minutes || 0} min)`, `− ${moneyOrHidden(line.late_deduction, currency)}`)}
       {row(ar ? `خصم غياب (${line.absent_days || 0} يوم)` : `Absence deduction (${line.absent_days || 0} days)`, `− ${moneyOrHidden(line.absence_deduction, currency)}`)}
       {row(ar ? 'الإجمالي' : 'Gross', moneyOrHidden(line.gross_salary, currency))}
@@ -591,6 +593,8 @@ function PayslipModal({ lang, property, currency, line, run, onClose }: {
           {row(ar ? 'الراتب الأساسي' : 'Base salary', moneyOrHidden(l.base_salary, currency))}
           {row(ar ? 'البدلات' : 'Allowances', moneyOrHidden(l.allowances, currency))}
           {(l.overtime_amount || 0) > 0 && row(ar ? 'إضافي' : 'Overtime', moneyOrHidden(l.overtime_amount, currency))}
+          {(l.extra_shifts_count || 0) > 0 && row(ar ? `ورديات إضافية: ${l.extra_shifts_count} × ${l.extra_shifts_amount && l.extra_shifts_count ? Math.round((l.extra_shifts_amount / l.extra_shifts_count) * 100) / 100 : 0}` : `Extra shifts: ${l.extra_shifts_count}`, moneyOrHidden(l.extra_shifts_amount, currency))}
+          {(l.night_differential_amount || 0) > 0 && row(ar ? `بدل ليلي (${l.night_hours || 0} ساعة)` : `Night differential (${l.night_hours || 0}h)`, moneyOrHidden(l.night_differential_amount, currency))}
           {row(ar ? `خصم تأخير (${l.late_minutes || 0} دقيقة)` : `Late deduction (${l.late_minutes || 0} min)`, `− ${moneyOrHidden(l.late_deduction, currency)}`)}
           {row(ar ? `خصم غياب (${l.absent_days || 0} يوم)` : `Absence deduction (${l.absent_days || 0} days)`, `− ${moneyOrHidden(l.absence_deduction, currency)}`)}
           {row(ar ? 'الإجمالي' : 'Gross', moneyOrHidden(l.gross_salary, currency), true)}

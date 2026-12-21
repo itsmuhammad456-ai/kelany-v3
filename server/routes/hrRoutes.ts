@@ -41,6 +41,12 @@ import {
 } from '../services/advanceService.ts';
 import { getLeaveOrThrow, requestLeave } from '../services/leaveService.ts';
 import {
+  createManualExtraShift,
+  decideExtraShift,
+  detectExtraShifts,
+  listExtraShifts
+} from '../services/extraShiftService.ts';
+import {
   correctLine,
   createRun,
   getPayslip,
@@ -80,7 +86,7 @@ function redactRun(detail: { run: Record<string, unknown>; lines: Array<Record<s
   delete run.net_total;
   const lines = detail.lines.map((l) => {
     const c = { ...l };
-    for (const k of ['base_salary', 'allowances', 'gross_salary', 'net_salary', 'overtime_amount', 'late_deduction', 'absence_deduction', 'buffet_deduction', 'advance_installment', 'bonuses', 'advances', 'deductions']) delete c[k];
+    for (const k of ['base_salary', 'allowances', 'gross_salary', 'net_salary', 'overtime_amount', 'late_deduction', 'absence_deduction', 'buffet_deduction', 'advance_installment', 'bonuses', 'advances', 'deductions', 'extra_shifts_amount', 'night_differential_amount']) delete c[k];
     return c;
   });
   return { run, lines };
@@ -468,6 +474,56 @@ hrRouter.post('/hr/leaves/:id/decide', requireAuth, requirePermission('approvals
     });
     return { body: out };
   });
+});
+
+// ===== EXTRA SHIFTS (الوردية الإضافية — shift coverage, migration 058) =====
+// Coverage never erases the absent colleague's absence. Every row
+// starts PENDING with its cost snapshotted; only APPROVED rows enter
+// payroll. Auto-detection from punches only suggests.
+
+hrRouter.get('/hr/extra-shifts', requireAuth, requirePermission('hr.attendance.view'), async (req: AuthedRequest, res) => {
+  const db = getDb();
+  const rows = await listExtraShifts(db, req.user!.propertyId, {
+    status: String(req.query.status || ''),
+    month: String(req.query.month || '')
+  });
+  const canSeeMoney = canViewSalaries(req.user!);
+  res.json({
+    extraShifts: rows.map((r) => (canSeeMoney ? r : { ...r, pay_amount: null })),
+    pendingCount: rows.filter((r) => r.status === 'PENDING').length
+  });
+});
+
+hrRouter.post('/hr/extra-shifts', requireAuth, requirePermission('hr.attendance.manage'), async (req: AuthedRequest, res) => {
+  const db = getDb();
+  const body = req.body || {};
+  const row = await createManualExtraShift(db, req.user!.propertyId, req.user!, {
+    employeeId: Number(body.employeeId),
+    coveredForEmployeeId: body.coveredForEmployeeId ? Number(body.coveredForEmployeeId) : null,
+    workDate: String(body.workDate || ''),
+    shiftCode: String(body.shiftCode || ''),
+    reason: String(body.reason || '')
+  });
+  res.status(201).json({ extraShift: row });
+});
+
+hrRouter.post('/hr/extra-shifts/detect', requireAuth, requirePermission('hr.attendance.manage'), async (req: AuthedRequest, res) => {
+  const db = getDb();
+  const month = String((req.body || {}).month || '');
+  res.json(await detectExtraShifts(db, req.user!.propertyId, req.user!, month));
+});
+
+hrRouter.post('/hr/extra-shifts/:id/decide', requireAuth, requirePermission('approvals.decide'), async (req: AuthedRequest, res) => {
+  const db = getDb();
+  const { decision, reason } = req.body || {};
+  if (!['APPROVED', 'REJECTED'].includes(decision)) {
+    throw new AccountingError('INVALID_DECISION', 'decision must be APPROVED or REJECTED');
+  }
+  const row = await decideExtraShift(
+    db, req.user!.propertyId, req.user!, Number(req.params.id),
+    decision === 'APPROVED', String(reason || '')
+  );
+  res.json({ extraShift: row });
 });
 
 // ===== ADVANCES =====

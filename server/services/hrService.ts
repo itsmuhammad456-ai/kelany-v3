@@ -77,6 +77,18 @@ export interface HrSettings {
   defaultLeavePolicy: LeavePolicy;
   defaultMonthlyLeaveDays: number;
   defaultWeeklyRestDays: number;
+  /** Shift coverage pay (الوردية الإضافية): flat amount per covered
+   *  shift, or a multiplier of the daily rate (base ÷ workdays).
+   *  Default multiplier 1.0 — one extra shift = one extra day pay. */
+  extraShiftPayMode: 'multiplier' | 'flat';
+  extraShiftMultiplier: number;
+  extraShiftFlatAmount: number;
+  /** Night differential % on night/سهر hours. Default 0 = off,
+   *  nothing changes until management sets it. */
+  nightDifferentialPercent: number;
+  /** Guardrail flag threshold: worked hours in one day above this
+   *  raise a warning (never a block). Default 16. */
+  maxDailyHoursFlag: number;
 }
 
 export type LeavePolicy = 'WEEKLY' | 'MONTHLY_DAYS' | 'NONE';
@@ -166,7 +178,12 @@ export async function getHrSettings(db: Db, propertyId: number): Promise<HrSetti
     shiftTemplates,
     defaultLeavePolicy: (['WEEKLY', 'MONTHLY_DAYS', 'NONE'].includes(defaultPolicyRaw) ? defaultPolicyRaw : 'WEEKLY') as LeavePolicy,
     defaultMonthlyLeaveDays: Math.max(0, await num('hr_default_monthly_leave_days', 4)),
-    defaultWeeklyRestDays: Math.max(0, Math.min(6, await num('hr_default_weekly_rest_days', 1)))
+    defaultWeeklyRestDays: Math.max(0, Math.min(6, await num('hr_default_weekly_rest_days', 1))),
+    extraShiftPayMode: await getSetting(db, propertyId, 'hr_extra_shift_pay_mode', 'multiplier') === 'flat' ? 'flat' : 'multiplier',
+    extraShiftMultiplier: Math.max(0, await num('hr_extra_shift_multiplier', 1)),
+    extraShiftFlatAmount: Math.max(0, await num('hr_extra_shift_flat_amount', 0)),
+    nightDifferentialPercent: Math.max(0, await num('hr_night_differential_percent', 0)),
+    maxDailyHoursFlag: Math.max(1, await num('hr_max_daily_hours_flag', 16))
   };
 }
 
@@ -656,6 +673,11 @@ export interface SalaryLineInput {
   advanceInstallment: number;
   /** Open staff buffet balance. */
   buffetBalance: number;
+  /** Sum of APPROVED extra shifts (الورديات الإضافية) this month.
+   *  Pending/rejected never reach payroll. */
+  extraShiftsAmount?: number;
+  /** Night differential amount (0 unless the % setting is on). */
+  nightDifferentialAmount?: number;
   settings: HrSettings;
 }
 
@@ -665,6 +687,8 @@ export interface SalaryLineResult {
   lateMinutes: number;
   lateDeduction: number;
   overtimeAmount: number;
+  extraShiftsAmount: number;
+  nightDifferentialAmount: number;
   allowances: number;
   gross: number;
   advanceInstallment: number;
@@ -698,10 +722,12 @@ export function computeSalaryLine(input: SalaryLineInput): SalaryLineResult {
     lateDeduction = roundMoney(lateDeduction + Math.min(dayAmount, s.lateMaxPerDay));
   }
   const overtimeAmount = s.overtimeEnabled ? roundMoney(input.overtimeHours * s.overtimeRatePerHour) : 0;
+  const extraShiftsAmount = roundMoney(Math.max(0, input.extraShiftsAmount ?? 0));
+  const nightDifferentialAmount = roundMoney(Math.max(0, input.nightDifferentialAmount ?? 0));
   // Gross never goes below 0: deductions (absence + late) cannot exceed
   // earnings — otherwise the gross = net + advance + buffet identity
   // breaks and the approve guard rightly refuses the run.
-  const gross = roundMoney(Math.max(0, base + allowances + overtimeAmount - absenceDeduction - lateDeduction));
+  const gross = roundMoney(Math.max(0, base + allowances + overtimeAmount + extraShiftsAmount + nightDifferentialAmount - absenceDeduction - lateDeduction));
   // Deduction order is fixed: advance first, then buffet; net never < 0.
   const advanceInstallment = roundMoney(Math.min(Math.max(0, input.advanceInstallment), Math.max(0, gross)));
   const afterAdvance = roundMoney(gross - advanceInstallment);
@@ -713,6 +739,8 @@ export function computeSalaryLine(input: SalaryLineInput): SalaryLineResult {
     lateMinutes,
     lateDeduction,
     overtimeAmount,
+    extraShiftsAmount,
+    nightDifferentialAmount,
     allowances,
     gross,
     advanceInstallment,

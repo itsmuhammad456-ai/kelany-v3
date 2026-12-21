@@ -30,6 +30,7 @@ import {
   type HrSettings
 } from './hrService.ts';
 import { computeMonthAttendance, syncAttendanceLogs } from './attendanceService.ts';
+import { approvedExtraShiftsForMonth, nightDifferentialAmount } from './extraShiftService.ts';
 import { assertMonthOpen } from './monthCloseService.ts';
 import { nextInstallmentFor, recomputeAdvanceState, recordRecovery } from './advanceService.ts';
 import { emitNotification } from './notificationService.ts';
@@ -143,6 +144,10 @@ async function upsertLine(
     leavePolicy?: string;
     shiftName?: string;
     workedHours?: number;
+    extraShiftsCount?: number;
+    extraShiftsAmount?: number;
+    nightHours?: number;
+    nightDifferentialAmount?: number;
     netSalary: number;
     payslipNumber: string;
   },
@@ -154,8 +159,9 @@ async function upsertLine(
        property_id, employee_id, period_month, base_salary, bonuses, advances, deductions, net_salary,
        status, created_by, run_id, allowances, overtime_amount, overtime_hours, late_minutes, late_deduction,
        absent_days, absence_deduction, buffet_deduction, advance_installment, advance_id, gross_salary,
-       present_days, payslip_number, excluded, rest_days, paid_leave_days, leave_policy, shift_name, worked_hours
-     ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, 'DRAFT', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, false, ?, ?, ?, ?, ?)
+       present_days, payslip_number, excluded, rest_days, paid_leave_days, leave_policy, shift_name, worked_hours,
+       extra_shifts_count, extra_shifts_amount, night_hours, night_differential_amount
+     ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, 'DRAFT', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, false, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(employee_id, period_month) DO UPDATE SET
        run_id = excluded.run_id, base_salary = excluded.base_salary, advances = excluded.advances,
        deductions = excluded.deductions, net_salary = excluded.net_salary, status = 'DRAFT',
@@ -166,13 +172,21 @@ async function upsertLine(
        absence_deduction = excluded.absence_deduction, buffet_deduction = excluded.buffet_deduction,
        advance_installment = excluded.advance_installment, advance_id = excluded.advance_id,
        gross_salary = excluded.gross_salary, present_days = excluded.present_days,
-       payslip_number = excluded.payslip_number, excluded = false`
+       payslip_number = excluded.payslip_number, excluded = false,
+       rest_days = excluded.rest_days, paid_leave_days = excluded.paid_leave_days,
+       leave_policy = excluded.leave_policy, shift_name = excluded.shift_name,
+       worked_hours = excluded.worked_hours,
+       extra_shifts_count = excluded.extra_shifts_count,
+       extra_shifts_amount = excluded.extra_shifts_amount,
+       night_hours = excluded.night_hours,
+       night_differential_amount = excluded.night_differential_amount`
   ).run(
     propertyId, empId, run.period_month, values.baseSalary, values.advanceInstallment, deductions, values.netSalary,
     preparedBy, run.id, values.allowances, values.overtimeAmount, values.overtimeHours, values.lateMinutes,
     values.lateDeduction, values.absentDays, values.absenceDeduction, values.buffetDeduction,
     values.advanceInstallment, values.advanceId, values.grossSalary, values.presentDays, values.payslipNumber,
-    values.restDays ?? 0, values.paidLeaveDays ?? 0, values.leavePolicy ?? '', values.shiftName ?? '', values.workedHours ?? 0
+    values.restDays ?? 0, values.paidLeaveDays ?? 0, values.leavePolicy ?? '', values.shiftName ?? '', values.workedHours ?? 0,
+    values.extraShiftsCount ?? 0, values.extraShiftsAmount ?? 0, values.nightHours ?? 0, values.nightDifferentialAmount ?? 0
   );
 }
 
@@ -202,21 +216,30 @@ export async function computeRunLines(
     const advance = await nextInstallmentFor(db, propertyId, emp.id);
     const buffetBalance =
       settings.buffetSettleDefault === 'payroll' ? (await staffBuffetBalance(db, propertyId, emp.id)).remaining : 0;
+    // Shift coverage: only APPROVED extra shifts enter payroll, as
+    // their own line. Their hours are excluded from hourly overtime
+    // so the same hours are never paid twice.
+    const extra = await approvedExtraShiftsForMonth(db, propertyId, emp.id, run.period_month);
+    const overtimeHours = roundMoney(Math.max(0, att.overtimeHoursTotal - extra.hours));
+    const nightHours = roundMoney(att.nightHoursTotal + extra.nightHours);
+    const nightAmount = nightDifferentialAmount(settings, salary.baseSalary, nightHours);
     const line = computeSalaryLine({
       baseSalary: salary.baseSalary,
       allowances: allowancesTotal(salary.allowancesJson),
-      overtimeHours: att.overtimeHoursTotal,
+      overtimeHours,
       lateDays: att.lateDays,
       absentDays: att.absentDays,
       advanceInstallment: advance?.installment ?? 0,
       buffetBalance,
+      extraShiftsAmount: extra.amount,
+      nightDifferentialAmount: nightAmount,
       settings
     });
     await upsertLine(db, propertyId, run, emp.id, {
       baseSalary: salary.baseSalary,
       allowances: line.allowances,
       overtimeAmount: line.overtimeAmount,
-      overtimeHours: att.overtimeHoursTotal,
+      overtimeHours,
       lateMinutes: line.lateMinutes,
       lateDeduction: line.lateDeduction,
       absentDays: att.absentDays,
@@ -231,6 +254,10 @@ export async function computeRunLines(
       leavePolicy: att.leavePolicy,
       shiftName: att.shiftName,
       workedHours: att.workedHoursTotal,
+      extraShiftsCount: extra.count,
+      extraShiftsAmount: extra.amount,
+      nightHours,
+      nightDifferentialAmount: nightAmount,
       netSalary: line.net,
       payslipNumber: `${run.voucher_number}/E${String(seq).padStart(2, '0')}`
     }, run.prepared_by);

@@ -155,9 +155,43 @@ export interface MonthDay {
   in_at?: string | null;
   out_at?: string | null;
   late_minutes?: number;
+  worked_hours?: number;
   method?: string;
   is_correction?: boolean;
   note?: string;
+  /** Guardrail warnings: LONG_DAY | SHORT_REST | NO_WEEKLY_REST. */
+  flags?: string[];
+}
+
+export const SHIFT_LABEL_AR: Record<string, string> = {
+  MORNING: 'صباحي', DAY: 'نهاري', EVENING: 'مسائي', NIGHT: 'ليلي',
+  SAHAR: 'سهر', SPLIT: 'بيني (مقسوم)', FLEXIBLE: 'غير محدد'
+};
+
+export const GUARDRAIL_FLAG_AR: Record<string, string> = {
+  LONG_DAY: 'يوم عمل طويل جداً',
+  SHORT_REST: 'راحة أقل من 8 ساعات بين الورديات',
+  NO_WEEKLY_REST: 'بدون راحة أسبوعية (7 أيام متتالية)'
+};
+
+export interface ExtraShift {
+  id: number;
+  employee_id: number;
+  employee_name?: string;
+  employee_code?: string;
+  covered_for_employee_id?: number | null;
+  covered_for_name?: string | null;
+  work_date: string;
+  shift_code: string;
+  source: string; // AUTO | MANUAL
+  status: string; // PENDING | APPROVED | REJECTED
+  hours: number;
+  pay_mode: string;
+  pay_multiplier: number;
+  pay_amount: number | null;
+  reason: string;
+  decision_reason?: string;
+  flags?: string[];
 }
 // ---- Response normalizers: the backend returns camelCase for the
 // computed attendance/points shapes (todayBoard, computeMonthAttendance,
@@ -185,8 +219,10 @@ export function normalizeMonthDay(d: Record<string, unknown>): MonthDay {
     in_at: (d.checkInAt ?? d.in_at ?? null) as string | null,
     out_at: (d.checkOutAt ?? d.out_at ?? null) as string | null,
     late_minutes: Number(d.lateMinutes ?? d.late_minutes ?? 0),
+    worked_hours: Number(d.workedHours ?? d.worked_hours ?? 0),
     method: String(d.method ?? ''),
-    is_correction: d.is_correction ? true : undefined
+    is_correction: d.is_correction ? true : undefined,
+    flags: Array.isArray(d.flags) ? (d.flags as string[]) : []
   };
 }
 export function normalizePointsRow(r: Record<string, unknown>): PointsRow {
@@ -288,6 +324,10 @@ export interface PayrollLine {
   allowances?: number | null;
   overtime_amount?: number | null;
   overtime_hours?: number | null;
+  extra_shifts_count?: number | null;
+  extra_shifts_amount?: number | null;
+  night_hours?: number | null;
+  night_differential_amount?: number | null;
   late_minutes?: number;
   late_deduction?: number | null;
   absent_days?: number;
