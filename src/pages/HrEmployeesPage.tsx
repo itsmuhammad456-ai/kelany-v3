@@ -334,6 +334,11 @@ function EmployeeFormModal({ lang, currency, editing, users, saving, linkedUserI
   const [hireDate, setHireDate] = useState(editing?.hire_date ? String(editing.hire_date).slice(0, 10) : new Date().toISOString().slice(0, 10));
   const [baseSalary, setBaseSalary] = useState(editing?.base_salary != null ? String(editing.base_salary) : '');
   const [shiftName, setShiftName] = useState(editing?.shift_name || 'MORNING');
+  const [leavePolicy, setLeavePolicy] = useState(editing?.leave_policy || 'WEEKLY');
+  const [weeklyRestDays, setWeeklyRestDays] = useState(String(editing?.leave_weekly_rest_days ?? 1));
+  const [restWeekday, setRestWeekday] = useState(String(editing?.leave_rest_weekday ?? 5));
+  const [restRotating, setRestRotating] = useState(!!editing?.leave_rest_rotating);
+  const [monthlyLeaveDays, setMonthlyLeaveDays] = useState(String(editing?.leave_monthly_days ?? 4));
   const [userId, setUserId] = useState<string>(editing?.user_id ? String(editing.user_id) : '');
   const [effectiveFrom, setEffectiveFrom] = useState(editing?.salary_effective_from ? String(editing.salary_effective_from).slice(0, 10) : new Date().toISOString().slice(0, 10));
   const [defaultContainerId, setDefaultContainerId] = useState<number | null>(editing?.default_container_id ?? null);
@@ -352,6 +357,9 @@ function EmployeeFormModal({ lang, currency, editing, users, saving, linkedUserI
         employeeCode: code.trim(), fullName: fullName.trim(), department, jobTitle: jobTitle.trim(),
         phone: phone.trim(), nationalId: nationalId.trim(), devicePersonId: devicePersonId.trim(), hireDate,
         baseSalary: baseSalary === '' ? 0 : Number(baseSalary), shiftName,
+        leavePolicy, leaveWeeklyRestDays: Number(weeklyRestDays) || 0,
+        leaveRestWeekday: Number(restWeekday), leaveRestRotating: restRotating,
+        leaveMonthlyDays: Number(monthlyLeaveDays) || 0,
         userId: userId ? Number(userId) : null,
         salaryEffectiveFrom: effectiveFrom,
         allowances: allowances.filter((a) => a.label_ar.trim() && Number(a.amount) > 0),
@@ -381,10 +389,35 @@ function EmployeeFormModal({ lang, currency, editing, users, saving, linkedUserI
           {field(ar ? 'تاريخ التعيين' : 'Hire date', <input type="date" className={inputCls} value={hireDate} onChange={(e) => setHireDate(e.target.value)} />)}
           {field(ar ? 'الوردية' : 'Shift', (
             <select className={inputCls} value={shiftName} onChange={(e) => setShiftName(e.target.value)}>
-              <option value="MORNING">{ar ? 'صباحية' : 'Morning'}</option>
-              <option value="EVENING">{ar ? 'مسائية' : 'Evening'}</option>
-              <option value="NIGHT">{ar ? 'ليلية' : 'Night'}</option>
+              <option value="MORNING">{ar ? 'صباحي' : 'Morning'}</option>
+              <option value="DAY">{ar ? 'نهاري' : 'Day'}</option>
+              <option value="EVENING">{ar ? 'مسائي' : 'Evening'}</option>
+              <option value="NIGHT">{ar ? 'ليلي' : 'Night'}</option>
+              <option value="SAHAR">{ar ? 'سهر' : 'Sahar (00-08)'}</option>
+              <option value="SPLIT">{ar ? 'بيني (مقسوم فترتين)' : 'Split'}</option>
+              <option value="FLEXIBLE">{ar ? 'غير محدد (ساعات فقط)' : 'Flexible'}</option>
             </select>
+          ))}
+          {field(ar ? 'نظام الإجازة' : 'Leave system', (
+            <select className={inputCls} value={leavePolicy} onChange={(e) => setLeavePolicy(e.target.value)}>
+              <option value="WEEKLY">{ar ? 'إجازة أسبوعية' : 'Weekly rest'}</option>
+              <option value="MONTHLY_DAYS">{ar ? 'عدد أيام في الشهر' : 'Days per month'}</option>
+              <option value="NONE">{ar ? 'بدون إجازة' : 'No leave'}</option>
+            </select>
+          ))}
+          {leavePolicy === 'WEEKLY' && field(ar ? 'أيام الراحة أسبوعيًا' : 'Rest days / week', (
+            <input type="number" min={0} max={6} className={inputCls} value={weeklyRestDays} onChange={(e) => setWeeklyRestDays(e.target.value)} />
+          ))}
+          {leavePolicy === 'WEEKLY' && field(ar ? 'يوم الراحة' : 'Rest weekday', (
+            <select className={inputCls} value={restWeekday} onChange={(e) => setRestWeekday(e.target.value)}>
+              {(ar ? ['الأحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'] : ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']).map((d, i) => <option key={i} value={i}>{d}</option>)}
+            </select>
+          ))}
+          {leavePolicy === 'WEEKLY' && field(ar ? 'راحة متناوبة (تتلف كل أسبوع)' : 'Rotating rest', (
+            <input type="checkbox" checked={restRotating} onChange={(e) => setRestRotating(e.target.checked)} />
+          ))}
+          {leavePolicy === 'MONTHLY_DAYS' && field(ar ? 'أيام الإجازة في الشهر (لهذا الموظف)' : 'Leave days / month (this employee)', (
+            <input type="number" min={0} max={31} className={inputCls} value={monthlyLeaveDays} onChange={(e) => setMonthlyLeaveDays(e.target.value)} placeholder={ar ? 'مثال: 4 أو 8' : 'e.g. 4 or 8'} />
           ))}
           {field(ar ? `الراتب الأساسي الشهري (${currency})` : `Monthly base salary (${currency})`, (
             <input type="number" min={0} step="0.01" className={inputCls} value={baseSalary} onChange={(e) => setBaseSalary(e.target.value)} />

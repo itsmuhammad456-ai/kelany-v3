@@ -741,6 +741,18 @@ function LeaveFormModal({ lang, employees, onClose, onDone }: {
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
+  const [balance, setBalance] = useState<{ leavePolicy: string; allowance: number; used: number; remaining: number; restDays: number } | null>(null);
+  const pickEmployee = async (id: string) => {
+    setEmpId(id);
+    setBalance(null);
+    if (!id) return;
+    try {
+      const b = await apiFetch<{ leavePolicy: string; allowance: number; used: number; remaining: number; restDays: number }>(
+        `/api/hr/employees/${id}/leave-balance?month=${start.slice(0, 7)}`
+      );
+      setBalance(b);
+    } catch { setBalance(null); }
+  };
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!empId) { setErr(ar ? 'اختر الموظف.' : 'Choose the employee.'); return; }
@@ -759,11 +771,20 @@ function LeaveFormModal({ lang, employees, onClose, onDone }: {
       <form onSubmit={submit} className="space-y-3">
         {err && <div className="p-2.5 rounded-lg bg-rose-50 text-rose-700 text-xs font-semibold">{err}</div>}
         {field(ar ? 'الموظف' : 'Employee', (
-          <select className={inputCls} value={empId} onChange={(e) => setEmpId(e.target.value)}>
+          <select className={inputCls} value={empId} onChange={(e) => pickEmployee(e.target.value)}>
             <option value="">{ar ? '— اختر —' : '— Choose —'}</option>
             {employees.map((e) => <option key={e.id} value={e.id}>{e.full_name} ({e.employee_code})</option>)}
           </select>
         ))}
+        {balance && (
+          <div className="p-2.5 rounded-lg bg-sky-50 text-sky-800 text-xs font-semibold">
+            {balance.leavePolicy === 'MONTHLY_DAYS'
+              ? (ar ? `نظام الموظف: ${balance.allowance} يوم إجازة في الشهر — مستخدم ${balance.used}، متبقي ${balance.remaining}. ما زاد عن العدد يُحسب غيابًا.` : `Monthly allowance ${balance.allowance}, used ${balance.used}, remaining ${balance.remaining}.`)
+              : balance.leavePolicy === 'WEEKLY'
+                ? (ar ? `نظام الموظف: إجازة أسبوعية — أيام الراحة هذا الشهر ${balance.restDays}، لا تُحسب غيابًا.` : `Weekly rest — ${balance.restDays} rest days this month.`)
+                : (ar ? 'نظام الموظف: بدون إجازة — يوم عدم الحضور يُحسب غيابًا ما لم تُعتمد إجازة مدفوعة.' : 'No leave system.')}
+          </div>
+        )}
         {field(ar ? 'نوع الإجازة' : 'Leave type', (
           <select className={inputCls} value={type} onChange={(e) => setType(e.target.value)}>
             {Object.keys(LEAVE_TYPE_AR).map((t) => <option key={t} value={t}>{LEAVE_TYPE_AR[t]}</option>)}

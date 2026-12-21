@@ -78,7 +78,9 @@ export async function getApprovedLeaveDays(
 
 export interface DayAttendance {
   date: string;
-  status: 'PRESENT' | 'LATE' | 'ABSENT' | 'LEAVE';
+  status: 'PRESENT' | 'LATE' | 'ABSENT' | 'LEAVE' | 'REST';
+  workedHours: number;
+  shiftName: string;
   checkInAt: string | null;
   checkOutAt: string | null;
   lateMinutes: number;
@@ -99,6 +101,14 @@ export interface MonthAttendance {
   lateDays: Array<{ date: string; minutes: number }>;
   lateMinutesTotal: number;
   overtimeHoursTotal: number;
+  restDays: number;
+  workedHoursTotal: number;
+  leavePolicy: string;
+  shiftName: string;
+  /** MONTHLY_DAYS balance: allowance used / remaining this month. */
+  leaveAllowance: number;
+  leaveUsed: number;
+  leaveRemaining: number;
 }
 
 async function eventsInRange(
@@ -124,11 +134,18 @@ function addDays(dateStr: string, days: number): string {
 }
 
 /**
- * Month computation from the event log (source of truth) + approved
- * leaves. Scheduled workdays = every calendar day of the month
- * (design §3.2: absent = scheduled − present − paid-leave; there is
- * no weekly-off calendar in the system yet, so the month itself is
- * the schedule — divisor hr_workdays_per_month stays 30 by default).
+ * Month computation from the event log + approved leaves + the
+ * employee's leave policy and shift template (migration 057):
+ * - WEEKLY: weekly rest day(s) are paid, never absence.
+ * - MONTHLY_DAYS: up to N non-attendance days/month are paid leave
+ *   (N per employee, set by management — e.g. 4 or 8); beyond N is
+ *   absence. Approved paid leave consumes the same allowance.
+ * - NONE: every non-attendance day is absence.
+ * Approved unpaid leave is always absence-deducted. Night shifts
+ * crossing midnight attribute post-midnight punches to the shift
+ * start date; split shifts merge two sessions; flexible (غير محدد)
+ * counts hours with no late deduction. Schedule history rows make
+ * mid-period shift/policy changes apply from their effective date.
  */
 export async function computeMonthAttendance(
   db: Db,
@@ -143,13 +160,49 @@ export async function computeMonthAttendance(
   const start = monthStart(periodMonth);
   const end = monthEnd(periodMonth);
   const { paid: paidLeave, unpaid: unpaidLeave } = await getApprovedLeaveDays(db, propertyId, employeeId, start, end);
-  // Sessions: pair each IN with the next OUT (an OUT at 02:00 closes
-  // the previous day's IN — the summary day is the IN's day).
-  const events = await eventsInRange(db, propertyId, employeeId, addDays(start, -1), addDays(end, 1));
-  interface Session {
-    inEvent: AttendanceEventRow;
-    outEvent: AttendanceEventRow | null;
+
+  interface Sched {
+    shiftName: string; leavePolicy: string; weeklyRestDays: number;
+    restWeekday: number; restRotating: number; monthlyDays: number;
   }
+  const current: Sched = {
+    shiftName: emp.shift_name || 'MORNING',
+    leavePolicy: emp.leave_policy || 'WEEKLY',
+    weeklyRestDays: Number(emp.leave_weekly_rest_days ?? 1),
+    restWeekday: Number(emp.leave_rest_weekday ?? 5),
+    restRotating: Number(emp.leave_rest_rotating || 0),
+    monthlyDays: Number(emp.leave_monthly_days ?? 4)
+  };
+  let history: Array<Sched & { effectiveFrom: string }> = [];
+  try {
+    const rows = await db.prepare(
+      `SELECT * FROM employee_schedule_history WHERE property_id = ? AND employee_id = ? ORDER BY effective_from ASC, id ASC`
+    ).all(propertyId, employeeId) as Array<Record<string, unknown>>;
+    history = rows.map((r) => ({
+      shiftName: String(r.shift_name || 'MORNING'),
+      leavePolicy: String(r.leave_policy || 'WEEKLY'),
+      weeklyRestDays: Number(r.leave_weekly_rest_days ?? 1),
+      restWeekday: Number(r.leave_rest_weekday ?? 5),
+      restRotating: Number(r.leave_rest_rotating || 0),
+      monthlyDays: Number(r.leave_monthly_days ?? 4),
+      effectiveFrom: String(r.effective_from)
+    }));
+  } catch { history = []; }
+  const schedOn = (date: string): Sched => {
+    let chosen: Sched = history.length && history[0].effectiveFrom > date ? history[0] : current;
+    for (const h of history) if (h.effectiveFrom <= date) chosen = h;
+    return chosen;
+  };
+  const templateOn = (date: string) => {
+    const code = schedOn(date).shiftName;
+    return s.shiftTemplates?.[code] || {
+      code, labelAr: code, start: s.shiftStarts[code] || '08:00', end: s.shiftEnds[code] || '16:00',
+      secondStart: '', secondEnd: '', graceMinutes: s.lateGraceMinutes, flexible: code === 'FLEXIBLE'
+    };
+  };
+
+  const events = await eventsInRange(db, propertyId, employeeId, addDays(start, -1), addDays(end, 1));
+  interface Session { inEvent: AttendanceEventRow; outEvent: AttendanceEventRow | null }
   const sessions: Session[] = [];
   let open: AttendanceEventRow | null = null;
   for (const ev of events) {
@@ -163,79 +216,170 @@ export async function computeMonthAttendance(
   }
   if (open) sessions.push({ inEvent: open, outEvent: null });
 
-  const shiftStart = s.shiftStarts[emp.shift_name] || s.shiftStarts.MORNING || '08:00';
-  const shiftEnd = s.shiftEnds[emp.shift_name] || s.shiftEnds.MORNING || '16:00';
-  const startMin = timeToMinutes(shiftStart);
-  let endMin = timeToMinutes(shiftEnd);
-  if (endMin <= startMin) endMin += 24 * 60; // night shift ends next morning
+  // Attribute a session to its shift-start date: a night shift that
+  // starts in the evening and a punch in after midnight belongs to
+  // the previous date.
+  const sessionDay = (sess: Session): string => {
+    const date = sess.inEvent.event_date;
+    const tpl = templateOn(date);
+    if (!tpl.flexible && tpl.start && tpl.end) {
+      const startMin = timeToMinutes(tpl.start);
+      let endMin = timeToMinutes(tpl.end);
+      if (endMin <= startMin) endMin += 24 * 60;
+      const inMin = cairoMinutesOfDay(sess.inEvent.event_at);
+      if (endMin > 24 * 60 && inMin < endMin - 24 * 60 && startMin >= 12 * 60) return addDays(date, -1);
+    }
+    return date;
+  };
 
-  const byDay = new Map<string, DayAttendance>();
+  const byDay = new Map<string, DayAttendance & { sessionCount: number }>();
   const lateDays: Array<{ date: string; minutes: number }> = [];
   let overtimeHoursTotal = 0;
   for (const sess of sessions) {
-    const day = sess.inEvent.event_date;
+    const day = sessionDay(sess);
     if (day < start || day > end) continue;
-    const inMin = cairoMinutesOfDay(sess.inEvent.event_at);
-    const lateMinutes = Math.max(0, inMin - (startMin + s.lateGraceMinutes));
+    const tpl = templateOn(day);
+    const inMinRaw = cairoMinutesOfDay(sess.inEvent.event_at);
+    const dayOffset = sess.inEvent.event_date > day ? 24 * 60 : 0;
+    const inMin = inMinRaw + dayOffset;
+    const existing = byDay.get(day);
+    // Late: first session vs first period start; a split shift's
+    // second session vs the second period start. Flexible: never.
+    let lateMinutes = 0;
+    if (!tpl.flexible && tpl.start) {
+      const grace = tpl.graceMinutes ?? s.lateGraceMinutes;
+      if (!existing) {
+        lateMinutes = Math.max(0, inMin - (timeToMinutes(tpl.start) + grace));
+      } else if (tpl.secondStart) {
+        lateMinutes = Math.max(0, inMin - (timeToMinutes(tpl.secondStart) + grace));
+      }
+    }
     let overtimeHours = 0;
     let autoCheckout = false;
     let checkOutAt: string | null = null;
+    let workedHours = 0;
     if (sess.outEvent) {
       checkOutAt = sess.outEvent.event_at;
       autoCheckout = sess.outEvent.notes === 'AUTO_CHECKOUT';
-      if (s.overtimeEnabled && !autoCheckout) {
-        const outDay = sess.outEvent.event_date;
-        const dayDiff = Math.round((Date.parse(`${outDay}T00:00:00Z`) - Date.parse(`${day}T00:00:00Z`)) / 86400000);
-        const outMin = cairoMinutesOfDay(sess.outEvent.event_at) + dayDiff * 24 * 60;
+      workedHours = roundMoney(Math.max(0, (Date.parse(sess.outEvent.event_at) - Date.parse(sess.inEvent.event_at)) / 3600000));
+      if (s.overtimeEnabled && !autoCheckout && !tpl.flexible && tpl.end) {
+        const endTpl = tpl.secondEnd || tpl.end;
+        let endMin = timeToMinutes(endTpl);
+        if (endMin <= timeToMinutes(tpl.start)) endMin += 24 * 60;
+        const outDayDiff = Math.round((Date.parse(`${sess.outEvent.event_date}T00:00:00Z`) - Date.parse(`${day}T00:00:00Z`)) / 86400000);
+        const outMin = cairoMinutesOfDay(sess.outEvent.event_at) + outDayDiff * 24 * 60;
         overtimeHours = roundMoney(Math.max(0, (outMin - endMin) / 60));
       }
     }
     overtimeHoursTotal = roundMoney(overtimeHoursTotal + overtimeHours);
     if (lateMinutes > 0) lateDays.push({ date: day, minutes: lateMinutes });
-    byDay.set(day, {
-      date: day,
-      status: lateMinutes > 0 ? 'LATE' : 'PRESENT',
-      checkInAt: sess.inEvent.event_at,
-      checkOutAt,
-      lateMinutes,
-      overtimeHours,
-      missingCheckout: !sess.outEvent,
-      autoCheckout,
-      method: sess.inEvent.method
-    });
+    if (existing) {
+      existing.checkOutAt = checkOutAt ?? existing.checkOutAt;
+      existing.lateMinutes += lateMinutes;
+      existing.overtimeHours = roundMoney(existing.overtimeHours + overtimeHours);
+      existing.workedHours = roundMoney(existing.workedHours + workedHours);
+      existing.missingCheckout = !sess.outEvent;
+      existing.autoCheckout = autoCheckout;
+      existing.sessionCount++;
+      if (existing.lateMinutes > 0) existing.status = 'LATE';
+    } else {
+      byDay.set(day, {
+        date: day,
+        status: lateMinutes > 0 ? 'LATE' : 'PRESENT',
+        checkInAt: sess.inEvent.event_at,
+        checkOutAt,
+        lateMinutes,
+        overtimeHours,
+        workedHours,
+        shiftName: tpl.code,
+        missingCheckout: !sess.outEvent,
+        autoCheckout,
+        method: sess.inEvent.method,
+        sessionCount: 1
+      });
+    }
   }
+
+  const isRestDay = (date: string): boolean => {
+    const sch = schedOn(date);
+    if (sch.leavePolicy !== 'WEEKLY' || sch.weeklyRestDays <= 0) return false;
+    const dow = new Date(`${date}T00:00:00Z`).getUTCDay();
+    let base = sch.restWeekday;
+    if (sch.restRotating) {
+      const weekIndex = Math.floor(Date.parse(`${date}T00:00:00Z`) / (7 * 86400000));
+      base = ((sch.restWeekday + weekIndex) % 7 + 7) % 7;
+    }
+    for (let i = 0; i < sch.weeklyRestDays; i++) {
+      if (dow === (base + i) % 7) return true;
+    }
+    return false;
+  };
 
   const days: DayAttendance[] = [];
   let presentDays = 0;
+  let restDays = 0;
+  let absentDays = 0;
+  let paidLeaveUsed = 0;
+  let workedHoursTotal = 0;
+  // MONTHLY_DAYS allowance is per calendar month; use the schedule
+  // in force at month end for the allowance number.
+  const monthSched = schedOn(end);
+  const allowance = monthSched.leavePolicy === 'MONTHLY_DAYS' ? monthSched.monthlyDays : 0;
   for (let d = 1; d <= totalDays; d++) {
     const date = `${periodMonth}-${String(d).padStart(2, '0')}`;
+    const sch = schedOn(date);
     const sess = byDay.get(date);
+    const blank = { checkInAt: null, checkOutAt: null, lateMinutes: 0, overtimeHours: 0, workedHours: 0, shiftName: sch.shiftName, missingCheckout: false, autoCheckout: false, method: '' };
     if (sess) {
-      days.push(sess);
+      const { sessionCount: _sc, ...day } = sess;
+      days.push(day);
       presentDays++;
-    } else if (paidLeave.has(date)) {
-      days.push({ date, status: 'LEAVE', checkInAt: null, checkOutAt: null, lateMinutes: 0, overtimeHours: 0, missingCheckout: false, autoCheckout: false, method: '' });
-      presentDays++;
+      workedHoursTotal = roundMoney(workedHoursTotal + day.workedHours);
     } else if (unpaidLeave.has(date)) {
-      days.push({ date, status: 'LEAVE', checkInAt: null, checkOutAt: null, lateMinutes: 0, overtimeHours: 0, missingCheckout: false, autoCheckout: false, method: '' });
+      days.push({ date, status: 'LEAVE', ...blank });
+      absentDays++;
+    } else if (isRestDay(date)) {
+      days.push({ date, status: 'REST', ...blank });
+      restDays++;
+      presentDays++;
+    } else if (sch.leavePolicy === 'MONTHLY_DAYS') {
+      // Approved paid leave and plain non-attendance both draw on
+      // the employee's own monthly allowance; beyond it = absence.
+      if (paidLeaveUsed < allowance) {
+        days.push({ date, status: 'LEAVE', ...blank });
+        paidLeaveUsed++;
+        presentDays++;
+      } else {
+        days.push({ date, status: 'ABSENT', ...blank });
+        absentDays++;
+      }
+    } else if (paidLeave.has(date)) {
+      days.push({ date, status: 'LEAVE', ...blank });
+      paidLeaveUsed++;
+      presentDays++;
     } else {
-      days.push({ date, status: 'ABSENT', checkInAt: null, checkOutAt: null, lateMinutes: 0, overtimeHours: 0, missingCheckout: false, autoCheckout: false, method: '' });
+      days.push({ date, status: 'ABSENT', ...blank });
+      absentDays++;
     }
   }
-  // Unpaid-leave days sit inside absentDays (deduction applies, §3.2);
-  // paid-leave days are inside presentDays.
-  const absentDays = totalDays - presentDays;
   return {
     employeeId,
     periodMonth,
     days,
     presentDays,
     absentDays,
-    paidLeaveDays: [...paidLeave].filter((d) => d >= start && d <= end).length,
+    paidLeaveDays: paidLeaveUsed,
     unpaidLeaveDays: [...unpaidLeave].filter((d) => d >= start && d <= end).length,
     lateDays,
     lateMinutesTotal: lateDays.reduce((sum, l) => sum + l.minutes, 0),
-    overtimeHoursTotal
+    overtimeHoursTotal,
+    restDays,
+    workedHoursTotal,
+    leavePolicy: monthSched.leavePolicy,
+    shiftName: monthSched.shiftName,
+    leaveAllowance: allowance,
+    leaveUsed: paidLeaveUsed,
+    leaveRemaining: Math.max(0, allowance - paidLeaveUsed)
   };
 }
 
@@ -257,14 +401,16 @@ export async function syncAttendanceLogs(
        status = excluded.status, notes = excluded.notes, shift_name = excluded.shift_name`
   );
   for (const day of att.days) {
-    const notes = day.autoCheckout
+    const notes = day.status === 'REST'
+      ? 'راحة أسبوعية'
+      : day.autoCheckout
       ? 'خروج تلقائي — لم يسجل الموظف خروجه'
       : day.missingCheckout
         ? 'لم يسجل خروجًا'
         : day.status === 'LATE'
           ? `متأخر ${day.lateMinutes} دقيقة`
           : '';
-    await upsert.run(propertyId, employeeId, day.date, emp.shift_name, day.checkInAt, day.checkOutAt, day.status, notes);
+    await upsert.run(propertyId, employeeId, day.date, day.shiftName || emp.shift_name, day.checkInAt, day.checkOutAt, day.status === 'REST' ? 'LEAVE' : day.status, notes);
   }
 }
 
@@ -376,8 +522,13 @@ export async function recordAttendanceEvent(
   // Late flag for an IN (chargeable minutes beyond start + grace).
   let lateMinutes = 0;
   if (eventType === 'IN') {
-    const shiftStart = settings.shiftStarts[emp.shift_name] || settings.shiftStarts.MORNING || '08:00';
-    lateMinutes = Math.max(0, cairoMinutesOfDay(eventAtIso) - (timeToMinutes(shiftStart) + settings.lateGraceMinutes));
+    const tpl = settings.shiftTemplates?.[emp.shift_name];
+    if (tpl && !tpl.flexible && tpl.start) {
+      lateMinutes = Math.max(0, cairoMinutesOfDay(eventAtIso) - (timeToMinutes(tpl.start) + (tpl.graceMinutes ?? settings.lateGraceMinutes)));
+    } else if (!tpl) {
+      const shiftStart = settings.shiftStarts[emp.shift_name] || settings.shiftStarts.MORNING || '08:00';
+      lateMinutes = Math.max(0, cairoMinutesOfDay(eventAtIso) - (timeToMinutes(shiftStart) + settings.lateGraceMinutes));
+    }
   }
   // Sync the event's month — and, for an OUT closing yesterday's IN,
   // the IN's month too (a 02:00 OUT belongs to the previous day).

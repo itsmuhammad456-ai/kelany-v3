@@ -187,7 +187,8 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
         // checked at check-in/out moment only; salary-visibility toggle.
         hotel_latitude: s.hotel_latitude ?? '', hotel_longitude: s.hotel_longitude ?? '',
         hotel_geofence_radius_m: Number(s.hotel_geofence_radius_m ?? 150),
-        hr_employee_sees_own_salary: s.hr_employee_sees_own_salary !== '0'
+        hr_employee_sees_own_salary: s.hr_employee_sees_own_salary !== '0',
+        hr_shift_start_MORNING: s.hr_shift_start_MORNING || '08:00', hr_shift_end_MORNING: s.hr_shift_end_MORNING || '16:00', hr_shift_grace_MORNING: Number(s.hr_shift_grace_MORNING ?? 15), hr_shift_start_DAY: s.hr_shift_start_DAY || '09:00', hr_shift_end_DAY: s.hr_shift_end_DAY || '17:00', hr_shift_grace_DAY: Number(s.hr_shift_grace_DAY ?? 15), hr_shift_start_EVENING: s.hr_shift_start_EVENING || '16:00', hr_shift_end_EVENING: s.hr_shift_end_EVENING || '00:00', hr_shift_grace_EVENING: Number(s.hr_shift_grace_EVENING ?? 15), hr_shift_start_NIGHT: s.hr_shift_start_NIGHT || '22:00', hr_shift_end_NIGHT: s.hr_shift_end_NIGHT || '06:00', hr_shift_grace_NIGHT: Number(s.hr_shift_grace_NIGHT ?? 15), hr_shift_start_SAHAR: s.hr_shift_start_SAHAR || '00:00', hr_shift_end_SAHAR: s.hr_shift_end_SAHAR || '08:00', hr_shift_grace_SAHAR: Number(s.hr_shift_grace_SAHAR ?? 15), hr_shift_start_SPLIT: s.hr_shift_start_SPLIT || '08:00', hr_shift_end_SPLIT: s.hr_shift_end_SPLIT || '12:00', hr_shift_grace_SPLIT: Number(s.hr_shift_grace_SPLIT ?? 15), hr_shift_start2_SPLIT: s.hr_shift_start2_SPLIT || '16:00', hr_shift_end2_SPLIT: s.hr_shift_end2_SPLIT || '20:00', hr_default_leave_policy: s.hr_default_leave_policy || 'WEEKLY', hr_default_monthly_leave_days: Number(s.hr_default_monthly_leave_days ?? 4), hr_default_weekly_rest_days: Number(s.hr_default_weekly_rest_days ?? 1)
       }
     }[section] || {};
     setForm(base);
@@ -282,6 +283,14 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
       settings.hotel_longitude = String(form.hotel_longitude ?? '');
       settings.hotel_geofence_radius_m = String(Number(form.hotel_geofence_radius_m ?? 150));
       settings.hr_employee_sees_own_salary = form.hr_employee_sees_own_salary ? '1' : '0';
+      settings.hr_shift_start_MORNING = String(form.hr_shift_start_MORNING || '08:00'); settings.hr_shift_end_MORNING = String(form.hr_shift_end_MORNING || '16:00'); settings.hr_shift_grace_MORNING = String(Number(form.hr_shift_grace_MORNING ?? 15));
+      settings.hr_shift_start_DAY = String(form.hr_shift_start_DAY || '09:00'); settings.hr_shift_end_DAY = String(form.hr_shift_end_DAY || '17:00'); settings.hr_shift_grace_DAY = String(Number(form.hr_shift_grace_DAY ?? 15));
+      settings.hr_shift_start_EVENING = String(form.hr_shift_start_EVENING || '16:00'); settings.hr_shift_end_EVENING = String(form.hr_shift_end_EVENING || '00:00'); settings.hr_shift_grace_EVENING = String(Number(form.hr_shift_grace_EVENING ?? 15));
+      settings.hr_shift_start_NIGHT = String(form.hr_shift_start_NIGHT || '22:00'); settings.hr_shift_end_NIGHT = String(form.hr_shift_end_NIGHT || '06:00'); settings.hr_shift_grace_NIGHT = String(Number(form.hr_shift_grace_NIGHT ?? 15));
+      settings.hr_shift_start_SAHAR = String(form.hr_shift_start_SAHAR || '00:00'); settings.hr_shift_end_SAHAR = String(form.hr_shift_end_SAHAR || '08:00'); settings.hr_shift_grace_SAHAR = String(Number(form.hr_shift_grace_SAHAR ?? 15));
+      settings.hr_shift_start_SPLIT = String(form.hr_shift_start_SPLIT || '08:00'); settings.hr_shift_end_SPLIT = String(form.hr_shift_end_SPLIT || '12:00'); settings.hr_shift_grace_SPLIT = String(Number(form.hr_shift_grace_SPLIT ?? 15));
+      settings.hr_shift_start2_SPLIT = String(form.hr_shift_start2_SPLIT || '16:00'); settings.hr_shift_end2_SPLIT = String(form.hr_shift_end2_SPLIT || '20:00');
+      settings.hr_default_leave_policy = String(form.hr_default_leave_policy || 'WEEKLY'); settings.hr_default_monthly_leave_days = String(Number(form.hr_default_monthly_leave_days ?? 4)); settings.hr_default_weekly_rest_days = String(Number(form.hr_default_weekly_rest_days ?? 1));
     } else {
       for (const [k, v] of Object.entries(form)) body[k] = v;
     }
@@ -697,6 +706,39 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
                       <option value="cash">{ar ? 'تبقى — يدفع نقداً' : 'Left — paid in cash'}</option>
                     </select>
                   ))}
+                <h4 className="font-extrabold text-sm pt-2">{ar ? 'قوالب الورديات وأنظمة الإجازة' : 'Shift templates & leave systems'}</h4>
+                <p className="text-[11px] text-slate-500 -mt-1">{ar ? 'صباحي/مسائي/ليلي/سهر/بيني بفترتين، وغير المحدد ساعات فقط بلا خصم تأخير. السماح الافتراضي 15 دقيقة ثم خصم بالدقيقة. نظام الإجازة وعدد أيامها يتحدد لكل موظف من ملفه.' : 'Templates with grace; flexible counts hours only. Leave system is per employee.'}</p>
+                <div className="grid grid-cols-3 gap-3">
+                  {field('صباحي — بداية', <input type="time" className={inputCls} value={String(form.hr_shift_start_MORNING || '08:00')} onChange={(e) => set('hr_shift_start_MORNING', e.target.value)} />)}
+                  {field('صباحي — نهاية', <input type="time" className={inputCls} value={String(form.hr_shift_end_MORNING || '16:00')} onChange={(e) => set('hr_shift_end_MORNING', e.target.value)} />)}
+                  {field('صباحي — سماح (دقيقة)', <input type="number" min={0} max={180} className={inputCls} value={Number(form.hr_shift_grace_MORNING ?? 15)} onChange={(e) => set('hr_shift_grace_MORNING', Number(e.target.value))} />)}
+                  {field('نهاري — بداية', <input type="time" className={inputCls} value={String(form.hr_shift_start_DAY || '09:00')} onChange={(e) => set('hr_shift_start_DAY', e.target.value)} />)}
+                  {field('نهاري — نهاية', <input type="time" className={inputCls} value={String(form.hr_shift_end_DAY || '17:00')} onChange={(e) => set('hr_shift_end_DAY', e.target.value)} />)}
+                  {field('نهاري — سماح (دقيقة)', <input type="number" min={0} max={180} className={inputCls} value={Number(form.hr_shift_grace_DAY ?? 15)} onChange={(e) => set('hr_shift_grace_DAY', Number(e.target.value))} />)}
+                  {field('مسائي — بداية', <input type="time" className={inputCls} value={String(form.hr_shift_start_EVENING || '16:00')} onChange={(e) => set('hr_shift_start_EVENING', e.target.value)} />)}
+                  {field('مسائي — نهاية', <input type="time" className={inputCls} value={String(form.hr_shift_end_EVENING || '00:00')} onChange={(e) => set('hr_shift_end_EVENING', e.target.value)} />)}
+                  {field('مسائي — سماح (دقيقة)', <input type="number" min={0} max={180} className={inputCls} value={Number(form.hr_shift_grace_EVENING ?? 15)} onChange={(e) => set('hr_shift_grace_EVENING', Number(e.target.value))} />)}
+                  {field('ليلي — بداية', <input type="time" className={inputCls} value={String(form.hr_shift_start_NIGHT || '22:00')} onChange={(e) => set('hr_shift_start_NIGHT', e.target.value)} />)}
+                  {field('ليلي — نهاية', <input type="time" className={inputCls} value={String(form.hr_shift_end_NIGHT || '06:00')} onChange={(e) => set('hr_shift_end_NIGHT', e.target.value)} />)}
+                  {field('ليلي — سماح (دقيقة)', <input type="number" min={0} max={180} className={inputCls} value={Number(form.hr_shift_grace_NIGHT ?? 15)} onChange={(e) => set('hr_shift_grace_NIGHT', Number(e.target.value))} />)}
+                  {field('سهر — بداية', <input type="time" className={inputCls} value={String(form.hr_shift_start_SAHAR || '00:00')} onChange={(e) => set('hr_shift_start_SAHAR', e.target.value)} />)}
+                  {field('سهر — نهاية', <input type="time" className={inputCls} value={String(form.hr_shift_end_SAHAR || '08:00')} onChange={(e) => set('hr_shift_end_SAHAR', e.target.value)} />)}
+                  {field('سهر — سماح (دقيقة)', <input type="number" min={0} max={180} className={inputCls} value={Number(form.hr_shift_grace_SAHAR ?? 15)} onChange={(e) => set('hr_shift_grace_SAHAR', Number(e.target.value))} />)}
+                  {field('بيني — بداية', <input type="time" className={inputCls} value={String(form.hr_shift_start_SPLIT || '08:00')} onChange={(e) => set('hr_shift_start_SPLIT', e.target.value)} />)}
+                  {field('بيني — نهاية', <input type="time" className={inputCls} value={String(form.hr_shift_end_SPLIT || '12:00')} onChange={(e) => set('hr_shift_end_SPLIT', e.target.value)} />)}
+                  {field('بيني — سماح (دقيقة)', <input type="number" min={0} max={180} className={inputCls} value={Number(form.hr_shift_grace_SPLIT ?? 15)} onChange={(e) => set('hr_shift_grace_SPLIT', Number(e.target.value))} />)}
+                  {field('بيني — بداية الفترة الثانية', <input type="time" className={inputCls} value={String(form.hr_shift_start2_SPLIT || '16:00')} onChange={(e) => set('hr_shift_start2_SPLIT', e.target.value)} />)}
+                  {field('بيني — نهاية الفترة الثانية', <input type="time" className={inputCls} value={String(form.hr_shift_end2_SPLIT || '20:00')} onChange={(e) => set('hr_shift_end2_SPLIT', e.target.value)} />)}
+                  {field(ar ? 'نظام الإجازة الافتراضي للموظف الجديد' : 'Default leave system', (
+                    <select className={inputCls} value={String(form.hr_default_leave_policy || 'WEEKLY')} onChange={(e) => set('hr_default_leave_policy', e.target.value)}>
+                      <option value="WEEKLY">{ar ? 'إجازة أسبوعية' : 'Weekly'}</option>
+                      <option value="MONTHLY_DAYS">{ar ? 'عدد أيام في الشهر' : 'Days/month'}</option>
+                      <option value="NONE">{ar ? 'بدون إجازة' : 'None'}</option>
+                    </select>
+                  ))}
+                  {field(ar ? 'أيام الإجازة الشهرية الافتراضية' : 'Default monthly leave days', <input type="number" min={0} max={31} className={inputCls} value={Number(form.hr_default_monthly_leave_days ?? 4)} onChange={(e) => set('hr_default_monthly_leave_days', Number(e.target.value))} />)}
+                  {field(ar ? 'أيام الراحة الأسبوعية الافتراضية' : 'Default weekly rest days', <input type="number" min={0} max={6} className={inputCls} value={Number(form.hr_default_weekly_rest_days ?? 1)} onChange={(e) => set('hr_default_weekly_rest_days', Number(e.target.value))} />)}
+                </div>
                 <h4 className="font-extrabold text-sm pt-2">{ar ? 'موقع الفندق ونطاق الحضور' : 'Hotel location & attendance geofence'}</h4>
                 <p className="text-[11px] text-slate-500 -mt-1">{ar ? 'يُفحص موقع الموظف لحظة التسجيل فقط — لا تتبع مستمر. اضغط «التقط موقعي» وأنت داخل الفندق لملء الإحداثيات تلقائياً.' : 'Checked only at the check-in/out moment — no continuous tracking. Tap “Capture my location” while inside the hotel to fill the coordinates automatically.'}</p>
                 <div className="grid grid-cols-2 gap-3">

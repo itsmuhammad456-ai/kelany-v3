@@ -85,6 +85,11 @@ export interface Employee {
   username?: string | null;
   default_container_id?: number | null;
   device_person_id?: string;
+  leave_policy?: string;
+  leave_weekly_rest_days?: number;
+  leave_rest_weekday?: number;
+  leave_rest_rotating?: number;
+  leave_monthly_days?: number;
   qr_token_version?: number;
   terminated_at?: string | null;
   // computed (server-side, may be absent)

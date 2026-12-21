@@ -306,7 +306,7 @@ test('payroll from fingerprint punches: present/absent/late feed the salary line
       method: 'POST', token: mgr,
       body: {
         employeeCode: 'TST-DEV-PAY', fullName: 'موظف اختبار مرتب', department: 'frontdesk',
-        jobTitle: 'اختبار', baseSalary: 3000, shiftName: 'MORNING', devicePersonId: '9100'
+        jobTitle: 'اختبار', baseSalary: 3000, shiftName: 'MORNING', devicePersonId: '9100', leavePolicy: 'NONE' // no leave system: 4 non-attendance days deduct
       }
     });
     assert.equal(emp.status, 201, JSON.stringify(emp.json));

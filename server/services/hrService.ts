@@ -72,7 +72,44 @@ export interface HrSettings {
   buffetSettleDefault: 'payroll' | 'cash';
   shiftStarts: Record<string, string>;
   shiftEnds: Record<string, string>;
+  /** Editable shift templates (تطبيق الوردية) keyed by code. */
+  shiftTemplates: Record<string, ShiftTemplate>;
+  defaultLeavePolicy: LeavePolicy;
+  defaultMonthlyLeaveDays: number;
+  defaultWeeklyRestDays: number;
 }
+
+export type LeavePolicy = 'WEEKLY' | 'MONTHLY_DAYS' | 'NONE';
+
+export interface ShiftTemplate {
+  code: string;
+  labelAr: string;
+  start: string;
+  end: string;
+  /** Split shift (بيني): second period, '' when not split. */
+  secondStart: string;
+  secondEnd: string;
+  graceMinutes: number;
+  flexible: boolean;
+}
+
+export const SHIFT_CODES = ['MORNING', 'DAY', 'EVENING', 'NIGHT', 'SAHAR', 'SPLIT', 'FLEXIBLE'] as const;
+export const SHIFT_LABELS_AR: Record<string, string> = {
+  MORNING: 'صباحي', DAY: 'نهاري', EVENING: 'مسائي', NIGHT: 'ليلي',
+  SAHAR: 'سهر', SPLIT: 'بيني (مقسوم)', FLEXIBLE: 'غير محدد'
+};
+export const LEAVE_POLICY_LABELS_AR: Record<string, string> = {
+  WEEKLY: 'إجازة أسبوعية', MONTHLY_DAYS: 'عدد أيام في الشهر', NONE: 'بدون إجازة'
+};
+const SHIFT_DEFAULTS: Record<string, { start: string; end: string; secondStart: string; secondEnd: string }> = {
+  MORNING: { start: '08:00', end: '16:00', secondStart: '', secondEnd: '' },
+  DAY: { start: '09:00', end: '17:00', secondStart: '', secondEnd: '' },
+  EVENING: { start: '16:00', end: '00:00', secondStart: '', secondEnd: '' },
+  NIGHT: { start: '22:00', end: '06:00', secondStart: '', secondEnd: '' },
+  SAHAR: { start: '00:00', end: '08:00', secondStart: '', secondEnd: '' },
+  SPLIT: { start: '08:00', end: '12:00', secondStart: '16:00', secondEnd: '20:00' },
+  FLEXIBLE: { start: '', end: '', secondStart: '', secondEnd: '' }
+};
 
 export async function getHrSettings(db: Db, propertyId: number): Promise<HrSettings> {
   const num = async (key: string, def: number): Promise<number> => {
@@ -82,13 +119,28 @@ export async function getHrSettings(db: Db, propertyId: number): Promise<HrSetti
   const mode = await getSetting(db, propertyId, 'hr_late_deduction_mode', 'per_minute');
   const absenceRaw = (await getSetting(db, propertyId, 'hr_absence_deduction_per_day', '')).trim();
   const absenceNum = absenceRaw === '' ? NaN : Number(absenceRaw);
-  const shiftNames = ['MORNING', 'DAY', 'EVENING', 'NIGHT'];
   const shiftStarts: Record<string, string> = {};
   const shiftEnds: Record<string, string> = {};
-  for (const s of shiftNames) {
-    shiftStarts[s] = await getSetting(db, propertyId, `hr_shift_start_${s}`, s === 'MORNING' ? '08:00' : s === 'DAY' ? '09:00' : s === 'EVENING' ? '16:00' : '22:00');
-    shiftEnds[s] = await getSetting(db, propertyId, `hr_shift_end_${s}`, s === 'MORNING' ? '16:00' : s === 'DAY' ? '17:00' : s === 'EVENING' ? '00:00' : '06:00');
+  const shiftTemplates: Record<string, ShiftTemplate> = {};
+  const globalGrace = await num('hr_late_grace_minutes', 15);
+  for (const code of SHIFT_CODES) {
+    const d = SHIFT_DEFAULTS[code];
+    const start = await getSetting(db, propertyId, `hr_shift_start_${code}`, d.start);
+    const end = await getSetting(db, propertyId, `hr_shift_end_${code}`, d.end);
+    shiftStarts[code] = start || '08:00';
+    shiftEnds[code] = end || '16:00';
+    shiftTemplates[code] = {
+      code,
+      labelAr: SHIFT_LABELS_AR[code],
+      start,
+      end,
+      secondStart: await getSetting(db, propertyId, `hr_shift_start2_${code}`, d.secondStart),
+      secondEnd: await getSetting(db, propertyId, `hr_shift_end2_${code}`, d.secondEnd),
+      graceMinutes: await num(`hr_shift_grace_${code}`, globalGrace),
+      flexible: code === 'FLEXIBLE'
+    };
   }
+  const defaultPolicyRaw = await getSetting(db, propertyId, 'hr_default_leave_policy', 'WEEKLY');
   return {
     payDay: Math.min(28, Math.max(1, await num('hr_pay_day', 28))),
     workdaysPerMonth: await num('hr_workdays_per_month', 30) || 30,
@@ -110,7 +162,11 @@ export async function getHrSettings(db: Db, propertyId: number): Promise<HrSetti
     autoCheckoutTime: await getSetting(db, propertyId, 'hr_auto_checkout_time', '23:59'),
     buffetSettleDefault: await getSetting(db, propertyId, 'hr_buffet_settle_default', 'payroll') === 'cash' ? 'cash' : 'payroll',
     shiftStarts,
-    shiftEnds
+    shiftEnds,
+    shiftTemplates,
+    defaultLeavePolicy: (['WEEKLY', 'MONTHLY_DAYS', 'NONE'].includes(defaultPolicyRaw) ? defaultPolicyRaw : 'WEEKLY') as LeavePolicy,
+    defaultMonthlyLeaveDays: Math.max(0, await num('hr_default_monthly_leave_days', 4)),
+    defaultWeeklyRestDays: Math.max(0, Math.min(6, await num('hr_default_weekly_rest_days', 1)))
   };
 }
 
@@ -214,6 +270,47 @@ export interface EmployeeRow {
   qr_token_version: number;
   default_container_id: number | null;
   device_person_id?: string;
+  leave_policy?: string;
+  leave_weekly_rest_days?: number;
+  leave_rest_weekday?: number;
+  leave_rest_rotating?: number;
+  leave_monthly_days?: number;
+}
+
+export interface ScheduleInput {
+  shiftName?: string;
+  leavePolicy?: string;
+  leaveWeeklyRestDays?: number;
+  leaveRestWeekday?: number;
+  leaveRestRotating?: boolean;
+  leaveMonthlyDays?: number;
+  scheduleEffectiveFrom?: string;
+}
+
+export function normalizeSchedule(input: ScheduleInput, base?: Partial<EmployeeRow>, settings?: HrSettings) {
+  const policyRaw = String(input.leavePolicy ?? base?.leave_policy ?? settings?.defaultLeavePolicy ?? 'WEEKLY').toUpperCase();
+  const leavePolicy: LeavePolicy = (['WEEKLY', 'MONTHLY_DAYS', 'NONE'].includes(policyRaw) ? policyRaw : 'WEEKLY') as LeavePolicy;
+  const shiftRaw = String(input.shiftName ?? base?.shift_name ?? 'MORNING').toUpperCase();
+  return {
+    shiftName: (SHIFT_CODES as readonly string[]).includes(shiftRaw) ? shiftRaw : 'MORNING',
+    leavePolicy,
+    leaveWeeklyRestDays: Math.max(0, Math.min(6, Math.round(Number(input.leaveWeeklyRestDays ?? base?.leave_weekly_rest_days ?? settings?.defaultWeeklyRestDays ?? 1)) || 0)),
+    leaveRestWeekday: ((Math.round(Number(input.leaveRestWeekday ?? base?.leave_rest_weekday ?? 5)) % 7) + 7) % 7,
+    leaveRestRotating: input.leaveRestRotating !== undefined ? (input.leaveRestRotating ? 1 : 0) : Number(base?.leave_rest_rotating || 0),
+    leaveMonthlyDays: Math.max(0, Math.min(31, Math.round(Number(input.leaveMonthlyDays ?? base?.leave_monthly_days ?? settings?.defaultMonthlyLeaveDays ?? 4)) || 0))
+  };
+}
+
+export async function recordScheduleHistory(
+  db: Db, propertyId: number, employeeId: number,
+  sched: ReturnType<typeof normalizeSchedule>, effectiveFrom: string, actorId: number
+): Promise<void> {
+  await db.prepare(
+    `INSERT INTO employee_schedule_history
+       (property_id, employee_id, shift_name, leave_policy, leave_weekly_rest_days, leave_rest_weekday, leave_rest_rotating, leave_monthly_days, effective_from, changed_by)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(propertyId, employeeId, sched.shiftName, sched.leavePolicy, sched.leaveWeeklyRestDays,
+    sched.leaveRestWeekday, sched.leaveRestRotating, sched.leaveMonthlyDays, effectiveFrom, actorId);
 }
 
 export async function getEmployeeOrThrow(db: Db, propertyId: number, employeeId: number): Promise<EmployeeRow> {
@@ -297,7 +394,7 @@ export async function createEmployee(
     userId?: number | null;
     defaultContainerId?: number | null;
     devicePersonId?: string;
-  },
+  } & ScheduleInput,
   actor: AuthUser
 ): Promise<EmployeeRow> {
   const code = String(input.employeeCode || '').trim();
@@ -316,20 +413,23 @@ export async function createEmployee(
   await assertDevicePersonFree(db, propertyId, devicePersonId);
   const allowances = parseAllowances(JSON.stringify(input.allowances || []));
   const hireDate = input.hireDate || formatDateISO();
+  const sched = normalizeSchedule(input, undefined, await getHrSettings(db, propertyId));
   const res = await db
     .prepare(
-      `INSERT INTO employees (property_id, employee_code, user_id, full_name, department, job_title, phone, hire_date, base_salary, shift_name, national_id, allowances_json, salary_effective_from, default_container_id, device_person_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO employees (property_id, employee_code, user_id, full_name, department, job_title, phone, hire_date, base_salary, shift_name, national_id, allowances_json, salary_effective_from, default_container_id, device_person_id, leave_policy, leave_weekly_rest_days, leave_rest_weekday, leave_rest_rotating, leave_monthly_days)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       propertyId, code, userId, name, String(input.department || ''), String(input.jobTitle || ''),
-      String(input.phone || ''), hireDate, roundMoney(Number(input.baseSalary)), String(input.shiftName || 'MORNING'),
+      String(input.phone || ''), hireDate, roundMoney(Number(input.baseSalary)), sched.shiftName,
       String(input.nationalId || ''), JSON.stringify(allowances),
       input.salaryEffectiveFrom || hireDate,
       input.defaultContainerId ? Number(input.defaultContainerId) : null,
-      devicePersonId
+      devicePersonId, sched.leavePolicy, sched.leaveWeeklyRestDays, sched.leaveRestWeekday,
+      sched.leaveRestRotating, sched.leaveMonthlyDays
     );
   const id = Number(res.lastInsertRowid);
+  await recordScheduleHistory(db, propertyId, id, sched, input.scheduleEffectiveFrom || hireDate, actor.id);
   await db.prepare(
     `INSERT INTO employee_salary_history (property_id, employee_id, base_salary, allowances_json, effective_from, changed_by, reason)
      VALUES (?, ?, ?, ?, ?, ?, ?)`
@@ -361,7 +461,7 @@ export async function updateEmployee(
     defaultContainerId?: number | null;
     devicePersonId?: string;
     salaryChangeReason?: string;
-  },
+  } & ScheduleInput,
   actor: AuthUser
 ): Promise<EmployeeRow> {
   const before = await getEmployeeOrThrow(db, propertyId, employeeId);
@@ -378,11 +478,20 @@ export async function updateEmployee(
     input.allowances !== undefined ? JSON.stringify(parseAllowances(JSON.stringify(input.allowances))) : before.allowances_json;
   const salaryChanged = nextBase !== before.base_salary || nextAllowancesJson !== before.allowances_json;
   const effectiveFrom = input.salaryEffectiveFrom || input.hireDate || formatDateISO();
+  const sched = normalizeSchedule(input, before);
+  const scheduleChanged =
+    sched.shiftName !== before.shift_name || sched.leavePolicy !== (before.leave_policy || 'WEEKLY') ||
+    sched.leaveWeeklyRestDays !== Number(before.leave_weekly_rest_days ?? 1) ||
+    sched.leaveRestWeekday !== Number(before.leave_rest_weekday ?? 5) ||
+    sched.leaveRestRotating !== Number(before.leave_rest_rotating || 0) ||
+    sched.leaveMonthlyDays !== Number(before.leave_monthly_days ?? 4);
   await db.prepare(
     `UPDATE employees SET
        full_name = ?, department = ?, job_title = ?, phone = ?, hire_date = ?,
        base_salary = ?, shift_name = ?, national_id = ?, allowances_json = ?,
-       salary_effective_from = ?, user_id = ?, default_container_id = ?, device_person_id = ?
+       salary_effective_from = ?, user_id = ?, default_container_id = ?, device_person_id = ?,
+       leave_policy = ?, leave_weekly_rest_days = ?, leave_rest_weekday = ?,
+       leave_rest_rotating = ?, leave_monthly_days = ?
      WHERE id = ? AND property_id = ?`
   ).run(
     input.fullName !== undefined ? String(input.fullName) : before.full_name,
@@ -391,15 +500,20 @@ export async function updateEmployee(
     input.phone !== undefined ? String(input.phone) : before.phone,
     input.hireDate !== undefined ? String(input.hireDate) : before.hire_date,
     nextBase,
-    input.shiftName !== undefined ? String(input.shiftName) : before.shift_name,
+    sched.shiftName,
     input.nationalId !== undefined ? String(input.nationalId) : before.national_id,
     nextAllowancesJson,
     salaryChanged ? effectiveFrom : before.salary_effective_from,
     input.userId !== undefined ? (input.userId === null ? null : Number(input.userId)) : before.user_id,
     input.defaultContainerId !== undefined ? (input.defaultContainerId ? Number(input.defaultContainerId) : null) : before.default_container_id,
     input.devicePersonId !== undefined ? String(input.devicePersonId || '').trim() : (before.device_person_id || ''),
+    sched.leavePolicy, sched.leaveWeeklyRestDays, sched.leaveRestWeekday,
+    sched.leaveRestRotating, sched.leaveMonthlyDays,
     employeeId, propertyId
   );
+  if (scheduleChanged) {
+    await recordScheduleHistory(db, propertyId, employeeId, sched, input.scheduleEffectiveFrom || formatDateISO(), actor.id);
+  }
   if (salaryChanged) {
     // A mid-month raise never rewrites past runs: the run uses the
     // salary row effective on the 1st of the month (§1.5).

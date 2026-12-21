@@ -136,7 +136,10 @@ hrRouter.post('/hr/employees', requireAuth, requirePermission('hr.employees.mana
       salaryEffectiveFrom: b.salaryEffectiveFrom,
       userId: b.userId,
       defaultContainerId: b.defaultContainerId,
-      devicePersonId: b.devicePersonId ?? b.device_person_id
+      devicePersonId: b.devicePersonId ?? b.device_person_id,
+      leavePolicy: b.leavePolicy, leaveWeeklyRestDays: b.leaveWeeklyRestDays,
+      leaveRestWeekday: b.leaveRestWeekday, leaveRestRotating: b.leaveRestRotating,
+      leaveMonthlyDays: b.leaveMonthlyDays, scheduleEffectiveFrom: b.scheduleEffectiveFrom
     }, req.user!);
     return { statusCode: 201, body: { id: emp.id, employee: emp } };
   });
@@ -165,6 +168,9 @@ hrRouter.put('/hr/employees/:id', requireAuth, requirePermission('hr.employees.m
       userId: b.userId,
       defaultContainerId: b.defaultContainerId,
       devicePersonId: b.devicePersonId ?? b.device_person_id,
+      leavePolicy: b.leavePolicy, leaveWeeklyRestDays: b.leaveWeeklyRestDays,
+      leaveRestWeekday: b.leaveRestWeekday, leaveRestRotating: b.leaveRestRotating,
+      leaveMonthlyDays: b.leaveMonthlyDays, scheduleEffectiveFrom: b.scheduleEffectiveFrom,
       salaryChangeReason: b.salaryChangeReason
     }, req.user!);
     return { body: { employee: emp } };
@@ -375,6 +381,18 @@ hrRouter.post('/hr/attendance/auto-checkout', requireAuth, requirePermission('hr
 });
 
 // ===== LEAVES =====
+
+hrRouter.get('/hr/employees/:id/leave-balance', requireAuth, requirePermission('hr.attendance.view'), async (req: AuthedRequest, res) => {
+  const db = getDb();
+  const month = String(req.query.month || new Date().toISOString().slice(0, 7));
+  const att = await computeMonthAttendance(db, req.user!.propertyId, Number(req.params.id), month);
+  res.json({
+    month, leavePolicy: att.leavePolicy, shiftName: att.shiftName,
+    allowance: att.leaveAllowance, used: att.leaveUsed, remaining: att.leaveRemaining,
+    restDays: att.restDays, presentDays: att.presentDays, absentDays: att.absentDays,
+    workedHours: att.workedHoursTotal
+  });
+});
 
 hrRouter.get('/hr/leaves', requireAuth, requirePermission('hr.attendance.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
@@ -803,7 +821,9 @@ hrRouter.get('/hr/attendance/month-report/export', requireAuth, requirePermissio
   const timeFmt = new Intl.DateTimeFormat('en-GB', {
     timeZone: 'Africa/Cairo', hour: '2-digit', minute: '2-digit', hour12: false
   });
-  const statusAr: Record<string, string> = { PRESENT: 'حاضر', LATE: 'متأخر', ABSENT: 'غائب', LEAVE: 'إجازة' };
+  const statusAr: Record<string, string> = { PRESENT: 'حاضر', LATE: 'متأخر', ABSENT: 'غائب', LEAVE: 'إجازة', REST: 'راحة أسبوعية' };
+  const policyAr: Record<string, string> = { WEEKLY: 'إجازة أسبوعية', MONTHLY_DAYS: 'عدد أيام في الشهر', NONE: 'بدون إجازة' };
+  const shiftAr: Record<string, string> = { MORNING: 'صباحي', DAY: 'نهاري', EVENING: 'مسائي', NIGHT: 'ليلي', SAHAR: 'سهر', SPLIT: 'بيني', FLEXIBLE: 'غير محدد' };
   const methodAr: Record<string, string> = {
     FINGERPRINT: 'جهاز البصمة', QR: 'QR', MANUAL: 'يدوي', KIOSK_PIN: 'لوحة أرقام'
   };
@@ -815,7 +835,11 @@ hrRouter.get('/hr/attendance/month-report/export', requireAuth, requirePermissio
       'الموظف': emp.full_name,
       'الكود': emp.employee_code,
       'القسم': emp.department || '',
-      'الوردية': emp.shift_name || '',
+      'الوردية': shiftAr[att.shiftName] || att.shiftName,
+      'نظام الإجازة': policyAr[att.leavePolicy] || att.leavePolicy,
+      'أيام الراحة': att.restDays,
+      'رصيد الإجازة (متبقي)': att.leavePolicy === 'MONTHLY_DAYS' ? att.leaveRemaining : '',
+      'ساعات الشغل': att.workedHoursTotal,
       'أيام الحضور': att.presentDays,
       'أيام الغياب': att.absentDays,
       'إجازة مدفوعة': att.paidLeaveDays,

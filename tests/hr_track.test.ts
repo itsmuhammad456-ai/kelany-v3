@@ -260,6 +260,10 @@ test('worked example: 6000 + 500 − 400 − 22.5 − 1000 − 300 = 4777.5, ful
     assert.equal(portionBalance(db, ctx.pid, ctx.egpContainerId, ctx.mainBoxId), portionBefore - 1000);
     assert.ok(trialBalanceBalanced(db, ctx.pid));
 
+    // Seed employees: no leave system, so a fully-absent month is
+    // exactly 0 (migration 057 defaults new employees to WEEKLY
+    // rest, which is paid — that is covered in leave_policies_shifts).
+    db.prepare(`UPDATE employees SET leave_policy = 'NONE' WHERE id != ?`).run(empId);
     // Draft run for 2026-11 — the worked example line.
     const runRes = await ctx.api('/api/hr/payroll/runs', { method: 'POST', token: ctx.hr, body: { periodMonth: '2026-11' } });
     assert.equal(runRes.status, 201, `Create run failed: ${JSON.stringify(runRes.json)}`);
@@ -490,7 +494,11 @@ test('manual check-in: receptionist fallback when QR/camera fails (§11.2 Q10)',
     // The day shows as present in the month view (IN + OUT today).
     const month = await ctx.api(`/api/hr/attendance/month?employeeId=${empId}&month=${new Date().toISOString().slice(0, 7)}`, { token: ctx.mgr });
     assert.equal(month.status, 200);
-    assert.equal((month.json as { attendance: { presentDays: number } }).attendance.presentDays, 1);
+    // presentDays includes paid weekly-rest days (migration 057);
+    // today itself must be a present day with the manual IN/OUT.
+    const attMonth = (month.json as { attendance: { presentDays: number; restDays: number; days: Array<{ date: string; status: string }> } }).attendance;
+    assert.equal(attMonth.presentDays - attMonth.restDays, 1);
+    assert.equal(attMonth.days.find((d) => d.date === new Date().toISOString().slice(0, 10))?.status === 'ABSENT', false);
     // Validation: bad eventType -> 400, unknown employee -> 404, missing employeeId -> 400.
     const badType = await ctx.api('/api/hr/attendance/manual', { method: 'POST', token: ctx.rec, body: { employeeId: empId, eventType: 'LUNCH' } });
     assert.equal(badType.status, 400);

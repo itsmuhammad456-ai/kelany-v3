@@ -138,6 +138,11 @@ async function upsertLine(
     advanceId: number | null;
     grossSalary: number;
     presentDays: number;
+    restDays?: number;
+    paidLeaveDays?: number;
+    leavePolicy?: string;
+    shiftName?: string;
+    workedHours?: number;
     netSalary: number;
     payslipNumber: string;
   },
@@ -149,8 +154,8 @@ async function upsertLine(
        property_id, employee_id, period_month, base_salary, bonuses, advances, deductions, net_salary,
        status, created_by, run_id, allowances, overtime_amount, overtime_hours, late_minutes, late_deduction,
        absent_days, absence_deduction, buffet_deduction, advance_installment, advance_id, gross_salary,
-       present_days, payslip_number, excluded
-     ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, 'DRAFT', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, false)
+       present_days, payslip_number, excluded, rest_days, paid_leave_days, leave_policy, shift_name, worked_hours
+     ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, 'DRAFT', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, false, ?, ?, ?, ?, ?)
      ON CONFLICT(employee_id, period_month) DO UPDATE SET
        run_id = excluded.run_id, base_salary = excluded.base_salary, advances = excluded.advances,
        deductions = excluded.deductions, net_salary = excluded.net_salary, status = 'DRAFT',
@@ -166,7 +171,8 @@ async function upsertLine(
     propertyId, empId, run.period_month, values.baseSalary, values.advanceInstallment, deductions, values.netSalary,
     preparedBy, run.id, values.allowances, values.overtimeAmount, values.overtimeHours, values.lateMinutes,
     values.lateDeduction, values.absentDays, values.absenceDeduction, values.buffetDeduction,
-    values.advanceInstallment, values.advanceId, values.grossSalary, values.presentDays, values.payslipNumber
+    values.advanceInstallment, values.advanceId, values.grossSalary, values.presentDays, values.payslipNumber,
+    values.restDays ?? 0, values.paidLeaveDays ?? 0, values.leavePolicy ?? '', values.shiftName ?? '', values.workedHours ?? 0
   );
 }
 
@@ -220,6 +226,11 @@ export async function computeRunLines(
       advanceId: advance?.advance.id ?? null,
       grossSalary: line.gross,
       presentDays: att.presentDays,
+      restDays: att.restDays,
+      paidLeaveDays: att.paidLeaveDays,
+      leavePolicy: att.leavePolicy,
+      shiftName: att.shiftName,
+      workedHours: att.workedHoursTotal,
       netSalary: line.net,
       payslipNumber: `${run.voucher_number}/E${String(seq).padStart(2, '0')}`
     }, run.prepared_by);
