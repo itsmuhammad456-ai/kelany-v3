@@ -216,6 +216,7 @@ hrRouter.delete('/hr/employees/:id', requireAuth, requirePermission('hr.employee
     }
     await db.prepare('DELETE FROM employee_salary_history WHERE employee_id = ?').run(id);
     await db.prepare('DELETE FROM qr_tokens WHERE employee_id = ?').run(id);
+    await db.prepare('DELETE FROM employee_schedule_history WHERE employee_id = ?').run(id);
     await db.prepare('DELETE FROM employees WHERE id = ? AND property_id = ?').run(id, req.user!.propertyId);
     await writeAuditLog(db, {
       propertyId: req.user!.propertyId, userId: req.user!.id, username: req.user!.username,
