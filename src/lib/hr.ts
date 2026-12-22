@@ -17,7 +17,9 @@ export const canHrView = (p?: string[]) => hasAny(p, 'hr.view', 'hr.manage');
 export const canHrManage = (p?: string[]) => hasAny(p, 'hr.manage', 'hr.employees.manage');
 export const canEmployeesManage = (p?: string[]) => hasAny(p, 'hr.employees.manage', 'hr.manage');
 export const canAttendanceView = (p?: string[]) => hasAny(p, 'hr.attendance.view', 'hr.view', 'hr.manage');
-export const canAttendanceManage = (p?: string[]) => hasAny(p, 'hr.attendance.manage', 'hr.manage');
+export const canAttendanceManage = (p?: string[]) => hasAny(p, 'hr.attendance.manual', 'hr.attendance.correct', 'hr.attendance.manage', 'hr.manage');
+export const canAttendanceScan = (p?: string[]) => hasAny(p, 'hr.attendance.scan', 'hr.attendance.manage', 'hr.manage');
+export const canDevicesManage = (p?: string[]) => hasAny(p, 'hr.devices.manage', 'hr.manage');
 export const canAdvancesRequest = (p?: string[]) => hasAny(p, 'hr.advances.request', 'hr.manage');
 export const canAdvancesDisburse = (p?: string[]) => hasAny(p, 'hr.advances.disburse', 'hr.manage');
 export const canPayrollPrepare = (p?: string[]) => hasAny(p, 'hr.payroll.prepare', 'hr.manage');
@@ -37,14 +39,13 @@ export function isManagerRole(user?: { roleCode?: string } | null): boolean {
 // Leave decisions are an Approvals Center action (approvals.decide),
 // not an attendance action — FRONT_DESK_MANAGER / HOTEL_MANAGER hold it,
 // HR_STAFF does not.
-export const canDecideApprovals = (p?: string[]) => hasAny(p, 'approvals.decide', 'hr.manage');
+export const canDecideApprovals = (p?: string[]) => hasAny(p, 'hr.attendance.approve', 'hr.attendance.manage', 'hr.manage');
 // Manual attendance corrections: server allows only manager / HR_STAFF /
 // FRONT_DESK_MANAGER. hr.attendance.manage alone (receptionist) is NOT
 // enough — the receptionist scans, he does not correct.
 export function canCorrectAttendance(user?: { roleCode?: string; permissions?: string[] } | null): boolean {
   if (!user) return false;
-  if (['SYSTEM_ADMIN', 'HOTEL_MANAGER', 'HR_STAFF', 'FRONT_DESK_MANAGER'].includes(user.roleCode || '')) return true;
-  return hasAny(user.permissions, 'hr.manage');
+  return hasAny(user.permissions, 'hr.attendance.correct', 'hr.attendance.manage', 'hr.manage');
 }
 
 // ---- Money: salaries are REDACTED by the API for hr.view-only callers.

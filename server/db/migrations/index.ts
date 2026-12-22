@@ -56,6 +56,7 @@ import { migration055 } from './055_guest_marital_status.ts';
 import { migration056 } from './056_device_attendance.ts';
 import { migration057 } from './057_leave_policies_shifts.ts';
 import { migration058 } from './058_extra_shifts.ts';
+import { migration059 } from './059_attendance_control_permissions.ts';
 
 export const ALL_MIGRATIONS = [
   migration001,
@@ -115,5 +116,6 @@ export const ALL_MIGRATIONS = [
   migration055,
   migration056,
   migration057,
-  migration058
+  migration058,
+  migration059
 ];

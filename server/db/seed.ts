@@ -93,6 +93,11 @@ export const PERMISSIONS_SEED = [
   { code: 'roles.manage', module: 'admin', name_ar: 'إدارة الأدوار والصلاحيات', name_en: 'Manage Roles & Permissions' },
   { code: 'hr.employees.manage', module: 'hr', name_ar: 'إدارة ملفات الموظفين', name_en: 'Manage Employee Records' },
   { code: 'hr.attendance.manage', module: 'hr', name_ar: 'تسجيل وتصحيح الحضور', name_en: 'Record & Correct Attendance' },
+  { code: 'hr.attendance.scan', module: 'hr', name_ar: 'مسح حضور الموظفين', name_en: 'Scan Employee Attendance' },
+  { code: 'hr.attendance.manual', module: 'hr', name_ar: 'تسجيل الحضور يدويًا', name_en: 'Manual Attendance Entry' },
+  { code: 'hr.attendance.correct', module: 'hr', name_ar: 'تصحيح الحضور', name_en: 'Correct Attendance' },
+  { code: 'hr.attendance.approve', module: 'hr', name_ar: 'اعتماد الإجازات والورديات الإضافية', name_en: 'Approve Leaves & Extra Shifts' },
+  { code: 'hr.devices.manage', module: 'hr', name_ar: 'إدارة أجهزة الحضور', name_en: 'Manage Attendance Devices' },
   { code: 'hr.attendance.view', module: 'hr', name_ar: 'عرض لوحة الحضور', name_en: 'View Attendance Board' },
   { code: 'hr.advances.request', module: 'hr', name_ar: 'طلب سلفة', name_en: 'Request Salary Advance' },
   { code: 'hr.advances.disburse', module: 'hr', name_ar: 'صرف سلفة', name_en: 'Disburse Salary Advance' },
@@ -130,7 +135,8 @@ const ROLE_PERMISSION_MAP: Record<string, string[]> = {
     'payments.view', 'payments.record', 'approvals.view', 'approvals.decide',
     'invoices.view', 'invoices.manage', 'cash.view', 'fb.view', 'laundry.view', 'tours.view',
     'housekeeping.view', 'maintenance.view', 'reports.view', 'reports.export',
-    'expenses.view', 'expenses.record', 'shifts.view', 'shifts.open', 'shifts.receive'
+    'expenses.view', 'expenses.record', 'shifts.view', 'shifts.open', 'shifts.receive',
+    'hr.attendance.view', 'hr.attendance.scan', 'hr.attendance.manual', 'hr.attendance.correct', 'hr.attendance.approve'
   ],
   RECEPTIONIST: [
     'board.view', 'dashboard.view', 'rooms.view', 'reservations.view', 'reservations.create', 'reservations.edit',
@@ -138,7 +144,7 @@ const ROLE_PERMISSION_MAP: Record<string, string[]> = {
     'payments.view', 'payments.record', 'cash.view', 'invoices.view', 'fb.view', 'laundry.view', 'laundry.operate',
     'tours.view', 'tours.operate', 'housekeeping.view', 'maintenance.view', 'reports.view',
     'expenses.view', 'expenses.record', 'shifts.view', 'shifts.open',
-    'hr.view', 'hr.attendance.manage'
+    'hr.view', 'hr.attendance.scan'
   ],
   ACCOUNTING_MANAGER: [
     'board.view', 'dashboard.view', 'reservations.view', 'guests.view', 'payments.view', 'payments.record',
@@ -185,7 +191,7 @@ const ROLE_PERMISSION_MAP: Record<string, string[]> = {
   ],
   HR_STAFF: [
     'board.view', 'dashboard.view', 'hr.view', 'hr.manage', 'reports.view', 'reports.export',
-    'hr.employees.manage', 'hr.attendance.manage', 'hr.attendance.view',
+    'hr.employees.manage', 'hr.attendance.manage', 'hr.attendance.view', 'hr.attendance.scan', 'hr.attendance.manual', 'hr.attendance.correct', 'hr.devices.manage',
     'hr.advances.request', 'hr.advances.disburse',
     'hr.payroll.prepare', 'hr.payroll.pay', 'hr.points.manage'
   ]

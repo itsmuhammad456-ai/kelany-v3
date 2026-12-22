@@ -256,7 +256,7 @@ hrRouter.get('/hr/employees/:id/checkin-link', requireAuth, requirePermission('h
 
 // ===== ATTENDANCE =====
 
-hrRouter.post('/hr/attendance/scan', requireAuth, requirePermission('hr.attendance.manage'), async (req: AuthedRequest, res) => {
+hrRouter.post('/hr/attendance/scan', requireAuth, requirePermission('hr.attendance.scan', 'hr.attendance.manage', 'hr.manage'), async (req: AuthedRequest, res) => {
   await runIdempotent(req, res, async (db) => {
     const out = await scanAttendance(db, req.user!.propertyId, req.body || {}, req.user!);
     return { body: out };
@@ -268,7 +268,7 @@ hrRouter.post('/hr/attendance/scan', requireAuth, requirePermission('hr.attendan
 // window and late-flag logic as the scan endpoint; the row is written
 // with method='MANUAL' and recorded_by = the receptionist. This is NOT
 // a correction — POST /hr/attendance/correct stays manager/HR only.
-hrRouter.post('/hr/attendance/manual', requireAuth, requirePermission('hr.attendance.manage'), async (req: AuthedRequest, res) => {
+hrRouter.post('/hr/attendance/manual', requireAuth, requirePermission('hr.attendance.manual', 'hr.attendance.manage', 'hr.manage'), async (req: AuthedRequest, res) => {
   await runIdempotent(req, res, async (db) => {
     const out = await manualCheckIn(db, req.user!.propertyId, req.body || {}, req.user!);
     return { body: out };
@@ -346,7 +346,7 @@ hrRouter.get('/hr/approvals/pending', requireAuth, requirePermission('approvals.
   res.json({ approvals });
 });
 
-hrRouter.post('/hr/approvals/bulk-decide', requireAuth, requirePermission('approvals.decide'), async (req: AuthedRequest, res) => {
+hrRouter.post('/hr/approvals/bulk-decide', requireAuth, requirePermission('approvals.decide', 'hr.attendance.approve', 'hr.payroll.approve'), async (req: AuthedRequest, res) => {
   await runIdempotent(req, res, async (db) => {
     const b = req.body || {};
     const out = await bulkDecideHrApprovals(db, req.user!.propertyId, {
@@ -358,13 +358,8 @@ hrRouter.post('/hr/approvals/bulk-decide', requireAuth, requirePermission('appro
   });
 });
 
-hrRouter.post('/hr/attendance/correct', requireAuth, requirePermission('hr.attendance.manage'), async (req: AuthedRequest, res) => {
-  // Manual corrections are manager/HR only — the receptionist cannot
-  // waive lateness or invent check-ins (§2.4).
-  if (!isManager(req.user!) && req.user!.roleCode !== 'HR_STAFF' && req.user!.roleCode !== 'FRONT_DESK_MANAGER') {
-    res.status(403).json({ error: 'FORBIDDEN', message: 'تصحيح الحضور يدويًا للمدير أو الموارد البشرية فقط' });
-    return;
-  }
+hrRouter.post('/hr/attendance/correct', requireAuth, requirePermission('hr.attendance.correct', 'hr.attendance.manage', 'hr.manage'), async (req: AuthedRequest, res) => {
+  // Permission-gated above (hr.attendance.correct): manager or granted user only.
   await runIdempotent(req, res, async (db) => {
     const b = req.body || {};
     const event = await correctAttendance(db, req.user!.propertyId, {
@@ -379,7 +374,7 @@ hrRouter.post('/hr/attendance/correct', requireAuth, requirePermission('hr.atten
   });
 });
 
-hrRouter.post('/hr/attendance/auto-checkout', requireAuth, requirePermission('hr.attendance.manage'), async (req: AuthedRequest, res) => {
+hrRouter.post('/hr/attendance/auto-checkout', requireAuth, requirePermission('hr.attendance.correct', 'hr.attendance.manage', 'hr.manage'), async (req: AuthedRequest, res) => {
   await runIdempotent(req, res, async (db) => {
     const out = await autoCheckoutOpenSessions(db, req.user!.propertyId, req.user!);
     return { body: out };
@@ -424,7 +419,7 @@ hrRouter.get('/hr/leaves', requireAuth, requirePermission('hr.attendance.view'),
   res.json({ leaves: rows });
 });
 
-hrRouter.post('/hr/leaves', requireAuth, requirePermission('hr.attendance.manage'), async (req: AuthedRequest, res) => {
+hrRouter.post('/hr/leaves', requireAuth, requirePermission('hr.attendance.manual', 'hr.attendance.manage', 'hr.manage'), async (req: AuthedRequest, res) => {
   await runIdempotent(req, res, async (db) => {
     const b = req.body || {};
     const leave = await requestLeave(db, req.user!.propertyId, {
@@ -450,7 +445,7 @@ hrRouter.post('/hr/leaves', requireAuth, requirePermission('hr.attendance.manage
   });
 });
 
-hrRouter.post('/hr/leaves/:id/decide', requireAuth, requirePermission('approvals.decide'), async (req: AuthedRequest, res) => {
+hrRouter.post('/hr/leaves/:id/decide', requireAuth, requirePermission('hr.attendance.approve', 'hr.attendance.manage', 'hr.manage'), async (req: AuthedRequest, res) => {
   await runIdempotent(req, res, async (db) => {
     const leave = await getLeaveOrThrow(db, req.user!.propertyId, Number(req.params.id));
     const appr = await db
@@ -494,7 +489,7 @@ hrRouter.get('/hr/extra-shifts', requireAuth, requirePermission('hr.attendance.v
   });
 });
 
-hrRouter.post('/hr/extra-shifts', requireAuth, requirePermission('hr.attendance.manage'), async (req: AuthedRequest, res) => {
+hrRouter.post('/hr/extra-shifts', requireAuth, requirePermission('hr.attendance.manual', 'hr.attendance.manage', 'hr.manage'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const body = req.body || {};
   const row = await createManualExtraShift(db, req.user!.propertyId, req.user!, {
@@ -507,13 +502,13 @@ hrRouter.post('/hr/extra-shifts', requireAuth, requirePermission('hr.attendance.
   res.status(201).json({ extraShift: row });
 });
 
-hrRouter.post('/hr/extra-shifts/detect', requireAuth, requirePermission('hr.attendance.manage'), async (req: AuthedRequest, res) => {
+hrRouter.post('/hr/extra-shifts/detect', requireAuth, requirePermission('hr.attendance.manual', 'hr.attendance.manage', 'hr.manage'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const month = String((req.body || {}).month || '');
   res.json(await detectExtraShifts(db, req.user!.propertyId, req.user!, month));
 });
 
-hrRouter.post('/hr/extra-shifts/:id/decide', requireAuth, requirePermission('approvals.decide'), async (req: AuthedRequest, res) => {
+hrRouter.post('/hr/extra-shifts/:id/decide', requireAuth, requirePermission('hr.attendance.approve', 'hr.attendance.manage', 'hr.manage'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const { decision, reason } = req.body || {};
   if (!['APPROVED', 'REJECTED'].includes(decision)) {
@@ -800,7 +795,7 @@ hrRouter.get('/hr/attendance-devices', requireAuth, requirePermission('hr.view',
 // NOTE: create/regenerate deliberately do NOT use runIdempotent —
 // its response cache would persist the one-time plaintext token in
 // idempotency_keys. The token is returned exactly once, here.
-hrRouter.post('/hr/attendance-devices', requireAuth, requirePermission('hr.employees.manage'), async (req: AuthedRequest, res) => {
+hrRouter.post('/hr/attendance-devices', requireAuth, requirePermission('hr.devices.manage', 'hr.manage'), async (req: AuthedRequest, res) => {
   const out = await withTransaction(async () => {
     const db = getDb();
     return await createDevice(db, req.user!.propertyId, req.body || {}, req.user!);
@@ -808,7 +803,7 @@ hrRouter.post('/hr/attendance-devices', requireAuth, requirePermission('hr.emplo
   res.status(201).json(out);
 });
 
-hrRouter.post('/hr/attendance-devices/:id/regenerate-token', requireAuth, requirePermission('hr.employees.manage'), async (req: AuthedRequest, res) => {
+hrRouter.post('/hr/attendance-devices/:id/regenerate-token', requireAuth, requirePermission('hr.devices.manage', 'hr.manage'), async (req: AuthedRequest, res) => {
   const out = await withTransaction(async () => {
     const db = getDb();
     return await regenerateDeviceToken(db, req.user!.propertyId, Number(req.params.id), req.user!);
@@ -821,7 +816,7 @@ hrRouter.get('/hr/device-punches/unmapped', requireAuth, requirePermission('hr.v
   res.json({ unmapped: await listUnmappedPunches(db, req.user!.propertyId) });
 });
 
-hrRouter.post('/hr/device-punches/map', requireAuth, requirePermission('hr.employees.manage'), async (req: AuthedRequest, res) => {
+hrRouter.post('/hr/device-punches/map', requireAuth, requirePermission('hr.devices.manage', 'hr.manage'), async (req: AuthedRequest, res) => {
   await runIdempotent(req, res, async (db) => {
     const b = req.body || {};
     const out = await mapDevicePerson(db, req.user!.propertyId, b.personId, b.employeeId, req.user!);

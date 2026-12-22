@@ -115,7 +115,7 @@ export function requirePermission(...requiredPerms: string[]) {
     if (!hasAny) {
       res.status(403).json({
         error: 'FORBIDDEN',
-        message: `Missing required permission: ${requiredPerms.join(' or ')}`
+        message: 'ليس لديك صلاحية لتنفيذ هذا الإجراء — التحكم للمدير أو من له صلاحية'
       });
       return;
     }

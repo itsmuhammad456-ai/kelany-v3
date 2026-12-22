@@ -460,7 +460,7 @@ test('QR scan: issue, IN, duplicate, OUT, revoke, terminated', async () => {
   }
 });
 
-test('manual check-in: receptionist fallback when QR/camera fails (§11.2 Q10)', async () => {
+test('manual check-in: manager/granted only, receptionist denied (2026-12-22)', async () => {
   const { baseUrl, close } = await bootFresh();
   try {
     const ctx = await setupCtx(baseUrl);
@@ -470,9 +470,12 @@ test('manual check-in: receptionist fallback when QR/camera fails (§11.2 Q10)',
     });
     assert.equal(empRes.status, 201);
     const empId = Number((empRes.json.employee as { id: number }).id);
-    const recUserId = (ctx.db.prepare(`SELECT id FROM users WHERE username = 'reception'`).get() as { id: number }).id;
+    const recUserId = (ctx.db.prepare(`SELECT id FROM users WHERE username = 'manager'`).get() as { id: number }).id;
+    // Receptionist manual entry is denied — control is manager/granted only.
+    const denied = await ctx.api('/api/hr/attendance/manual', { method: 'POST', token: ctx.rec, body: { employeeId: empId } });
+    assert.equal(denied.status, 403);
     // Manual IN as receptionist (no QR token at all) — same shape as scan.
-    const in1 = await ctx.api('/api/hr/attendance/manual', { method: 'POST', token: ctx.rec, body: { employeeId: empId } });
+    const in1 = await ctx.api('/api/hr/attendance/manual', { method: 'POST', token: ctx.mgr, body: { employeeId: empId } });
     assert.equal(in1.status, 200, `Manual IN failed: ${JSON.stringify(in1.json)}`);
     assert.equal((in1.json as { eventType: string }).eventType, 'IN');
     assert.equal((in1.json as { isDuplicate: boolean }).isDuplicate, false);
@@ -480,13 +483,13 @@ test('manual check-in: receptionist fallback when QR/camera fails (§11.2 Q10)',
     assert.equal((in1.json as { event: { recorded_by: number } }).event.recorded_by, recUserId);
     assert.equal((in1.json as { employee: { fullName: string } }).employee.fullName, 'تسجيل يدوي');
     // Immediate repeat: duplicate window returns the first event.
-    const in2 = await ctx.api('/api/hr/attendance/manual', { method: 'POST', token: ctx.rec, body: { employeeId: empId } });
+    const in2 = await ctx.api('/api/hr/attendance/manual', { method: 'POST', token: ctx.mgr, body: { employeeId: empId } });
     assert.equal(in2.status, 200);
     assert.equal((in2.json as { isDuplicate: boolean }).isDuplicate, true);
     assert.equal((in2.json as { event: { id: number } }).event.id, (in1.json as { event: { id: number } }).event.id);
     // Backdate the IN 10 minutes, then an explicit OUT with a reason.
     ctx.db.prepare(`UPDATE attendance_events SET event_at = datetime('now', '-10 minutes') WHERE employee_id = ? AND event_type = 'IN'`).run(empId);
-    const out1 = await ctx.api('/api/hr/attendance/manual', { method: 'POST', token: ctx.rec, body: { employeeId: empId, eventType: 'OUT', reason: 'كاميرا معطلة' } });
+    const out1 = await ctx.api('/api/hr/attendance/manual', { method: 'POST', token: ctx.mgr, body: { employeeId: empId, eventType: 'OUT', reason: 'كاميرا معطلة' } });
     assert.equal(out1.status, 200, `Manual OUT failed: ${JSON.stringify(out1.json)}`);
     assert.equal((out1.json as { eventType: string }).eventType, 'OUT');
     assert.equal((out1.json as { event: { method: string } }).event.method, 'MANUAL');
@@ -500,11 +503,11 @@ test('manual check-in: receptionist fallback when QR/camera fails (§11.2 Q10)',
     assert.equal(attMonth.presentDays - attMonth.restDays, 1);
     assert.equal(attMonth.days.find((d) => d.date === new Date().toISOString().slice(0, 10))?.status === 'ABSENT', false);
     // Validation: bad eventType -> 400, unknown employee -> 404, missing employeeId -> 400.
-    const badType = await ctx.api('/api/hr/attendance/manual', { method: 'POST', token: ctx.rec, body: { employeeId: empId, eventType: 'LUNCH' } });
+    const badType = await ctx.api('/api/hr/attendance/manual', { method: 'POST', token: ctx.mgr, body: { employeeId: empId, eventType: 'LUNCH' } });
     assert.equal(badType.status, 400);
-    const unknown = await ctx.api('/api/hr/attendance/manual', { method: 'POST', token: ctx.rec, body: { employeeId: 999999 } });
+    const unknown = await ctx.api('/api/hr/attendance/manual', { method: 'POST', token: ctx.mgr, body: { employeeId: 999999 } });
     assert.equal(unknown.status, 404);
-    const missing = await ctx.api('/api/hr/attendance/manual', { method: 'POST', token: ctx.rec, body: {} });
+    const missing = await ctx.api('/api/hr/attendance/manual', { method: 'POST', token: ctx.mgr, body: {} });
     assert.equal(missing.status, 400);
     // Corrections stay manager/HR only — the receptionist cannot waive
     // lateness or rewrite history through /correct.
@@ -512,7 +515,7 @@ test('manual check-in: receptionist fallback when QR/camera fails (§11.2 Q10)',
     assert.equal(correct.status, 403);
     // Terminated employee: manual check-in refuses with 409.
     await ctx.api(`/api/hr/employees/${empId}/terminate`, { method: 'POST', token: ctx.hr, body: { reason: 'اختبار' } });
-    const term = await ctx.api('/api/hr/attendance/manual', { method: 'POST', token: ctx.rec, body: { employeeId: empId } });
+    const term = await ctx.api('/api/hr/attendance/manual', { method: 'POST', token: ctx.mgr, body: { employeeId: empId } });
     assert.equal(term.status, 409);
     assert.equal((term.json as { error: string }).error, 'EMPLOYEE_INACTIVE');
   } finally {

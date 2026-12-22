@@ -4,7 +4,7 @@ import type { HotelProperty, Lang, UserSession } from '../types';
 import { apiFetch, apiUrl, getStoredToken } from '../lib/api';
 import { usePagination, paginate, useViewportPerPage, Pagination } from '../components/Pagination';
 import {
-  canAttendanceView, canAttendanceManage, canDecideApprovals, canCorrectAttendance,
+  canAttendanceView, canAttendanceManage, canAttendanceScan, canDevicesManage, canDecideApprovals, canCorrectAttendance,
   normalizeTodayRow, normalizeMonthDay,
   ATT_STATUS_AR, ATT_STATUS_CLS, attStatusLabel, leaveTypeLabel, LEAVE_TYPE_AR,
   MATRIX_CELL_AR, MATRIX_CELL_CLS, MATRIX_CELL_LETTER_AR, riskKindLabel, RISK_SEVERITY_CLS, MONTH_AR, moneyOrHidden,
@@ -36,7 +36,8 @@ export const HrAttendancePage: React.FC<{
   // receptionist even though he holds hr.attendance.manage (scan).
   const canDecide = canDecideApprovals(perms);
   const canCorrect = canCorrectAttendance(user);
-  const canDevices = perms.includes('hr.employees.manage') || perms.includes('hr.manage');
+  const canDevices = canDevicesManage(perms);
+  const canScan = canAttendanceScan(perms);
   const [subTab, setSubTab] = useState<SubTab>('today');
   const [rows, setRows] = useState<AttendanceRow[]>([]);
   const [counts, setCounts] = useState<AttendanceCounts | null>(null);
@@ -209,7 +210,7 @@ export const HrAttendancePage: React.FC<{
           <span className="px-3 py-1.5 rounded-lg bg-[#0d2a45] text-white text-sm font-black font-mono" dir="ltr">
             {clock.toLocaleTimeString('en-GB', { timeZone: 'Africa/Cairo', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })}
           </span>
-          {canManage && (
+          {canScan && (
             <button onClick={() => setScanOpen(true)} className={btnGold + ' flex items-center gap-1 !py-2 !px-4 !text-sm'}>
               <ScanLine className="w-4 h-4" /> {ar ? 'مسح حضور' : 'Scan attendance'}
             </button>

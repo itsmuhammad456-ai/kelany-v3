@@ -241,6 +241,21 @@ export async function decideApprovalRequest(
     );
   }
 
+  // Attendance/payroll control is manager-or-granted only (Muhammad
+  // 2026-12-22): generic approvals.decide is NOT enough for payroll
+  // or leave decisions — the specific permission is required, and
+  // holding it also satisfies the role gate below (custom roles).
+  const perms = params.user.permissions || [];
+  const specificPerm = reqRow.operation_type === 'PAYROLL_RUN'
+    ? 'hr.payroll.approve'
+    : reqRow.operation_type === 'LEAVE_REQUEST'
+      ? 'hr.attendance.approve'
+      : null;
+  const hasSpecific = !!specificPerm && (perms.includes(specificPerm) || perms.includes('hr.manage') || perms.includes('hr.attendance.manage'));
+  if (specificPerm && !hasSpecific && !['SYSTEM_ADMIN', 'HOTEL_MANAGER'].includes(params.user.roleCode)) {
+    throw new ApprovalError('FORBIDDEN', 'ليس لديك صلاحية لاعتماد هذا الطلب — التحكم للمدير أو من له صلاحية', 403);
+  }
+
   // Verify role authorization for the current approval level
   const requiredRole =
     reqRow.current_level === 2 && rule.second_approver_role_code
@@ -248,7 +263,7 @@ export async function decideApprovalRequest(
       : rule.approver_role_code;
   const elevatedRoles = new Set(['SYSTEM_ADMIN', 'HOTEL_MANAGER', requiredRole]);
   if (requiredRole === 'ACCOUNTING_MANAGER') elevatedRoles.add('ACCOUNTING_MANAGER');
-  if (!elevatedRoles.has(params.user.roleCode)) {
+  if (!elevatedRoles.has(params.user.roleCode) && !hasSpecific) {
     throw new ApprovalError(
       'ROLE_NOT_AUTHORIZED',
       `Role ${params.user.roleCode} is not authorized to decide level ${reqRow.current_level} (requires ${requiredRole})`,

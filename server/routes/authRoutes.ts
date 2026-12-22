@@ -589,13 +589,29 @@ authRouter.get('/settings', requireAuth, async (req: AuthedRequest, res) => {
   res.json(await getEffectiveSettings(db, req.user!.propertyId));
 });
 
-authRouter.put('/settings', requireAuth, requirePermission('admin.settings'), async (req: AuthedRequest, res) => {
+authRouter.put('/settings', requireAuth, requirePermission('admin.settings', 'hr.settings.manage'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
+  // Policies control (سياسات الحضور والمرتبات) is manager-or-granted:
+  // hr.settings.manage alone may save ONLY hr_* policy keys — every
+  // other hotel setting still needs admin.settings.
+  let body = req.body || {};
+  if (!req.user!.permissions.includes('admin.settings')) {
+    const hrOnly: Record<string, unknown> = {};
+    const src = (body.settings && typeof body.settings === 'object' ? body.settings : {}) as Record<string, unknown>;
+    for (const [k, v] of Object.entries({ ...body, ...src })) {
+      if (k.startsWith('hr_')) hrOnly[k] = v;
+    }
+    if (!Object.keys(hrOnly).length) {
+      res.status(403).json({ error: 'FORBIDDEN', message: 'ليس لديك صلاحية لتعديل إعدادات الفندق — صلاحيتك لسياسات الحضور والمرتبات فقط' });
+      return;
+    }
+    body = hrOnly;
+  }
   try {
     const result = await withTransaction(async () => {
       const db = getDb();
-      return await updateEffectiveSettings(db, pid, req.body || {}, { id: req.user!.id, username: req.user!.username });
+      return await updateEffectiveSettings(db, pid, body, { id: req.user!.id, username: req.user!.username });
     });
     broadcastEvent(pid, 'SETTINGS_CHANGED', {});
     res.json(result);
