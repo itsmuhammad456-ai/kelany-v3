@@ -209,10 +209,10 @@ hrRouter.delete('/hr/employees/:id', requireAuth, requirePermission('hr.employee
   await runIdempotent(req, res, async (db) => {
     const id = Number(req.params.id);
     const emp = await db.prepare('SELECT id, full_name FROM employees WHERE id = ? AND property_id = ?').get(id, req.user!.propertyId) as { id: number; full_name: string } | undefined;
-    if (!emp) { const e = new Error('الموظف غير موجود') as Error & { status?: number }; e.status = 404; throw e; }
+    if (!emp) { throw new AccountingError('NOT_FOUND', 'الموظف غير موجود', 404); }
     for (const table of ['payroll_entries', 'employee_advances', 'attendance_events', 'staff_buffet_payments', 'staff_buffet_settlements']) {
       const row = await db.prepare(`SELECT COUNT(*) AS c FROM ${table} WHERE employee_id = ?`).get(id) as { c: number };
-      if (Number(row.c) > 0) { const e = new Error('لا يمكن حذف موظف له سجلات مالية أو حضور — أنهِ خدمته بدل الحذف') as Error & { status?: number }; e.status = 409; throw e; }
+      if (Number(row.c) > 0) { throw new AccountingError('EMPLOYEE_HAS_HISTORY', 'لا يمكن حذف موظف له سجلات مالية أو حضور — أنهِ خدمته بدل الحذف', 409); }
     }
     await db.prepare('DELETE FROM employee_salary_history WHERE employee_id = ?').run(id);
     await db.prepare('DELETE FROM qr_tokens WHERE employee_id = ?').run(id);
@@ -716,8 +716,8 @@ hrRouter.delete('/hr/payroll/runs/:id', requireAuth, requirePermission('hr.payro
   await runIdempotent(req, res, async (db) => {
     const id = Number(req.params.id);
     const run = await db.prepare('SELECT id, voucher_number, status FROM payroll_runs WHERE id = ? AND property_id = ?').get(id, req.user!.propertyId) as { id: number; voucher_number: string; status: string } | undefined;
-    if (!run) { const e = new Error('المسير غير موجود') as Error & { status?: number }; e.status = 404; throw e; }
-    if (run.status !== 'DRAFT') { const e = new Error('لا يمكن حذف مسير غير مسودة — اعكسه بدل الحذف') as Error & { status?: number }; e.status = 409; throw e; }
+    if (!run) { throw new AccountingError('NOT_FOUND', 'المسير غير موجود', 404); }
+    if (run.status !== 'DRAFT') { throw new AccountingError('INVALID_RUN_STATE', 'لا يمكن حذف مسير غير مسودة — اعكسه بدل الحذف', 409); }
     await db.prepare('DELETE FROM payroll_entries WHERE run_id = ?').run(id);
     await db.prepare('DELETE FROM payroll_runs WHERE id = ? AND property_id = ?').run(id, req.user!.propertyId);
     await writeAuditLog(db, {
