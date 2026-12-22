@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { HelpTip } from '../components/HelpTip';
+import { HELP } from '../lib/helpTexts';
 import { AlertTriangle, CheckCircle2, Clock3, HandCoins, Wallet, X } from 'lucide-react';
 import type { HotelProperty, Lang, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
@@ -313,6 +315,7 @@ export const ShiftsPage: React.FC<ShiftsPageProps> = ({ lang, user, property, re
           </div>
           <div>
             <h2 className="font-black text-base text-slate-900 dark:text-white">{ar ? 'الورديات — درج الاستقبال ← الخزينة الرئيسية' : 'Shifts — Front-Desk Drawer → Main Treasury'}</h2>
+          <HelpTip text={HELP.shifts} />
             <p className="text-[11px] text-slate-500">
               {ar ? 'كل عملية تبقى معلّقة حتى يستلمها المدير في الظرف الرقمي — العجز لا يُمتص أبداً، بل يُرحَّل قيداً.' : 'Every operation stays pending until the manager receives it in the digital envelope — a shortage is never absorbed, it is posted as a journal.'}
             </p>

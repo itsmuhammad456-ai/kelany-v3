@@ -1,4 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { HelpTip } from '../components/HelpTip';
+import { HELP } from '../lib/helpTexts';
 import { Sparkles, Wrench, Trophy, Users, Package, ClipboardList, Plus, UserCheck, Search, X, Check, AlertTriangle, Clock, BedDouble, Star, Eye, Medal } from 'lucide-react';
 import type { Lang, RouteKey, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
@@ -345,6 +347,7 @@ export const HousekeepingPage: React.FC<{ lang: Lang; refreshSignal: number; onN
         <div className="flex items-center gap-2">
           <Sparkles className="w-5 h-5 text-[#c9a227]" />
           <h2 className="text-lg font-extrabold">{ar ? 'النظافة وتجهيز الغرف' : 'Housekeeping'}</h2>
+          <HelpTip text={HELP.housekeeping} />
           <span className="text-xs text-slate-500">{workDate}</span>
           {isCleaner && <span className="px-2 py-0.5 rounded-full bg-sky-100 text-sky-800 text-[11px] font-bold">{ar ? 'عرض غرفي فقط' : 'My rooms only'}</span>}
         </div>

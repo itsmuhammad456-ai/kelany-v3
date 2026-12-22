@@ -1,4 +1,6 @@
 import React, { useEffect, useState } from 'react';
+import { HelpTip } from '../components/HelpTip';
+import { HELP } from '../lib/helpTexts';
 import {
   BedDouble,
   CalendarCheck,
@@ -198,6 +200,7 @@ export const DashboardPage: React.FC<{
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-lg font-extrabold">{lang === 'ar' ? 'لوحة التشغيل والمالية الحية' : 'Live Hotel Operations & Financial Dashboard'}</h2>
+          <HelpTip text={HELP.dashboard} />
           <p className="text-xs text-slate-500">
             {lang === 'ar' ? 'اضغط على أي مؤشر للانتقال مباشرة إلى تفاصيله الفعلية' : 'Click any metric to inspect live underlying transactions'}
           </p>

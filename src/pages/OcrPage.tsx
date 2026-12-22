@@ -1,4 +1,6 @@
 import React, { useEffect, useState } from 'react';
+import { HelpTip } from '../components/HelpTip';
+import { HELP } from '../lib/helpTexts';
 import { ScanText, Trash2, Eye, ScanLine } from 'lucide-react';
 import type { Lang, RouteKey, UserSession } from '../types';
 import { apiFetch, apiUrl, getStoredToken } from '../lib/api';
@@ -185,6 +187,7 @@ export const OcrPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal: n
         <div className="flex items-center gap-2">
           <ScanText className="w-5 h-5 text-amber-500" />
           <h2 className="text-lg font-extrabold">{ar ? 'نظام قراءة البطاقات وجوازات السفر (OCR)' : 'ID & Passport OCR Scanner'}</h2>
+          <HelpTip text={HELP.ocr} />
         </div>
         <button
           onClick={openNewScan}

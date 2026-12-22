@@ -1,4 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { HelpTip } from '../components/HelpTip';
+import { HELP } from '../lib/helpTexts';
 import { Wallet, ArrowLeftRight, ArrowUpDown, ChevronDown, Scale, X, Plus, Eye, Download, Landmark, Banknote, CreditCard, Pencil, Smartphone, Boxes, TrendingDown, Link2, Unlink, AlertTriangle, CheckCircle2, Loader2 } from 'lucide-react';
 import type { HotelProperty, Lang } from '../types';
 import { apiFetch, ApiError } from '../lib/api';
@@ -1335,6 +1337,7 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
         <div className="flex items-center gap-2">
           <Boxes className="w-5 h-5 text-amber-500" />
           <h2 className="text-lg font-extrabold">{ar ? 'الخزائن والحاويات' : 'Cash Boxes & Containers'}</h2>
+          <HelpTip text={HELP.cash} />
         </div>
         <div className="flex gap-2 text-xs flex-wrap">
           <button

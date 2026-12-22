@@ -9,8 +9,10 @@ import {
   canPayrollPrepare, canPayrollPay, canHrView, isManagerRole, salaryHidden, moneyOrHidden,
   RUN_STATUS_CLS, runStatusLabel, MONTH_AR, type PayrollRun, type PayrollLine, type MonthReview
 } from '../lib/hr';
+import { HelpTip } from '../components/HelpTip';
+import { HELP } from '../lib/helpTexts';
 import {
-  ModalShell, inputCls, btnNavy, btnGold, btnGhost, btnDanger, btnGreen, field,
+  ModalShell, PageSkeleton, inputCls, btnNavy, btnGold, btnGhost, btnDanger, btnGreen, field,
   BlockedState, LoadError, errMessage, ContainerSelect, Chip
 } from '../components/HrShared';
 
@@ -58,7 +60,7 @@ export const HrPayrollPage: React.FC<{
   const pageItems = paginate(sorted, page, perPage);
 
   if (!canView) return <BlockedState lang={lang} />;
-  if (loading) return <div className="p-4 text-xs text-slate-500">{ar ? 'جاري التحميل…' : 'Loading…'}</div>;
+  if (loading) return <PageSkeleton title={ar ? 'مسير الرواتب' : 'Payroll Runs'} />;
   if (blocked) return <BlockedState lang={lang} />;
   if (error) return <LoadError lang={lang} message={error} onRetry={load} />;
 
@@ -78,6 +80,7 @@ export const HrPayrollPage: React.FC<{
         <div className="flex items-center gap-2">
           <Calculator className="w-5 h-5 text-amber-500" />
           <h2 className="text-lg font-extrabold">{ar ? 'مسير الرواتب' : 'Payroll Runs'}</h2>
+          <HelpTip text={HELP.hrPayroll} label="شرح: مسير الرواتب" />
           <span className="text-xs text-slate-500">{runs.length} {ar ? 'مسير' : 'runs'}</span>
         </div>
         <div className="flex gap-1.5">

@@ -1,4 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { HelpTip } from '../components/HelpTip';
+import { HELP } from '../lib/helpTexts';
 import { Calculator, RotateCcw, Plus, Lock, X, Eye, Pencil, Trash2, Download, Printer, Search, Landmark, Scale, FileText, ChevronDown, ChevronRight, AlertTriangle } from 'lucide-react';
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
@@ -749,6 +751,7 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
           <span className="w-9 h-9 rounded-xl bg-[#0d2a45] text-[#c9a227] flex items-center justify-center shrink-0"><Calculator className="w-5 h-5" /></span>
           <div>
             <h2 className="text-lg font-extrabold">{ar ? 'دفتر حسابات الفندق' : 'Hotel Ledger'}</h2>
+          <HelpTip text={HELP.accounting} />
             <p className="text-[11px] text-slate-500">{ar ? 'أرقامك ببساطة: دخل كام، خرج كام، كسبنا كام — من غير مصطلحات محاسبية' : 'Your numbers, plainly: money in, money out, profit — no accounting jargon'}</p>
           </div>
         </div>

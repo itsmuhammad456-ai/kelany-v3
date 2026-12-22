@@ -29,6 +29,27 @@ export const ModalShell: React.FC<{
   </div>
 );
 
+/** Instant page skeleton — the shell appears immediately while data loads. */
+export const PageSkeleton: React.FC<{ title?: string }> = ({ title }) => (
+  <div className="h-full flex flex-col gap-2" aria-busy="true">
+    {title && <div className="text-lg font-extrabold">{title}</div>}
+    <div className="grid grid-cols-4 sm:grid-cols-8 gap-2">
+      {Array.from({ length: 8 }).map((_, i) => (
+        <div key={i} className="rounded-xl border bg-white dark:bg-slate-900 px-2 py-3 animate-pulse">
+          <div className="h-2.5 rounded bg-slate-200 dark:bg-slate-700 mx-2" />
+          <div className="h-5 rounded bg-slate-200 dark:bg-slate-700 mx-4 mt-2" />
+        </div>
+      ))}
+    </div>
+    {Array.from({ length: 6 }).map((_, i) => (
+      <div key={i} className="flex-1 min-h-[44px] rounded-xl border bg-white dark:bg-slate-900 animate-pulse flex items-center gap-3 px-3">
+        <div className="w-9 h-9 rounded-full bg-slate-200 dark:bg-slate-700 shrink-0" />
+        <div className="flex-1 space-y-2"><div className="h-3 w-1/3 rounded bg-slate-200 dark:bg-slate-700" /><div className="h-2.5 w-1/2 rounded bg-slate-200 dark:bg-slate-700" /></div>
+      </div>
+    ))}
+  </div>
+);
+
 export const inputCls = 'w-full px-2.5 py-1.5 rounded-lg border bg-white dark:bg-slate-800 text-sm';
 export const btnNavy = 'px-3 py-1.5 rounded-lg bg-[#0d2a45] text-white text-xs font-bold hover:bg-[#143a5e] disabled:opacity-40';
 export const btnGold = 'px-3 py-1.5 rounded-lg bg-[#c9a227] text-slate-950 text-xs font-bold hover:bg-[#d9b23a] disabled:opacity-40';

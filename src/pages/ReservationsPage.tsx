@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { HelpTip } from '../components/HelpTip';
+import { HELP } from '../lib/helpTexts';
 import {
   Plus, Search, LayoutGrid, Table2, CalendarDays, Layers, BookOpen,
   Filter, ArrowUpDown, X, LogIn, LogOut, Edit3, XCircle, Eye, CreditCard, Printer,
@@ -498,6 +500,7 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
           <h1 className="text-xl font-extrabold text-slate-900 dark:text-white">
             {ar ? 'إدارة الحجوزات والمجموعات' : 'Reservations & Groups'}
           </h1>
+          <HelpTip text={HELP.reservations} />
           <p className="text-xs text-slate-500">
             {ar ? 'متابعة الإقامات، التوافر الفوري، والدفعات متعددة العملات' : 'Live availability, multi-room stays, and multi-currency billing'}
           </p>

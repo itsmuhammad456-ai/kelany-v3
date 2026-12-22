@@ -1,4 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { HelpTip } from '../components/HelpTip';
+import { HELP } from '../lib/helpTexts';
 import { AlertTriangle, BedDouble, BellRing, X } from 'lucide-react';
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
@@ -154,6 +156,7 @@ export const FrontDeskPage: React.FC<{ lang: Lang; user: UserSession; property: 
       {/* Row 1 — header */}
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-3">
         <h2 className="text-lg font-extrabold">{ar ? `لوحة الاستقبال (${board.today})` : `Front Desk Operations (${board.today})`}</h2>
+          <HelpTip text={HELP.frontDesk} />
         <div className="flex items-center gap-2">
           {/* Daily collections — quiet badge, opens the list on demand. */}
           {collections && collections.rows.length > 0 && (

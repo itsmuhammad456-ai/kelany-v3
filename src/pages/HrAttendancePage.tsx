@@ -13,12 +13,18 @@ import {
   type AttendanceRow, type AttendanceCounts, type MonthDay, type LeaveRequest, type Employee,
   type TeamMatrix, type RiskItem, type PendingHrApproval, type ExtraShift, fmtTime
 } from '../lib/hr';
+import { HelpTip } from '../components/HelpTip';
+import { HELP } from '../lib/helpTexts';
 import {
-  ModalShell, inputCls, btnNavy, btnGold, btnGhost, btnDanger, btnGreen, field,
+  ModalShell, PageSkeleton, inputCls, btnNavy, btnGold, btnGhost, btnDanger, btnGreen, field,
   BlockedState, LoadError, errMessage, Chip
 } from '../components/HrShared';
 
 type SubTab = 'today' | 'month' | 'leaves' | 'extra' | 'matrix' | 'risks' | 'bulk' | 'devices';
+const SUBTAB_HELP: Record<SubTab, string> = {
+  today: HELP.hrToday, matrix: HELP.hrMatrix, risks: HELP.hrRisks, month: HELP.hrMonth,
+  leaves: HELP.hrLeaves, extra: HELP.hrExtra, bulk: HELP.hrBulk, devices: HELP.hrDevices
+};
 
 export const HrAttendancePage: React.FC<{
   lang: Lang;
@@ -56,6 +62,9 @@ export const HrAttendancePage: React.FC<{
   const [extraFormOpen, setExtraFormOpen] = useState(false);
   const [extraMonth, setExtraMonth] = useState(() => cairoTodayStr().slice(0, 7));
   const [employees, setEmployees] = useState<Employee[]>([]);
+  const [pendingCounts, setPendingCounts] = useState<{ leaves: number; extra: number }>({ leaves: 0, extra: 0 });
+  const [search, setSearch] = useState('');
+  const loadedRef = useRef<Set<string>>(new Set());
 
   const loadToday = async () => {
     try {
@@ -66,6 +75,7 @@ export const HrAttendancePage: React.FC<{
       const res = await apiFetch<{
         date: string;
         counts: { present?: number; late?: number; absent?: number; onLeave?: number; rest?: number; notStarted?: number; insideNow?: number; missingCheckout?: number };
+        pending?: { leaves?: number; extraShifts?: number };
         rows: Array<Record<string, unknown>>;
       }>('/api/hr/attendance/today');
       const rows = (res.rows || []).map((r) => normalizeTodayRow(r));
@@ -82,6 +92,7 @@ export const HrAttendancePage: React.FC<{
         total: rows.length
       });
       if (res.date) setWorkDate(res.date);
+      if (res.pending) setPendingCounts({ leaves: res.pending.leaves || 0, extra: res.pending.extraShifts || 0 });
       setBlocked(false);
       setError('');
     } catch (e) {
@@ -117,13 +128,27 @@ export const HrAttendancePage: React.FC<{
     }
   };
 
+  // Fast open: ONE request (today board, incl. pending badges).
+  // Leaves / extra shifts / employee list load only when their
+  // sub-tab or a form actually needs them.
   useEffect(() => {
     setLoading(true);
+    loadedRef.current.clear();
     loadToday();
-    loadLeaves();
-    loadExtraShifts();
-    loadEmployees();
   }, [refreshSignal]);
+  const ensureLoaded = (what: 'leaves' | 'extra' | 'employees') => {
+    if (loadedRef.current.has(what)) return;
+    loadedRef.current.add(what);
+    if (what === 'leaves') loadLeaves();
+    if (what === 'extra') loadExtraShifts();
+    if (what === 'employees') loadEmployees();
+  };
+  const openSubTab = (k: SubTab) => {
+    setSubTab(k);
+    if (k === 'leaves') ensureLoaded('leaves');
+    if (k === 'extra') ensureLoaded('extra');
+    if (k === 'month' || k === 'devices') ensureLoaded('employees');
+  };
   // Live clock (1s) + board auto-refresh every 60s while open.
   useEffect(() => {
     const t1 = setInterval(() => setClock(new Date()), 1000);
@@ -135,8 +160,9 @@ export const HrAttendancePage: React.FC<{
     let list = rows;
     if (dept) list = list.filter((r) => r.department === dept);
     if (statusF) list = list.filter((r) => r.status === statusF);
+    if (search.trim()) { const q = search.trim(); list = list.filter((r) => r.full_name.includes(q) || (r.employee_code || '').includes(q)); }
     return list;
-  }, [rows, dept, statusF]);
+  }, [rows, dept, statusF, search]);
   const perPage = useViewportPerPage(8, 6, 5);
   const { page, setPage, totalPages } = usePagination(filtered.length, perPage, `${dept}|${statusF}`);
   const pageItems = paginate(filtered, page, perPage);
@@ -159,7 +185,7 @@ export const HrAttendancePage: React.FC<{
   };
 
   if (!canView) return <BlockedState lang={lang} />;
-  if (loading) return <div className="p-4 text-xs text-slate-500">{ar ? 'جاري التحميل…' : 'Loading…'}</div>;
+  if (loading) return <PageSkeleton title={ar ? 'الحضور والانصراف' : 'Attendance'} />;
   if (blocked) return <BlockedState lang={lang} />;
   if (error) return <LoadError lang={lang} message={error} onRetry={loadToday} />;
 
@@ -203,6 +229,7 @@ export const HrAttendancePage: React.FC<{
         <div className="flex items-center gap-2">
           <Clock3 className="w-5 h-5 text-amber-500" />
           <h2 className="text-lg font-extrabold">{ar ? 'الحضور والانصراف' : 'Attendance'}</h2>
+          <HelpTip text={HELP.hrAttendance} label="شرح: الحضور والانصراف" />
           <span className="text-xs text-slate-500">{workDate}</span>
         </div>
         <div className="flex items-center gap-2">
@@ -210,7 +237,7 @@ export const HrAttendancePage: React.FC<{
             {clock.toLocaleTimeString('en-GB', { timeZone: 'Africa/Cairo', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })}
           </span>
           {canManual && (
-            <button onClick={() => setManualOpen(true)} className={btnGold + ' flex items-center gap-1 !py-2 !px-4 !text-sm'}>
+            <button onClick={() => { ensureLoaded('employees'); setManualOpen(true); }} className={btnGold + ' flex items-center gap-1 !py-2 !px-4 !text-sm'}>
               <Keyboard className="w-4 h-4" /> {ar ? 'تسجيل يدوي' : 'Manual entry'}
             </button>
           )}
@@ -225,8 +252,8 @@ export const HrAttendancePage: React.FC<{
           ['matrix', ar ? 'المصفوفة اليومية' : 'Team matrix'],
           ['risks', ar ? 'قائمة المخاطر' : 'Risk list'],
           ['month', ar ? 'شهر موظف' : 'Employee month'],
-          ['leaves', ar ? `الإجازات${pendingLeaves.length > 0 ? ` (${pendingLeaves.length})` : ''}` : `Leaves${pendingLeaves.length > 0 ? ` (${pendingLeaves.length})` : ''}`],
-          ['extra', ar ? `ورديات إضافية${pendingExtra.length > 0 ? ` (${pendingExtra.length})` : ''}` : `Extra shifts${pendingExtra.length > 0 ? ` (${pendingExtra.length})` : ''}`],
+          ['leaves', ar ? `الإجازات${(pendingLeaves.length || pendingCounts.leaves) > 0 ? ` (${pendingLeaves.length || pendingCounts.leaves})` : ''}` : `Leaves${(pendingLeaves.length || pendingCounts.leaves) > 0 ? ` (${pendingLeaves.length || pendingCounts.leaves})` : ''}`],
+          ['extra', ar ? `ورديات إضافية${(pendingExtra.length || pendingCounts.extra) > 0 ? ` (${pendingExtra.length || pendingCounts.extra})` : ''}` : `Extra shifts${(pendingExtra.length || pendingCounts.extra) > 0 ? ` (${pendingExtra.length || pendingCounts.extra})` : ''}`],
           // Bulk HR approval (GAP item 2): the manager decides every
           // pending payroll run / advance / leave in one action — each
           // item still goes through the Approvals Center rules (SoD,
@@ -234,7 +261,10 @@ export const HrAttendancePage: React.FC<{
           ...(canDecide ? [['bulk', ar ? 'اعتماد جماعي' : 'Bulk approval'] as [SubTab, string]] : []),
           ...(canDevices ? [['devices', ar ? 'أجهزة الحضور' : 'Attendance devices'] as [SubTab, string]] : [])
         ] as Array<[SubTab, string]>).map(([k, label]) => (
-          <button key={k} onClick={() => setSubTab(k)} className={`px-3 py-1.5 rounded-lg text-xs font-bold ${subTab === k ? 'bg-[#0d2a45] text-white' : 'bg-white dark:bg-slate-900 border'}`}>{label}</button>
+          <span key={k} className="inline-flex items-center gap-1">
+            <button onClick={() => openSubTab(k)} className={`px-3 py-1.5 rounded-lg text-xs font-bold ${subTab === k ? 'bg-[#0d2a45] text-white' : 'bg-white dark:bg-slate-900 border'}`}>{label}</button>
+            {subTab === k && <HelpTip text={SUBTAB_HELP[k]} label={`شرح: ${label}`} />}
+          </span>
         ))}
         <span className="ms-auto text-[11px] text-slate-500 self-center">{ar ? 'تتحدث اللوحة تلقائياً كل 60 ثانية' : 'Board auto-refreshes every 60 seconds'}</span>
       </div>
@@ -270,6 +300,7 @@ export const HrAttendancePage: React.FC<{
               <option value="">{ar ? 'كل الحالات' : 'All statuses'}</option>
               {Object.keys(ATT_STATUS_AR).filter((s) => s !== 'NOT_CHECKED_OUT').map((s) => <option key={s} value={s}>{attStatusLabel(s, ar)}</option>)}
             </select>
+            <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder={ar ? 'ابحث باسم الموظف…' : 'Search by name…'} className="px-2 py-1.5 rounded-lg border bg-white dark:bg-slate-800 text-xs w-44" />
             <button onClick={loadToday} className={btnGhost}>{ar ? 'تحديث الآن' : 'Refresh now'}</button>
             {!canCorrect && <span className="text-[11px] text-slate-500">{ar ? 'التصحيح اليدوي للمدير/الموارد البشرية فقط.' : 'Manual corrections are manager/HR only.'}</span>}
           </div>
@@ -344,7 +375,7 @@ export const HrAttendancePage: React.FC<{
             </span>
             <input type="month" value={extraMonth} onChange={(e) => { setExtraMonth(e.target.value); loadExtraShifts(e.target.value); }} className="px-2 py-1.5 rounded-lg border bg-white dark:bg-slate-800 text-xs" />
             {canManage && <button onClick={detectExtra} className={btnGhost}>{ar ? 'اكتشاف من البصمات' : 'Detect from punches'}</button>}
-            {canManage && <button onClick={() => setExtraFormOpen(true)} className={btnGold + ' flex items-center gap-1'}><Plus className="w-3.5 h-3.5" />{ar ? 'تغطية يدوية' : 'Manual coverage'}</button>}
+            {canManage && <button onClick={() => { ensureLoaded('employees'); setExtraFormOpen(true); }} className={btnGold + ' flex items-center gap-1'}><Plus className="w-3.5 h-3.5" />{ar ? 'تغطية يدوية' : 'Manual coverage'}</button>}
           </div>
           <div className="flex-1 min-h-0 overflow-y-auto flex flex-col gap-1.5">
             {extraShifts.length === 0 && <div className="flex-1 flex items-center justify-center rounded-xl border bg-white dark:bg-slate-900 text-sm text-slate-500">{ar ? 'لا توجد ورديات إضافية في هذا الشهر. جرّب «اكتشاف من البصمات» أو سجّل تغطية يدوية.' : 'No extra shifts this month.'}</div>}
@@ -394,7 +425,7 @@ export const HrAttendancePage: React.FC<{
         <div className="flex-1 min-h-0 flex flex-col gap-2">
           <div className="flex items-center justify-between shrink-0">
             <span className="text-xs font-bold text-slate-500">{ar ? 'طلبات الإجازة — الإجازة المعتمدة تقلب اليوم إلى «إجازة» بلا خصم؛ غير المعتمدة تبقى غياباً.' : 'Leave requests — an approved leave flips the day to LEAVE with no deduction; unapproved stays absence.'}</span>
-            {canManage && <button onClick={() => setLeaveFormOpen(true)} className={btnGold + ' flex items-center gap-1'}><Plus className="w-3.5 h-3.5" />{ar ? 'طلب إجازة' : 'New leave'}</button>}
+            {canManage && <button onClick={() => { ensureLoaded('employees'); setLeaveFormOpen(true); }} className={btnGold + ' flex items-center gap-1'}><Plus className="w-3.5 h-3.5" />{ar ? 'طلب إجازة' : 'New leave'}</button>}
           </div>
           <div className="flex-1 min-h-0 flex flex-col gap-1.5">
             {leaves.length === 0 && <div className="flex-1 flex items-center justify-center rounded-xl border bg-white dark:bg-slate-900 text-sm text-slate-500">{ar ? 'لا توجد طلبات إجازة.' : 'No leave requests.'}</div>}

@@ -1,4 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { HelpTip } from '../components/HelpTip';
+import { HELP } from '../lib/helpTexts';
 import {
   AlertTriangle, ArrowRight, Banknote, BedDouble, CalendarDays,
   Clock, DoorOpen, History, LogIn, LogOut, Phone, Plus, RefreshCw,
@@ -441,6 +443,7 @@ export const RoomingPage: React.FC<RoomingPageProps> = ({ lang, user, property, 
       {view !== 'room' && (
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
           <h2 className="text-lg font-extrabold text-[#0d2a45] dark:text-white">{ar ? `التسكين — كروكي الغرف (${today})` : `Rooming — Room Map (${today})`}</h2>
+          <HelpTip text={HELP.rooming} />
           <div className="flex items-center gap-2">
             <div className="flex rounded-lg overflow-hidden border border-slate-300 dark:border-slate-700 text-[11px] font-bold">
               <button onClick={() => setView('map')} className={`px-3 py-1.5 ${view === 'map' ? 'bg-[#0d2a45] text-white' : 'bg-white dark:bg-slate-800'}`}>{ar ? 'الكروكي' : 'Map'}</button>

@@ -1,4 +1,6 @@
 import React, { useEffect, useState } from 'react';
+import { HelpTip } from '../components/HelpTip';
+import { HELP } from '../lib/helpTexts';
 import { Boxes, Plus, Truck } from 'lucide-react';
 import type { HotelProperty, Lang } from '../types';
 import { apiFetch } from '../lib/api';
@@ -121,6 +123,7 @@ export const InventoryPage: React.FC<{ lang: Lang; property: HotelProperty | nul
       <div className="flex items-center gap-2">
         <Boxes className="w-5 h-5 text-amber-500" />
         <h2 className="text-lg font-extrabold">{lang === 'ar' ? 'المخازن والمشتريات والموردون' : 'Inventory & Procurement'}</h2>
+          <HelpTip text={HELP.inventory} />
       </div>
       {msg && <div className="p-2.5 rounded-lg bg-amber-50 text-amber-900 text-xs font-semibold">{msg}</div>}
 

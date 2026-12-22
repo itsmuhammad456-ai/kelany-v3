@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { HelpTip } from '../components/HelpTip';
+import { HELP } from '../lib/helpTexts';
 import { CalendarDays, Plane, PlaneTakeoff, HandCoins, Wallet, RefreshCw, EyeOff, Clock3, UserRound, Fingerprint } from 'lucide-react';
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { fmtHrMoney as fmtMoney, runStatusLabel } from '../lib/hr';
@@ -129,6 +131,7 @@ export const MyBoardPage: React.FC<{
         <div className="flex items-center gap-2">
           <UserRound className="w-5 h-5 text-amber-500" />
           <h2 className="text-lg font-extrabold">{ar ? 'لوحتي' : 'My Board'}</h2>
+          <HelpTip text={HELP.myBoard} />
           <span className="text-xs text-slate-500">{empName}{empCode ? ` • ${empCode}` : ''}</span>
           <span className="text-xs text-slate-400">{boardDate}</span>
         </div>

@@ -1,4 +1,6 @@
 import React, { useEffect, useState } from 'react';
+import { HelpTip } from '../components/HelpTip';
+import { HELP } from '../lib/helpTexts';
 import { Settings as SettingsIcon, Building2, Calculator, CalendarClock, Coins, Wallet, ShieldCheck, Sparkles, X, Check, UserCog, Bell } from 'lucide-react';
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
@@ -355,6 +357,7 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h1 className="text-lg font-extrabold flex items-center gap-2"><SettingsIcon className="w-5 h-5 text-amber-500" /> {ar ? 'إعدادات الفندق' : 'Hotel Settings'}</h1>
+          <HelpTip text={HELP.settings} />
           <p className="text-xs text-slate-500">{ar ? 'إعدادات واحدة تناسب أي فندق — غيّرها هنا، وتسري على الحجوزات والدفع والفواتير الجديدة فورًا. الحجوزات القديمة تحتفظ بقيمها.' : 'One settings center for any hotel — changes apply to new bookings, payments and invoices immediately. Old bookings keep their stored values.'}</p>
         </div>
         <button onClick={openWizard} className="btn-primary">{ar ? 'معالج إعداد فندق جديد' : 'New hotel setup wizard'}</button>
@@ -521,6 +524,7 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
         <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-4">
           <div className="flex items-center justify-between mb-2">
             <h2 className="font-extrabold text-sm">{ar ? 'سياسات الحضور والمرتبات' : 'Human Resources — salary, attendance & advance rules'}</h2>
+            <HelpTip text={HELP.hrPolicies} label="شرح: سياسات الحضور والمرتبات" />
             {canHrSettings && <button onClick={() => openModal('hr')} className="btn-primary !py-1.5 !px-3 !text-xs">{ar ? 'تعديل' : 'Edit'}</button>}
           </div>
           <p className="text-[11px] text-slate-500 mb-2">

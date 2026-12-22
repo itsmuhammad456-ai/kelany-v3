@@ -2,11 +2,13 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { KeyRound, Plus, Trash2, History, ShieldAlert } from 'lucide-react';
 import type { HotelProperty, Lang, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
+import { HelpTip } from '../components/HelpTip';
+import { HELP } from '../lib/helpTexts';
 import { usePagination, paginate, useViewportPerPage, Pagination } from '../components/Pagination';
 import { canRolesView, canRolesManage, type RoleRow, type PermRow, type RoleChangeLog, type AppUser } from '../lib/hr';
 import {
   ModalShell, inputCls, btnNavy, btnGold, btnGhost, btnDanger, field,
-  BlockedState, LoadError, errMessage, Chip
+  BlockedState, LoadError, errMessage, Chip, PageSkeleton
 } from '../components/HrShared';
 
 type SubTab = 'roles' | 'changes';
@@ -85,7 +87,7 @@ export const RolesPage: React.FC<{
   const pageChanges = paginate(filteredChanges, page, perPage);
 
   if (!canView) return <BlockedState lang={lang} />;
-  if (loading) return <div className="p-4 text-xs text-slate-500">{ar ? 'جاري التحميل…' : 'Loading…'}</div>;
+  if (loading) return <PageSkeleton title={ar ? 'الأدوار والصلاحيات' : 'Roles & Permissions'} />;
   if (blocked) return <BlockedState lang={lang} />;
   if (error) return <LoadError lang={lang} message={error} onRetry={load} />;
 
@@ -95,6 +97,7 @@ export const RolesPage: React.FC<{
         <div className="flex items-center gap-2">
           <KeyRound className="w-5 h-5 text-amber-500" />
           <h2 className="text-lg font-extrabold">{ar ? 'الأدوار والصلاحيات' : 'Roles & Permissions'}</h2>
+          <HelpTip text={HELP.roles} label="شرح: الأدوار والصلاحيات" />
           <span className="text-xs text-slate-500">{roles.length} {ar ? 'دور' : 'roles'}</span>
         </div>
         {canManage && (

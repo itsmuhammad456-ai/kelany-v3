@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { HelpTip } from '../components/HelpTip';
+import { HELP } from '../lib/helpTexts';
 import {
   CalendarDays, ChevronLeft, ChevronRight, AlertTriangle, ArrowRightLeft,
   ZoomIn, ZoomOut, Search, Building2, Grid3X3, List, RefreshCw, Info, ExternalLink, LogIn, LogOut
@@ -546,6 +548,7 @@ export const CalendarPage: React.FC<{
           <Grid3X3 size={22} className="text-indigo-500" />
           {ar ? 'تقويم الإشغال' : 'Occupancy Calendar'}
         </h1>
+          <HelpTip text={HELP.calendar} />
         <div className="flex items-center gap-2 flex-wrap">
           {/* Stats pills */}
           <div className="flex gap-2 text-xs">

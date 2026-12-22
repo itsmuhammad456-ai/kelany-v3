@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { HelpTip } from '../components/HelpTip';
+import { HELP } from '../lib/helpTexts';
 import { Bell, Check, MailOpen, RefreshCw, ChevronDown, ChevronUp, ArrowUpLeft, Smartphone } from 'lucide-react';
 import type { Lang, RouteKey, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
@@ -227,6 +229,7 @@ export const NotificationsPage: React.FC<{
             <Bell className="w-4 h-4" />
           </span>
           <h1 className="text-base font-extrabold">{ar ? 'الإشعارات' : 'Notifications'}</h1>
+          <HelpTip text={HELP.notifications} />
           {unreadCount > 0 && (
             <span className="px-2 py-0.5 rounded-full bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-300 text-[11px] font-bold">
               {unreadCount > 99 ? '99+' : unreadCount} {ar ? 'غير مقروء' : 'unread'}

@@ -9,8 +9,10 @@ import {
   empStatusLabel, advStatusLabel, shiftLabel, attStatusLabel, fmtTime,
   type Employee, type Allowance, type MonthDay, type EmployeeDetail
 } from '../lib/hr';
+import { HelpTip } from '../components/HelpTip';
+import { HELP } from '../lib/helpTexts';
 import {
-  ModalShell, inputCls, btnNavy, btnGold, btnGhost, btnDanger, field,
+  ModalShell, PageSkeleton, inputCls, btnNavy, btnGold, btnGhost, btnDanger, field,
   BlockedState, LoadError, errMessage, ContainerSelect, Chip
 } from '../components/HrShared';
 
@@ -56,6 +58,12 @@ export const HrEmployeesPage: React.FC<{
   const [todayFilter, setTodayFilter] = useState('');
   const [saving, setSaving] = useState(false);
 
+  const usersLoadedRef = { current: false };
+  const ensureUsers = () => {
+    if (usersLoadedRef.current) return;
+    usersLoadedRef.current = true;
+    apiFetch<{ users: typeof users }>('/api/admin/users').then((r) => setUsers(r.users || [])).catch(() => setUsers([]));
+  };
   const load = async () => {
     setLoading(true);
     setError('');
@@ -74,10 +82,8 @@ export const HrEmployeesPage: React.FC<{
     } finally {
       setLoading(false);
     }
-    // Users list for the link dropdown — may 403 for HR-only callers; that is fine.
-    apiFetch<{ users: typeof users }>('/api/admin/users')
-      .then((r) => setUsers(r.users || []))
-      .catch(() => setUsers([]));
+    // Users list loads only when the employee form opens (link
+    // dropdown) — not on every page open.
   };
   useEffect(() => { load(); }, [refreshSignal]);
 
@@ -128,7 +134,7 @@ export const HrEmployeesPage: React.FC<{
   };
 
   if (!canView) return <BlockedState lang={lang} />;
-  if (loading) return <div className="p-4 text-xs text-slate-500">{ar ? 'جاري التحميل…' : 'Loading…'}</div>;
+  if (loading) return <PageSkeleton title={ar ? 'الموظفون' : 'Employees'} />;
   if (blocked) return <BlockedState lang={lang} />;
   if (error) return <LoadError lang={lang} message={error} onRetry={load} />;
 
@@ -148,11 +154,12 @@ export const HrEmployeesPage: React.FC<{
           <span className="w-9 h-9 rounded-xl bg-[#0d2a45] flex items-center justify-center"><UserCog className="w-5 h-5 text-amber-400" /></span>
           <div>
             <h2 className="text-lg font-extrabold leading-5">الموظفون</h2>
+            <HelpTip text={HELP.hrEmployees} label="شرح: الموظفون" />
             <span className="text-[11px] text-slate-500">لوحة المدير — الحضور والسلف والإجازات في مكان واحد</span>
           </div>
         </div>
         {canManage && (
-          <button onClick={() => { setEditing(null); setFormOpen(true); }} className={btnGold + ' flex items-center gap-1'}>
+          <button onClick={() => { ensureUsers(); setEditing(null); setFormOpen(true); }} className={btnGold + ' flex items-center gap-1'}>
             <Plus className="w-3.5 h-3.5" /> موظف جديد
           </button>
         )}
@@ -243,7 +250,7 @@ export const HrEmployeesPage: React.FC<{
               </div>
               <div className="flex items-center gap-1 mt-2.5" onClick={(ev) => ev.stopPropagation()}>
                 <button onClick={() => setDetail(e)} className={btnGhost + ' flex items-center gap-1'}><Eye className="w-3.5 h-3.5" />الملف</button>
-                {canManage && <button onClick={() => { setEditing(e); setFormOpen(true); }} className={btnNavy}>تعديل</button>}
+                {canManage && <button onClick={() => { ensureUsers(); setEditing(e); setFormOpen(true); }} className={btnNavy}>تعديل</button>}
                 {canManage && (terminated
                   ? <button onClick={() => reactivate(e)} className={btnGhost + ' flex items-center gap-1'}><RotateCcw className="w-3.5 h-3.5" />إعادة تفعيل</button>
                   : <button onClick={() => terminate(e)} className={btnDanger + ' flex items-center gap-1'}><Ban className="w-3.5 h-3.5" />إنهاء</button>)}

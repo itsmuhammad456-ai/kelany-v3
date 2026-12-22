@@ -1,4 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { HelpTip } from '../components/HelpTip';
+import { HELP } from '../lib/helpTexts';
 import { BarChart3, Download, Printer, FileSpreadsheet } from 'lucide-react';
 import type { HotelProperty, Lang } from '../types';
 import { apiFetch, getStoredToken } from '../lib/api';
@@ -276,6 +278,7 @@ export const ReportsPage: React.FC<{ lang: Lang; property: HotelProperty | null;
         <div className="flex items-center gap-2">
           <BarChart3 className="w-5 h-5 text-amber-500" />
           <h2 className="text-lg font-extrabold">{ar ? 'مركز التقارير والتحليلات الشامل' : 'Comprehensive Reports Center'}</h2>
+          <HelpTip text={HELP.reports} />
         </div>
         <div className="flex gap-2 text-xs">
           <button onClick={() => setPrintOpen(true)} className="px-3 py-1.5 rounded-lg bg-slate-900 text-white font-bold flex items-center gap-1">

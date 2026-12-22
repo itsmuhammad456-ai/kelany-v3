@@ -3,7 +3,9 @@ import { UserCog, Shield, Database, ArrowLeft, CalendarDays, HandCoins, Trophy }
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
 import { canHrView, canPayrollPrepare, canUsersView, canRolesView, normalizePointsRow, runStatusLabel, fmtHrMoney as fmtMoney, type HrOverview, type PointsRow } from '../lib/hr';
-import { BlockedState, LoadError, errMessage } from '../components/HrShared';
+import { BlockedState, LoadError, errMessage, PageSkeleton } from '../components/HrShared';
+import { HelpTip } from '../components/HelpTip';
+import { HELP } from '../lib/helpTexts';
 import { Pagination } from '../components/Pagination';
 
 // ===== HR OVERVIEW (replaces the old one-employee payroll calculator,
@@ -58,7 +60,7 @@ export const HrPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
   }, [refreshSignal]);
 
   if (!canHrView(perms)) return <BlockedState lang={lang} />;
-  if (loading) return <div className="p-4 text-xs text-slate-500">Loading...</div>;
+  if (loading) return <PageSkeleton title={lang === 'ar' ? 'الموارد البشرية' : 'Human Resources'} />;
   if (blocked) return <BlockedState lang={lang} />;
   if (error) return <LoadError lang={lang} message={error} onRetry={load} />;
 
@@ -95,6 +97,7 @@ export const HrPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
       <div className="flex items-center gap-2">
         <UserCog className="w-5 h-5 text-amber-500" />
         <h2 className="text-lg font-extrabold">{lang === 'ar' ? 'الموارد البشرية' : 'Human Resources'}</h2>
+        <HelpTip text={HELP.hrOverview} label="شرح: الموارد البشرية" />
         <span className="text-xs text-slate-500">{empCount} {lang === 'ar' ? 'موظف' : 'employees'}</span>
       </div>
 

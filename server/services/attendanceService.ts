@@ -781,7 +781,11 @@ export async function todayBoard(db: Db, propertyId: number) {
     insideNow: rows.filter((r) => r.insideNow).length,
     missingCheckout: rows.filter((r) => r.missingCheckout).length
   };
-  return { date: today, counts, rows };
+  // Pending badges ride along so the attendance page opens with ONE
+  // request instead of also fetching leaves + extra shifts upfront.
+  const pendingLeaves = await db.prepare(`SELECT COUNT(*) AS c FROM leave_requests WHERE property_id = ? AND status = 'PENDING'`).get(propertyId) as { c: number } | undefined;
+  const pendingExtra = await db.prepare(`SELECT COUNT(*) AS c FROM extra_shifts WHERE property_id = ? AND status = 'PENDING'`).get(propertyId) as { c: number } | undefined;
+  return { date: today, counts, rows, pending: { leaves: Number(pendingLeaves?.c || 0), extraShifts: Number(pendingExtra?.c || 0) } };
 }
 
 // ---------- manual correction ----------

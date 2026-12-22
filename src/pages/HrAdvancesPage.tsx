@@ -8,8 +8,10 @@ import {
   canAdvancesRequest, canAdvancesDisburse, canHrView, isManagerRole, ADV_STATUS_AR, ADV_STATUS_CLS, advStatusLabel,
   type Advance, type AdvanceRecovery, type Employee
 } from '../lib/hr';
+import { HelpTip } from '../components/HelpTip';
+import { HELP } from '../lib/helpTexts';
 import {
-  ModalShell, inputCls, btnNavy, btnGold, btnGhost, btnDanger, btnGreen, field,
+  ModalShell, PageSkeleton, inputCls, btnNavy, btnGold, btnGhost, btnDanger, btnGreen, field,
   BlockedState, LoadError, errMessage, ContainerSelect, Chip
 } from '../components/HrShared';
 
@@ -36,6 +38,13 @@ export const HrAdvancesPage: React.FC<{
   const [msg, setMsg] = useState('');
   const [statusF, setStatusF] = useState('');
   const [empF, setEmpF] = useState('');
+  const [search, setSearch] = useState('');
+  const empLoadedRef = { current: false };
+  const ensureEmployees = () => {
+    if (empLoadedRef.current) return;
+    empLoadedRef.current = true;
+    apiFetch<{ employees: Employee[] }>('/api/hr/employees').then((r) => setEmployees(r.employees || [])).catch(() => setEmployees([]));
+  };
   const [formOpen, setFormOpen] = useState(false);
   const [detail, setDetail] = useState<Advance | null>(null);
   const [disburse, setDisburse] = useState<Advance | null>(null);
@@ -55,7 +64,7 @@ export const HrAdvancesPage: React.FC<{
     } finally {
       setLoading(false);
     }
-    apiFetch<{ employees: Employee[] }>('/api/hr/employees').then((r) => setEmployees(r.employees || [])).catch(() => setEmployees([]));
+    // Employee list loads on first need (filter/form), not on open.
   };
   useEffect(() => { load(); }, [refreshSignal]);
 
@@ -63,8 +72,9 @@ export const HrAdvancesPage: React.FC<{
     let list = advances;
     if (statusF) list = list.filter((a) => a.status === statusF);
     if (empF) list = list.filter((a) => String(a.employee_id) === empF);
+    if (search.trim()) { const q = search.trim(); list = list.filter((a) => ((a as { employee_name?: string }).employee_name || '').includes(q) || String(a.voucher_number || '').includes(q)); }
     return list;
-  }, [advances, statusF, empF]);
+  }, [advances, statusF, empF, search]);
   const perPage = useViewportPerPage(8, 6, 5);
   const { page, setPage, totalPages } = usePagination(filtered.length, perPage, `${statusF}|${empF}`);
   const pageItems = paginate(filtered, page, perPage);
@@ -86,7 +96,7 @@ export const HrAdvancesPage: React.FC<{
   };
 
   if (!canView) return <BlockedState lang={lang} />;
-  if (loading) return <div className="p-4 text-xs text-slate-500">{ar ? 'جاري التحميل…' : 'Loading…'}</div>;
+  if (loading) return <PageSkeleton title={ar ? 'السلف' : 'Salary Advances'} />;
   if (blocked) return <BlockedState lang={lang} />;
   if (error) return <LoadError lang={lang} message={error} onRetry={load} />;
 
@@ -96,10 +106,11 @@ export const HrAdvancesPage: React.FC<{
         <div className="flex items-center gap-2">
           <HandCoins className="w-5 h-5 text-amber-500" />
           <h2 className="text-lg font-extrabold">{ar ? 'السلف' : 'Salary Advances'}</h2>
+          <HelpTip text={HELP.hrAdvances} label="شرح: السلف" />
           <span className="text-xs text-slate-500">{filtered.length} {ar ? 'سلفة' : 'advances'}</span>
         </div>
         {canRequest && (
-          <button onClick={() => setFormOpen(true)} className={btnGold + ' flex items-center gap-1'}>
+          <button onClick={() => { ensureEmployees(); setFormOpen(true); }} className={btnGold + ' flex items-center gap-1'}>
             <Plus className="w-3.5 h-3.5" /> {ar ? 'طلب سلفة' : 'Request advance'}
           </button>
         )}
@@ -125,7 +136,8 @@ export const HrAdvancesPage: React.FC<{
           <option value="">{ar ? 'كل الحالات' : 'All statuses'}</option>
           {Object.keys(ADV_STATUS_AR).map((s) => <option key={s} value={s}>{advStatusLabel(s, ar)}</option>)}
         </select>
-        <select value={empF} onChange={(e) => setEmpF(e.target.value)} className="px-2 py-1.5 rounded-lg border bg-white dark:bg-slate-800 text-xs">
+        <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder={ar ? 'ابحث باسم الموظف أو رقم السند…' : 'Search name or voucher…'} className="px-2 py-1.5 rounded-lg border bg-white dark:bg-slate-800 text-xs w-52" />
+        <select value={empF} onFocus={ensureEmployees} onChange={(e) => setEmpF(e.target.value)} className="px-2 py-1.5 rounded-lg border bg-white dark:bg-slate-800 text-xs">
           <option value="">{ar ? 'كل الموظفين' : 'All employees'}</option>
           {employees.map((e) => <option key={e.id} value={e.id}>{e.full_name}</option>)}
         </select>

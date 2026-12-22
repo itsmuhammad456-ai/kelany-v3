@@ -1,4 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { HelpTip } from '../components/HelpTip';
+import { HELP } from '../lib/helpTexts';
 import { Users, Plus, GitMerge, MessageSquarePlus, ScanText, Printer, FileWarning, FileCheck, CalendarPlus, MessageCircle } from 'lucide-react';
 import type { Lang, RouteKey, UserSession } from '../types';
 import { apiFetch, apiUrl, getStoredToken, ApiError } from '../lib/api';
@@ -586,6 +588,7 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
         <div className="flex items-center gap-2">
           <Users className="w-5 h-5 text-amber-500" />
           <h2 className="text-lg font-extrabold">{ar ? 'ملفات النزلاء وCRM' : 'Guests CRM & Profiles'}</h2>
+          <HelpTip text={HELP.guests} />
           <span className="px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-xs font-extrabold" title={ar ? 'إجمالي النزلاء المطابقين للبحث والفلاتر' : 'Guests matching search + filters'}>
             {total}
           </span>

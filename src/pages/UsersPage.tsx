@@ -2,6 +2,8 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Shield, Plus, Search, UserX, UserCheck, Link2 } from 'lucide-react';
 import type { HotelProperty, Lang, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
+import { HelpTip } from '../components/HelpTip';
+import { HELP } from '../lib/helpTexts';
 import { usePagination, paginate, useViewportPerPage, Pagination } from '../components/Pagination';
 import { canUsersView, canUsersManage, type AppUser, type RoleRow, type Employee } from '../lib/hr';
 import {
@@ -106,6 +108,7 @@ export const UsersPage: React.FC<{
         <div className="flex items-center gap-2">
           <Shield className="w-5 h-5 text-amber-500" />
           <h2 className="text-lg font-extrabold">{ar ? 'المستخدمون' : 'Users'}</h2>
+          <HelpTip text={HELP.users} label="شرح: المستخدمون" />
           <span className="text-xs text-slate-500">{filtered.length} {ar ? 'مستخدم' : 'users'}</span>
         </div>
         {canManage && (
