@@ -58,7 +58,32 @@ export class ApiError extends Error {
   }
 }
 
+// In-flight GET dedupe: several components mounting together (tab
+// switch, page + widgets) often request the same endpoint at once;
+// they now share one network request instead of N identical ones.
+const inFlightGets = new Map<string, Promise<unknown>>();
+
 export async function apiFetch<T = unknown>(
+  path: string,
+  options: RequestInit & { idempotent?: boolean } = {}
+): Promise<T> {
+  const method0 = (options.method || 'GET').toUpperCase();
+  if (method0 === 'GET' && !options.body) {
+    const key = `${getStoredToken() || ''}|${path}`;
+    const existing = inFlightGets.get(key);
+    if (existing) return existing.then((v) => structuredClone(v)) as Promise<T>;
+    const promise = apiFetchInner<T>(path, options);
+    inFlightGets.set(key, promise as Promise<unknown>);
+    promise.then(
+      () => inFlightGets.delete(key),
+      () => inFlightGets.delete(key)
+    );
+    return promise.then((v) => structuredClone(v));
+  }
+  return apiFetchInner<T>(path, options);
+}
+
+async function apiFetchInner<T = unknown>(
   path: string,
   options: RequestInit & { idempotent?: boolean } = {}
 ): Promise<T> {

@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import type { HotelProperty, Lang, RouteKey, UserSession } from './types';
 import { apiFetch, WS_URL, getStoredToken, setStoredToken } from './lib/api';
 import { Layout } from './components/Layout';
@@ -7,6 +7,49 @@ import { LoginPage } from './pages/LoginPage';
 // is lazy-loaded by route, so the initial bundle no longer carries all
 // 30+ pages. Pages use named exports, so each lazy() maps the export to
 // a default. LoginPage stays eager — it is the first paint.
+// Page chunk loaders, keyed by route so a tab can be prefetched on
+// hover/touch before the tap lands (weak reception device: the chunk
+// parse must not sit between the tap and the first paint).
+const pageLoaders: Record<string, () => Promise<unknown>> = {
+  dashboard: () => import('./pages/HomePage'),
+  reservations: () => import('./pages/ReservationsPage'),
+  calendar: () => import('./pages/CalendarPage'),
+  frontdesk: () => import('./pages/FrontDeskPage'),
+  shifts: () => import('./pages/ShiftsPage'),
+  rooming: () => import('./pages/RoomingPage'),
+  rooms: () => import('./pages/RoomsPage'),
+  guests: () => import('./pages/GuestsPage'),
+  ocr: () => import('./pages/OcrPage'),
+  approvals: () => import('./pages/ApprovalsPage'),
+  profit_distribution: () => import('./pages/ProfitDistributionPage'),
+  accounting: () => import('./pages/AccountingPage'),
+  cash: () => import('./pages/CashPage'),
+  expenses: () => import('./pages/ExpensesPage'),
+  containers: () => import('./pages/ContainersPage'),
+  inventory: () => import('./pages/InventoryPage'),
+  fb: () => import('./pages/DepartmentsPages'),
+  laundry: () => import('./pages/DepartmentsPages'),
+  tours: () => import('./pages/DepartmentsPages'),
+  admin: () => import('./pages/OperationsAdminPages'),
+  hr: () => import('./pages/OperationsAdminPages'),
+  reports: () => import('./pages/ReportsPage'),
+  housekeeping: () => import('./pages/HousekeepingPage'),
+  hr_employees: () => import('./pages/HrEmployeesPage'),
+  hr_attendance: () => import('./pages/HrAttendancePage'),
+  hr_advances: () => import('./pages/HrAdvancesPage'),
+  hr_payroll: () => import('./pages/HrPayrollPage'),
+  users: () => import('./pages/UsersPage'),
+  roles: () => import('./pages/RolesPage'),
+  settings: () => import('./pages/SettingsPage'),
+  channels: () => import('./pages/ChannelsPage'),
+  notifications: () => import('./pages/NotificationsPage'),
+  my_devices: () => import('./pages/MyDevicesPage'),
+  myboard: () => import('./pages/MyBoardPage'),
+  checkin: () => import('./pages/CheckInPage'),
+};
+export function prefetchRoute(route: string): void {
+  pageLoaders[route]?.().catch(() => { /* prefetch is best-effort */ });
+}
 const HomePage = lazy(() => import('./pages/HomePage').then((m) => ({ default: m.HomePage })));
 const ReservationsPage = lazy(() => import('./pages/ReservationsPage').then((m) => ({ default: m.ReservationsPage })));
 const CalendarPage = lazy(() => import('./pages/CalendarPage').then((m) => ({ default: m.CalendarPage })));
@@ -81,6 +124,21 @@ export default function App() {
   // 'failed' (AUTH_FAILED — token revoked/expired, retrying pointless).
   const [wsState, setWsState] = useState<LiveState>('reconnecting');
   const [refreshSignal, setRefreshSignal] = useState(0);
+  // Keep-alive tabs (2026-12-22, «تنقل بين تابات تقيل جدا»): switching
+  // tabs used to unmount the page, so coming back remounted it and
+  // re-fetched everything behind a loading skeleton. The last few
+  // visited pages now stay mounted (hidden), so a switch back is
+  // instant with zero requests. A hidden page keeps the refresh
+  // signal it last saw — live events do not refetch hidden pages;
+  // on return it gets the current signal and refetches once only if
+  // something actually changed while it was hidden. Capped at 5
+  // pages for the weak reception device's memory.
+  const MAX_KEPT_PAGES = 5;
+  const [visitedRoutes, setVisitedRoutes] = useState<RouteKey[]>(['dashboard']);
+  const frozenSignalRef = useRef<Partial<Record<RouteKey, number>>>({});
+  useEffect(() => {
+    frozenSignalRef.current[activeRoute] = refreshSignal;
+  }, [activeRoute, refreshSignal]);
   const [installPrompt, setInstallPrompt] = useState<Event | null>(null);
   const [focusBookingId, setFocusBookingId] = useState<number | null>(null);
   // Global search handoff (program item 13, GAP §13): same pattern as
@@ -103,6 +161,16 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem('kelany_tabs', JSON.stringify(openTabs));
   }, [openTabs]);
+
+  // Idle-prefetch the receptionist's daily pages after login so the
+  // first tap on each is not also a chunk download + parse.
+  useEffect(() => {
+    if (!user) return;
+    const idle = (window as any).requestIdleCallback as ((cb: () => void) => number) | undefined;
+    const run = () => ['reservations', 'rooming', 'frontdesk', 'guests', 'hr_attendance'].forEach(prefetchRoute);
+    const id = idle ? idle(run) : window.setTimeout(run, 2500);
+    return () => { if (!idle) window.clearTimeout(id); };
+  }, [user]);
 
   // ---- Tab permission gating (audit G11 fix) ----
   // A tab the user lacks permission for must never open to a stuck
@@ -152,6 +220,7 @@ export default function App() {
   const navigate = (r: RouteKey, action?: string) => {
     if (r !== 'dashboard' && user && !routeAllowed(r, user.permissions || [])) return;
     setActiveRoute(r);
+    setVisitedRoutes((prev) => [...prev.filter((x) => x !== r), r].slice(-MAX_KEPT_PAGES));
     if (r !== 'dashboard') {
       setOpenTabs((tabs) => (tabs.includes(r) ? tabs : [...tabs, r]));
     }
@@ -170,6 +239,7 @@ export default function App() {
   }, [user]);
 
   const closeTab = (r: RouteKey) => {
+    setVisitedRoutes((prev) => prev.filter((x) => x !== r));
     setOpenTabs((tabs) => {
       const next = tabs.filter((t) => t !== r);
       if (activeRoute === r) {
@@ -294,6 +364,7 @@ export default function App() {
     setUser(u);
     setProperty(p);
     setOpenTabs([]);
+    setVisitedRoutes(['dashboard']);
     setActiveRoute('dashboard');
   };
 
@@ -306,6 +377,7 @@ export default function App() {
     setStoredToken(null);
     setUser(null);
     setOpenTabs([]);
+    setVisitedRoutes(['dashboard']);
   };
 
   const handleInstallPwa = async () => {
@@ -361,43 +433,52 @@ export default function App() {
       installPrompt={installPrompt}
       onInstallPwa={handleInstallPwa}
       onOpenBookingDraft={(d) => { setDraftBooking(d); navigate('reservations'); }}
+      onPrefetchRoute={prefetchRoute}
     >
-      <Suspense fallback={<PageLoading />}>
-      {activeRoute === 'dashboard' && <HomePage lang={lang} property={property} user={user} onNavigate={navigate} onOpenBooking={(id) => { setFocusBookingId(id); navigate('reservations'); }} onOpenGuest={(id) => { setFocusGuestId(id); navigate('guests'); }} onOpenRoom={(id) => { setFocusRoomId(id); navigate('rooming'); }} refreshSignal={refreshSignal} online={online} installPrompt={installPrompt} onInstallPwa={handleInstallPwa} />}
-      {activeRoute === 'reservations' && <ReservationsPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} focusBookingId={focusBookingId} onClearFocusBooking={() => setFocusBookingId(null)} onNavigate={navigate} onOpenBuffetCard={(bid) => { setFocusBookingId(bid); navigate('fb'); }} initialAction={pageAction?.route === 'reservations' ? pageAction.action : null} onActionConsumed={() => setPageAction(null)} initialDraftBooking={draftBooking} onClearDraftBooking={() => setDraftBooking(null)} />}
-      {activeRoute === 'calendar' && <CalendarPage lang={lang} property={property} refreshSignal={refreshSignal} onOpenBooking={(bid) => { setFocusBookingId(bid); navigate('reservations'); }} />}
-      {activeRoute === 'frontdesk' && <FrontDeskPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} onNavigate={navigate} />}
-      {activeRoute === 'shifts' && <ShiftsPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} onNavigate={navigate} />}
-      {activeRoute === 'rooming' && <RoomingPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} focusRoomId={focusRoomId} onClearFocusRoom={() => setFocusRoomId(null)} onNavigate={navigate} onOpenBuffetCard={(bid) => { setFocusBookingId(bid); navigate('fb'); }} onOpenBooking={(bid) => { setFocusBookingId(bid); navigate('reservations'); }} />}
-      {activeRoute === 'rooms' && <RoomsPage lang={lang} property={property} user={user} refreshSignal={refreshSignal} initialAction={pageAction?.route === 'rooms' ? pageAction.action : null} onActionConsumed={() => setPageAction(null)} />}
-      {activeRoute === 'guests' && <GuestsPage lang={lang} user={user} refreshSignal={refreshSignal} focusGuestId={focusGuestId} onClearFocusGuest={() => setFocusGuestId(null)} initialAction={pageAction?.route === 'guests' ? pageAction.action : null} onActionConsumed={() => setPageAction(null)} onNavigate={navigate} />}
-      {activeRoute === 'ocr' && <OcrPage lang={lang} user={user} refreshSignal={refreshSignal} initialAction={pageAction?.route === 'ocr' ? pageAction.action : null} onActionConsumed={() => setPageAction(null)} onNavigate={navigate} />}
-      {activeRoute === 'approvals' && <ApprovalsPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} />}
-      {activeRoute === 'profit_distribution' && <ProfitDistributionPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} />}
-      {activeRoute === 'accounting' && <AccountingPage lang={lang} property={property} refreshSignal={refreshSignal} onNavigate={navigate} />}
-      {activeRoute === 'cash' && <CashPage lang={lang} property={property} refreshSignal={refreshSignal} />}
-      {activeRoute === 'expenses' && <ExpensesPage lang={lang} property={property} refreshSignal={refreshSignal} />}
-      {activeRoute === 'containers' && <ContainersPage lang={lang} property={property} refreshSignal={refreshSignal} />}
-      {activeRoute === 'inventory' && <InventoryPage lang={lang} property={property} refreshSignal={refreshSignal} />}
-      {activeRoute === 'fb' && <FbPage lang={lang} property={property} refreshSignal={refreshSignal} focusBookingId={focusBookingId} onClearFocusBooking={() => setFocusBookingId(null)} />}
-      {activeRoute === 'laundry' && <LaundryPage lang={lang} property={property} refreshSignal={refreshSignal} />}
-      {activeRoute === 'tours' && <ToursPage lang={lang} property={property} refreshSignal={refreshSignal} />}
-      {activeRoute === 'housekeeping' && <HousekeepingPage lang={lang} refreshSignal={refreshSignal} onNavigate={navigate} />}
-      {activeRoute === 'hr' && <HrPage lang={lang} property={property} refreshSignal={refreshSignal} user={user} onNavigate={navigate} />}
-      {activeRoute === 'hr_employees' && <HrEmployeesPage lang={lang} property={property} refreshSignal={refreshSignal} user={user} />}
-      {activeRoute === 'hr_attendance' && <HrAttendancePage lang={lang} property={property} refreshSignal={refreshSignal} user={user} />}
-      {activeRoute === 'hr_advances' && <HrAdvancesPage lang={lang} property={property} refreshSignal={refreshSignal} user={user} />}
-      {activeRoute === 'hr_payroll' && <HrPayrollPage lang={lang} property={property} refreshSignal={refreshSignal} user={user} />}
-      {activeRoute === 'users' && <UsersPage lang={lang} property={property} refreshSignal={refreshSignal} user={user} />}
-      {activeRoute === 'roles' && <RolesPage lang={lang} property={property} refreshSignal={refreshSignal} user={user} />}
-      {activeRoute === 'reports' && <ReportsPage lang={lang} property={property} refreshSignal={refreshSignal} />}
-      {activeRoute === 'settings' && <SettingsPage lang={lang} property={property} refreshSignal={refreshSignal} user={user} onNavigate={navigate} />}
-      {activeRoute === 'channels' && <ChannelsPage lang={lang} property={property} refreshSignal={refreshSignal} />}
-      {activeRoute === 'admin' && <AdminPage lang={lang} property={property} refreshSignal={refreshSignal} />}
-      {activeRoute === 'notifications' && <NotificationsPage lang={lang} user={user} onNavigate={navigate} />}
-      {activeRoute === 'myboard' && <MyBoardPage lang={lang} user={user} property={property} refreshSignal={refreshSignal} onNavigate={navigate} />}
-      {activeRoute === 'my_devices' && <MyDevicesPage lang={lang} user={user} onNavigate={navigate} />}
-      </Suspense>
+      {visitedRoutes.map((route) => {
+        const isActive = route === activeRoute;
+        const signal = isActive ? refreshSignal : (frozenSignalRef.current[route] ?? refreshSignal);
+        return (
+          <div key={route} style={{ display: isActive ? 'contents' : 'none' }} aria-hidden={!isActive}>
+            <Suspense fallback={isActive ? <PageLoading /> : null}>
+      {route === 'dashboard' && <HomePage lang={lang} property={property} user={user} onNavigate={navigate} onOpenBooking={(id) => { setFocusBookingId(id); navigate('reservations'); }} onOpenGuest={(id) => { setFocusGuestId(id); navigate('guests'); }} onOpenRoom={(id) => { setFocusRoomId(id); navigate('rooming'); }} refreshSignal={signal} online={online} installPrompt={installPrompt} onInstallPwa={handleInstallPwa} />}
+      {route === 'reservations' && <ReservationsPage lang={lang} user={user} property={property} refreshSignal={signal} focusBookingId={isActive ? focusBookingId : null} onClearFocusBooking={() => setFocusBookingId(null)} onNavigate={navigate} onOpenBuffetCard={(bid) => { setFocusBookingId(bid); navigate('fb'); }} initialAction={isActive && pageAction?.route === 'reservations' ? pageAction.action : null} onActionConsumed={() => setPageAction(null)} initialDraftBooking={isActive ? draftBooking : null} onClearDraftBooking={() => setDraftBooking(null)} />}
+      {route === 'calendar' && <CalendarPage lang={lang} property={property} refreshSignal={signal} onOpenBooking={(bid) => { setFocusBookingId(bid); navigate('reservations'); }} />}
+      {route === 'frontdesk' && <FrontDeskPage lang={lang} user={user} property={property} refreshSignal={signal} onNavigate={navigate} />}
+      {route === 'shifts' && <ShiftsPage lang={lang} user={user} property={property} refreshSignal={signal} onNavigate={navigate} />}
+      {route === 'rooming' && <RoomingPage lang={lang} user={user} property={property} refreshSignal={signal} focusRoomId={isActive ? focusRoomId : null} onClearFocusRoom={() => setFocusRoomId(null)} onNavigate={navigate} onOpenBuffetCard={(bid) => { setFocusBookingId(bid); navigate('fb'); }} onOpenBooking={(bid) => { setFocusBookingId(bid); navigate('reservations'); }} />}
+      {route === 'rooms' && <RoomsPage lang={lang} property={property} user={user} refreshSignal={signal} initialAction={isActive && pageAction?.route === 'rooms' ? pageAction.action : null} onActionConsumed={() => setPageAction(null)} />}
+      {route === 'guests' && <GuestsPage lang={lang} user={user} refreshSignal={signal} focusGuestId={isActive ? focusGuestId : null} onClearFocusGuest={() => setFocusGuestId(null)} initialAction={isActive && pageAction?.route === 'guests' ? pageAction.action : null} onActionConsumed={() => setPageAction(null)} onNavigate={navigate} />}
+      {route === 'ocr' && <OcrPage lang={lang} user={user} refreshSignal={signal} initialAction={isActive && pageAction?.route === 'ocr' ? pageAction.action : null} onActionConsumed={() => setPageAction(null)} onNavigate={navigate} />}
+      {route === 'approvals' && <ApprovalsPage lang={lang} user={user} property={property} refreshSignal={signal} />}
+      {route === 'profit_distribution' && <ProfitDistributionPage lang={lang} user={user} property={property} refreshSignal={signal} />}
+      {route === 'accounting' && <AccountingPage lang={lang} property={property} refreshSignal={signal} onNavigate={navigate} />}
+      {route === 'cash' && <CashPage lang={lang} property={property} refreshSignal={signal} />}
+      {route === 'expenses' && <ExpensesPage lang={lang} property={property} refreshSignal={signal} />}
+      {route === 'containers' && <ContainersPage lang={lang} property={property} refreshSignal={signal} />}
+      {route === 'inventory' && <InventoryPage lang={lang} property={property} refreshSignal={signal} />}
+      {route === 'fb' && <FbPage lang={lang} property={property} refreshSignal={signal} focusBookingId={isActive ? focusBookingId : null} onClearFocusBooking={() => setFocusBookingId(null)} />}
+      {route === 'laundry' && <LaundryPage lang={lang} property={property} refreshSignal={signal} />}
+      {route === 'tours' && <ToursPage lang={lang} property={property} refreshSignal={signal} />}
+      {route === 'housekeeping' && <HousekeepingPage lang={lang} refreshSignal={signal} onNavigate={navigate} />}
+      {route === 'hr' && <HrPage lang={lang} property={property} refreshSignal={signal} user={user} onNavigate={navigate} />}
+      {route === 'hr_employees' && <HrEmployeesPage lang={lang} property={property} refreshSignal={signal} user={user} />}
+      {route === 'hr_attendance' && <HrAttendancePage lang={lang} property={property} refreshSignal={signal} user={user} />}
+      {route === 'hr_advances' && <HrAdvancesPage lang={lang} property={property} refreshSignal={signal} user={user} />}
+      {route === 'hr_payroll' && <HrPayrollPage lang={lang} property={property} refreshSignal={signal} user={user} />}
+      {route === 'users' && <UsersPage lang={lang} property={property} refreshSignal={signal} user={user} />}
+      {route === 'roles' && <RolesPage lang={lang} property={property} refreshSignal={signal} user={user} />}
+      {route === 'reports' && <ReportsPage lang={lang} property={property} refreshSignal={signal} />}
+      {route === 'settings' && <SettingsPage lang={lang} property={property} refreshSignal={signal} user={user} onNavigate={navigate} />}
+      {route === 'channels' && <ChannelsPage lang={lang} property={property} refreshSignal={signal} />}
+      {route === 'admin' && <AdminPage lang={lang} property={property} refreshSignal={signal} />}
+      {route === 'notifications' && <NotificationsPage lang={lang} user={user} onNavigate={navigate} />}
+      {route === 'myboard' && <MyBoardPage lang={lang} user={user} property={property} refreshSignal={signal} onNavigate={navigate} />}
+      {route === 'my_devices' && <MyDevicesPage lang={lang} user={user} onNavigate={navigate} />}
+            </Suspense>
+          </div>
+        );
+      })}
     </Layout>
   );
 }

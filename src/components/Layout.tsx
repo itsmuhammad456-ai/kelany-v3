@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
 import {
   Search,
   Bell,
@@ -53,7 +53,11 @@ import {
   useNotifications
 } from '../lib/notifications';
 import { getAnomalyFlags, ASSISTANT_OPEN_EVENT, openAssistantWithQuestion } from '../lib/assistant';
-import { AssistantPanel, type BookingDraftTarget } from './AssistantPanel';
+import type { BookingDraftTarget } from './AssistantPanel';
+// Lazy: the assistant panel is the single largest component in the app
+// and is closed by default — it must not sit in the entry bundle that
+// every tab switch and first paint pays for on the weak device.
+const AssistantPanel = lazy(() => import('./AssistantPanel').then((m) => ({ default: m.AssistantPanel })));
 
 interface LayoutProps {
   lang: Lang;
@@ -74,6 +78,8 @@ interface LayoutProps {
   onInstallPwa: () => void;
   /** Assistant group-draft handoff: open the booking wizard prefilled. */
   onOpenBookingDraft?: (draft: BookingDraftTarget) => void;
+  /** Prefetch a page chunk on tab hover/touch, before the tap. */
+  onPrefetchRoute?: (route: RouteKey) => void;
   children: React.ReactNode;
 }
 
@@ -135,6 +141,7 @@ export const Layout: React.FC<LayoutProps> = ({
   installPrompt,
   onInstallPwa,
   onOpenBookingDraft,
+  onPrefetchRoute,
   children
 }) => {
   const [searchQ, setSearchQ] = useState('');
@@ -151,6 +158,8 @@ export const Layout: React.FC<LayoutProps> = ({
     }
   });
   const [hasAnomalyFlags, setHasAnomalyFlags] = useState(false);
+  const [assistantEverOpened, setAssistantEverOpened] = useState(assistantOpen);
+  useEffect(() => { if (assistantOpen) setAssistantEverOpened(true); }, [assistantOpen]);
   // Pre-asked question for the assistant (wave 2, item 7): a
   // notification click (morning briefing) opens the panel and asks
   // the question once. Consumed per nonce by AssistantPanel.
@@ -212,9 +221,12 @@ export const Layout: React.FC<LayoutProps> = ({
     }
   };
 
+  // Shift pill: load once on mount. It used to refetch on EVERY tab
+  // switch, adding a request to each navigation for a decorative pill.
   useEffect(() => {
     loadShift();
-  }, [activeRoute]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Bell list: one resync on mount; after that the WebSocket keeps it
   // live (App prepends NOTIFICATION_CREATED and resyncs on reconnect).
@@ -596,7 +608,10 @@ export const Layout: React.FC<LayoutProps> = ({
                   : 'text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 border-transparent'
               }`}
             >
-              <button onClick={() => onNavigate(tabKey)} className="flex items-center gap-1 sm:gap-1.5">
+              <button onClick={() => onNavigate(tabKey)}
+                onMouseEnter={() => onPrefetchRoute?.(tabKey)}
+                onFocus={() => onPrefetchRoute?.(tabKey)}
+                onTouchStart={() => onPrefetchRoute?.(tabKey)} className="flex items-center gap-1 sm:gap-1.5">
                 <Icon className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
                 <span>{routeLabel(lang, tabKey)}</span>
               </button>
@@ -623,6 +638,8 @@ export const Layout: React.FC<LayoutProps> = ({
 
       {/* «مساعد كيلاني» — floating popup window (overlay, never a drawer,
           never squeezes the page). Rendered at root level; fixed position. */}
+      {assistantEverOpened && (
+      <Suspense fallback={null}>
       <AssistantPanel
         open={assistantOpen}
         onClose={() => {
@@ -640,6 +657,8 @@ export const Layout: React.FC<LayoutProps> = ({
         currentRoute={activeRoute}
         initialQuestion={assistantInitialQuestion}
       />
+      </Suspense>
+      )}
     </div>
   );
 };
