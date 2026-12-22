@@ -197,6 +197,35 @@ hrRouter.post('/hr/employees/:id/reactivate', requireAuth, requirePermission('hr
   });
 });
 
+
+// Delete an employee file completely — manager only, and only when
+// the file has no financial/attendance history (demo/test files).
+// Real history is never erased: terminate instead.
+hrRouter.delete('/hr/employees/:id', requireAuth, requirePermission('hr.employees.manage'), async (req: AuthedRequest, res) => {
+  if (!isManager(req.user!)) {
+    res.status(403).json({ error: 'FORBIDDEN', message: 'حذف ملف موظف للمدير فقط' });
+    return;
+  }
+  await runIdempotent(req, res, async (db) => {
+    const id = Number(req.params.id);
+    const emp = await db.prepare('SELECT id, full_name FROM employees WHERE id = ? AND property_id = ?').get(id, req.user!.propertyId) as { id: number; full_name: string } | undefined;
+    if (!emp) { const e = new Error('الموظف غير موجود') as Error & { status?: number }; e.status = 404; throw e; }
+    for (const table of ['payroll_entries', 'employee_advances', 'attendance_events', 'staff_buffet_payments', 'staff_buffet_settlements']) {
+      const row = await db.prepare(`SELECT COUNT(*) AS c FROM ${table} WHERE employee_id = ?`).get(id) as { c: number };
+      if (Number(row.c) > 0) { const e = new Error('لا يمكن حذف موظف له سجلات مالية أو حضور — أنهِ خدمته بدل الحذف') as Error & { status?: number }; e.status = 409; throw e; }
+    }
+    await db.prepare('DELETE FROM employee_salary_history WHERE employee_id = ?').run(id);
+    await db.prepare('DELETE FROM qr_tokens WHERE employee_id = ?').run(id);
+    await db.prepare('DELETE FROM employees WHERE id = ? AND property_id = ?').run(id, req.user!.propertyId);
+    await writeAuditLog(db, {
+      propertyId: req.user!.propertyId, userId: req.user!.id, username: req.user!.username,
+      action: 'EMPLOYEE_DELETED', entityType: 'EMPLOYEE', entityId: id,
+      before: { fullName: emp.full_name }
+    });
+    return { body: { deleted: true, id } };
+  });
+});
+
 // ===== QR =====
 
 hrRouter.post('/hr/employees/:id/qr-issue', requireAuth, requirePermission('hr.employees.manage'), async (req: AuthedRequest, res) => {
@@ -672,6 +701,31 @@ hrRouter.post('/hr/payroll/runs', requireAuth, requirePermission('hr.payroll.pre
   await runIdempotent(req, res, async (db) => {
     const run = await createRun(db, req.user!.propertyId, String(req.body?.periodMonth || ''), req.user!, req.body?.notes);
     return { statusCode: 201, body: { run } };
+  });
+});
+
+
+// Delete a DRAFT payroll run completely — manager only. Approved or
+// paid runs are never deleted (reverse instead); a draft has posted
+// nothing to the ledger.
+hrRouter.delete('/hr/payroll/runs/:id', requireAuth, requirePermission('hr.payroll.prepare'), async (req: AuthedRequest, res) => {
+  if (!isManager(req.user!)) {
+    res.status(403).json({ error: 'FORBIDDEN', message: 'حذف مسير المرتبات للمدير فقط' });
+    return;
+  }
+  await runIdempotent(req, res, async (db) => {
+    const id = Number(req.params.id);
+    const run = await db.prepare('SELECT id, voucher_number, status FROM payroll_runs WHERE id = ? AND property_id = ?').get(id, req.user!.propertyId) as { id: number; voucher_number: string; status: string } | undefined;
+    if (!run) { const e = new Error('المسير غير موجود') as Error & { status?: number }; e.status = 404; throw e; }
+    if (run.status !== 'DRAFT') { const e = new Error('لا يمكن حذف مسير غير مسودة — اعكسه بدل الحذف') as Error & { status?: number }; e.status = 409; throw e; }
+    await db.prepare('DELETE FROM payroll_entries WHERE run_id = ?').run(id);
+    await db.prepare('DELETE FROM payroll_runs WHERE id = ? AND property_id = ?').run(id, req.user!.propertyId);
+    await writeAuditLog(db, {
+      propertyId: req.user!.propertyId, userId: req.user!.id, username: req.user!.username,
+      action: 'PAYROLL_RUN_DELETED', entityType: 'PAYROLL_RUN', entityId: id,
+      before: { voucherNumber: run.voucher_number, status: run.status }
+    });
+    return { body: { deleted: true, id } };
   });
 });
 
