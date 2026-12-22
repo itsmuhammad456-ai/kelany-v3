@@ -17,7 +17,6 @@ import {
   type HrSettings,
   type ShiftTemplate
 } from './hrService.ts';
-import { markTokenUsed, verifyQrToken } from './qrService.ts';
 import { assertMonthOpen } from './monthCloseService.ts';
 import { emitNotification } from './notificationService.ts';
 
@@ -561,14 +560,6 @@ export async function syncAttendanceLogs(
 
 // ---------- scan ----------
 
-export interface ScanInput {
-  token?: string;
-  employeeId?: number;
-  method?: string;
-  deviceId?: string;
-  deviceLabel?: string;
-  eventAt?: string;
-}
 
 // ---------- shared event recording (scan + manual) ----------
 
@@ -610,7 +601,7 @@ interface RecordEventOpts {
  * the caller forced a type, a re-tap inside the duplicate window
  * returns the first event instead of writing a second one, an IN gets
  * its chargeable late minutes, and the affected month summaries sync.
- * Used by the QR/device scan and by the manual desk fallback — the
+ * Used by device punches and the manual fallback — the
  * only difference is the method recorded on the row.
  */
 export async function recordAttendanceEvent(
@@ -691,8 +682,8 @@ export async function recordAttendanceEvent(
 }
 
 /**
- * Manual desk fallback (design §11.2 Q10): the camera/QR fails, so
- * the receptionist types the employee code. Same auto-detect,
+ * Manual fallback: a fingerprint punch is missing, so a manager
+ * records it by employee code. Same auto-detect,
  * duplicate window and late-flag logic as the scan endpoint; the row
  * is written with method='MANUAL' and recorded_by = the receptionist.
  * An explicit eventType is honoured when given (the desk knows
@@ -731,75 +722,6 @@ export async function manualCheckIn(
     reason,
     after: { employeeId, eventType: out.eventType, eventAt: out.event.event_at, method: 'MANUAL', isDuplicate: out.isDuplicate }
   });
-  return out;
-}
-
-export async function scanAttendance(
-  db: Db,
-  propertyId: number,
-  input: ScanInput,
-  actor: AuthUser | null
-): Promise<ScanResult> {
-  const settings = await getHrSettings(db, propertyId);
-  let employeeId: number;
-  let method: string;
-  let tokenId: number | null = null;
-  const deviceId = String(input.deviceId || '');
-  const deviceLabel = String(input.deviceLabel || '');
-
-  if (input.token) {
-    // QR path: the signed token IS the credential. Self-scan (no
-    // logged-in operator) is allowed only while hr_self_scan_enabled=1;
-    // the reception desk (logged-in) always may scan.
-    if (!actor && !settings.selfScanEnabled) {
-      throw attError('SELF_SCAN_DISABLED', 'المسح الذاتي معطّل — يتم تسجيل الحضور من مكتب الاستقبال', 403);
-    }
-    const verified = await verifyQrToken(db, propertyId, input.token);
-    employeeId = verified.employeeId;
-    tokenId = verified.tokenId;
-    method = 'QR';
-  } else if (input.employeeId) {
-    // Device path (fingerprint / kiosk PIN): a logged-in operator is
-    // always required — the device secret alone never clocks anyone in.
-    if (!actor) throw attError('UNAUTHENTICATED', 'تسجيل الحضور من جهاز يتطلب مستخدمًا مسجلًا دخوله', 401);
-    const m = String(input.method || '').toUpperCase();
-    if (m !== 'FINGERPRINT' && m !== 'KIOSK_PIN') {
-      throw attError('VALIDATION_ERROR', 'طريقة تسجيل الجهاز لازم تكون بصمة أو لوحة أرقام', 400);
-    }
-    employeeId = Number(input.employeeId);
-    method = m;
-  } else {
-    throw attError('VALIDATION_ERROR', 'رمز التسجيل أو الموظف مطلوب', 400);
-  }
-
-  const emp = await getEmployeeOrThrow(db, propertyId, employeeId);
-  if (emp.employment_status !== 'ACTIVE' || !emp.is_active) {
-    throw attError('EMPLOYEE_INACTIVE', 'الموظف غير نشط', 409);
-  }
-
-  // Event time: server clock, unless the device supplied a sane time.
-  let eventAt = new Date();
-  let clockNote = '';
-  if (input.eventAt) {
-    const supplied = new Date(input.eventAt);
-    if (Number.isFinite(supplied.getTime())) {
-      const diffMs = supplied.getTime() - Date.now();
-      if (diffMs > 10 * 60_000 || diffMs < -24 * 3600_000) {
-        clockNote = 'تم تجاهل ساعة الجهاز (خارج النطاق) واستُخدم وقت الخادم';
-      } else {
-        eventAt = supplied;
-      }
-    }
-  }
-  const out = await recordAttendanceEvent(db, propertyId, employeeId, actor, {
-    method,
-    deviceId,
-    deviceLabel,
-    tokenId,
-    eventAt,
-    notes: clockNote
-  });
-  if (tokenId && !out.isDuplicate) await markTokenUsed(db, tokenId);
   return out;
 }
 

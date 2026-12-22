@@ -70,8 +70,6 @@ export interface HrSettings {
   /** Earned-days advance cap (Muhammad 2026-12-22), default on. */
   advanceEarnedCapEnabled: boolean;
   advanceEarnedDayDivisor: number;
-  qrTokenDays: number;
-  selfScanEnabled: boolean;
   duplicateWindowMinutes: number;
   autoCheckoutTime: string;
   buffetSettleDefault: 'payroll' | 'cash';
@@ -198,8 +196,6 @@ export async function getHrSettings(db: Db, propertyId: number): Promise<HrSetti
     advanceAllowMultiple: await getSetting(db, propertyId, 'hr_advance_allow_multiple', '0') === '1',
     advanceEarnedCapEnabled: await getSetting(db, propertyId, 'hr_advance_earned_cap_enabled', '1') === '1',
     advanceEarnedDayDivisor: Math.max(1, await num('hr_advance_earned_day_divisor', 30) || 30),
-    qrTokenDays: await num('hr_qr_token_days', 90) || 90,
-    selfScanEnabled: await getSetting(db, propertyId, 'hr_self_scan_enabled', '0') === '1',
     duplicateWindowMinutes: await num('hr_scan_duplicate_window_minutes', 5),
     autoCheckoutTime: await getSetting(db, propertyId, 'hr_auto_checkout_time', '23:59'),
     buffetSettleDefault: await getSetting(db, propertyId, 'hr_buffet_settle_default', 'payroll') === 'cash' ? 'cash' : 'payroll',
@@ -647,7 +643,7 @@ export async function updateEmployee(
 /**
  * Terminate — employment ends, history stays readable, the LOGIN is
  * NOT deactivated (that is a separate explicit admin action on the
- * Users page). Active QR tokens die at once (version bump + revoke).
+ * Users page).
  * Caller owns the transaction.
  */
 export async function terminateEmployee(
@@ -664,10 +660,6 @@ export async function terminateEmployee(
   await db.prepare(
     `UPDATE employees SET employment_status = 'TERMINATED', terminated_at = ?, is_active = false WHERE id = ? AND property_id = ?`
   ).run(nowSql(), employeeId, propertyId);
-  await db.prepare(
-    `UPDATE qr_tokens SET revoked_at = ?, revoked_by = ? WHERE property_id = ? AND employee_id = ? AND revoked_at IS NULL`
-  ).run(nowSql(), actor.id, propertyId, employeeId);
-  await db.prepare('UPDATE employees SET qr_token_version = qr_token_version + 1 WHERE id = ? AND property_id = ?').run(employeeId, propertyId);
   const after = await getEmployeeOrThrow(db, propertyId, employeeId);
   await writeAuditLog(db, {
     propertyId, userId: actor.id, username: actor.username, action: 'EMPLOYEE_TERMINATED',

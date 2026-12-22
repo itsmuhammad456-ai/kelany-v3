@@ -359,8 +359,6 @@ export async function getEffectiveSettings(db: Db, propertyId: number) {
       hr_advance_allow_multiple: settings.hr_advance_allow_multiple ?? '0',
       hr_advance_earned_cap_enabled: settings.hr_advance_earned_cap_enabled ?? '1',
       hr_advance_earned_day_divisor: settings.hr_advance_earned_day_divisor ?? '30',
-      hr_qr_token_days: settings.hr_qr_token_days ?? '90',
-      hr_self_scan_enabled: settings.hr_self_scan_enabled ?? '0',
       hr_scan_duplicate_window_minutes: settings.hr_scan_duplicate_window_minutes ?? '5',
       hr_auto_checkout_time: settings.hr_auto_checkout_time ?? '23:59',
       hr_buffet_settle_default: settings.hr_buffet_settle_default ?? 'payroll',
@@ -418,12 +416,6 @@ export async function getEffectiveSettings(db: Db, propertyId: number) {
       hr_risk_late_threshold: settings.hr_risk_late_threshold ?? '3',
       hr_risk_high_threshold: settings.hr_risk_high_threshold ?? '5',
       hr_auto_checkout_mode: settings.hr_auto_checkout_mode ?? 'shift_end',
-      // Employee board + geofence (migration 039) — the hotel location
-      // stays EMPTY until the manager sets it; an unset location denies
-      // board check-in (never implicitly allows).
-      hotel_latitude: settings.hotel_latitude ?? '',
-      hotel_longitude: settings.hotel_longitude ?? '',
-      hotel_geofence_radius_m: settings.hotel_geofence_radius_m ?? '150',
       hr_employee_sees_own_salary: settings.hr_employee_sees_own_salary ?? '1',
       // Sensitive-button policy (GAP §8, item 8) — display-only
       // switches, ALL OFF by default. See getSensitiveButtonPolicy.
@@ -467,8 +459,9 @@ const KV_FIELDS = ['half_day_percent', 'extra_bed_price', 'tentative_hold_hours'
   'hr_pay_day', 'hr_workdays_per_month', 'hr_late_grace_minutes', 'hr_late_deduction_enabled', 'hr_late_deduction_mode',
   'hr_late_deduction_per_minute', 'hr_late_deduction_per_hour', 'hr_late_flat_amount', 'hr_late_max_per_day',
   'hr_absence_deduction_per_day', 'hr_overtime_enabled', 'hr_overtime_rate_per_hour',
+  'hr_advance_max_months', 'hr_advance_max_installments', 'hr_advance_allow_multiple',
+  'hr_scan_duplicate_window_minutes', 'hr_auto_checkout_time', 'hr_buffet_settle_default',
   'hr_advance_max_months', 'hr_advance_max_installments', 'hr_advance_allow_multiple', 'hr_advance_earned_cap_enabled', 'hr_advance_earned_day_divisor',
-  'hr_qr_token_days', 'hr_self_scan_enabled', 'hr_scan_duplicate_window_minutes', 'hr_auto_checkout_time',
   'hr_buffet_settle_default',
   'hr_shift_start_MORNING', 'hr_shift_start_DAY', 'hr_shift_start_EVENING', 'hr_shift_start_NIGHT',
   'hr_shift_end_MORNING', 'hr_shift_end_DAY', 'hr_shift_end_EVENING', 'hr_shift_end_NIGHT',
@@ -483,9 +476,7 @@ const KV_FIELDS = ['half_day_percent', 'extra_bed_price', 'tentative_hold_hours'
   'hr_extra_shift_pay_mode', 'hr_extra_shift_multiplier', 'hr_extra_shift_flat_amount',
   'hr_night_differential_percent', 'hr_max_daily_hours_flag',
   'hr_min_rest_hours', 'hr_no_rest_streak_days', 'hr_standard_shift_hours', 'hr_device_open_session_max_hours', 'hr_extra_shift_detect_min_hours', 'hr_extra_shift_window_before_minutes', 'hr_extra_shift_window_after_minutes', 'hr_default_rest_weekday', 'hr_overtime_threshold_minutes', 'hr_overtime_rounding_minutes', 'hr_early_departure_enabled', 'hr_early_departure_grace_minutes', 'hr_early_departure_per_minute', 'hr_early_departure_max_per_day', 'hr_salary_rounding', 'hr_min_worked_hours_present', 'hr_risk_absent_threshold', 'hr_risk_late_threshold', 'hr_risk_high_threshold', 'hr_auto_checkout_mode',
-  // Employee board + geofence (migration 039) — without these, PUT
-  // /api/settings silently drops the keys and the Settings page is a no-op.
-  'hotel_latitude', 'hotel_longitude', 'hotel_geofence_radius_m', 'hr_employee_sees_own_salary',
+  'hr_employee_sees_own_salary',
   // Sensitive-button policy (GAP §8, item 8) — display-only switches,
   // all off by default; without these, PUT drops them the same way.
   'show_void_button', 'show_hard_delete_button', 'show_correct_payment_method_button', 'show_laundry_delete_button'] as const;
@@ -623,7 +614,6 @@ export async function updateEffectiveSettings(
   if (kv.hr_advance_max_months !== undefined) kv.hr_advance_max_months = String(clamp(Number(kv.hr_advance_max_months), 0, 12, 'hr_advance_max_months'));
   if (kv.hr_advance_max_installments !== undefined) kv.hr_advance_max_installments = String(clamp(Math.round(Number(kv.hr_advance_max_installments)), 1, 12, 'hr_advance_max_installments'));
   if (kv.hr_advance_earned_day_divisor !== undefined) kv.hr_advance_earned_day_divisor = String(clamp(Math.round(Number(kv.hr_advance_earned_day_divisor)), 1, 31, 'hr_advance_earned_day_divisor'));
-  if (kv.hr_qr_token_days !== undefined) kv.hr_qr_token_days = String(clamp(Math.round(Number(kv.hr_qr_token_days)), 1, 365, 'hr_qr_token_days'));
   if (kv.hr_scan_duplicate_window_minutes !== undefined) kv.hr_scan_duplicate_window_minutes = String(clamp(Math.round(Number(kv.hr_scan_duplicate_window_minutes)), 0, 60, 'hr_scan_duplicate_window_minutes'));
   if (kv.hr_buffet_settle_default !== undefined && !['payroll', 'cash'].includes(kv.hr_buffet_settle_default)) throw new Error('INVALID_SETTING_hr_buffet_settle_default');
   if (kv.hr_auto_checkout_time !== undefined) kv.hr_auto_checkout_time = validateTime(kv.hr_auto_checkout_time, 'hr_auto_checkout_time');
@@ -659,7 +649,7 @@ export async function updateEffectiveSettings(
   hrNum('hr_risk_high_threshold', 1, 31, true);
   if (kv.hr_salary_rounding !== undefined && !['cent', 'pound', 'five'].includes(kv.hr_salary_rounding)) throw new Error('INVALID_SETTING_hr_salary_rounding');
   if (kv.hr_auto_checkout_mode !== undefined && !['shift_end', 'fixed_time'].includes(kv.hr_auto_checkout_mode)) throw new Error('INVALID_SETTING_hr_auto_checkout_mode');
-  for (const k of ['hr_overtime_enabled', 'hr_advance_allow_multiple', 'hr_advance_earned_cap_enabled', 'hr_late_deduction_enabled', 'hr_self_scan_enabled', 'hr_early_departure_enabled']) {
+  for (const k of ['hr_overtime_enabled', 'hr_advance_allow_multiple', 'hr_early_departure_enabled']) {
     if (kv[k] !== undefined) {
       const v = String(kv[k]).trim().toLowerCase();
       if (['1', 'true'].includes(v)) kv[k] = '1';
@@ -667,17 +657,6 @@ export async function updateEffectiveSettings(
       else throw new Error(`INVALID_SETTING_${k}`);
     }
   }
-  // Employee board + geofence (migration 039): latitude/longitude may
-  // be EMPTY (unset = geofence denies); otherwise a real coordinate.
-  // Radius 10–5000 m; salary visibility is strictly '0'/'1'.
-  for (const [k, min, max] of [['hotel_latitude', -90, 90], ['hotel_longitude', -180, 180]] as const) {
-    if (kv[k] !== undefined && kv[k] !== '') {
-      const n = Number(kv[k]);
-      if (!Number.isFinite(n)) throw new Error(`INVALID_SETTING_${k}`);
-      kv[k] = String(clamp(n, min, max, k));
-    }
-  }
-  if (kv.hotel_geofence_radius_m !== undefined) kv.hotel_geofence_radius_m = String(clamp(Math.round(Number(kv.hotel_geofence_radius_m)), 10, 5000, 'hotel_geofence_radius_m'));
   if (kv.hr_employee_sees_own_salary !== undefined) {
     const v = String(kv.hr_employee_sees_own_salary).trim().toLowerCase();
     if (['1', 'true'].includes(v)) kv.hr_employee_sees_own_salary = '1';

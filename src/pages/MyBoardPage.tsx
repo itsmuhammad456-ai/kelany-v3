@@ -1,27 +1,18 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { LogIn, LogOut, CalendarDays, Plane, PlaneTakeoff, HandCoins, Wallet, MapPin, RefreshCw, EyeOff, Clock3, UserRound } from 'lucide-react';
+import { CalendarDays, Plane, PlaneTakeoff, HandCoins, Wallet, RefreshCw, EyeOff, Clock3, UserRound, Fingerprint } from 'lucide-react';
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { fmtHrMoney as fmtMoney, runStatusLabel } from '../lib/hr';
 import {
-  fetchBoardMe, fetchBoardPayslip, postBoardCheck, getCurrentPosition, geoErrorMessage,
-  readBoardRejection, boardRejectionMessage, fmtClock, itemBooking, itemGuest, itemRoom, itemAmount,
+  fetchBoardMe, fetchBoardPayslip, readBoardRejection, fmtClock, itemBooking, itemGuest, itemRoom, itemAmount,
   friendlyErrorMessage,
-  type BoardMeResponse, type BoardPayslip, type BoardCheckType, type BoardStayRow, type BoardCollectionRow
+  type BoardMeResponse, type BoardPayslip, type BoardStayRow, type BoardCollectionRow
 } from '../lib/board';
 
 /**
- * "لوحتي" — the employee's personal board (migration 039 track).
- * Every logged-in employee sees it; it shows ONLY his own data:
- * today's shift tasks (arrivals / departures / collections), his
- * check-in/out buttons (geofenced, location asked only at the tap),
- * his attendance today + absence this month, and his own latest payslip —
- * or "hidden by management decision" when hr_employee_sees_own_salary
- * is off (403 SALARY_HIDDEN), or "no payslip yet" (404 NO_PAYSLIP).
- * Read-only for money: no posting, approving or moving.
- * Shapes follow GET /api/board/me + /api/board/me/payslip exactly
- * (see src/lib/board.ts) — no `ok` wrapper, no `shift`/`week`.
- * No scrolling by design at desktop widths: lists are capped with
- * a "+N more" line.
+ * «لوحتي» — the employee's personal board. Read-only: today's shift
+ * tasks, attendance from the fingerprint device, absence this month,
+ * and his own latest payslip. No self check-in buttons — attendance
+ * is the fingerprint device (manager manual entry as fallback).
  */
 
 const MAX_LIST = 4;
@@ -46,9 +37,6 @@ export const MyBoardPage: React.FC<{
   const [payslip, setPayslip] = useState<PayslipState>({ kind: 'loading' });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [geoState, setGeoState] = useState<'idle' | 'locating' | 'sending'>('idle');
-  const [geoMsg, setGeoMsg] = useState('');
-  const [geoOk, setGeoOk] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -79,36 +67,6 @@ export const MyBoardPage: React.FC<{
 
   useEffect(() => { load(); }, [load, refreshSignal]);
 
-  const doCheck = async (type: BoardCheckType) => {
-    setGeoMsg('');
-    setGeoOk(false);
-    setGeoState('locating');
-    let pos: GeolocationPosition;
-    try {
-      pos = await getCurrentPosition(15000);
-    } catch (e) {
-      setGeoState('idle');
-      setGeoMsg(geoErrorMessage(e));
-      return;
-    }
-    setGeoState('sending');
-    try {
-      const res = await postBoardCheck(type, pos.coords.latitude, pos.coords.longitude);
-      setGeoOk(true);
-      const at = res?.event?.event_at ? fmtClock(res.event.event_at) : new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
-      const name = res?.employee?.fullName ? ` ${res.employee.fullName}` : '';
-      setGeoMsg(type === 'IN'
-        ? (ar ? `تم تسجيل دخول${name} الساعة ${at} — يوم موفق!` : `Checked in${name} at ${at} — have a good day!`)
-        : (ar ? `تم تسجيل انصراف${name} الساعة ${at} — شكرًا لك.` : `Checked out${name} at ${at} — thank you.`));
-      setGeoState('idle');
-      load();
-    } catch (e) {
-      const rej = readBoardRejection(e);
-      setGeoMsg(boardRejectionMessage(rej.code, rej.message || (ar ? 'تعذّر تسجيل الحضور' : 'Could not record attendance'), rej.distanceM, rej.reason));
-      setGeoState('idle');
-    }
-  };
-
   if (loading) return <div className="p-4 text-xs text-slate-500">{ar ? 'جاري تحميل لوحتك…' : 'Loading your board…'}</div>;
   if (error && !data) {
     return (
@@ -135,16 +93,16 @@ export const MyBoardPage: React.FC<{
   const statusLabel = today?.status === 'REST'
     ? (ar ? 'النهاردة راحتك الأسبوعية' : 'Today is your weekly rest day')
     : today?.status === 'NOT_STARTED'
-      ? (ar ? 'ورديتك لسه ما بدأتش — سجّل دخولك لما توصل' : 'Your shift has not started yet')
+      ? (ar ? 'ورديتك لسه ما بدأتش — ابصم على جهاز البصمة لما توصل' : 'Your shift has not started yet — punch on the fingerprint device when you arrive')
       : onLeave
     ? (ar ? 'أنت في إجازة معتمدة اليوم' : 'You are on approved leave today')
     : !today || today.status === 'ABSENT'
-      ? (ar ? 'لم تسجّل حضورك بعد اليوم' : 'Not checked in yet today')
+      ? (ar ? 'لسه ما بصمتش دخول النهاردة' : 'No entry punch yet today')
       : checkedOut
         ? (ar ? `سجّلت خروجك الساعة ${outAt}` : `Checked out at ${outAt}`)
         : checkedIn
           ? (ar ? `دخلت الساعة ${inAt} — ورديتك جارية` : `Checked in at ${inAt} — shift in progress`)
-          : (ar ? 'لم تسجّل حضورك بعد اليوم' : 'Not checked in yet today');
+          : (ar ? 'لسه ما بصمتش دخول النهاردة' : 'No entry punch yet today');
   const absence = data?.absence;
   const absenceDays = absence?.absentDays ?? 0;
   const absenceDates = absence?.absentDates || [];
@@ -179,43 +137,20 @@ export const MyBoardPage: React.FC<{
         </button>
       </div>
 
-      {/* Check-in / check-out — big buttons on top */}
+      {/* Attendance today — fingerprint device, read-only */}
       <div className="shrink-0 rounded-xl border bg-white dark:bg-slate-900 p-3 flex flex-wrap items-center gap-3">
-        <div className="flex gap-2">
-          <button
-            onClick={() => doCheck('IN')}
-            disabled={geoState !== 'idle' || checkedIn || onLeave}
-            className="px-6 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white font-extrabold text-base flex items-center gap-2"
-          >
-            <LogIn className="w-5 h-5" /> {ar ? 'تسجيل دخول' : 'Check in'}
-          </button>
-          <button
-            onClick={() => doCheck('OUT')}
-            disabled={geoState !== 'idle' || !checkedIn}
-            className="px-6 py-3 rounded-xl bg-[#0d2a45] hover:bg-[#0a1e32] disabled:opacity-40 text-white font-extrabold text-base flex items-center gap-2"
-          >
-            <LogOut className="w-5 h-5" /> {ar ? 'تسجيل انصراف' : 'Check out'}
-          </button>
-        </div>
-        <div className="flex items-center gap-2 text-sm">
+        <span className="flex items-center gap-2 text-sm">
+          <Fingerprint className="w-5 h-5 text-emerald-600" />
           <Clock3 className="w-4 h-4 text-slate-400" />
           <span className="font-bold">{statusLabel}</span>
           {inAt && (
             <span className="text-xs text-slate-500" dir="ltr">{ar ? 'دخول' : 'IN'} {inAt}{outAt ? ` • ${ar ? 'خروج' : 'OUT'} ${outAt}` : ''}</span>
           )}
           {today?.lateMinutes ? <span className="text-xs font-bold text-amber-600">{ar ? `متأخر ${today.lateMinutes} دقيقة` : `Late ${today.lateMinutes} min`}</span> : null}
-        </div>
-        <span className="ms-auto text-[11px] text-slate-400 flex items-center gap-1">
-          <MapPin className="w-3.5 h-3.5" />
-          {ar ? 'يُطلب موقعك لحظة التسجيل فقط، ولا يُخزَّن.' : 'Your location is requested only at check-in/out and never stored.'}
         </span>
-        {geoState === 'locating' && <div className="w-full text-xs font-bold text-amber-700">{ar ? 'جارٍ تحديد موقعك…' : 'Locating you…'}</div>}
-        {geoState === 'sending' && <div className="w-full text-xs font-bold text-amber-700">{ar ? 'جارٍ إرسال التسجيل…' : 'Sending…'}</div>}
-        {geoMsg && (
-          <div className={`w-full px-3 py-2 rounded-lg text-xs font-bold ${geoOk ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300' : 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300'}`}>
-            {geoMsg}
-          </div>
-        )}
+        <span className="ms-auto text-[11px] text-slate-400">
+          {ar ? 'الحضور والانصراف بجهاز البصمة — لو بصمة ما اتسجلتش راجع المدير.' : 'Attendance is by fingerprint device — see the manager if a punch is missing.'}
+        </span>
       </div>
 
       {/* Today's shift tasks */}

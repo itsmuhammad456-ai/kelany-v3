@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Settings as SettingsIcon, Building2, Calculator, CalendarClock, Coins, Wallet, ShieldCheck, Sparkles, X, Check, UserCog, Bell, MapPin } from 'lucide-react';
+import { Settings as SettingsIcon, Building2, Calculator, CalendarClock, Coins, Wallet, ShieldCheck, Sparkles, X, Check, UserCog, Bell } from 'lucide-react';
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
 import { NotificationRoutingPanel } from '../components/NotificationRoutingPanel';
@@ -100,36 +100,6 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
   const [wizard, setWizard] = useState(false);
   const [wizardStep, setWizardStep] = useState(0);
 
-  // Geofence "capture my location" (HR modal, migration 039 track):
-  // fills the hotel coordinates from the manager's browser while he
-  // is physically at the hotel. Location is used once, never stored.
-  // Keys are the backend keys (hotel_latitude / hotel_longitude /
-  // hotel_geofence_radius_m) — see settingsService allowlist.
-  const [geoBusy, setGeoBusy] = useState(false);
-  const [geoMsg, setGeoMsg] = useState('');
-  const captureHotelLocation = () => {
-    if (!('geolocation' in navigator)) {
-      setGeoMsg(ar ? 'متصفحك لا يدعم تحديد الموقع.' : 'This browser does not support geolocation.');
-      return;
-    }
-    setGeoBusy(true);
-    setGeoMsg('');
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        set('hotel_latitude', String(pos.coords.latitude.toFixed(6)));
-        set('hotel_longitude', String(pos.coords.longitude.toFixed(6)));
-        setGeoMsg(ar ? 'تم التقاط موقعك الحالي — راجع الإحداثيات ثم احفظ.' : 'Current location captured — review the coordinates, then save.');
-        setGeoBusy(false);
-      },
-      (err) => {
-        setGeoMsg(err.code === 1
-          ? (ar ? 'تم رفض إذن الموقع — فعّله من المتصفح وحاول مجددًا.' : 'Location permission denied — enable it in the browser and retry.')
-          : (ar ? 'تعذّر تحديد موقعك — حاول مجددًا.' : 'Could not determine your location — retry.'));
-        setGeoBusy(false);
-      },
-      { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
-    );
-  };
 
   const load = async () => {
     setLoading(true);
@@ -181,13 +151,8 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
         hr_absence_deduction_per_day: s.hr_absence_deduction_per_day ?? '',
         hr_overtime_enabled: s.hr_overtime_enabled === '1', hr_overtime_rate_per_hour: Number(s.hr_overtime_rate_per_hour ?? 30),
         hr_advance_max_months: Number(s.hr_advance_max_months ?? 1), hr_advance_max_installments: Number(s.hr_advance_max_installments ?? 3),
-        hr_advance_allow_multiple: s.hr_advance_allow_multiple === '1', hr_advance_earned_cap_enabled: s.hr_advance_earned_cap_enabled !== '0', hr_advance_earned_day_divisor: Number(s.hr_advance_earned_day_divisor ?? 30), hr_qr_token_days: Number(s.hr_qr_token_days ?? 90),
-        hr_self_scan_enabled: s.hr_self_scan_enabled === '1', hr_scan_duplicate_window_minutes: Number(s.hr_scan_duplicate_window_minutes ?? 5),
         hr_auto_checkout_time: s.hr_auto_checkout_time || '23:59', hr_buffet_settle_default: s.hr_buffet_settle_default || 'payroll',
-        // Geofence (migration 039 track) — hotel coordinates + radius
         // checked at check-in/out moment only; salary-visibility toggle.
-        hotel_latitude: s.hotel_latitude ?? '', hotel_longitude: s.hotel_longitude ?? '',
-        hotel_geofence_radius_m: Number(s.hotel_geofence_radius_m ?? 150),
         hr_employee_sees_own_salary: s.hr_employee_sees_own_salary !== '0',
         hr_shift_start_MORNING: s.hr_shift_start_MORNING || '08:00', hr_shift_end_MORNING: s.hr_shift_end_MORNING || '16:00', hr_shift_grace_MORNING: s.hr_shift_grace_MORNING ?? '', hr_shift_start_DAY: s.hr_shift_start_DAY || '09:00', hr_shift_end_DAY: s.hr_shift_end_DAY || '17:00', hr_shift_grace_DAY: s.hr_shift_grace_DAY ?? '', hr_shift_start_EVENING: s.hr_shift_start_EVENING || '16:00', hr_shift_end_EVENING: s.hr_shift_end_EVENING || '00:00', hr_shift_grace_EVENING: s.hr_shift_grace_EVENING ?? '', hr_shift_start_NIGHT: s.hr_shift_start_NIGHT || '22:00', hr_shift_end_NIGHT: s.hr_shift_end_NIGHT || '06:00', hr_shift_grace_NIGHT: s.hr_shift_grace_NIGHT ?? '', hr_shift_start_SAHAR: s.hr_shift_start_SAHAR || '00:00', hr_shift_end_SAHAR: s.hr_shift_end_SAHAR || '08:00', hr_shift_grace_SAHAR: s.hr_shift_grace_SAHAR ?? '', hr_shift_start_SPLIT: s.hr_shift_start_SPLIT || '08:00', hr_shift_end_SPLIT: s.hr_shift_end_SPLIT || '12:00', hr_shift_grace_SPLIT: s.hr_shift_grace_SPLIT ?? '', hr_shift_start2_SPLIT: s.hr_shift_start2_SPLIT || '16:00', hr_shift_end2_SPLIT: s.hr_shift_end2_SPLIT || '20:00', hr_default_leave_policy: s.hr_default_leave_policy || 'WEEKLY', hr_default_monthly_leave_days: Number(s.hr_default_monthly_leave_days ?? 4), hr_default_weekly_rest_days: Number(s.hr_default_weekly_rest_days ?? 1),
         hr_extra_shift_pay_mode: s.hr_extra_shift_pay_mode || 'multiplier', hr_extra_shift_multiplier: Number(s.hr_extra_shift_multiplier ?? 1), hr_extra_shift_flat_amount: Number(s.hr_extra_shift_flat_amount ?? 0), hr_night_differential_percent: Number(s.hr_night_differential_percent ?? 0), hr_max_daily_hours_flag: Number(s.hr_max_daily_hours_flag ?? 16),
@@ -280,15 +245,9 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
       settings.hr_advance_allow_multiple = form.hr_advance_allow_multiple ? '1' : '0';
       settings.hr_advance_earned_cap_enabled = form.hr_advance_earned_cap_enabled ? '1' : '0';
       settings.hr_advance_earned_day_divisor = String(Number(form.hr_advance_earned_day_divisor ?? 30));
-      settings.hr_qr_token_days = String(Number(form.hr_qr_token_days ?? 90));
-      settings.hr_self_scan_enabled = form.hr_self_scan_enabled ? '1' : '0';
       settings.hr_scan_duplicate_window_minutes = String(Number(form.hr_scan_duplicate_window_minutes ?? 5));
       settings.hr_auto_checkout_time = String(form.hr_auto_checkout_time || '23:59');
       settings.hr_buffet_settle_default = String(form.hr_buffet_settle_default || 'payroll');
-      // Geofence + own-salary visibility (migration 039 track).
-      settings.hotel_latitude = String(form.hotel_latitude ?? '');
-      settings.hotel_longitude = String(form.hotel_longitude ?? '');
-      settings.hotel_geofence_radius_m = String(Number(form.hotel_geofence_radius_m ?? 150));
       settings.hr_employee_sees_own_salary = form.hr_employee_sees_own_salary ? '1' : '0';
       settings.hr_shift_start_MORNING = String(form.hr_shift_start_MORNING || '08:00'); settings.hr_shift_end_MORNING = String(form.hr_shift_end_MORNING || '16:00'); settings.hr_shift_grace_MORNING = form.hr_shift_grace_MORNING === '' || form.hr_shift_grace_MORNING == null ? '' : String(Number(form.hr_shift_grace_MORNING));
       settings.hr_shift_start_DAY = String(form.hr_shift_start_DAY || '09:00'); settings.hr_shift_end_DAY = String(form.hr_shift_end_DAY || '17:00'); settings.hr_shift_grace_DAY = form.hr_shift_grace_DAY === '' || form.hr_shift_grace_DAY == null ? '' : String(Number(form.hr_shift_grace_DAY));
@@ -584,17 +543,12 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
           {row(ar ? 'أقصى سلفة (× الراتب الأساسي)' : 'Max advance (× base salary)', `${Number(s.hr_advance_max_months ?? 1)}`)}
           {row(ar ? 'أقصى أقساط للسلفة' : 'Max advance installments', `${Number(s.hr_advance_max_installments ?? 3)}`)}
           {row(ar ? 'سلف مفتوحة متعددة للموظف' : 'Multiple open advances per employee', boolBadge(s.hr_advance_allow_multiple === '1'))}
+          {row(ar ? 'نافذة تكرار البصمة (دقيقة)' : 'Duplicate punch window (minutes)', `${Number(s.hr_scan_duplicate_window_minutes ?? 5)}`)}
           {row(ar ? 'حد السلفة بأيام الحضور المستحقة' : 'Earned-days advance cap', boolBadge(s.hr_advance_earned_cap_enabled !== '0'))}
           {row(ar ? 'مقسوم أجر اليوم للسلفة' : 'Advance daily-rate divisor', `${Number(s.hr_advance_earned_day_divisor ?? 30)}`)}
-          {row(ar ? 'صلاحية رمز QR (يوم)' : 'QR token validity (days)', `${Number(s.hr_qr_token_days ?? 90)}`)}
-          {row(ar ? 'مسح ذاتي من هاتف الموظف' : 'Employee self-scan from phone', boolBadge(s.hr_self_scan_enabled === '1'))}
           {row(ar ? 'نافذة تكرار المسح (دقيقة)' : 'Scan duplicate window (minutes)', `${Number(s.hr_scan_duplicate_window_minutes ?? 5)}`)}
           {row(ar ? 'وقت الخروج التلقائي' : 'Auto check-out time', s.hr_auto_checkout_time || '23:59')}
           {row(ar ? 'تسوية بوفيه الموظفين الافتراضية' : 'Default staff buffet settlement', (s.hr_buffet_settle_default || 'payroll') === 'payroll' ? (ar ? 'تُخصم من الراتب' : 'Deduct from salary') : (ar ? 'تبقى — يدفع نقداً' : 'Left — paid in cash'))}
-          <h3 className="font-extrabold text-sm mt-4 mb-1">{ar ? 'موقع الفندق ونطاق الحضور' : 'Hotel location & attendance geofence'}</h3>
-          <p className="text-[11px] text-slate-500 mb-1">{ar ? 'يُفحص موقع الموظف لحظة تسجيل الحضور/الانصراف فقط — لا تتبع مستمر، ولا يُخزَّن الموقع. إن لم تُضبط الإحداثيات يرفض التسجيل برسالة واضحة.' : 'The employee location is checked only at the check-in/out moment — no continuous tracking, and the location is never stored. Without coordinates, check-in is refused with a clear message.'}</p>
-          {row(ar ? 'إحداثيات الفندق' : 'Hotel coordinates', (s.hotel_latitude ?? '') !== '' && (s.hotel_longitude ?? '') !== '' ? `${s.hotel_latitude}، ${s.hotel_longitude}` : (ar ? 'غير مضبوطة بعد' : 'Not configured yet'))}
-          {row(ar ? 'نصف قطر نطاق الحضور' : 'Attendance radius', `${Number(s.hotel_geofence_radius_m ?? 150)} ${ar ? 'متر' : 'm'}`)}
           {row(ar ? 'الموظف يرى مرتبه الخاص' : 'Employee sees own salary', boolBadge(s.hr_employee_sees_own_salary !== '0'))}
           {onNavigate && <button onClick={() => onNavigate('hr')} className="btn-secondary mt-3 !text-xs">{ar ? 'فتح لوحة الموارد البشرية' : 'Open HR dashboard'}</button>}
         </div>
@@ -732,8 +686,8 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
                   {field(ar ? `أجر الساعة الإضافية (${data.fxPolicy.baseCurrency})` : `Overtime rate/hour (${data.fxPolicy.baseCurrency})`, <input type="number" min={0} step="0.01" className={inputCls} value={Number(form.hr_overtime_rate_per_hour ?? 30)} onChange={(e) => set('hr_overtime_rate_per_hour', Number(e.target.value))} />)}
                   {field(ar ? 'أقصى سلفة (× الراتب)' : 'Max advance (× salary)', <input type="number" min={0} max={12} step="0.5" className={inputCls} value={Number(form.hr_advance_max_months ?? 1)} onChange={(e) => set('hr_advance_max_months', Number(e.target.value))} />)}
                   {field(ar ? 'أقصى أقساط للسلفة' : 'Max advance installments', <input type="number" min={1} max={12} className={inputCls} value={Number(form.hr_advance_max_installments ?? 3)} onChange={(e) => set('hr_advance_max_installments', Number(e.target.value))} />)}
+                  {field(ar ? 'نافذة تكرار البصمة (دقيقة)' : 'Duplicate punch window (min)', <input type="number" min={1} max={60} className={inputCls} value={Number(form.hr_scan_duplicate_window_minutes ?? 5)} onChange={(e) => set('hr_scan_duplicate_window_minutes', Number(e.target.value))} />)}
                   {field(ar ? 'مقسوم أجر اليوم للسلفة' : 'Advance daily-rate divisor', <input type="number" min={1} max={31} className={inputCls} value={Number(form.hr_advance_earned_day_divisor ?? 30)} onChange={(e) => set('hr_advance_earned_day_divisor', Number(e.target.value))} />)}
-                  {field(ar ? 'صلاحية رمز QR (يوم)' : 'QR token validity (days)', <input type="number" min={1} max={365} className={inputCls} value={Number(form.hr_qr_token_days ?? 90)} onChange={(e) => set('hr_qr_token_days', Number(e.target.value))} />)}
                   {field(ar ? 'نافذة تكرار المسح (دقيقة)' : 'Scan duplicate window (min)', <input type="number" min={1} max={60} className={inputCls} value={Number(form.hr_scan_duplicate_window_minutes ?? 5)} onChange={(e) => set('hr_scan_duplicate_window_minutes', Number(e.target.value))} />)}
                   {field(ar ? 'وقت الخروج التلقائي' : 'Auto check-out time', <input type="time" className={inputCls} value={String(form.hr_auto_checkout_time || '23:59')} onChange={(e) => set('hr_auto_checkout_time', e.target.value)} />)}
                   {field(ar ? 'تسوية بوفيه الموظفين الافتراضية' : 'Default staff buffet settlement', (
@@ -824,24 +778,13 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
                   {field(ar ? 'تقريب صافي المرتب' : 'Net salary rounding', (<select className={inputCls} value={String(form.hr_salary_rounding || 'cent')} onChange={(e) => set('hr_salary_rounding', e.target.value)}><option value="cent">{ar ? 'لأقرب قرش' : 'Nearest cent'}</option><option value="pound">{ar ? 'لأقرب جنيه' : 'Nearest pound'}</option><option value="five">{ar ? 'لأقرب 5 جنيهات' : 'Nearest 5'}</option></select>))}
                 </div>
                 <button type="button" className="btn-secondary !py-1 !px-2 !text-[11px]" onClick={() => { set('hr_standard_shift_hours', 8); set('hr_overtime_threshold_minutes', 0); set('hr_overtime_rounding_minutes', 0); set('hr_extra_shift_detect_min_hours', 2); set('hr_extra_shift_window_before_minutes', 45); set('hr_extra_shift_window_after_minutes', 120); set('hr_salary_rounding', 'cent'); }}>{ar ? 'إعادة مجموعة الأوفرتايم والخصومات للافتراضي' : 'Reset overtime group'}</button>
-                <h4 className="font-extrabold text-sm pt-2">{ar ? 'موقع الفندق ونطاق الحضور' : 'Hotel location & attendance geofence'}</h4>
-                <p className="text-[11px] text-slate-500 -mt-1">{ar ? 'يُفحص موقع الموظف لحظة التسجيل فقط — لا تتبع مستمر. اضغط «التقط موقعي» وأنت داخل الفندق لملء الإحداثيات تلقائياً.' : 'Checked only at the check-in/out moment — no continuous tracking. Tap “Capture my location” while inside the hotel to fill the coordinates automatically.'}</p>
-                <div className="grid grid-cols-2 gap-3">
-                  {field(ar ? 'خط العرض' : 'Latitude', <input type="number" step="0.000001" className={inputCls} value={String(form.hotel_latitude ?? '')} onChange={(e) => set('hotel_latitude', e.target.value)} placeholder="30.0444" dir="ltr" />)}
-                  {field(ar ? 'خط الطول' : 'Longitude', <input type="number" step="0.000001" className={inputCls} value={String(form.hotel_longitude ?? '')} onChange={(e) => set('hotel_longitude', e.target.value)} placeholder="31.2357" dir="ltr" />)}
-                </div>
-                {field(ar ? 'نصف قطر نطاق الحضور (متر)' : 'Attendance radius (m)', <input type="number" min={10} max={5000} className={inputCls} value={Number(form.hotel_geofence_radius_m ?? 150)} onChange={(e) => set('hotel_geofence_radius_m', Number(e.target.value))} />)}
-                <div className="flex items-center gap-2">
-                  <button type="button" onClick={captureHotelLocation} disabled={geoBusy} className="btn-secondary !py-1.5 !px-3 !text-xs flex items-center gap-1"><MapPin className="w-3.5 h-3.5" />{geoBusy ? '…' : (ar ? 'التقط موقعي الحالي' : 'Capture my current location')}</button>
-                  {geoMsg && <span className="text-[11px] text-slate-500">{geoMsg}</span>}
-                </div>
                 {checkField(ar ? 'الموظف يرى مرتبه الخاص' : 'Employee sees own salary', ar ? 'ظاهر افتراضياً — يرى الموظف مرتبه ومسيره فقط، لا مرتبات زملائه. إيقافه يعرض «المرتب مخفي بقرار الإدارة» في لوحته.' : 'Visible by default — the employee sees only his own salary and payslip, never colleagues’. Off shows “Salary hidden by management decision” on his board.', 'hr_employee_sees_own_salary')}
                 </div>
                 {checkField(ar ? 'تفعيل الإضافي (أوفر تايم)' : 'Enable overtime', ar ? 'متوقف افتراضياً — يُدفع فقط عند التفعيل، ولساعات الخروج المسجلة فقط (لا خروج تلقائي).' : 'Off by default — paid only when enabled, and only for recorded check-outs (never auto-closed).', 'hr_overtime_enabled')}
+                {checkField(ar ? 'السماح بسلف مفتوحة متعددة للموظف' : 'Allow multiple open advances per employee', ar ? 'متوقف افتراضياً — سلفة واحدة مفتوحة لكل موظف.' : 'Off by default — one open advance per employee.', 'hr_advance_allow_multiple')}
                                 {checkField(ar ? 'تفعيل خصم التأخير' : 'Enable late deduction', ar ? 'قرار المدير: إيقافه يجعل خصم التأخير صفرًا في المسيرات الجديدة، ودقائق التأخير تبقى مسجلة. ويمكن للمدير إعفاء موظف معين في مسير معين قبل الاعتماد بسبب مسجل.' : 'Manager choice: off means zero late deduction in new runs; recorded late minutes stay. A manager can also waive one employee in one draft run with a reason.', 'hr_late_deduction_enabled')}
                 {checkField(ar ? 'حد السلفة بأيام الحضور المستحقة' : 'Earned-days advance cap', ar ? 'الحد التراكمي هذا الشهر = الراتب ÷ المقسوم × أيام الحضور الفعلية. التجاوز بصلاحية وسبب مسجل فقط، والسلفة تُخصم كاملة آخر الشهر.' : 'Cumulative cap = salary ÷ divisor × actual attended days. Exceeding needs permission and a recorded reason; deducted in full at month-end.', 'hr_advance_earned_cap_enabled')}
 {checkField(ar ? 'السماح بسلف مفتوحة متعددة للموظف' : 'Allow multiple open advances per employee', ar ? 'متوقف افتراضياً — سلفة واحدة مفتوحة لكل موظف.' : 'Off by default — one open advance per employee.', 'hr_advance_allow_multiple')}
-                {checkField(ar ? 'السماح بالمسح الذاتي من هاتف الموظف' : 'Allow employee self-scan from phone', ar ? 'متوقف افتراضياً — المسح عند الاستقبال أولاً.' : 'Off by default — reception-desk scanning first.', 'hr_self_scan_enabled')}
               </>)}
             </div>
             <div className="flex justify-end gap-2 mt-5">

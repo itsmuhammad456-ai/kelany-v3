@@ -20,13 +20,11 @@ import {
   terminateEmployee,
   updateEmployee
 } from '../services/hrService.ts';
-import { getActiveQrToken, issueQrToken, qrCardPayload, revokeQrToken } from '../services/qrService.ts';
 import {
   autoCheckoutOpenSessions,
   computeMonthAttendance,
   correctAttendance,
   manualCheckIn,
-  scanAttendance,
   todayBoard
 } from '../services/attendanceService.ts';
 import { attendanceRisks, teamMonthMatrix } from '../services/teamMatrixService.ts';
@@ -63,7 +61,6 @@ import {
   waiveLateLine
 } from '../services/payrollRunService.ts';
 import { getHrSettings, monthStart, nextMonthStart } from '../services/hrService.ts';
-import { listGeofenceAttempts } from '../services/myBoardService.ts';
 import {
   authenticateDevice,
   createDevice,
@@ -276,77 +273,11 @@ hrRouter.delete('/hr/employees/:id', requireAuth, requirePermission('hr.employee
   });
 });
 
-// ===== QR =====
-
-hrRouter.post('/hr/employees/:id/qr-issue', requireAuth, requirePermission('hr.employees.manage'), async (req: AuthedRequest, res) => {
-  await runIdempotent(req, res, async (db) => {
-    const settings = await getHrSettings(db, req.user!.propertyId);
-    const out = await issueQrToken(db, req.user!.propertyId, Number(req.params.id), req.user!.id, settings);
-    await writeAuditLog(db, {
-      propertyId: req.user!.propertyId, userId: req.user!.id, username: req.user!.username,
-      action: 'EMPLOYEE_QR_ISSUED', entityType: 'EMPLOYEE', entityId: Number(req.params.id),
-      after: { tokenVersion: out.version, expiresAt: out.expiresAt }
-    });
-    return { body: out };
-  });
-});
-
-hrRouter.post('/hr/employees/:id/qr-revoke', requireAuth, requirePermission('hr.employees.manage'), async (req: AuthedRequest, res) => {
-  await runIdempotent(req, res, async (db) => {
-    const out = await revokeQrToken(db, req.user!.propertyId, Number(req.params.id), req.user!.id);
-    await writeAuditLog(db, {
-      propertyId: req.user!.propertyId, userId: req.user!.id, username: req.user!.username,
-      action: 'EMPLOYEE_QR_REVOKED', entityType: 'EMPLOYEE', entityId: Number(req.params.id),
-      after: { revoked: out.revoked }
-    });
-    return { body: out };
-  });
-});
-
-hrRouter.get('/hr/employees/:id/qr-card', requireAuth, requirePermission('hr.employees.manage', 'hr.view'), async (req: AuthedRequest, res) => {
-  const db = getDb();
-  const card = await qrCardPayload(db, req.user!.propertyId, Number(req.params.id));
-  if (!card.token) {
-    res.status(404).json({ error: 'NO_ACTIVE_TOKEN', message: 'لا يوجد رمز QR نشط لهذا الموظف — أصدر رمزًا أولًا' });
-    return;
-  }
-  res.json({ card });
-});
-
-// Reception-issued self check-in link: the employee opens
-// /check-in?token=... on their phone and taps حضور/انصراف (geofenced).
-// Reuses the existing QR token — no new token system. The token value
-// itself is never written to any log; only the link is returned, same
-// as the qr-card endpoint above (reception already has hr.view).
-hrRouter.get('/hr/employees/:id/checkin-link', requireAuth, requirePermission('hr.employees.manage', 'hr.view'), async (req: AuthedRequest, res) => {
-  const db = getDb();
-  const active = await getActiveQrToken(db, req.user!.propertyId, Number(req.params.id));
-  if (!active) {
-    res.status(404).json({ error: 'NO_ACTIVE_TOKEN', message: 'لا يوجد رمز QR نشط لهذا الموظف — أصدر رمزًا أولًا' });
-    return;
-  }
-  res.json({
-    employeeId: Number(req.params.id),
-    checkinPath: `/check-in?token=${active.token}`,
-    expiresAt: active.expiresAt,
-    tokenVersion: active.tokenVersion
-  });
-});
-
 // ===== ATTENDANCE =====
+// Fingerprint device + manager manual entry only (QR removed 2026-12-22).
 
-hrRouter.post('/hr/attendance/scan', requireAuth, requirePermission('hr.attendance.scan', 'hr.attendance.manage', 'hr.manage'), async (req: AuthedRequest, res) => {
-  await runIdempotent(req, res, async (db) => {
-    const out = await scanAttendance(db, req.user!.propertyId, req.body || {}, req.user!);
-    return { body: out };
-  });
-});
-
-// Manual desk fallback (design §11.2 Q10): the camera/QR fails, so the
-// receptionist types the employee code. Same auto-detect, duplicate
-// window and late-flag logic as the scan endpoint; the row is written
-// with method='MANUAL' and recorded_by = the receptionist. This is NOT
-// a correction — POST /hr/attendance/correct stays manager/HR only.
+// Manual entry (manager / granted only): fallback when a fingerprint
+// punch is missing. Written method='MANUAL' with recorded_by.
 hrRouter.post('/hr/attendance/manual', requireAuth, requirePermission('hr.attendance.manual', 'hr.attendance.manage', 'hr.manage'), async (req: AuthedRequest, res) => {
   await runIdempotent(req, res, async (db) => {
     const out = await manualCheckIn(db, req.user!.propertyId, req.body || {}, req.user!);
@@ -357,17 +288,6 @@ hrRouter.post('/hr/attendance/manual', requireAuth, requirePermission('hr.attend
 hrRouter.get('/hr/attendance/today', requireAuth, requirePermission('hr.attendance.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   res.json(await todayBoard(db, req.user!.propertyId));
-});
-
-// Geofence attempts log (migration 039) — manager/admin only
-// (hr.geofence.view). Newest first, both ALLOWED and DENIED.
-hrRouter.get('/hr/attendance/geofence-attempts', requireAuth, requirePermission('hr.geofence.view'), async (req: AuthedRequest, res) => {
-  const db = getDb();
-  const limit = Math.min(200, Math.max(1, Number(req.query.limit || 100)));
-  const offset = Math.max(0, Number(req.query.offset || 0));
-  const result = typeof req.query.result === 'string' ? req.query.result : undefined;
-  const employeeId = req.query.employeeId ? Number(req.query.employeeId) : undefined;
-  res.json(await listGeofenceAttempts(db, req.user!.propertyId, { limit, offset, result, employeeId }));
 });
 
 hrRouter.get('/hr/attendance/month', requireAuth, requirePermission('hr.attendance.view'), async (req: AuthedRequest, res) => {
@@ -998,7 +918,7 @@ hrRouter.get('/hr/attendance/month-report/export', requireAuth, requirePermissio
   const policyAr: Record<string, string> = { WEEKLY: 'إجازة أسبوعية', MONTHLY_DAYS: 'عدد أيام في الشهر', NONE: 'بدون إجازة' };
   const shiftAr: Record<string, string> = { MORNING: 'صباحي', DAY: 'نهاري', EVENING: 'مسائي', NIGHT: 'ليلي', SAHAR: 'سهر', SPLIT: 'بيني', FLEXIBLE: 'غير محدد' };
   const methodAr: Record<string, string> = {
-    FINGERPRINT: 'جهاز البصمة', QR: 'مسح الرمز', MANUAL: 'يدوي', KIOSK_PIN: 'لوحة أرقام'
+    FINGERPRINT: 'جهاز البصمة', QR: 'رمز الاستجابة', MANUAL: 'يدوي', KIOSK_PIN: 'لوحة أرقام'
   };
   const summary: Array<Record<string, string | number>> = [];
   const daily: Array<Record<string, string | number>> = [];

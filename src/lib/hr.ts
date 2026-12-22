@@ -18,7 +18,7 @@ export const canHrManage = (p?: string[]) => hasAny(p, 'hr.manage', 'hr.employee
 export const canEmployeesManage = (p?: string[]) => hasAny(p, 'hr.employees.manage', 'hr.manage');
 export const canAttendanceView = (p?: string[]) => hasAny(p, 'hr.attendance.view', 'hr.view', 'hr.manage');
 export const canAttendanceManage = (p?: string[]) => hasAny(p, 'hr.attendance.manual', 'hr.attendance.correct', 'hr.attendance.manage', 'hr.manage');
-export const canAttendanceScan = (p?: string[]) => hasAny(p, 'hr.attendance.scan', 'hr.attendance.manage', 'hr.manage');
+export const canManualAttendance = (p?: string[]) => hasAny(p, 'hr.attendance.manual', 'hr.attendance.manage', 'hr.manage');
 export const canDevicesManage = (p?: string[]) => hasAny(p, 'hr.devices.manage', 'hr.manage');
 export const canAdvancesRequest = (p?: string[]) => hasAny(p, 'hr.advances.request', 'hr.manage');
 export const canAdvancesDisburse = (p?: string[]) => hasAny(p, 'hr.advances.disburse', 'hr.manage');
@@ -42,7 +42,7 @@ export function isManagerRole(user?: { roleCode?: string } | null): boolean {
 export const canDecideApprovals = (p?: string[]) => hasAny(p, 'hr.attendance.approve', 'hr.attendance.manage', 'hr.manage');
 // Manual attendance corrections: server allows only manager / HR_STAFF /
 // FRONT_DESK_MANAGER. hr.attendance.manage alone (receptionist) is NOT
-// enough — the receptionist scans, he does not correct.
+// enough — attendance is fingerprint device + manager manual only.
 export function canCorrectAttendance(user?: { roleCode?: string; permissions?: string[] } | null): boolean {
   if (!user) return false;
   return hasAny(user.permissions, 'hr.attendance.correct', 'hr.attendance.manage', 'hr.manage');
@@ -101,7 +101,6 @@ export interface Employee {
   leave_rest_weekday?: number;
   leave_rest_rotating?: number;
   leave_monthly_days?: number;
-  qr_token_version?: number;
   terminated_at?: string | null;
   // computed (server-side, may be absent)
   buffet_balance?: number | null;
@@ -209,7 +208,7 @@ export const shiftLabel = (code?: string | null, ar = true): string =>
   !code ? '' : (ar ? SHIFT_LABEL_AR[code] : SHIFT_LABEL_EN[code]) || (ar ? 'وردية أخرى' : 'Other shift');
 
 export const METHOD_AR: Record<string, string> = {
-  FINGERPRINT: 'جهاز البصمة', QR: 'مسح الرمز', MANUAL: 'يدوي', KIOSK_PIN: 'لوحة أرقام'
+  FINGERPRINT: 'جهاز البصمة', QR: 'رمز الاستجابة', MANUAL: 'يدوي', KIOSK_PIN: 'لوحة أرقام'
 };
 export const METHOD_EN: Record<string, string> = {
   FINGERPRINT: 'Fingerprint device', QR: 'QR scan', MANUAL: 'Manual', KIOSK_PIN: 'Kiosk PIN'

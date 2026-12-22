@@ -45,7 +45,6 @@ const pageLoaders: Record<string, () => Promise<unknown>> = {
   notifications: () => import('./pages/NotificationsPage'),
   my_devices: () => import('./pages/MyDevicesPage'),
   myboard: () => import('./pages/MyBoardPage'),
-  checkin: () => import('./pages/CheckInPage'),
 };
 export function prefetchRoute(route: string): void {
   pageLoaders[route]?.().catch(() => { /* prefetch is best-effort */ });
@@ -84,7 +83,6 @@ const ChannelsPage = lazy(() => import('./pages/ChannelsPage').then((m) => ({ de
 const NotificationsPage = lazy(() => import('./pages/NotificationsPage').then((m) => ({ default: m.NotificationsPage })));
 const MyDevicesPage = lazy(() => import('./pages/MyDevicesPage').then((m) => ({ default: m.MyDevicesPage })));
 const MyBoardPage = lazy(() => import('./pages/MyBoardPage').then((m) => ({ default: m.MyBoardPage })));
-const CheckInPage = lazy(() => import('./pages/CheckInPage').then((m) => ({ default: m.CheckInPage })));
 import { notificationsStore, runNotificationDigests, type NotificationItem } from './lib/notifications';
 import { LiveSyncController, type LiveState } from './lib/liveSync';
 
@@ -387,20 +385,6 @@ export default function App() {
       setInstallPrompt(null);
     }
   };
-
-  // Public QR check-in route (/check-in?token=... — no login, like
-  // the login page itself. Checked BEFORE the boot/login gate so a
-  // logged-out employee opening his reception link lands straight here.
-  const isCheckInRoute =
-    typeof window !== 'undefined' &&
-    window.location.pathname.replace(/\/$/, '') === '/check-in';
-  if (isCheckInRoute) {
-    return (
-      <Suspense fallback={<PageLoading />}>
-        <CheckInPage lang={lang} setLang={setLang} />
-      </Suspense>
-    );
-  }
 
   if (booting) {
     return (

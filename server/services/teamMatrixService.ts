@@ -11,7 +11,7 @@ import {
 import { computeMonthAttendance, getApprovedLeaveDays, isNotStartedYet, type DayAttendance } from './attendanceService.ts';
 
 // ---------- team month matrix (GAP item 2) ----------
-// Operational view OVER the existing QR/attendance data (migration
+// Operational view OVER the existing attendance data (migration
 // 037) — the matrix reads the same event log computeMonthAttendance
 // reads, so the numbers here and on the per-employee month view can
 // never disagree. No weekly-off calendar exists in v3 yet, so there

@@ -109,6 +109,13 @@ const FILES: PgMigrationFile[] = [
     name: 'schema-n.sql',
     ids: ['060'],
   },
+  {
+    // Migration 061 (remove QR attendance) ships separately:
+    // the live cloud ledger holds 001-060, so 061 must apply alone.
+    file: 'schema-o.sql',
+    name: 'schema-o.sql',
+    ids: ['061'],
+  },
 ];
 
 export async function runPgMigrations(): Promise<string[]> {

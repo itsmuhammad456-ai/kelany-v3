@@ -120,7 +120,6 @@ export const PERMISSIONS_SEED = [
   { code: 'roles.manage', module: 'admin', name_ar: 'إدارة الأدوار والصلاحيات', name_en: 'Manage Roles & Permissions' },
   { code: 'hr.employees.manage', module: 'hr', name_ar: 'إدارة ملفات الموظفين', name_en: 'Manage Employee Records' },
   { code: 'hr.attendance.manage', module: 'hr', name_ar: 'تسجيل وتصحيح الحضور', name_en: 'Record & Correct Attendance' },
-  { code: 'hr.attendance.scan', module: 'hr', name_ar: 'مسح حضور الموظفين', name_en: 'Scan Employee Attendance' },
   { code: 'hr.attendance.manual', module: 'hr', name_ar: 'تسجيل الحضور يدويًا', name_en: 'Manual Attendance Entry' },
   { code: 'hr.attendance.correct', module: 'hr', name_ar: 'تصحيح الحضور', name_en: 'Correct Attendance' },
   { code: 'hr.attendance.approve', module: 'hr', name_ar: 'اعتماد الإجازات والورديات الإضافية', name_en: 'Approve Leaves & Extra Shifts' },
@@ -134,10 +133,7 @@ export const PERMISSIONS_SEED = [
   { code: 'hr.payroll.pay', module: 'hr', name_ar: 'صرف الرواتب', name_en: 'Pay Salaries' },
   { code: 'hr.settings.manage', module: 'hr', name_ar: 'إدارة إعدادات الموارد البشرية', name_en: 'Manage HR Settings' },
   { code: 'hr.points.manage', module: 'hr', name_ar: 'إدارة نقاط الموظفين', name_en: 'Manage Employee Points' },
-  // Employee personal board + geofence (migration 039)
   { code: 'board.view', module: 'board', name_ar: 'عرض لوحتي الشخصية', name_en: 'View My Personal Board' },
-  { code: 'hr.geofence.manage', module: 'hr', name_ar: 'إدارة موقع الفندق ونطاق الحضور', name_en: 'Manage Hotel Location & Geofence' },
-  { code: 'hr.geofence.view', module: 'hr', name_ar: 'عرض سجل محاولات الحضور الجغرافي', name_en: 'View Geofence Attempts Log' },
   // Reports, Printing, Admin
   { code: 'reports.view', module: 'reports', name_ar: 'عرض التقارير', name_en: 'View Reports' },
   { code: 'reports.export', module: 'reports', name_ar: 'طباعة وتصدير التقارير', name_en: 'Print & Export Reports' },
@@ -162,7 +158,7 @@ export const ROLE_PERMISSION_MAP: Record<string, string[]> = {
     'invoices.view', 'invoices.manage', 'cash.view', 'fb.view', 'laundry.view', 'tours.view',
     'housekeeping.view', 'maintenance.view', 'reports.view', 'reports.export',
     'expenses.view', 'expenses.record', 'shifts.view', 'shifts.open', 'shifts.receive',
-    'hr.attendance.view', 'hr.attendance.scan', 'hr.attendance.manual', 'hr.attendance.correct', 'hr.attendance.approve'
+    'hr.attendance.view', 'hr.attendance.manual', 'hr.attendance.correct', 'hr.attendance.approve'
   ],
   RECEPTIONIST: [
     'board.view', 'dashboard.view', 'rooms.view', 'reservations.view', 'reservations.create', 'reservations.edit',
@@ -170,7 +166,7 @@ export const ROLE_PERMISSION_MAP: Record<string, string[]> = {
     'payments.view', 'payments.record', 'cash.view', 'invoices.view', 'fb.view', 'laundry.view', 'laundry.operate',
     'tours.view', 'tours.operate', 'housekeeping.view', 'maintenance.view', 'reports.view',
     'expenses.view', 'expenses.record', 'shifts.view', 'shifts.open',
-    'hr.view', 'hr.attendance.scan'
+    'hr.view'
   ],
   ACCOUNTING_MANAGER: [
     'board.view', 'dashboard.view', 'reservations.view', 'guests.view', 'payments.view', 'payments.record',
@@ -217,7 +213,7 @@ export const ROLE_PERMISSION_MAP: Record<string, string[]> = {
   ],
   HR_STAFF: [
     'board.view', 'dashboard.view', 'hr.view', 'hr.manage', 'reports.view', 'reports.export',
-    'hr.employees.manage', 'hr.attendance.manage', 'hr.attendance.view', 'hr.attendance.scan', 'hr.attendance.manual', 'hr.attendance.correct', 'hr.devices.manage',
+    'hr.employees.manage', 'hr.attendance.manage', 'hr.attendance.view', 'hr.attendance.manual', 'hr.attendance.correct', 'hr.devices.manage',
     'hr.advances.request', 'hr.advances.disburse',
     'hr.payroll.prepare', 'hr.payroll.pay', 'hr.points.manage'
   ]
@@ -953,13 +949,12 @@ export async function seedPgDatabase(): Promise<void> {
       ['hr_late_deduction_per_hour', '25'], ['hr_late_flat_amount', '50'], ['hr_late_max_per_day', '200'],
       ['hr_absence_deduction_per_day', ''], ['hr_overtime_enabled', '0'], ['hr_overtime_rate_per_hour', '30'],
       ['hr_advance_max_months', '1'], ['hr_advance_max_installments', '3'], ['hr_advance_allow_multiple', '0'],
-      ['hr_qr_token_days', '90'], ['hr_self_scan_enabled', '0'], ['hr_scan_duplicate_window_minutes', '5'],
+      ['hr_scan_duplicate_window_minutes', '5'],
       ['hr_auto_checkout_time', '23:59'], ['hr_buffet_settle_default', 'payroll'],
       ['hr_shift_start_MORNING', '08:00'], ['hr_shift_end_MORNING', '16:00'],
       ['hr_shift_start_DAY', '09:00'], ['hr_shift_end_DAY', '17:00'],
       ['hr_shift_start_EVENING', '16:00'], ['hr_shift_end_EVENING', '00:00'],
       ['hr_shift_start_NIGHT', '22:00'], ['hr_shift_end_NIGHT', '06:00'],
-      ['hotel_latitude', ''], ['hotel_longitude', ''], ['hotel_geofence_radius_m', '150'],
       ['hr_employee_sees_own_salary', '1']
     ];
     for (const [k, v] of hrDefaults) await insHk.run(propertyId, k, v);
@@ -1498,13 +1493,12 @@ export async function seedPgSkeleton(): Promise<void> {
       ['hr_late_deduction_per_hour', '25'], ['hr_late_flat_amount', '50'], ['hr_late_max_per_day', '200'],
       ['hr_absence_deduction_per_day', ''], ['hr_overtime_enabled', '0'], ['hr_overtime_rate_per_hour', '30'],
       ['hr_advance_max_months', '1'], ['hr_advance_max_installments', '3'], ['hr_advance_allow_multiple', '0'],
-      ['hr_qr_token_days', '90'], ['hr_self_scan_enabled', '0'], ['hr_scan_duplicate_window_minutes', '5'],
+      ['hr_scan_duplicate_window_minutes', '5'],
       ['hr_auto_checkout_time', '23:59'], ['hr_buffet_settle_default', 'payroll'],
       ['hr_shift_start_MORNING', '08:00'], ['hr_shift_end_MORNING', '16:00'],
       ['hr_shift_start_DAY', '09:00'], ['hr_shift_end_DAY', '17:00'],
       ['hr_shift_start_EVENING', '16:00'], ['hr_shift_end_EVENING', '00:00'],
       ['hr_shift_start_NIGHT', '22:00'], ['hr_shift_end_NIGHT', '06:00'],
-      ['hotel_latitude', ''], ['hotel_longitude', ''], ['hotel_geofence_radius_m', '150'],
       ['hr_employee_sees_own_salary', '1']
     ];
     for (const [k, v] of hrDefaults) await insHk.run(propertyId, k, v);

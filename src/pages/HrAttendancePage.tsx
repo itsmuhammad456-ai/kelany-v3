@@ -1,10 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Clock3, ScanLine, CalendarDays, Plus, Camera, Keyboard } from 'lucide-react';
+import { Clock3, CalendarDays, Plus, Keyboard, Fingerprint } from 'lucide-react';
 import type { HotelProperty, Lang, UserSession } from '../types';
 import { apiFetch, apiUrl, getStoredToken } from '../lib/api';
 import { usePagination, paginate, useViewportPerPage, Pagination } from '../components/Pagination';
 import {
-  canAttendanceView, canAttendanceManage, canAttendanceScan, canDevicesManage, canDecideApprovals, canCorrectAttendance,
+  canAttendanceView, canAttendanceManage, canManualAttendance, canDevicesManage, canDecideApprovals, canCorrectAttendance,
   normalizeTodayRow, normalizeMonthDay,
   ATT_STATUS_AR, ATT_STATUS_CLS, attStatusLabel, leaveTypeLabel, LEAVE_TYPE_AR,
   MATRIX_CELL_AR, MATRIX_CELL_CLS, MATRIX_CELL_LETTER_AR, riskKindLabel, RISK_SEVERITY_CLS, MONTH_AR, moneyOrHidden,
@@ -17,9 +17,8 @@ import {
   ModalShell, inputCls, btnNavy, btnGold, btnGhost, btnDanger, btnGreen, field,
   BlockedState, LoadError, errMessage, Chip
 } from '../components/HrShared';
-import { fetchGeofenceAttempts, pick, friendlyErrorMessage } from '../lib/board';
 
-type SubTab = 'today' | 'month' | 'leaves' | 'extra' | 'geofence' | 'matrix' | 'risks' | 'bulk' | 'devices';
+type SubTab = 'today' | 'month' | 'leaves' | 'extra' | 'matrix' | 'risks' | 'bulk' | 'devices';
 
 export const HrAttendancePage: React.FC<{
   lang: Lang;
@@ -32,12 +31,12 @@ export const HrAttendancePage: React.FC<{
   const canView = canAttendanceView(perms);
   const canManage = canAttendanceManage(perms);
   // Leave decisions go through the Approvals Center (approvals.decide);
-  // manual corrections are manager/HR only — the server 403s a
-  // receptionist even though he holds hr.attendance.manage (scan).
+  // manual entry/corrections are manager-or-granted only; attendance
+  // itself comes from the fingerprint device.
   const canDecide = canDecideApprovals(perms);
   const canCorrect = canCorrectAttendance(user);
   const canDevices = canDevicesManage(perms);
-  const canScan = canAttendanceScan(perms);
+  const canManual = canManualAttendance(perms);
   const [subTab, setSubTab] = useState<SubTab>('today');
   const [rows, setRows] = useState<AttendanceRow[]>([]);
   const [counts, setCounts] = useState<AttendanceCounts | null>(null);
@@ -49,7 +48,7 @@ export const HrAttendancePage: React.FC<{
   const [msg, setMsg] = useState('');
   const [dept, setDept] = useState('');
   const [statusF, setStatusF] = useState('');
-  const [scanOpen, setScanOpen] = useState(false);
+  const [manualOpen, setManualOpen] = useState(false);
   const [correctOpen, setCorrectOpen] = useState<AttendanceRow | null>(null);
   const [leaves, setLeaves] = useState<LeaveRequest[]>([]);
   const [leaveFormOpen, setLeaveFormOpen] = useState(false);
@@ -210,9 +209,9 @@ export const HrAttendancePage: React.FC<{
           <span className="px-3 py-1.5 rounded-lg bg-[#0d2a45] text-white text-sm font-black font-mono" dir="ltr">
             {clock.toLocaleTimeString('en-GB', { timeZone: 'Africa/Cairo', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })}
           </span>
-          {canScan && (
-            <button onClick={() => setScanOpen(true)} className={btnGold + ' flex items-center gap-1 !py-2 !px-4 !text-sm'}>
-              <ScanLine className="w-4 h-4" /> {ar ? 'مسح حضور' : 'Scan attendance'}
+          {canManual && (
+            <button onClick={() => setManualOpen(true)} className={btnGold + ' flex items-center gap-1 !py-2 !px-4 !text-sm'}>
+              <Keyboard className="w-4 h-4" /> {ar ? 'تسجيل يدوي' : 'Manual entry'}
             </button>
           )}
         </div>
@@ -233,10 +232,6 @@ export const HrAttendancePage: React.FC<{
           // item still goes through the Approvals Center rules (SoD,
           // role) and reports its own result.
           ...(canDecide ? [['bulk', ar ? 'اعتماد جماعي' : 'Bulk approval'] as [SubTab, string]] : []),
-          // Geofence attempts (migration 039 track) — manager/HR only:
-          // every check-in/out refused for being outside the hotel
-          // radius, so a fake "I was at the hotel" claim is checkable.
-          ...(canCorrect ? [['geofence', ar ? 'محاولات خارج النطاق' : 'Out-of-range attempts'] as [SubTab, string]] : []),
           ...(canDevices ? [['devices', ar ? 'أجهزة الحضور' : 'Attendance devices'] as [SubTab, string]] : [])
         ] as Array<[SubTab, string]>).map(([k, label]) => (
           <button key={k} onClick={() => setSubTab(k)} className={`px-3 py-1.5 rounded-lg text-xs font-bold ${subTab === k ? 'bg-[#0d2a45] text-white' : 'bg-white dark:bg-slate-900 border'}`}>{label}</button>
@@ -337,8 +332,6 @@ export const HrAttendancePage: React.FC<{
 
       {subTab === 'month' && <MonthView lang={lang} employees={employees} canCorrect={canCorrect} onCorrect={(row) => setCorrectOpen(row)} />}
 
-      {subTab === 'geofence' && <GeofenceAttemptsView lang={lang} />}
-
       {subTab === 'devices' && <DevicesView lang={lang} employees={employees} onMapped={loadToday} />}
 
       {subTab === 'extra' && (
@@ -428,8 +421,8 @@ export const HrAttendancePage: React.FC<{
         </div>
       )}
 
-      {scanOpen && (
-        <ScanModal lang={lang} employees={employees} canCorrect={canCorrect} onClose={() => setScanOpen(false)} onRecorded={() => { loadToday(); }} />
+      {manualOpen && (
+        <ManualModal lang={lang} employees={employees} onClose={() => setManualOpen(false)} onRecorded={() => { loadToday(); }} />
       )}
       {correctOpen && (
         <CorrectionModal lang={lang} row={correctOpen} onClose={() => setCorrectOpen(null)} onDone={(m) => { setMsg(m); setCorrectOpen(null); loadToday(); }} />
@@ -443,84 +436,6 @@ export const HrAttendancePage: React.FC<{
     </div>
   );
 };
-
-// ===== Out-of-range attempts (migration 039 track, manager/HR only) =====
-// DENIED geofenced check-in/out attempts land here
-// (GET /api/hr/attendance/geofence-attempts?result=DENIED — rows are the
-// raw geofence_attempts rows, snake_case: full_name, attempted_at,
-// distance_m, reason, device_label): who, when, how far away, why, from
-// which device. NOTE: the backend logs EVERY evaluated attempt
-// (ALLOWED and DENIED, with coordinates) in geofence_attempts for
-// audit; this tab lists the DENIED ones only.
-function GeofenceAttemptsView({ lang }: { lang: Lang }) {
-  const ar = lang === 'ar';
-  const [attempts, setAttempts] = useState<Array<Record<string, unknown>>>([]);
-  const [loading, setLoading] = useState(true);
-  const [err, setErr] = useState('');
-  const load = async () => {
-    setLoading(true);
-    setErr('');
-    try {
-      const list = await fetchGeofenceAttempts();
-      setAttempts(list as unknown as Array<Record<string, unknown>>);
-    } catch (e) {
-      const err = e as { status?: number };
-      setErr(err.status === 404
-        ? (ar ? 'سجل المحاولات غير متاح بعد على الخادم — يظهر هنا فور توفره.' : 'The attempts log is not available on the server yet — it will appear here once available.')
-        : friendlyErrorMessage(e, ar ? 'تعذّر تحميل سجل المحاولات — حاول مجددًا.' : 'Could not load the attempts log — retry.'));
-    } finally {
-      setLoading(false);
-    }
-  };
-  useEffect(() => { load(); }, []);
-  const perPage = useViewportPerPage(8, 6, 5);
-  const { page, setPage, totalPages } = usePagination(attempts.length, perPage, 'geofence');
-  const pageItems = paginate(attempts, page, perPage);
-  return (
-    <div className="flex-1 min-h-0 flex flex-col gap-2">
-      <div className="flex items-center justify-between shrink-0">
-        <span className="text-xs font-bold text-slate-500">
-          {ar
-            ? 'محاولات تسجيل حضور/انصراف رُفضت لأن الموظف كان خارج نطاق الفندق أو لأن موقع الفندق غير مضبوط — مع المسافة والسبب والجهاز.'
-            : 'Check-in/out attempts refused because the employee was outside the hotel radius or the hotel location is not configured — with distance, reason and device.'}
-        </span>
-        <button onClick={load} className={btnGhost}>{ar ? 'تحديث' : 'Refresh'}</button>
-      </div>
-      {loading && <div className="text-xs text-slate-500">{ar ? 'جاري التحميل…' : 'Loading…'}</div>}
-      {err && <div className="text-xs text-rose-600">{err}</div>}
-      {!loading && !err && pageItems.length === 0 && (
-        <div className="flex-1 flex items-center justify-center rounded-xl border bg-white dark:bg-slate-900 text-sm text-slate-500">
-          {ar ? 'لا توجد محاولات خارج النطاق — كل التسجيلات كانت داخل الفندق.' : 'No out-of-range attempts — every record was inside the hotel.'}
-        </div>
-      )}
-      <div className="flex-1 min-h-0 flex flex-col gap-1.5">
-        {pageItems.map((a, i) => {
-          const name = pick(a.employeeName as string, a.fullName as string, a.full_name as string, a.name as string) || '—';
-          const at = pick(a.attemptedAt as string, a.attempted_at as string, a.createdAt as string, a.created_at as string, a.at as string) || '';
-          const dist = pick(a.distanceM as number, a.distance_m as number, a.distance as number);
-          const device = pick(a.deviceLabel as string, a.device_label as string, a.device as string) || '—';
-          const reason = (a.reason as string) || '';
-          return (
-            <div key={i} className="flex items-center gap-2 px-3 py-2 rounded-xl border bg-white dark:bg-slate-900 text-xs">
-              <span className="font-extrabold text-sm flex-1 min-w-0 truncate">{name}</span>
-              <span className="text-slate-500 shrink-0" dir="ltr">{at ? `${String(at).slice(0, 10)} ${fmtTime(String(at))}` : '—'}</span>
-              <span className="font-black text-rose-600 shrink-0" dir="ltr">{dist !== undefined && dist !== null ? `${Math.round(Number(dist)).toLocaleString('en-US')} ${ar ? 'م' : 'm'}` : '—'}</span>
-              {reason === 'NOT_CONFIGURED'
-                ? <span className="font-bold text-amber-600 shrink-0">{ar ? 'الموقع غير مضبوط' : 'Not configured'}</span>
-                : reason ? <span className="font-bold text-amber-600 shrink-0">{ar ? 'خارج النطاق' : 'Out of range'}</span> : null}
-              <span className="text-slate-500 shrink-0 truncate max-w-32" dir="ltr">{device}</span>
-            </div>
-          );
-        })}
-      </div>
-      {attempts.length > 0 && (
-        <div className="shrink-0">
-          <Pagination page={page} totalPages={totalPages} onPage={setPage} total={attempts.length} perPage={perPage} lang={lang} />
-        </div>
-      )}
-    </div>
-  );
-}
 
 // ===== Month view per employee =====
 function MonthView({ lang, employees, canCorrect, onCorrect }: {
@@ -641,158 +556,59 @@ function MonthView({ lang, employees, canCorrect, onCorrect }: {
   );
 }
 
-// ===== Scan popup: camera preview + token entry + manual code fallback =====
-// The popup STAYS OPEN after each successful scan (reception scans many
-// employees in a row) — the last result shows inside, the board refreshes.
-// Manual code: the backend has NO receptionist manual check-in endpoint
-// (scan accepts only a QR token or a FINGERPRINT/KIOSK_PIN device), so
-// the manual tab records a correction event (manager/HR only, reason
-// required) — for the receptionist it explains to use QR or call a
-// manager. Backend gap, flagged for the parent: a POST
-// /api/hr/attendance/manual for the receptionist would close it.
-function ScanModal({ lang, employees, canCorrect, onClose, onRecorded }: {
-  lang: Lang; employees: Employee[]; canCorrect: boolean; onClose: () => void; onRecorded: () => void;
+// ===== Manual entry popup (manager / granted only) =====
+// Attendance is the fingerprint device; this is the fallback when a
+// punch is missing. Recorded as a correction event with a reason.
+function ManualModal({ lang, employees, onClose, onRecorded }: {
+  lang: Lang; employees: Employee[]; onClose: () => void; onRecorded: () => void;
 }) {
   const ar = lang === 'ar';
-  const [mode, setMode] = useState<'token' | 'code'>('token');
-  const [token, setToken] = useState('');
   const [code, setCode] = useState('');
   const [codeType, setCodeType] = useState<'IN' | 'OUT'>('IN');
-  const [codeReason, setCodeReason] = useState(ar ? 'تسجيل يدوي — الكاميرا/الماسح معطّل' : 'Manual entry — camera/scanner down');
+  const [codeReason, setCodeReason] = useState(ar ? 'تسجيل يدوي — بصمة غير مسجلة' : 'Manual entry — punch not recorded');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
-  const [last, setLast] = useState<{ name: string; type: string; time: string; late?: boolean; lateMinutes?: number; dup?: boolean } | null>(null);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-  const [cameraOn, setCameraOn] = useState(false);
-
-  const startCamera = async () => {
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        await videoRef.current.play();
-        setCameraOn(true);
-      }
-    } catch {
-      setErr(ar ? 'تعذر فتح الكاميرا — استخدم الإدخال اليدوي.' : 'Could not open the camera — use manual entry.');
-    }
-  };
-  useEffect(() => {
-    return () => {
-      const v = videoRef.current;
-      if (v?.srcObject) (v.srcObject as MediaStream).getTracks().forEach((t) => t.stop());
-    };
-  }, []);
-
-  const submitToken = async (e?: React.FormEvent) => {
-    e?.preventDefault();
-    if (!token.trim()) return;
-    setBusy(true);
-    setErr('');
-    try {
-      // Real response: { event: { event_type, event_at, ... },
-      // employee: { id, fullName, employeeCode }, eventType, lateMinutes,
-      // isDuplicate } — camelCase employee, no `late` boolean.
-      const r = await apiFetch<{
-        event?: { event_type?: string; event_at?: string };
-        employee?: { fullName?: string; full_name?: string };
-        eventType?: string; lateMinutes?: number; isDuplicate?: boolean;
-      }>(
-        '/api/hr/attendance/scan',
-        { method: 'POST', idempotent: true, body: JSON.stringify({ token: token.trim(), deviceId: 'DESK-WEB' }) }
-      );
-      const type = r.eventType || r.event?.event_type || 'IN';
-      const time = fmtTime(r.event?.event_at);
-      const lateMinutes = Number(r.lateMinutes || 0);
-      setLast({ name: r.employee?.fullName || r.employee?.full_name || '', type, time, late: lateMinutes > 0, lateMinutes, dup: r.isDuplicate });
-      setToken('');
-      onRecorded();
-    } catch (e2) {
-      setErr(errMessage(e2));
-    } finally {
-      setBusy(false);
-    }
-  };
+  const [last, setLast] = useState<{ name: string; type: string; time: string } | null>(null);
   const submitCode = async (e?: React.FormEvent) => {
     e?.preventDefault();
     const emp = employees.find((x) => x.employee_code.trim() === code.trim() || x.full_name.includes(code.trim()));
-    if (!emp) {
-      setErr(ar ? 'لم يتم العثور على موظف بهذا الكود أو الاسم.' : 'No employee found with this code or name.');
-      return;
-    }
-    if (!codeReason.trim()) {
-      setErr(ar ? 'سبب التسجيل اليدوي مطلوب — يُسجَّل باسمك في السجل.' : 'A reason for the manual entry is required — it is recorded under your name.');
-      return;
-    }
-    setBusy(true);
-    setErr('');
+    if (!emp) { setErr(ar ? 'لم يتم العثور على موظف بهذا الكود أو الاسم.' : 'No employee found with this code or name.'); return; }
+    if (!codeReason.trim()) { setErr(ar ? 'سبب التسجيل اليدوي مطلوب — يُسجَّل باسمك في السجل.' : 'A reason is required — recorded under your name.'); return; }
+    setBusy(true); setErr('');
     try {
-      // Manual entry = a correction event (manager/HR only): the scan
-      // endpoint rejects method MANUAL with 400, so it cannot go there.
       const today = cairoTodayStr();
       const now = cairoNowTime();
       await apiFetch('/api/hr/attendance/correct', {
         method: 'POST', idempotent: true,
         body: JSON.stringify({ employeeId: emp.id, eventDate: today, eventType: codeType, eventAt: cairoWallTimeToIso(today, now), reason: codeReason.trim() })
       });
-      setLast({ name: emp.full_name, type: codeType, time: now, late: false });
+      setLast({ name: emp.full_name, type: codeType, time: now });
       setCode('');
       onRecorded();
-    } catch (e2) {
-      setErr(errMessage(e2));
-    } finally {
-      setBusy(false);
-    }
+    } catch (e2) { setErr(errMessage(e2)); } finally { setBusy(false); }
   };
-
   return (
-    <ModalShell title={ar ? 'مسح حضور' : 'Scan attendance'} onClose={onClose}>
-      <div className="flex gap-1.5">
-        <button onClick={() => setMode('token')} className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1 ${mode === 'token' ? 'bg-[#0d2a45] text-white' : 'border bg-white dark:bg-slate-800'}`}><ScanLine className="w-3.5 h-3.5" />{ar ? 'رمز QR' : 'QR token'}</button>
-        <button onClick={() => setMode('code')} className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1 ${mode === 'code' ? 'bg-[#0d2a45] text-white' : 'border bg-white dark:bg-slate-800'}`}><Keyboard className="w-3.5 h-3.5" />{ar ? 'كود الموظف يدوياً' : 'Employee code'}</button>
-      </div>
-      <div className="rounded-xl border bg-slate-950 overflow-hidden">
-        <video ref={videoRef} className="w-full h-40 object-cover" muted playsInline />
-        {!cameraOn && (
-          <button onClick={startCamera} className="w-full py-2 text-xs font-bold text-white flex items-center justify-center gap-1">
-            <Camera className="w-4 h-4" /> {ar ? 'تشغيل الكاميرا (للتحقق البصري من الموظف)' : 'Turn on camera (visual check)'}
-          </button>
-        )}
-      </div>
+    <ModalShell title={ar ? 'تسجيل حضور يدوي' : 'Manual attendance entry'} onClose={onClose}>
       <p className="text-[11px] text-slate-500">
-        {ar ? 'تأكد بصرياً من اسم الموظف وصورته قبل التسجيل — الرمز وحده إثبات حيازة وليس هوية. ماسح الباركود USB يكتب الرمز في الحقل تلقائياً؛ اضغط Enter للتسجيل.' : 'Visually confirm the employee name/photo before recording — the code alone proves possession, not identity. A USB barcode scanner types the token into the field automatically; press Enter to record.'}
+        {ar ? 'الحضور الأساسي بجهاز البصمة. التسجيل اليدوي للمدير أو من له صلاحية فقط، ويُسجَّل كحدث تصحيح باسمك مع السبب.' : 'Attendance is by fingerprint device. Manual entry is manager/granted only and is recorded as a correction with a reason.'}
       </p>
       {err && <div className="p-2.5 rounded-lg bg-rose-50 text-rose-700 text-xs font-semibold">{err}</div>}
       {last && (
         <div className="p-3 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200 text-xs font-bold">
           {last.name} — {last.type === 'IN' ? (ar ? 'دخول' : 'IN') : (ar ? 'خروج' : 'OUT')} {last.time}
-          {last.late ? ` • ${ar ? 'متأخر' : 'Late'} ${last.lateMinutes || 0} ${ar ? 'دقيقة' : 'min'}` : ''}
-          {last.dup ? ` • ${ar ? 'مُسجَّل من قبل داخل نافذة التكرار — لم يُنشأ حدث جديد' : 'already recorded inside the duplicate window — no new event created'}` : ''}
         </div>
       )}
-      {mode === 'token' ? (
-        <form onSubmit={submitToken} className="flex gap-2">
-          <input autoFocus value={token} onChange={(e) => setToken(e.target.value)} placeholder={ar ? 'الصق الرمز أو امسحه بالماسح…' : 'Paste or scan the token…'} className={inputCls} dir="ltr" />
-          <button type="submit" disabled={busy || !token.trim()} className={btnGold}>{busy ? '…' : ar ? 'تسجيل' : 'Record'}</button>
-        </form>
-      ) : !canCorrect ? (
-        <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-900/30 text-amber-800 dark:text-amber-200 text-xs font-semibold">
-          {ar ? 'التسجيل اليدوي بالكود للمدير/الموارد البشرية فقط — امسح رمز QR للموظف، أو اطلب من المدير تسجيله من هنا.' : 'Manual code entry is manager/HR only — scan the employee QR code, or ask a manager to record it from here.'}
+      <form onSubmit={submitCode} className="space-y-2">
+        <div className="flex gap-2">
+          <input autoFocus value={code} onChange={(e) => setCode(e.target.value)} placeholder={ar ? 'كود الموظف أو الاسم…' : 'Employee code or name…'} className={inputCls} />
+          <select value={codeType} onChange={(e) => setCodeType(e.target.value as 'IN' | 'OUT')} className="px-2 py-1.5 rounded-lg border bg-white dark:bg-slate-800 text-xs">
+            <option value="IN">{ar ? 'دخول' : 'Check-in'}</option>
+            <option value="OUT">{ar ? 'خروج' : 'Check-out'}</option>
+          </select>
+          <button type="submit" disabled={busy || !code.trim()} className={btnGold}>{busy ? '…' : ar ? 'تسجيل' : 'Record'}</button>
         </div>
-      ) : (
-        <form onSubmit={submitCode} className="space-y-2">
-          <div className="flex gap-2">
-            <input autoFocus value={code} onChange={(e) => setCode(e.target.value)} placeholder={ar ? 'كود الموظف (مثال: EMP-001) أو الاسم…' : 'Employee code (e.g. EMP-001) or name…'} className={inputCls} />
-            <select value={codeType} onChange={(e) => setCodeType(e.target.value as 'IN' | 'OUT')} className="px-2 py-1.5 rounded-lg border bg-white dark:bg-slate-800 text-xs">
-              <option value="IN">{ar ? 'دخول' : 'Check-in'}</option>
-              <option value="OUT">{ar ? 'خروج' : 'Check-out'}</option>
-            </select>
-            <button type="submit" disabled={busy || !code.trim()} className={btnGold}>{busy ? '…' : ar ? 'تسجيل' : 'Record'}</button>
-          </div>
-          <input value={codeReason} onChange={(e) => setCodeReason(e.target.value)} placeholder={ar ? 'سبب التسجيل اليدوي (إجباري)…' : 'Reason for manual entry (required)…'} className={inputCls} />
-          <p className="text-[11px] text-slate-500">{ar ? 'يُسجَّل كحدث تصحيح يدوي باسمك — لا يمحو الحدث الأصلي.' : 'Recorded as a manual correction event under your name — it never overwrites the original.'}</p>
-        </form>
-      )}
+        <input value={codeReason} onChange={(e) => setCodeReason(e.target.value)} placeholder={ar ? 'سبب التسجيل اليدوي (إجباري)…' : 'Reason (required)…'} className={inputCls} />
+      </form>
       <div className="flex justify-end">
         <button onClick={onClose} className={btnGhost}>{ar ? 'إغلاق' : 'Close'}</button>
       </div>
@@ -1408,7 +1224,7 @@ function DevicesView({ lang, employees, onMapped }: {
       )}
       {devices.map((d) => (
         <div key={d.id} className="flex items-center gap-2 px-3 py-2 rounded-xl border bg-white dark:bg-slate-900 shrink-0">
-          <ScanLine className="w-4 h-4 text-amber-500 shrink-0" />
+          <Fingerprint className="w-4 h-4 text-amber-500 shrink-0" />
           <div className="min-w-0 flex-1">
             <div className="text-sm font-extrabold truncate">{d.name}</div>
             <div className="text-[11px] text-slate-500 truncate" dir="ltr">{[d.model, d.serial].filter(Boolean).join(' • ') || '—'}</div>

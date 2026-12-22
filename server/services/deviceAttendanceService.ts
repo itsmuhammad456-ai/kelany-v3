@@ -178,7 +178,7 @@ interface PrevEvent {
  * instead of closing a 30-hour "session").
  *
  * A punch inside the HR duplicate window after the previous event
- * (same setting as QR scans) is a double-tap: no new event, the
+ * (duplicate-punch window) is a double-tap: no new event, the
  * inbox row points at the existing one. This stops an accidental
  * second punch flipping IN→OUT two minutes after arrival.
  */

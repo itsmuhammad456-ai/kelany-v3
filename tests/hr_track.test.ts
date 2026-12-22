@@ -420,49 +420,36 @@ test('advances: cap, one-open rule, short-container 409, SoD', async () => {
   }
 });
 
-test('QR scan: issue, IN, duplicate, OUT, revoke, terminated', async () => {
+test('QR attendance removed; historical QR record stays readable as رمز الاستجابة', async () => {
   const { baseUrl, close } = await bootFresh();
   try {
     const ctx = await setupCtx(baseUrl);
     const empRes = await ctx.api('/api/hr/employees', {
       method: 'POST', token: ctx.hr,
-      body: { employeeCode: 'EMP-QR1', fullName: 'موظف البطاقة', department: 'النظافة', jobTitle: 'عامل نظافة', hireDate: '2026-12-01', baseSalary: 5000, shiftName: 'MORNING' }
+      body: { employeeCode: 'EMP-QR-HIST', fullName: 'موظف سجل قديم', department: 'النظافة', jobTitle: 'عامل نظافة', hireDate: '2026-12-01', baseSalary: 5000, shiftName: 'MORNING' }
     });
-    assert.equal(empRes.status, 201);
+    assert.equal(empRes.status, 201, JSON.stringify(empRes.json));
     const empId = Number((empRes.json.employee as { id: number }).id);
-    const issue = await ctx.api(`/api/hr/employees/${empId}/qr-issue`, { method: 'POST', token: ctx.hr });
-    assert.equal(issue.status, 200, `QR issue failed: ${JSON.stringify(issue.json)}`);
-    const token = String((issue.json as { token: string }).token);
-    assert.ok(token.startsWith('kel1.'));
-    const card = await ctx.api(`/api/hr/employees/${empId}/qr-card`, { token: ctx.hr });
-    assert.equal(card.status, 200);
-    // Scan IN as receptionist.
-    const scan1 = await ctx.api('/api/hr/attendance/scan', { method: 'POST', token: ctx.rec, body: { token, deviceId: 'DESK-01' } });
-    assert.equal(scan1.status, 200, `Scan 1 failed: ${JSON.stringify(scan1.json)}`);
-    assert.equal((scan1.json as { eventType: string }).eventType, 'IN');
-    assert.equal((scan1.json as { isDuplicate: boolean }).isDuplicate, false);
-    // Immediate re-scan: duplicate, same event, no new row.
-    const scan2 = await ctx.api('/api/hr/attendance/scan', { method: 'POST', token: ctx.rec, body: { token, deviceId: 'DESK-01' } });
-    assert.equal(scan2.status, 200);
-    assert.equal((scan2.json as { isDuplicate: boolean }).isDuplicate, true);
-    assert.equal((scan2.json as { event: { id: number } }).event.id, (scan1.json as { event: { id: number } }).event.id);
-    // Backdate the IN 10 minutes, then scan -> OUT.
-    ctx.db.prepare(`UPDATE attendance_events SET event_at = datetime('now', '-10 minutes') WHERE employee_id = ? AND event_type = 'IN'`).run(empId);
-    const scan3 = await ctx.api('/api/hr/attendance/scan', { method: 'POST', token: ctx.rec, body: { token, deviceId: 'DESK-01' } });
-    assert.equal(scan3.status, 200);
-    assert.equal((scan3.json as { eventType: string }).eventType, 'OUT');
-    // Revoke -> scan fails 401 INVALID_QR.
-    const rev = await ctx.api(`/api/hr/employees/${empId}/qr-revoke`, { method: 'POST', token: ctx.hr });
-    assert.equal(rev.status, 200);
-    const scan4 = await ctx.api('/api/hr/attendance/scan', { method: 'POST', token: ctx.rec, body: { token, deviceId: 'DESK-01' } });
-    assert.equal(scan4.status, 401);
-    assert.equal((scan4.json as { error: string }).error, 'INVALID_QR');
-    // Terminate -> fresh QR cannot be issued; login still works (separate action).
-    const term = await ctx.api(`/api/hr/employees/${empId}/terminate`, { method: 'POST', token: ctx.hr, body: { reason: 'اختبار' } });
-    assert.equal(term.status, 200);
-    const issue2 = await ctx.api(`/api/hr/employees/${empId}/qr-issue`, { method: 'POST', token: ctx.hr });
-    assert.equal(issue2.status, 409);
-    assert.equal((issue2.json as { error: string }).error, 'EMPLOYEE_INACTIVE');
+    for (const [method, url] of [
+      ['POST', `/api/hr/employees/${empId}/qr-issue`],
+      ['POST', `/api/hr/employees/${empId}/qr-revoke`],
+      ['GET', `/api/hr/employees/${empId}/qr-card`],
+      ['GET', `/api/hr/employees/${empId}/checkin-link`],
+      ['POST', '/api/hr/attendance/scan']
+    ] as const) {
+      const res = await ctx.api(url, { method, token: ctx.hr, body: method === 'POST' ? {} : undefined });
+      assert.equal(res.status, 404, `${method} ${url} should be gone, got ${res.status}`);
+    }
+    // A pre-removal QR event remains in the month report, labelled Arabic.
+    const today = new Date().toISOString().slice(0, 10);
+    await ctx.db.prepare(
+      `INSERT INTO attendance_events (property_id, employee_id, event_at, event_date, event_type, method)
+       VALUES (?, ?, ?, ?, 'IN', 'QR')`
+    ).run(ctx.pid, empId, `${today}T06:00:00.000Z`, today);
+    const month = await ctx.api(`/api/hr/attendance/month?employeeId=${empId}&month=${today.slice(0, 7)}`, { token: ctx.hr });
+    assert.equal(month.status, 200, JSON.stringify(month.json));
+    const events = (month.json as { events?: Array<{ method?: string }> }).events || [];
+    assert.ok(events.some((e) => e.method === 'QR'), 'historical QR event must stay readable');
   } finally {
     await close();
   }
