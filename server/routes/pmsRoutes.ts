@@ -38,6 +38,12 @@ import {
   getBookingChannelBadge,
   getBookingDailySchedule,
   getBookingFinancialSummary,
+  normalizePaymentSchedule,
+  getReceivablesBase,
+  getBookingFinancialSummaries,
+  getBookingChannelBadges,
+  getBookingBuffetSummaries,
+  buildDailySchedule,
   getBookingServicesSummary,
   getGroupFinancialSummary,
   getPolicyCancellationFee,
@@ -91,12 +97,9 @@ import { createPaymentRecord, resolvePaymentFx } from './financeRoutes.ts';
 import { getGuestCreditBalance } from '../services/guestCreditService.ts';
 import { listHandoversToday } from '../services/custodyService.ts';
 import { buildGuestMergePreview, executeGuestMerge, GuestMergeError, maskGuestRow, maskNationalId, canViewFullNationalId } from '../services/guestMergeService.ts';
-import { canonicalPhoneDigits, matchesGuestSearch } from '../../src/lib/guestSearch.ts';
+import { canonicalPhoneDigits, digitsOnly, escapeLike, normalizeSearchText } from '../../src/lib/guestSearch.ts';
 import {
   aggregateGuestMoney,
-  countGuestDirectory,
-  matchesGuestDirectoryFilters,
-  paginateGuestDirectory,
   parseGuestFlag,
   type GuestMoneyBookingLine
 } from '../../src/lib/guestDirectory.ts';
@@ -1404,9 +1407,47 @@ pmsRouter.delete('/rooms/suites/:id/rooms/:roomId', requireAuth, requirePermissi
 // (alias: limit — the booking wizard already sends limit=40),
 // docStatus=ALL|HAS_DOC|NO_DOC|NEEDS_REVIEW, vip=1, blacklist=1,
 // resident=1 (currently checked in). Filters combine with search.
-// Matching/filtering runs in JS so SQLite and Postgres behave
-// identically; only the requested page's full rows leave the server,
-// so the weak reception device never downloads the whole directory.
+// Speed batch B (2026-12-22): search/filter/counts/pagination all run
+// in SQL (the old code loaded EVERY guest into JS and filtered there
+// — 1.3s at 5,003 guests). The Arabic normalization of guestSearch.ts
+// is mirrored as a replace() chain so SQLite and Postgres match the
+// same spellings (ة/ه، ي/ى، أإآ/ا، diacritics, Eastern digits, +20
+// phone folding); only the requested page's rows leave the server.
+const GUEST_NORM_REPLACEMENTS: Array<[string, string]> = [
+  ...'٠١٢٣٤٥٦٧٨٩'.split('').map((d, i) => [d, String(i)] as [string, string]),
+  ...'۰۱۲۳۴۵۶۷۸۹'.split('').map((d, i) => [d, String(i)] as [string, string]),
+  ...'ًٌٍَُِّْٰـ'.split('').map((d) => [d, ''] as [string, string]),
+  ['أ', 'ا'], ['إ', 'ا'], ['آ', 'ا'], ['ٱ', 'ا'],
+  ['ة', 'ه'], ['ى', 'ي'], ['ؤ', 'و'], ['ئ', 'ي']
+];
+function guestNormExpr(col: string): string {
+  let expr = `lower(COALESCE(${col}, ''))`;
+  for (const [from, to] of GUEST_NORM_REPLACEMENTS) {
+    expr = `replace(${expr}, '${from}', '${to}')`;
+  }
+  // Collapse runs of spaces (normalizeSearchText collapses whitespace).
+  expr = `replace(replace(${expr}, '  ', ' '), '  ', ' ')`;
+  return expr;
+}
+function guestDigitsExpr(col: string): string {
+  let expr = `COALESCE(${col}, '')`;
+  for (const [from, to] of GUEST_NORM_REPLACEMENTS.slice(0, 20)) {
+    expr = `replace(${expr}, '${from}', '${to}')`;
+  }
+  for (const ch of ['+', '-', ' ', '(', ')', '.', '/']) {
+    expr = `replace(${expr}, '${ch}', '')`;
+  }
+  return expr;
+}
+const GUEST_DOC_STATUS_EXPR = `(CASE
+  WHEN EXISTS (SELECT 1 FROM ocr_documents o WHERE o.guest_id = g.id AND o.property_id = g.property_id AND o.status = 'PENDING_REVIEW') THEN 'NEEDS_REVIEW'
+  WHEN EXISTS (SELECT 1 FROM ocr_documents o WHERE o.guest_id = g.id AND o.property_id = g.property_id AND o.status = 'APPROVED') THEN 'HAS_DOC'
+  ELSE 'NO_DOC' END)`;
+const GUEST_RESIDENT_EXPR = `EXISTS (
+  SELECT 1 FROM stay_guests sg JOIN stays s ON s.id = sg.stay_id
+  WHERE sg.guest_id = g.id AND s.property_id = g.property_id
+    AND s.status IN ('CHECKED_IN', 'IN_HOUSE'))`;
+
 pmsRouter.get('/guests', requireAuth, requirePermission('guests.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
@@ -1422,54 +1463,111 @@ pmsRouter.get('/guests', requireAuth, requirePermission('guests.view'), async (r
     blacklistOnly: parseGuestFlag(req.query.blacklist),
     residentOnly: parseGuestFlag(req.query.resident)
   };
-  // Lightweight scan: only the fields search + filters + counts need.
-  const light = await db
+
+  // Search predicate in SQL, mirroring matchesGuestSearch.
+  const searchParams: string[] = [];
+  let searchSql = '';
+  if (q) {
+    const qNorm = normalizeSearchText(q);
+    const like = `%${escapeLike(qNorm)}%`;
+    const parts: string[] = [];
+    for (const col of ['g.full_name', 'g.full_name_ar', 'g.guest_code', 'g.email']) {
+      parts.push(`${guestNormExpr(col)} LIKE ? ESCAPE '\\'`);
+      searchParams.push(like);
+    }
+    const qDigits = digitsOnly(q);
+    if (qDigits.length >= 3) {
+      parts.push(`${guestDigitsExpr('g.id_number')} LIKE ? ESCAPE '\\'`);
+      searchParams.push(`%${qDigits}%`);
+      const phoneDigits = guestDigitsExpr('g.phone');
+      const phoneCanon = `(CASE WHEN ${phoneDigits} LIKE '0020%' AND length(${phoneDigits}) > 4 THEN '0' || substr(${phoneDigits}, 5)
+                                WHEN ${phoneDigits} LIKE '20%' AND length(${phoneDigits}) = 12 THEN '0' || substr(${phoneDigits}, 3)
+                                ELSE ${phoneDigits} END)`;
+      parts.push(`${phoneCanon} LIKE ? ESCAPE '\\'`);
+      searchParams.push(`%${canonicalPhoneDigits(q)}%`);
+      parts.push(`${phoneDigits} LIKE ? ESCAPE '\\'`);
+      searchParams.push(`%${qDigits}%`);
+      if (/gst/i.test(q)) {
+        parts.push(`${guestDigitsExpr('g.guest_code')} LIKE ? ESCAPE '\\'`);
+        searchParams.push(`%${qDigits}%`);
+      }
+    }
+    searchSql = ` AND (${parts.join(' OR ')})`;
+  }
+  const baseWhere = `g.property_id = ? AND g.merged_into_guest_id IS NULL${searchSql}`;
+
+  // Chip counts over the search-matched set, before the other
+  // filters. Doc/resident flags computed once per row in the inner
+  // select (the CASEs used to re-run the EXISTS probes 3x per guest).
+  const countsRow = await db
     .prepare(
-      `SELECT g.id, g.guest_code, g.full_name, g.full_name_ar, g.id_number, g.phone, g.email,
-              g.vip_level, g.is_blacklisted,
-              (SELECT CASE
-                 WHEN EXISTS (SELECT 1 FROM ocr_documents o WHERE o.guest_id = g.id AND o.property_id = g.property_id AND o.status = 'PENDING_REVIEW') THEN 'NEEDS_REVIEW'
-                 WHEN EXISTS (SELECT 1 FROM ocr_documents o WHERE o.guest_id = g.id AND o.property_id = g.property_id AND o.status = 'APPROVED') THEN 'HAS_DOC'
-                 ELSE 'NO_DOC' END) AS doc_status,
-              (CASE WHEN EXISTS (
-                 SELECT 1 FROM stay_guests sg JOIN stays s ON s.id = sg.stay_id
-                 WHERE sg.guest_id = g.id AND s.property_id = g.property_id
-                   AND s.status IN ('CHECKED_IN', 'IN_HOUSE')
-               ) THEN 1 ELSE 0 END) AS is_resident
-       FROM guests g
-       WHERE g.property_id = ? AND g.merged_into_guest_id IS NULL
-       ORDER BY g.id DESC`
+      `SELECT COUNT(*) AS all_count,
+         COALESCE(SUM(is_vip), 0) AS vip,
+         COALESCE(SUM(is_black), 0) AS blacklist,
+         COALESCE(SUM(is_res), 0) AS resident,
+         COALESCE(SUM(CASE WHEN ds = 'HAS_DOC' THEN 1 ELSE 0 END), 0) AS has_doc,
+         COALESCE(SUM(CASE WHEN ds = 'NEEDS_REVIEW' THEN 1 ELSE 0 END), 0) AS needs_review,
+         COALESCE(SUM(CASE WHEN ds = 'NO_DOC' THEN 1 ELSE 0 END), 0) AS no_doc
+       FROM (
+         SELECT
+           (CASE WHEN UPPER(COALESCE(g.vip_level, 'STANDARD')) NOT IN ('', 'STANDARD') THEN 1 ELSE 0 END) AS is_vip,
+           (CASE WHEN g.is_blacklisted = true THEN 1 ELSE 0 END) AS is_black,
+           (CASE WHEN ${GUEST_RESIDENT_EXPR} THEN 1 ELSE 0 END) AS is_res,
+           ${GUEST_DOC_STATUS_EXPR} AS ds
+         FROM guests g WHERE ${baseWhere}
+       ) counted`
     )
-    .all(pid) as Array<Record<string, unknown>>;
-  const searched = q
-    ? light.filter((g) => matchesGuestSearch(g as Parameters<typeof matchesGuestSearch>[0], q))
-    : light;
-  const counts = countGuestDirectory(searched as Parameters<typeof countGuestDirectory>[0]);
-  const filtered = searched.filter((g) =>
-    matchesGuestDirectoryFilters(g as Parameters<typeof matchesGuestDirectoryFilters>[0], filters)
-  );
-  const perPageRaw = req.query.perPage ?? req.query.limit ?? 25;
-  const page = paginateGuestDirectory(filtered, req.query.page ?? 1, perPageRaw);
-  // Full rows for this page only, in the directory's stable order.
-  const pageIds = page.rows.map((g) => Number(g.id));
+    .get(pid, ...searchParams) as Record<string, number>;
+  const counts = {
+    all: Number(countsRow.all_count || 0),
+    vip: Number(countsRow.vip || 0),
+    blacklist: Number(countsRow.blacklist || 0),
+    resident: Number(countsRow.resident || 0),
+    hasDoc: Number(countsRow.has_doc || 0),
+    noDoc: Number(countsRow.no_doc || 0),
+    needsReview: Number(countsRow.needs_review || 0)
+  };
+
+  const filterSql: string[] = [];
+  const filterParams: string[] = [];
+  if (filters.docStatus !== 'ALL') {
+    filterSql.push(`${GUEST_DOC_STATUS_EXPR} = ?`);
+    filterParams.push(filters.docStatus);
+  }
+  if (filters.vipOnly) filterSql.push(`UPPER(COALESCE(g.vip_level, 'STANDARD')) NOT IN ('', 'STANDARD')`);
+  if (filters.blacklistOnly) filterSql.push(`g.is_blacklisted = true`);
+  if (filters.residentOnly) filterSql.push(GUEST_RESIDENT_EXPR);
+  const filteredWhere = baseWhere + (filterSql.length ? ` AND ${filterSql.join(' AND ')}` : '');
+
+  const total = filterSql.length === 0
+    ? counts.all
+    : Number(((await db
+        .prepare(`SELECT COUNT(*) AS c FROM guests g WHERE ${filteredWhere}`)
+        .get(pid, ...searchParams, ...filterParams)) as { c: number }).c || 0);
+  const perPage = Math.min(100, Math.max(1, Math.floor(Number(req.query.perPage ?? req.query.limit ?? 25)) || 25));
+  const totalPages = Math.max(1, Math.ceil(total / perPage));
+  const page = Math.min(totalPages, Math.max(1, Math.floor(Number(req.query.page ?? 1)) || 1));
+
+  const pageIdRows = await db
+    .prepare(`SELECT g.id FROM guests g WHERE ${filteredWhere} ORDER BY g.id DESC LIMIT ? OFFSET ?`)
+    .all(pid, ...searchParams, ...filterParams, perPage, (page - 1) * perPage) as Array<{ id: number }>;
+  const pageIds = pageIdRows.map((r) => Number(r.id));
+
   let guests: Array<Record<string, unknown>> = [];
   if (pageIds.length > 0) {
     const placeholders = pageIds.map(() => '?').join(',');
     const full = await db
       .prepare(
-        `SELECT g.*,
+        `SELECT g.id, g.guest_code, g.full_name, g.full_name_ar, g.document_type, g.id_number,
+                g.nationality, g.date_of_birth, g.id_issue_date, g.id_expiry_date, g.gender,
+                g.phone, g.email, g.address, g.vip_level, g.vip_reason, g.is_blacklisted,
+                g.blacklist_reason, g.marital_status, g.spouse_full_name, g.spouse_id_number,
+                g.created_at, g.updated_at,
                 (SELECT COUNT(*) FROM stays s JOIN stay_guests sg ON sg.stay_id = s.id WHERE sg.guest_id = g.id) AS total_stays,
                 (SELECT MAX(s.check_in_date) FROM stays s JOIN stay_guests sg ON sg.stay_id = s.id WHERE sg.guest_id = g.id) AS last_visit,
                 u.full_name AS created_by_name,
-                (SELECT CASE
-                   WHEN EXISTS (SELECT 1 FROM ocr_documents o WHERE o.guest_id = g.id AND o.property_id = g.property_id AND o.status = 'PENDING_REVIEW') THEN 'NEEDS_REVIEW'
-                   WHEN EXISTS (SELECT 1 FROM ocr_documents o WHERE o.guest_id = g.id AND o.property_id = g.property_id AND o.status = 'APPROVED') THEN 'HAS_DOC'
-                   ELSE 'NO_DOC' END) AS doc_status,
-                (CASE WHEN EXISTS (
-                   SELECT 1 FROM stay_guests sg JOIN stays s ON s.id = sg.stay_id
-                   WHERE sg.guest_id = g.id AND s.property_id = g.property_id
-                     AND s.status IN ('CHECKED_IN', 'IN_HOUSE')
-                 ) THEN 1 ELSE 0 END) AS is_resident,
+                ${GUEST_DOC_STATUS_EXPR} AS doc_status,
+                (CASE WHEN ${GUEST_RESIDENT_EXPR} THEN 1 ELSE 0 END) AS is_resident,
                 (SELECT r.room_number FROM stay_guests sg
                    JOIN stays s ON s.id = sg.stay_id JOIN rooms r ON r.id = s.room_id
                   WHERE sg.guest_id = g.id AND s.property_id = g.property_id
@@ -1489,10 +1587,10 @@ pmsRouter.get('/guests', requireAuth, requirePermission('guests.view'), async (r
   // but the response never carries more than the last 4 digits.
   res.json({
     guests: guests.map((g) => maskGuestRow(g, req.user!.permissions)),
-    total: page.total,
-    page: page.page,
-    perPage: page.perPage,
-    totalPages: page.totalPages,
+    total,
+    page,
+    perPage,
+    totalPages,
     counts
   });
 });
@@ -3482,12 +3580,121 @@ pmsRouter.post('/reservations/groups/quick-booking', requireAuth, requirePermiss
   });
 });
 
+/**
+ * Speed batch B: batched twin of enrichBookingPayload for a page of
+ * bookings — channel badges, pending rate requests, settlement lines
+ * and daily schedules for the whole page in a few queries (the old
+ * list ran ~12 queries per booking). Same payload shape.
+ */
+async function enrichBookingPayloads(
+  db: ReturnType<typeof getDb>,
+  pid: number,
+  rows: Array<{ booking: Record<string, unknown>; stays: Array<Record<string, unknown>>; financials: Awaited<ReturnType<typeof getBookingFinancialSummary>> }>
+) {
+  const bookingIds = rows.map((r) => Number(r.booking.id));
+  const badges = await getBookingChannelBadges(db, pid, bookingIds);
+  const pendingByBooking = new Map<number, Array<Record<string, unknown>>>();
+  const receivedByStay = new Map<number, number>();
+  if (bookingIds.length > 0) {
+    const ph = bookingIds.map(() => '?').join(',');
+    const pendingRows = await db
+      .prepare(
+        `SELECT booking_id, request_number, entity_id AS stay_id, amount, currency, requested_at
+         FROM approval_requests
+         WHERE property_id = ? AND booking_id IN (${ph}) AND operation_type = 'RATE_OVERRIDE' AND status = 'PENDING_APPROVAL'
+         ORDER BY id ASC`
+      )
+      .all(pid, ...bookingIds) as Array<Record<string, unknown>>;
+    for (const r of pendingRows) {
+      const { booking_id, ...rest } = r;
+      const list = pendingByBooking.get(Number(booking_id)) || [];
+      list.push(rest);
+      pendingByBooking.set(Number(booking_id), list);
+    }
+    const stayIds = rows.flatMap((r) => r.stays.map((s) => Number(s.id)));
+    if (stayIds.length > 0) {
+      const receivedRows = await db
+        .prepare(
+          `SELECT stay_id, COALESCE(SUM(received), 0) AS received
+           FROM channel_settlement_lines WHERE stay_id IN (${stayIds.map(() => '?').join(',')}) GROUP BY stay_id`
+        )
+        .all(...stayIds) as Array<{ stay_id: number; received: number }>;
+      for (const r of receivedRows) receivedByStay.set(Number(r.stay_id), roundMoney(Number(r.received || 0)));
+    }
+  }
+  return rows.map(({ booking, stays, financials: fin }) => {
+    const bookingId = Number(booking.id);
+    const badge = badges.get(bookingId) || { channel: null, stays: {} };
+    const enrichedStays = stays.map((st) => {
+      const b = badge.stays[Number(st.id)];
+      return {
+        ...st,
+        capacity: Number(st.max_adults || 0) + Number(st.max_children || 0),
+        effective_capacity: effectiveCapacity(Number(st.max_adults || 0), Number(st.max_children || 0), Number(st.extra_beds || 0)),
+        channel_nightly_rate: b?.channelNightlyRate ?? null,
+        direct_nightly_rate: b?.directNightlyRate ?? null,
+        settlement_status: b?.settlementStatus ?? null,
+        channel_received: b?.channelReceived ?? 0,
+        channel_outstanding: b?.channelOutstanding ?? 0
+      };
+    });
+    const dailySchedule = buildDailySchedule({
+      stays: stays
+        .filter((s) => s.status !== 'CANCELLED' && s.status !== 'NO_SHOW')
+        .slice()
+        .sort((a, b) => String(a.check_in_date).localeCompare(String(b.check_in_date)) || Number(a.id) - Number(b.id))
+        .map((s) => ({
+          stayId: Number(s.id),
+          roomNumber: String(s.room_number || ''),
+          checkInDate: String(s.check_in_date),
+          checkOutDate: String(s.check_out_date),
+          totalRoomAmount: Number(s.total_room_amount || 0),
+          halfDayAmount: Number(s.half_day_amount || 0),
+          extraBedAmount: Number(s.extra_bed_amount || 0),
+          halfDayBefore: Boolean(s.half_day_before),
+          halfDayAfter: Boolean(s.half_day_after),
+          collectionMode: String(s.collection_mode || ''),
+          extensionOfStayId: (s.extension_of_stay_id as number | null) ?? null,
+          channelId: (booking.channel_id as number | null) ?? null,
+          channelCommissionRate: Number(s.channel_commission_rate || 0)
+        })),
+      paymentSchedule: normalizePaymentSchedule(String(booking.payment_schedule || '')),
+      discountAmount: fin.discountAmount,
+      discountBase: roundMoney(Math.max(fin.grossTotal - fin.cancellationFeeTotal, 0)),
+      currency: String(booking.currency || fin.currency),
+      approvedPaid: roundMoney(fin.netCollected + fin.creditSpendApproved),
+      pendingPaid: roundMoney(fin.pendingApprovalAmount + fin.creditSpendPending),
+      channelReceivedByStay: receivedByStay
+    });
+    return {
+      channel: badge.channel,
+      pendingRateRequests: pendingByBooking.get(bookingId) || [],
+      dailySchedule,
+      stays: enrichedStays
+    };
+  });
+}
+
 pmsRouter.get('/reservations/bookings', requireAuth, requirePermission('reservations.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const status = req.query.status ? String(req.query.status) : '';
   const q = req.query.q ? `%${String(req.query.q).trim()}%` : '';
-  const limit = Math.min(200, Math.max(1, Number(req.query.limit || 100)));
+  // Speed batch B: TRUE server pagination. Default page = 25 enriched
+  // bookings (was: limit=200 enriched, page ignored — 416KB). The old
+  // `limit` param still works for archive/dropdown callers (cap 200);
+  // page/perPage is the reservations list contract. Summary/KPI/
+  // channel/payment/quick filters + sort also run server-side now, so
+  // a page is never a filtered slice of a bigger download.
+  const perPageRaw = req.query.perPage ?? req.query.limit ?? 25;
+  const perPage = Math.min(200, Math.max(1, Math.floor(Number(perPageRaw)) || 25));
+  const today = formatDateISO();
+  const summaryFilter = String(req.query.summary || '').toUpperCase();
+  const kpiFilter = String(req.query.kpi || '').toUpperCase();
+  const channelFilter = String(req.query.channel || '').toUpperCase();
+  const paymentFilter = String(req.query.payment || '').toUpperCase();
+  const quickFilter = String(req.query.quick || '').toUpperCase();
+  const sortBy = String(req.query.sort || 'created_desc');
 
   const where: string[] = ['bk.property_id = ?'];
   const params: Array<string | number> = [pid];
@@ -3519,70 +3726,230 @@ pmsRouter.get('/reservations/bookings', requireAuth, requirePermission('reservat
     where.push('EXISTS (SELECT 1 FROM stays sd2 WHERE sd2.booking_id = bk.id AND sd2.check_in_date <= ?)');
     params.push(String(req.query.dateTo));
   }
-  params.push(limit);
-
-  const bookings = await db
-    .prepare(
-      `SELECT bk.*, g.full_name, g.full_name_ar, g.phone, g.is_blacklisted, g.blacklist_reason, g.vip_level, g.vip_reason, bg.group_code, bg.group_name,
-              bs.name_ar AS source_name_ar, bs.name_en AS source_name_en
-       FROM bookings bk
+  const baseWhere = where.join(' AND ');
+  const fromSql = `FROM bookings bk
        JOIN guests g ON g.id = bk.primary_guest_id
        LEFT JOIN booking_groups bg ON bg.id = bk.booking_group_id
        LEFT JOIN booking_sources bs ON bs.id = bk.booking_source_id
-       WHERE ${where.join(' AND ')}
-       ORDER BY bk.id DESC LIMIT ?`
-    )
-    .all(...params) as Array<{ id: number } & Record<string, unknown>>;
+       LEFT JOIN channels ch ON ch.id = bk.channel_id`;
 
-  // GROUP_CONCAT(DISTINCT pm.payment_method) is SQLite-only (Postgres:
-  // function group_concat(text) does not exist): build each booking's
-  // distinct payment-method list in JS — comma-joined, NULL when the
-  // booking has no non-REJECTED payment, exactly as GROUP_CONCAT
-  // returned. Same pattern as operationsRoutes items_summary.
-  const bookingIds = bookings.map((b) => b.id);
-  const methodRows = bookingIds.length > 0 ? await db
+  // Summary-card counts + channel options over the base-filtered set
+  // (same predicates the client filters used — bookingSummary.ts /
+  // reservationFilters.ts), computed in SQL aggregates.
+  const summaryCountsRow = await db
     .prepare(
-      `SELECT booking_id, payment_method FROM payments
-       WHERE booking_id IN (${bookingIds.map(() => '?').join(',')}) AND status != 'REJECTED'
-       ORDER BY booking_id, id`
+      `SELECT COUNT(*) AS all_count,
+         COALESCE(SUM(CASE WHEN EXISTS (SELECT 1 FROM stays s WHERE s.booking_id = bk.id AND s.status = 'CHECKED_IN') THEN 1 ELSE 0 END), 0) AS current_count,
+         COALESCE(SUM(CASE WHEN NOT EXISTS (SELECT 1 FROM stays s WHERE s.booking_id = bk.id AND s.status = 'CHECKED_IN')
+                            AND EXISTS (SELECT 1 FROM stays s WHERE s.booking_id = bk.id AND s.status = 'CONFIRMED') THEN 1 ELSE 0 END), 0) AS upcoming_count,
+         COALESCE(SUM(CASE WHEN EXISTS (SELECT 1 FROM stays s WHERE s.booking_id = bk.id)
+                            AND NOT EXISTS (SELECT 1 FROM stays s WHERE s.booking_id = bk.id AND s.status NOT IN ('CHECKED_OUT','CANCELLED','NO_SHOW')) THEN 1 ELSE 0 END), 0) AS finished_count,
+         COALESCE(SUM(CASE WHEN EXISTS (SELECT 1 FROM stays s WHERE s.booking_id = bk.id AND s.status = 'CHECKED_IN' AND s.check_out_date = ?) THEN 1 ELSE 0 END), 0) AS checkout_today_count
+       ${fromSql} WHERE ${baseWhere}`
     )
-    .all(...bookingIds) as Array<{ booking_id: number; payment_method: string | null }>
-    : [];
+    .get(today, ...params) as Record<string, number>;
+  const summaryCounts = {
+    ALL: Number(summaryCountsRow.all_count || 0),
+    CURRENT: Number(summaryCountsRow.current_count || 0),
+    UPCOMING: Number(summaryCountsRow.upcoming_count || 0),
+    FINISHED: Number(summaryCountsRow.finished_count || 0),
+    CHECKOUT_TODAY: Number(summaryCountsRow.checkout_today_count || 0)
+  };
+  const channelKeyExpr = `(CASE
+      WHEN COALESCE(ch.code, '') != '' THEN UPPER(ch.code)
+      WHEN lower(COALESCE(ch.name_ar, '') || ' ' || COALESCE(ch.name_en, '') || ' ' || COALESCE(bs.name_ar, '') || ' ' || COALESCE(bs.name_en, '')) LIKE '%booking%'
+        OR (COALESCE(ch.name_ar, '') || COALESCE(bs.name_ar, '')) LIKE '%بوكينج%' THEN 'BOOKING_COM'
+      WHEN lower(COALESCE(ch.name_ar, '') || ' ' || COALESCE(ch.name_en, '') || ' ' || COALESCE(bs.name_ar, '') || ' ' || COALESCE(bs.name_en, '')) LIKE '%airbnb%'
+        OR (COALESCE(ch.name_ar, '') || COALESCE(bs.name_ar, '')) LIKE '%إير بي%' THEN 'AIRBNB'
+      WHEN bk.channel_id IS NOT NULL THEN 'OTHER'
+      ELSE 'DIRECT' END)`;
+  const channelOptionRows = await db
+    .prepare(
+      `SELECT ${channelKeyExpr} AS channel_key, COUNT(*) AS c,
+              MAX(ch.name_ar) AS ch_name_ar, MAX(ch.name_en) AS ch_name_en,
+              MAX(bs.name_ar) AS bs_name_ar, MAX(bs.name_en) AS bs_name_en
+       ${fromSql} WHERE ${baseWhere} GROUP BY channel_key ORDER BY c DESC`
+    )
+    .all(...params) as Array<Record<string, unknown>>;
+  const channelOptions = channelOptionRows.map((r) => {
+    const key = String(r.channel_key);
+    return {
+      key,
+      labelAr: key === 'DIRECT' ? 'مباشر' : key === 'OTHER' ? 'قناة أخرى' : String(r.ch_name_ar || r.bs_name_ar || key),
+      labelEn: key === 'DIRECT' ? 'Direct' : key === 'OTHER' ? 'Other channel' : String(r.ch_name_en || r.bs_name_en || key),
+      count: Number(r.c || 0)
+    };
+  });
+
+  // Scope filters (summary / KPI / channel) as SQL predicates.
+  const scopeWhere: string[] = [];
+  const scopeParams: Array<string | number> = [];
+  if (summaryFilter === 'CURRENT') scopeWhere.push(`EXISTS (SELECT 1 FROM stays s WHERE s.booking_id = bk.id AND s.status = 'CHECKED_IN')`);
+  else if (summaryFilter === 'UPCOMING') scopeWhere.push(`NOT EXISTS (SELECT 1 FROM stays s WHERE s.booking_id = bk.id AND s.status = 'CHECKED_IN') AND EXISTS (SELECT 1 FROM stays s WHERE s.booking_id = bk.id AND s.status = 'CONFIRMED')`);
+  else if (summaryFilter === 'FINISHED') scopeWhere.push(`EXISTS (SELECT 1 FROM stays s WHERE s.booking_id = bk.id) AND NOT EXISTS (SELECT 1 FROM stays s WHERE s.booking_id = bk.id AND s.status NOT IN ('CHECKED_OUT','CANCELLED','NO_SHOW'))`);
+  else if (summaryFilter === 'CHECKOUT_TODAY') { scopeWhere.push(`EXISTS (SELECT 1 FROM stays s WHERE s.booking_id = bk.id AND s.status = 'CHECKED_IN' AND s.check_out_date = ?)`); scopeParams.push(today); }
+  if (kpiFilter === 'ARRIVALS') { scopeWhere.push(`EXISTS (SELECT 1 FROM stays s WHERE s.booking_id = bk.id AND s.check_in_date = ? AND s.status = 'CONFIRMED')`); scopeParams.push(today); }
+  else if (kpiFilter === 'DEPARTURES') { scopeWhere.push(`EXISTS (SELECT 1 FROM stays s WHERE s.booking_id = bk.id AND s.check_out_date = ? AND s.status = 'CHECKED_IN')`); scopeParams.push(today); }
+  else if (kpiFilter === 'INHOUSE') scopeWhere.push(`EXISTS (SELECT 1 FROM stays s WHERE s.booking_id = bk.id AND s.status = 'CHECKED_IN')`);
+  if (channelFilter) { scopeWhere.push(`${channelKeyExpr} = ?`); scopeParams.push(channelFilter); }
+  const scopedWhere = baseWhere + (scopeWhere.length ? ` AND ${scopeWhere.join(' AND ')}` : '');
+  const scopedParams = [...params, ...scopeParams];
+
+  const firstStayIn = `(SELECT s.check_in_date FROM stays s WHERE s.booking_id = bk.id ORDER BY s.id ASC LIMIT 1)`;
+  const firstStayOut = `(SELECT s.check_out_date FROM stays s WHERE s.booking_id = bk.id ORDER BY s.id ASC LIMIT 1)`;
+  const orderSql =
+    sortBy === 'checkin_asc' ? `COALESCE(${firstStayIn}, '9999') ASC, bk.id DESC`
+    : sortBy === 'checkout_asc' ? `COALESCE(${firstStayOut}, '9999') ASC, bk.id DESC`
+    : sortBy === 'status' ? `bk.status ASC, bk.id DESC`
+    : sortBy === 'smart' ? `(CASE
+        WHEN EXISTS (SELECT 1 FROM stays s WHERE s.booking_id = bk.id AND s.status = 'CONFIRMED' AND s.check_in_date = ?) THEN 0
+        WHEN EXISTS (SELECT 1 FROM stays s WHERE s.booking_id = bk.id AND s.status = 'CHECKED_IN') THEN 1
+        WHEN EXISTS (SELECT 1 FROM stays s WHERE s.booking_id = bk.id AND s.status = 'CONFIRMED') THEN 2
+        ELSE 3 END) ASC,
+        (CASE WHEN EXISTS (SELECT 1 FROM stays s WHERE s.booking_id = bk.id AND s.status = 'CHECKED_IN')
+              THEN COALESCE(${firstStayOut}, '9999')
+              WHEN EXISTS (SELECT 1 FROM stays s WHERE s.booking_id = bk.id AND s.status = 'CONFIRMED')
+              THEN COALESCE(${firstStayIn}, '9999') ELSE '' END) ASC,
+        COALESCE(${firstStayOut}, '') DESC, bk.id DESC`
+    : `bk.id DESC`;
+  const orderParams: Array<string | number> = sortBy === 'smart' ? [today] : [];
+
+  // Payment/quick/due-sort need guestDue per candidate: light ids +
+  // batched financials (grouped queries), never per-booking loops.
+  const needsFinancialFilter = Boolean(paymentFilter || quickFilter || sortBy === 'due_desc');
+  let total: number;
+  let pageIds: number[];
+  const requestedPage = Math.max(1, Math.floor(Number(req.query.page ?? 1)) || 1);
+  if (needsFinancialFilter) {
+    const candidateRows = await db
+      .prepare(`SELECT bk.id, bk.pay_later ${fromSql} WHERE ${scopedWhere} ORDER BY ${orderSql}`)
+      .all(...scopedParams, ...orderParams) as Array<{ id: number; pay_later: number }>;
+    const fins = await getBookingFinancialSummaries(db, candidateRows.map((r) => Number(r.id)));
+    const EPS = 0.01;
+    let filtered = candidateRows.filter((r) => {
+      const fin = fins.get(Number(r.id));
+      const due = fin?.guestDue ?? 0;
+      const pending = Math.max(0, fin?.pendingApprovalAmount || 0);
+      if (paymentFilter === 'DUE' && !(due > EPS)) return false;
+      if (paymentFilter === 'PENDING' && !(due <= EPS && pending > EPS)) return false;
+      if (paymentFilter === 'PAID' && !(due <= EPS && pending <= EPS)) return false;
+      if (quickFilter === 'DUE' && !(due > EPS)) return false;
+      if (quickFilter === 'PENDING' && !(pending > EPS)) return false;
+      if (quickFilter === 'ATTENTION' && !(due > EPS || pending > EPS || Number(r.pay_later || 0) === 1)) return false;
+      if (quickFilter === 'PAY_LATER' && Number(r.pay_later || 0) !== 1) return false;
+      return true;
+    });
+    if (sortBy === 'due_desc') {
+      filtered = filtered.slice().sort((a, b) =>
+        ((fins.get(Number(b.id))?.guestDue ?? 0) - (fins.get(Number(a.id))?.guestDue ?? 0)) || (Number(b.id) - Number(a.id)));
+    }
+    total = filtered.length;
+    const totalPagesTmp = Math.max(1, Math.ceil(total / perPage));
+    const pageTmp = Math.min(totalPagesTmp, requestedPage);
+    pageIds = filtered.slice((pageTmp - 1) * perPage, pageTmp * perPage).map((r) => Number(r.id));
+    // Stash the clamped page for the response below.
+    (req as unknown as { _bookingsPage?: number })._bookingsPage = pageTmp;
+  } else {
+    const totalRow = await db
+      .prepare(`SELECT COUNT(*) AS c ${fromSql} WHERE ${scopedWhere}`)
+      .get(...scopedParams) as { c: number };
+    total = Number(totalRow.c || 0);
+    const totalPagesTmp = Math.max(1, Math.ceil(total / perPage));
+    const pageTmp = Math.min(totalPagesTmp, requestedPage);
+    (req as unknown as { _bookingsPage?: number })._bookingsPage = pageTmp;
+    const idRows = await db
+      .prepare(`SELECT bk.id ${fromSql} WHERE ${scopedWhere} ORDER BY ${orderSql} LIMIT ? OFFSET ?`)
+      .all(...scopedParams, ...orderParams, perPage, (pageTmp - 1) * perPage) as Array<{ id: number }>;
+    pageIds = idRows.map((r) => Number(r.id));
+  }
+  const page = (req as unknown as { _bookingsPage?: number })._bookingsPage || 1;
+  const totalPages = Math.max(1, Math.ceil(total / perPage));
+
+  if (pageIds.length === 0) {
+    res.json({ bookings: [], total, page, perPage, totalPages, summaryCounts, channelOptions });
+    return;
+  }
+  const ph = pageIds.map(() => '?').join(',');
+  const bookingRows = await db
+    .prepare(
+      `SELECT bk.id, bk.booking_number, bk.booking_group_id, bk.primary_guest_id, bk.booking_source_id,
+              bk.corporate_account_id, bk.rate_plan_id, bk.status, bk.currency, bk.discount_type,
+              bk.discount_value, bk.deposit_expected, bk.tax_exempt, bk.notes, bk.created_at,
+              bk.half_day_mode, bk.suite_id, bk.suite_mode, bk.channel_id, bk.collection_mode,
+              bk.external_reservation_code, bk.payment_schedule, bk.reminder_interval_days,
+              bk.pay_later, bk.pay_later_note, bk.tentative_deadline_at, bk.tentative_warned_at,
+              g.full_name, g.full_name_ar, g.phone, g.is_blacklisted, g.blacklist_reason,
+              g.vip_level, g.vip_reason, bg.group_code, bg.group_name,
+              bs.name_ar AS source_name_ar, bs.name_en AS source_name_en
+       ${fromSql}
+       WHERE bk.id IN (${ph})`
+    )
+    .all(...pageIds) as Array<{ id: number } & Record<string, unknown>>;
+  const bookingById = new Map(bookingRows.map((b) => [Number(b.id), b]));
+  const bookings = pageIds.map((id) => bookingById.get(id)).filter((b): b is { id: number } & Record<string, unknown> => Boolean(b));
+
+  const [methodRows, stayRows, financialsById, buffetById] = await Promise.all([
+    db.prepare(
+      `SELECT booking_id, payment_method FROM payments
+       WHERE booking_id IN (${ph}) AND status != 'REJECTED' ORDER BY booking_id, id`
+    ).all(...pageIds) as Promise<Array<{ booking_id: number; payment_method: string | null }>>,
+    db.prepare(
+      `SELECT s.id, s.booking_id, s.stay_number, s.room_id, s.room_type_id, s.rate_plan_id, s.meal_plan,
+              s.check_in_date, s.check_out_date, s.adults, s.children, s.nightly_rate,
+              s.base_nightly_rate, s.total_room_amount, s.status, s.notes,
+              s.half_day_before, s.half_day_after, s.half_day_amount, s.suite_id,
+              s.channel_gross, s.channel_commission, s.channel_commission_rate, s.channel_net_receivable,
+              s.collection_mode, s.extension_of_stay_id, s.extra_beds, s.extra_bed_amount,
+              r.room_number, rt.name_ar AS room_type_name_ar, rt.name_en AS room_type_name_en,
+              rt.max_adults, rt.max_children,
+              COALESCE(r.base_rate_override, rt.base_rate) AS live_base_rate,
+              su.name_ar AS suite_name_ar, su.name_en AS suite_name_en
+       FROM stays s
+       JOIN rooms r ON r.id = s.room_id
+       JOIN room_types rt ON rt.id = s.room_type_id
+       LEFT JOIN suites su ON su.id = s.suite_id
+       WHERE s.booking_id IN (${ph}) ORDER BY s.booking_id ASC, s.id ASC`
+    ).all(...pageIds) as Promise<Array<Record<string, unknown>>>,
+    getBookingFinancialSummaries(db, pageIds),
+    getBookingBuffetSummaries(db, pageIds)
+  ]);
   const methodsByBooking = new Map<number, string[]>();
   for (const m of methodRows) {
     if (m.payment_method === null || m.payment_method === undefined) continue;
-    const list = methodsByBooking.get(m.booking_id) ?? [];
+    const list = methodsByBooking.get(Number(m.booking_id)) ?? [];
     if (!list.includes(m.payment_method)) list.push(m.payment_method);
-    methodsByBooking.set(m.booking_id, list);
+    methodsByBooking.set(Number(m.booking_id), list);
   }
-  for (const b of bookings) {
-    const list = methodsByBooking.get(b.id);
-    b.payment_methods = list && list.length > 0 ? list.join(',') : null;
+  const staysByBooking = new Map<number, Array<Record<string, unknown>>>();
+  for (const s of stayRows) {
+    const list = staysByBooking.get(Number(s.booking_id)) || [];
+    list.push(s);
+    staysByBooking.set(Number(s.booking_id), list);
   }
+  const extras = await enrichBookingPayloads(
+    db,
+    pid,
+    bookings.map((b) => ({
+      booking: b,
+      stays: staysByBooking.get(Number(b.id)) || [],
+      financials: financialsById.get(Number(b.id)) as Awaited<ReturnType<typeof getBookingFinancialSummary>>
+    }))
+  );
+  const enriched = bookings.map((b, i) => {
+    const list = methodsByBooking.get(Number(b.id));
+    return {
+      ...b,
+      payment_methods: list && list.length > 0 ? list.join(',') : null,
+      stays: extras[i].stays,
+      financials: financialsById.get(Number(b.id)),
+      buffet: buffetById.get(Number(b.id)),
+      channel: extras[i].channel,
+      pendingRateRequests: extras[i].pendingRateRequests,
+      dailySchedule: extras[i].dailySchedule
+    };
+  });
 
-  const enriched = await Promise.all(bookings.map(async (b) => {
-    const stays = await db
-      .prepare(
-        `SELECT s.*, r.room_number, rt.name_ar AS room_type_name_ar, rt.name_en AS room_type_name_en,
-                rt.max_adults, rt.max_children,
-                COALESCE(r.base_rate_override, rt.base_rate) AS live_base_rate,
-                su.name_ar AS suite_name_ar, su.name_en AS suite_name_en
-         FROM stays s
-         JOIN rooms r ON r.id = s.room_id
-         JOIN room_types rt ON rt.id = s.room_type_id
-         LEFT JOIN suites su ON su.id = s.suite_id
-         WHERE s.booking_id = ? ORDER BY s.id ASC`
-      )
-      .all(b.id);
-    const financials = await getBookingFinancialSummary(db, b.id);
-    // Buffet-only summary (base currency) so the booking card can say
-    // "طلبات بوفيه: X — متبقي Y" and link to the buffet card.
-    const buffet = await getBookingBuffetSummary(db, b.id);
-    const extra = await enrichBookingPayload(db, pid, b.id, stays as Array<Record<string, unknown>>);
-    return { ...b, stays: extra.stays, financials, buffet, channel: extra.channel, pendingRateRequests: extra.pendingRateRequests, dailySchedule: extra.dailySchedule };
-  }));
-
-  res.json({ bookings: enriched });
+  res.json({ bookings: enriched, total, page, perPage, totalPages, summaryCounts, channelOptions });
 });
 
 pmsRouter.get('/reservations/bookings/:id', requireAuth, requirePermission('reservations.view'), async (req: AuthedRequest, res) => {
@@ -5061,8 +5428,17 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
   const thirtyDaysAgo = addDaysISO(today, -30);
   const baseCurrency = await getBaseCurrency(db, pid);
 
+  // Speed batch B: slim stay columns (was s.* — every stay column on
+  // every board list, 181KB) + batched enrichment below.
   const baseQuery = `
-    SELECT s.*, r.room_number, r.status AS room_status, r.hk_status AS room_hk_status, rt.name_ar AS room_type_name_ar, rt.name_en AS room_type_name_en,
+    SELECT s.id, s.booking_id, s.stay_number, s.room_id, s.room_type_id, s.rate_plan_id, s.meal_plan,
+           s.check_in_date, s.check_out_date, s.adults, s.children, s.nightly_rate,
+           s.base_nightly_rate, s.total_room_amount, s.status, s.notes,
+           s.half_day_before, s.half_day_after, s.half_day_amount, s.suite_id,
+           s.channel_gross, s.channel_commission, s.channel_net_receivable,
+           s.collection_mode, s.extension_of_stay_id, s.extra_beds, s.extra_bed_amount,
+           s.early_check_in_requested, s.early_check_in_time,
+           r.room_number, r.status AS room_status, r.hk_status AS room_hk_status, rt.name_ar AS room_type_name_ar, rt.name_en AS room_type_name_en,
            COALESCE(r.base_rate_override, rt.base_rate) AS live_base_rate,
            bk.booking_number, bk.currency AS booking_currency, bk.notes AS booking_notes,
            bk.status AS booking_status, bk.tentative_deadline_at,
@@ -5077,49 +5453,25 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
     WHERE s.property_id = ?
   `;
 
-  // Balance still owed per booking, cached per booking_id so a booking
-  // with several stays is summarised once. Approved payments only, via
-  // the same summary the Reservations page and /dashboard use — pending
-  // payments never reduce the OFFICIAL due balance (balance_due). The
-  // guest view travels alongside it: guest_due (pending counts as paid
-  // on the guest's account), pending_amount (the pending total) and
-  // pending_covered_due (how much of the official due it covers), so
-  // the board can show "معلّق بانتظار التأكيد" instead of "غير مدفوع".
-  const finCache = new Map<number, { balanceDue: number; guestDue: number; pendingAmount: number; pendingCoveredDue: number }>();
-  const finFor = async (bookingId: number) => {
-    const hit = finCache.get(bookingId);
-    if (hit) return hit;
-    const fin = await getBookingFinancialSummary(db, bookingId);
-    const v = {
-      balanceDue: Math.max(0, roundMoney(fin.balanceDue)),
-      guestDue: Math.max(0, roundMoney(fin.guestDue)),
-      pendingAmount: roundMoney(fin.pendingApprovalAmount),
-      pendingCoveredDue: roundMoney(fin.pendingCoveredDue)
-    };
-    finCache.set(bookingId, v);
-    return v;
-  };
-  const balanceDueFor = async (bookingId: number): Promise<number> => (await finFor(bookingId)).balanceDue;
-  // Channel badge per booking, cached (addendum 1): the room page
-  // shows the channel badge + channel vs direct nightly + settlement
-  // state from the same source as the booking card.
-  const badgeCache = new Map<number, Awaited<ReturnType<typeof getBookingChannelBadge>>>();
-  const badgeFor = async (bookingId: number) => {
-    const hit = badgeCache.get(bookingId);
-    if (hit) return hit;
-    const badge = await getBookingChannelBadge(db, pid, bookingId);
-    badgeCache.set(bookingId, badge);
-    return badge;
-  };
-  // Attach balance_due (booking currency) to every stay row. The
-  // booking_currency column is internal — stripped from the payload.
-  const withBalance = async (rows: any[]) =>
-    await Promise.all(rows.map(async (row) => {
+  // Balance still owed per booking — batched financials + channel
+  // badges for the whole board (speed batch B; was ~12 queries per
+  // stay). Approved payments only — pending never reduces the
+  // OFFICIAL due (balance_due); guest_due/pending_* travel alongside
+  // so the board shows «معلّق بانتظار التأكيد» instead of «غير مدفوع».
+  type BoardFin = { balanceDue: number; guestDue: number; pendingAmount: number; pendingCoveredDue: number };
+  const finByBooking = new Map<number, BoardFin>();
+  const badgeByBooking = new Map<number, Awaited<ReturnType<typeof getBookingChannelBadge>>>();
+  const finFor = (bookingId: number): BoardFin =>
+    finByBooking.get(bookingId) || { balanceDue: 0, guestDue: 0, pendingAmount: 0, pendingCoveredDue: 0 };
+  const badgeFor = (bookingId: number) =>
+    badgeByBooking.get(bookingId) || { channel: null, stays: {} as Record<number, never> };
+  const withBalance = (rows: any[]) =>
+    rows.map((row) => {
       const { booking_currency, ...rest } = row as Record<string, unknown>;
       const currency = String((booking_currency as string) || baseCurrency);
-      const fin = await finFor(Number((row as Record<string, unknown>).booking_id));
-      const badge = await badgeFor(Number((row as Record<string, unknown>).booking_id));
-      const stayBadge = badge.stays[Number((row as Record<string, unknown>).id)];
+      const fin = finFor(Number((row as Record<string, unknown>).booking_id));
+      const badge = badgeFor(Number((row as Record<string, unknown>).booking_id));
+      const stayBadge = (badge.stays as Record<number, { settlementStatus?: string | null; channelNightlyRate?: number | null; directNightlyRate?: number | null; channelReceived?: number; channelOutstanding?: number }>)[Number((row as Record<string, unknown>).id)];
       return {
         ...rest,
         balance_due: fin.balanceDue,
@@ -5135,32 +5487,60 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
         channel_received: stayBadge?.channelReceived ?? 0,
         channel_outstanding: stayBadge?.channelOutstanding ?? 0
       };
-    }));
+    });
 
-  const arrivals = await db.prepare(`${baseQuery} AND s.check_in_date = ? AND s.status = 'CONFIRMED' ORDER BY r.room_number`).all(pid, today);
-  const departures = await db.prepare(`${baseQuery} AND s.check_out_date = ? AND s.status = 'CHECKED_IN' ORDER BY r.room_number`).all(pid, today);
-  const inHouse = await db.prepare(`${baseQuery} AND s.status = 'CHECKED_IN' ORDER BY r.room_number`).all(pid);
-  const overdue = await db
-    .prepare(`${baseQuery} AND ((s.check_in_date < ? AND s.status = 'CONFIRMED') OR (s.check_out_date < ? AND s.status = 'CHECKED_IN')) ORDER BY s.check_in_date`)
-    .all(pid, today, today);
-  const tomorrowArrivals = await db
-    .prepare(`${baseQuery} AND s.check_in_date = ? AND s.status = 'CONFIRMED' ORDER BY r.room_number`)
-    .all(pid, tomorrow);
-  // Tentative («قيد الانتظار») arrivals today/tomorrow: visible on
-  // the board with their confirmation deadline, but NOT counted as
-  // confirmed arrivals (batch A semantics) — a separate list.
-  const tentativeArrivals = await db
-    .prepare(`${baseQuery} AND s.check_in_date IN (?, ?) AND s.status = 'TENTATIVE' ORDER BY s.check_in_date, r.room_number`)
-    .all(pid, today, tomorrow);
+  const [arrivals, departures, inHouse, overdue, tomorrowArrivals, tentativeArrivals, checkedOutRows] = await Promise.all([
+    db.prepare(`${baseQuery} AND s.check_in_date = ? AND s.status = 'CONFIRMED' ORDER BY r.room_number`).all(pid, today),
+    db.prepare(`${baseQuery} AND s.check_out_date = ? AND s.status = 'CHECKED_IN' ORDER BY r.room_number`).all(pid, today),
+    db.prepare(`${baseQuery} AND s.status = 'CHECKED_IN' ORDER BY r.room_number`).all(pid),
+    db.prepare(`${baseQuery} AND ((s.check_in_date < ? AND s.status = 'CONFIRMED') OR (s.check_out_date < ? AND s.status = 'CHECKED_IN')) ORDER BY s.check_in_date`).all(pid, today, today),
+    db.prepare(`${baseQuery} AND s.check_in_date = ? AND s.status = 'CONFIRMED' ORDER BY r.room_number`).all(pid, tomorrow),
+    // Tentative («قيد الانتظار») arrivals today/tomorrow: visible on
+    // the board with their confirmation deadline, but NOT counted as
+    // confirmed arrivals — a separate list.
+    db.prepare(`${baseQuery} AND s.check_in_date IN (?, ?) AND s.status = 'TENTATIVE' ORDER BY s.check_in_date, r.room_number`).all(pid, today, tomorrow),
+    // Checked out in the last 30 days (slim rows; balance filter below).
+    db.prepare(
+      `SELECT s.id, s.booking_id, s.check_out_date, r.room_number,
+              bk.booking_number, bk.currency AS booking_currency,
+              g.full_name, g.full_name_ar
+       FROM stays s
+       JOIN rooms r ON r.id = s.room_id
+       JOIN bookings bk ON bk.id = s.booking_id
+       JOIN guests g ON g.id = bk.primary_guest_id
+       WHERE s.property_id = ? AND s.status = 'CHECKED_OUT' AND s.check_out_date >= ? AND s.check_out_date <= ?
+       ORDER BY s.check_out_date ASC, r.room_number`
+    ).all(pid, thirtyDaysAgo, today)
+  ]) as [any[], any[], any[], any[], any[], any[], any[]];
+
+  // One batched financials load for every booking on the board +
+  // checked-out candidates; badges only for board rows + the first
+  // 20 checked-out-with-balance (never for settled history).
+  {
+    const boardRows = [...arrivals, ...departures, ...inHouse, ...overdue, ...tomorrowArrivals, ...tentativeArrivals];
+    const allIds = [...boardRows, ...checkedOutRows].map((r) => Number(r.booking_id));
+    const fins = await getBookingFinancialSummaries(db, allIds);
+    for (const [id, fin] of fins) {
+      finByBooking.set(id, {
+        balanceDue: Math.max(0, roundMoney(fin.balanceDue)),
+        guestDue: Math.max(0, roundMoney(fin.guestDue)),
+        pendingAmount: roundMoney(fin.pendingApprovalAmount),
+        pendingCoveredDue: roundMoney(fin.pendingCoveredDue)
+      });
+    }
+    const owingIds: number[] = [];
+    for (const row of checkedOutRows) {
+      if (finFor(Number(row.booking_id)).balanceDue <= 0) continue;
+      owingIds.push(Number(row.booking_id));
+      if (owingIds.length >= 20) break;
+    }
+    const badges = await getBookingChannelBadges(db, pid, [...boardRows.map((r) => Number(r.booking_id)), ...owingIds]);
+    for (const [id, badge] of badges) badgeByBooking.set(id, badge);
+  }
 
   // Checked out in the last 30 days, still owing money. Oldest
-  // check-out first, max 20 — the balance filter runs in JS because the
-  // due comes from getBookingFinancialSummary, not from a column.
-  // Inclusion stays on the OFFICIAL balance due: money covered only by
-  // pending payments is still unconfirmed, so the manager still needs
-  // the follow-up — but each item now also carries guest_due /
-  // pending_amount / pending_covered_due, so the UI shows "معلّق
-  // بانتظار التأكيد" instead of "غير مدفوع" when the guest owes nothing.
+  // check-out first, max 20. Inclusion stays on the OFFICIAL balance
+  // due; guest_due / pending_* ride along for «معلّق» display.
   const checkedOutWithBalance: Array<{
     booking_id: number;
     booking_number: string;
@@ -5176,34 +5556,27 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
     channel_name_ar: string | null;
     settlement_status: string | null;
   }> = [];
-  {
-    const checkedOutRows = await db
-      .prepare(
-        `${baseQuery} AND s.status = 'CHECKED_OUT' AND s.check_out_date >= ? AND s.check_out_date <= ? ORDER BY s.check_out_date ASC, r.room_number`
-      )
-      .all(pid, thirtyDaysAgo, today) as any[];
-    for (const row of checkedOutRows) {
-      const fin = await finFor(Number(row.booking_id));
-      if (fin.balanceDue <= 0) continue;
-      const badge = await badgeFor(Number(row.booking_id));
-      const stayBadge = badge.stays[Number(row.id)];
-      checkedOutWithBalance.push({
-        booking_id: Number(row.booking_id),
-        booking_number: row.booking_number,
-        guest_name: row.full_name_ar || row.full_name,
-        room_number: row.room_number,
-        check_out_date: row.check_out_date,
-        balance_due: fin.balanceDue,
-        guest_due: fin.guestDue,
-        pending_amount: fin.pendingAmount,
-        pending_covered_due: fin.pendingCoveredDue,
-        currency: String(row.booking_currency || baseCurrency),
-        channel_code: badge.channel?.code ?? null,
-        channel_name_ar: badge.channel?.nameAr ?? null,
-        settlement_status: stayBadge?.settlementStatus ?? badge.channel?.settlementStatus ?? null
-      });
-      if (checkedOutWithBalance.length >= 20) break;
-    }
+  for (const row of checkedOutRows) {
+    const fin = finFor(Number(row.booking_id));
+    if (fin.balanceDue <= 0) continue;
+    const badge = badgeFor(Number(row.booking_id));
+    const stayBadge = (badge.stays as Record<number, { settlementStatus?: string | null }>)[Number(row.id)];
+    checkedOutWithBalance.push({
+      booking_id: Number(row.booking_id),
+      booking_number: row.booking_number,
+      guest_name: row.full_name_ar || row.full_name,
+      room_number: row.room_number,
+      check_out_date: row.check_out_date,
+      balance_due: fin.balanceDue,
+      guest_due: fin.guestDue,
+      pending_amount: fin.pendingAmount,
+      pending_covered_due: fin.pendingCoveredDue,
+      currency: String(row.booking_currency || baseCurrency),
+      channel_code: badge.channel?.code ?? null,
+      channel_name_ar: badge.channel?.nameAr ?? null,
+      settlement_status: stayBadge?.settlementStatus ?? badge.channel?.settlementStatus ?? null
+    });
+    if (checkedOutWithBalance.length >= 20) break;
   }
 
   // ---- KPIs ----
@@ -5306,18 +5679,11 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
   const pendingCount = pendingRows.length;
   const pendingFxUnconvertedCurrencies = pendingConv.unconvertedCurrencies;
 
-  // Receivables: what guests still owe, base currency, booking by
-  // booking with the same summary as /dashboard (reuses the per-booking
-  // balance cache built for the stay rows above). OFFICIAL (approved-
-  // only) receivable: pending-covered money is still unconfirmed, so it
-  // stays here; the pending total is reported separately as
-  // pendingAmount/pendingCount above, and the guest view per stay is
-  // guest_due on the stay rows.
-  const receivablesItems: Array<{ amount: number; currency: string }> = await Promise.all((
-    // Tentative bookings are not confirmed receivables (migration 053).
-    await db.prepare("SELECT id, currency FROM bookings WHERE property_id = ? AND status != 'TENTATIVE'").all(pid) as Array<{ id: number; currency: string }>
-  ).map(async (b) => ({ amount: await balanceDueFor(b.id), currency: String(b.currency || baseCurrency) })));
-  const receivablesConv = await sumInBaseCurrency(db, pid, receivablesItems);
+  // Receivables: ONE SQL aggregate over bookings that still owe
+  // (speed batch B — was a per-booking loop over ALL bookings).
+  // OFFICIAL (approved-only); tentative excluded; pending reported
+  // separately above.
+  const receivablesConv = await getReceivablesBase(db, pid);
   const receivablesBase = roundMoney(Math.max(0, receivablesConv.total));
   const receivablesFxUnconvertedCurrencies = receivablesConv.unconvertedCurrencies;
 
@@ -5356,15 +5722,35 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
     if (pm === 'BANK_TRANSFER') return 'BANK';
     return 'OTHER';
   };
-  const byMethod = new Map<string, { amount: number; count: number }>();
+  // Group by method first, convert each group once (was one
+  // sumInBaseCurrency + stored-rate lookup PER payment).
+  const itemsByMethod = new Map<string, Array<{ amount: number; currency: string }>>();
   for (const p of approvedToday) {
-    const conv = await sumInBaseCurrency(db, pid, [paymentBaseItem(p)]);
-    if (conv.unconvertedCurrencies.length > 0) continue;
     const method = deriveMethod(p);
-    const cur = byMethod.get(method) || { amount: 0, count: 0 };
-    cur.amount = roundMoney(cur.amount + conv.total);
-    cur.count += 1;
-    byMethod.set(method, cur);
+    const list = itemsByMethod.get(method) || [];
+    list.push(paymentBaseItem(p));
+    itemsByMethod.set(method, list);
+  }
+  const byMethod = new Map<string, { amount: number; count: number }>();
+  for (const [method, items] of itemsByMethod) {
+    // Count only convertible payments, exactly as before: convert
+    // per currency bucket so an unconvertible currency drops out of
+    // both amount and count.
+    const byCurrency = new Map<string, Array<{ amount: number; currency: string }>>();
+    for (const it of items) {
+      const list = byCurrency.get(it.currency) || [];
+      list.push(it);
+      byCurrency.set(it.currency, list);
+    }
+    let amount = 0;
+    let count = 0;
+    for (const bucket of byCurrency.values()) {
+      const conv = await sumInBaseCurrency(db, pid, bucket);
+      if (conv.unconvertedCurrencies.length > 0) continue;
+      amount = roundMoney(amount + conv.total);
+      count += bucket.length;
+    }
+    if (count > 0) byMethod.set(method, { amount, count });
   }
   const collectedByMethod = [...byMethod.entries()]
     .map(([method, v]) => ({ method, label_ar: METHOD_LABELS[method] || 'أخرى', amount: roundMoney(v.amount), count: v.count }))
@@ -5445,12 +5831,12 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
 
   res.json({
     today,
-    arrivals: await withBalance(arrivals),
-    departures: await withBalance(departures),
-    inHouse: await withBalance(inHouse),
-    overdue: await withBalance(overdue),
-    tomorrowArrivals: await withBalance(tomorrowArrivals),
-    tentativeArrivals: await withBalance(tentativeArrivals),
+    arrivals: withBalance(arrivals),
+    departures: withBalance(departures),
+    inHouse: withBalance(inHouse),
+    overdue: withBalance(overdue),
+    tomorrowArrivals: withBalance(tomorrowArrivals),
+    tentativeArrivals: withBalance(tentativeArrivals),
     checkedOutWithBalance,
     kpis: {
       arrivalsTotal: arrivals.length,

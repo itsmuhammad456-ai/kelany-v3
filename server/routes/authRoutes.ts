@@ -11,8 +11,9 @@ import { getEffectiveSettings, updateEffectiveSettings } from '../services/setti
 import { notificationVisibilityWhere } from '../services/notificationService.ts';
 import { runNotificationDigests } from '../services/notificationDigests.ts';
 import { nextMonthStart, nowSql } from '../services/hrService.ts';
-import { getBaseCurrency, sumInBaseCurrency } from '../services/fxService.ts';
-import { getAvailableRooms, getBookingFinancialSummary } from '../services/reservationService.ts';
+import { getBaseCurrency } from '../services/fxService.ts';
+import { getAvailableRooms, getReceivablesBase } from '../services/reservationService.ts';
+import { computeCollections, todayInPropertyTimezone } from '../services/collectionService.ts';
 import { computeCashTotals, enrichCashBoxes } from './financeRoutes.ts';
 import { canViewFullNationalId, maskNationalId } from '../services/guestMergeService.ts';
 
@@ -269,31 +270,14 @@ authRouter.get('/dashboard', requireAuth, requirePermission('dashboard.view'), a
       .get(pid) as { cnt: number }
   ).cnt;
 
-  // Receivables = what guests still owe, in the BASE currency. The old
-  // query subtracted base-currency payments 1:1 from folio totals that
-  // are each in their booking's currency (the screenshot bug at hotel
-  // level: a USD 6,048 folio minus EGP 6,045 paid showed 3 due), and
-  // it ignored planned room amounts and refunds. Computed booking by
-  // booking with the same summary the Reservations page uses, each due
-  // converted to base at the latest stored rate.
-  const receivablesBase = await getBaseCurrency(db, pid);
-  // Receivables = what guests still owe, in the BASE currency, booking
-  // by booking with the same summary the Reservations page uses. A
-  // booking in a currency with NO stored rate is EXCLUDED from the
-  // total (never added 1:1) and its currency is reported in
-  // receivablesFxUnconvertedCurrencies, so the dashboard warns instead
-  // of showing a wrong total.
-  const receivablesItems: Array<{ amount: number; currency: string }> = [];
-  {
-    // Tentative bookings («قيد الانتظار», migration 053) are not
-    // confirmed receivables — excluded from the dashboard figure.
-    const dashBookings = await db.prepare("SELECT id, currency FROM bookings WHERE property_id = ? AND status != 'TENTATIVE'").all(pid) as Array<{ id: number; currency: string }>;
-    for (const b of dashBookings) {
-      const due = Math.max(0, (await getBookingFinancialSummary(db, b.id)).balanceDue);
-      receivablesItems.push({ amount: due, currency: String(b.currency || receivablesBase) });
-    }
-  }
-  const { total: receivables, unconvertedCurrencies: receivablesFxUnconvertedCurrencies } = await sumInBaseCurrency(db, pid, receivablesItems);
+  // Receivables = what guests still owe, in the BASE currency, as ONE
+  // SQL aggregate over bookings that still owe (speed batch B — was a
+  // sequential getBookingFinancialSummary loop over ALL bookings,
+  // 2.85s at 3,003). Same money rules: tentative excluded, pending
+  // never collected, a currency with NO stored rate is EXCLUDED and
+  // reported in receivablesFxUnconvertedCurrencies (never 1:1).
+  const { total: receivables, unconvertedCurrencies: receivablesFxUnconvertedCurrencies } =
+    await getReceivablesBase(db, pid);
 
   const fbSalesMonth = (
     await db
@@ -352,22 +336,27 @@ authRouter.get('/dashboard', requireAuth, requirePermission('dashboard.view'), a
   // marked AVAILABLE after a stay was created), and two sources would
   // let the dashboard contradict the booking flow (the V1/V2 defect).
   const tomorrow = addDaysISO(today, 1);
-  const roomTypesForAvailability = await db
-    .prepare('SELECT id, name_ar, name_en FROM room_types WHERE property_id = ? ORDER BY id')
-    .all(pid) as Array<{ id: number; name_ar: string; name_en: string }>;
-  const availableByType = await Promise.all(roomTypesForAvailability.map(async (rt) => {
-    const total = (
-      await db
-        .prepare('SELECT COUNT(*) AS cnt FROM rooms WHERE property_id = ? AND room_type_id = ? AND is_active = true')
-        .get(pid, rt.id) as { cnt: number }
-    ).cnt;
-    return {
-      id: rt.id,
-      nameAr: rt.name_ar,
-      nameEn: rt.name_en,
-      total,
-      available: (await getAvailableRooms(db, pid, today, tomorrow, rt.id)).length
-    };
+  // Speed batch B: ONE getAvailableRooms call for all types (was one
+  // per type + a count query per type), grouped in JS.
+  const [roomTypesForAvailability, availableRoomsTonight, roomTotalsByType] = await Promise.all([
+    db.prepare('SELECT id, name_ar, name_en FROM room_types WHERE property_id = ? ORDER BY id')
+      .all(pid) as Promise<Array<{ id: number; name_ar: string; name_en: string }>>,
+    getAvailableRooms(db, pid, today, tomorrow),
+    db.prepare('SELECT room_type_id, COUNT(*) AS cnt FROM rooms WHERE property_id = ? AND is_active = true GROUP BY room_type_id')
+      .all(pid) as Promise<Array<{ room_type_id: number; cnt: number }>>
+  ]);
+  const availableCountByType = new Map<number, number>();
+  for (const room of availableRoomsTonight) {
+    const typeId = Number((room as Record<string, unknown>).room_type_id);
+    availableCountByType.set(typeId, (availableCountByType.get(typeId) || 0) + 1);
+  }
+  const totalByType = new Map(roomTotalsByType.map((r) => [Number(r.room_type_id), Number(r.cnt)]));
+  const availableByType = roomTypesForAvailability.map((rt) => ({
+    id: rt.id,
+    nameAr: rt.name_ar,
+    nameEn: rt.name_en,
+    total: totalByType.get(rt.id) || 0,
+    available: availableCountByType.get(rt.id) || 0
   }));
 
   const recentApprovals = await db
@@ -382,6 +371,113 @@ authRouter.get('/dashboard', requireAuth, requirePermission('dashboard.view'), a
   const cashBoxes = await db
     .prepare('SELECT id, code, name_ar, name_en, box_type, current_balance, currency FROM cash_boxes WHERE property_id = ? AND is_active = true')
     .all(pid);
+
+  // Speed batch B: home-screen badge counters merged into the
+  // dashboard response (the home page fired ~11 requests: hr/overview
+  // for a count, admin/users, admin/roles, guests, cash/containers,
+  // profit overview, channels/summary, fb shift, fd shift + envelope,
+  // collections). Each counter is permission-gated exactly like its
+  // own endpoint; null = no permission / not applicable. The old
+  // endpoints stay untouched (compat).
+  const perms = new Set(req.user!.permissions);
+  const hasPerm = (...codes: string[]) => codes.some((c) => perms.has(c));
+  const countOf = async (sql: string, ...args: Array<string | number>) =>
+    Number(((await db.prepare(sql).get(...args)) as { c: number }).c || 0);
+  const [
+    employeesCount, usersCount, rolesCount, guestsCount, containersRow,
+    partnerPayable, channelSummary, fbShift, fdShiftRow, collectionsCounts
+  ] = await Promise.all([
+    hasPerm('hr.view') ? countOf('SELECT COUNT(*) AS c FROM employees WHERE property_id = ?', pid) : null,
+    hasPerm('admin.users', 'users.view', 'users.manage') ? countOf('SELECT COUNT(*) AS c FROM users WHERE property_id = ?', pid) : null,
+    hasPerm('roles.view', 'roles.manage', 'admin.users') ? countOf('SELECT COUNT(*) AS c FROM roles') : null,
+    hasPerm('guests.view') ? countOf('SELECT COUNT(*) AS c FROM guests WHERE property_id = ? AND merged_into_guest_id IS NULL', pid) : null,
+    hasPerm('cash.view', 'payments.record')
+      ? db.prepare(
+          `SELECT COUNT(*) AS total,
+                  COALESCE(SUM(CASE WHEN is_shared = true THEN 1 ELSE 0 END), 0) AS shared
+           FROM cash_containers WHERE property_id = ?`
+        ).get(pid) as Promise<{ total: number; shared: number }>
+      : null,
+    hasPerm('profit_distribution.manage')
+      ? db.prepare(
+          `SELECT COALESCE(SUM(jl.debit - jl.credit), 0) AS amt
+           FROM journal_lines jl
+           JOIN journal_entries je ON je.id = jl.journal_entry_id
+           JOIN chart_of_accounts coa ON coa.id = jl.account_id
+           WHERE coa.property_id = ? AND coa.code = '2305' AND je.status IN ('POSTED','REVERSED')`
+        ).get(pid).then((r: { amt: number }) => roundMoney(Math.abs(Number(r.amt || 0))))
+      : null,
+    hasPerm('reservations.view')
+      ? Promise.all([
+          countOf("SELECT COUNT(*) AS c FROM channel_conflicts WHERE property_id = ? AND status = 'OPEN'", pid),
+          db.prepare(
+            `SELECT COALESCE(SUM(s.channel_net_receivable - COALESCE((SELECT SUM(l.received) FROM channel_settlement_lines l WHERE l.stay_id = s.id), 0)), 0) AS total
+             FROM stays s JOIN bookings b ON b.id = s.booking_id JOIN channels c ON c.id = b.channel_id
+             WHERE s.property_id = ? AND s.collection_mode = 'CHANNEL_COLLECTED' AND s.extension_of_stay_id IS NULL
+               AND s.status NOT IN ('CANCELLED','NO_SHOW','TENTATIVE') AND s.channel_net_receivable > 0`
+          ).get(pid) as Promise<{ total: number }>
+        ]).then(([openConflicts, receivable]) => ({ openConflicts, receivable: { total: roundMoney(Number(receivable.total || 0)) } }))
+      : null,
+    hasPerm('fb.view')
+      ? db.prepare(
+          `SELECT s.id, s.status, s.opened_at, s.opening_cash, u.full_name AS opened_by_name
+           FROM fb_shifts s LEFT JOIN users u ON u.id = s.opened_by
+           WHERE s.property_id = ? ORDER BY s.id DESC LIMIT 1`
+        ).get(pid).then((r: unknown) => (r as Record<string, unknown> | undefined) || null)
+      : null,
+    hasPerm('shifts.view')
+      ? db.prepare(
+          `SELECT id, shift_number, shift_name, status FROM fd_shifts
+           WHERE property_id = ?
+           ORDER BY (CASE WHEN status = 'OPEN' THEN 0 WHEN status = 'CLOSED' THEN 1 ELSE 2 END), opened_at DESC, id DESC
+           LIMIT 1`
+        ).get(pid) as Promise<{ id: number; shift_number: string; shift_name: string; status: string } | undefined>
+      : null,
+    hasPerm('frontdesk.operate', 'reservations.view')
+      ? computeCollections(db, pid, await todayInPropertyTimezone(db, pid))
+          .then((r) => ({ rows: r.rows.length, overdueRows: r.overdueRows.length }))
+          .catch(() => null)
+      : null
+  ]);
+  let fdShift: { number: string; name: string; status: string; pendingCount: number; pendingTotal: number } | null = null;
+  if (fdShiftRow) {
+    // Pending envelope ops (live status, same rule as buildEnvelope):
+    // frozen SKIPPED/FAILED never pending; else the payment/expense
+    // live status wins; else the frozen status.
+    const pendingRow = await db
+      .prepare(
+        `SELECT COUNT(*) AS c,
+                COALESCE(SUM(CASE WHEN so.direction = 'OUTBOUND' THEN -so.amount ELSE so.amount END), 0) AS total
+         FROM fd_shift_operations so
+         LEFT JOIN payments p ON so.operation_type = 'PAYMENT' AND p.id = so.entity_id
+         LEFT JOIN expenses e ON so.operation_type = 'EXPENSE' AND e.id = so.entity_id
+         WHERE so.property_id = ? AND so.shift_id = ?
+           AND so.status NOT IN ('SKIPPED','FAILED')
+           AND (CASE WHEN COALESCE(p.status, e.status) IS NOT NULL
+                     THEN CASE WHEN COALESCE(p.status, e.status) = 'PENDING_APPROVAL' THEN 1 ELSE 0 END
+                     ELSE CASE WHEN so.status = 'PENDING' THEN 1 ELSE 0 END END) = 1`
+      )
+      .get(pid, fdShiftRow.id) as { c: number; total: number };
+    fdShift = {
+      number: fdShiftRow.shift_number,
+      name: fdShiftRow.shift_name,
+      status: fdShiftRow.status,
+      pendingCount: Number(pendingRow.c || 0),
+      pendingTotal: roundMoney(Number(pendingRow.total || 0))
+    };
+  }
+  const homeBadges = {
+    employeesCount,
+    usersCount,
+    rolesCount,
+    guestsCount,
+    containersCount: containersRow ? { total: Number(containersRow.total || 0), shared: Number(containersRow.shared || 0) } : null,
+    partnerPayable,
+    channelSummary,
+    fbShift,
+    fdShift,
+    collections: collectionsCounts
+  };
 
   res.json({
     rooms: roomStats,
@@ -406,7 +502,8 @@ authRouter.get('/dashboard', requireAuth, requirePermission('dashboard.view'), a
     lowStockCount,
     openMaintenance,
     recentApprovals,
-    cashBoxes
+    cashBoxes,
+    homeBadges
   });
 });
 

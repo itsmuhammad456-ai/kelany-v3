@@ -25,14 +25,14 @@ import { guestDueOf, type PendingWarning } from '../lib/guestDue';
 import { tentativeDeadlineLabel } from '../lib/bookingConfirmation';
 import { BookingWizardModal } from '../components/reservations/BookingWizardModal';
 import { GroupsView, type GroupRow } from '../components/reservations/GroupsView';
-import { Pagination, paginate, usePagination, useViewportPerPage } from '../components/Pagination';
+import { Pagination, usePagination, useViewportPerPage } from '../components/Pagination';
 import {
-  countBookingSummaries, filterBookingsBySummary, type BookingSummaryKey,
+  type BookingSummaryCounts, type BookingSummaryKey,
 } from '../lib/bookingSummary';
 import {
-  CARDS_PER_PAGE_STORAGE_KEY, channelOptions, columnsForWidth, COMPACT_CARD_MIN_W, DENSE_CARD_MIN_W,
-  explicitPerPage, filterBookingsByChannel, filterBookingsByKpi, filterBookingsByPayment, filterBookingsByQuick,
-  perPageFromStored, rowsForHeight, sortBookings,
+  CARDS_PER_PAGE_STORAGE_KEY, columnsForWidth, COMPACT_CARD_MIN_W, DENSE_CARD_MIN_W,
+  explicitPerPage, type ChannelOption,
+  perPageFromStored, rowsForHeight,
   type KpiFilterKey, type PaymentFilterKey, type QuickFilterKey, type ReservationSortKey,
 } from '../lib/reservationFilters';
 
@@ -210,10 +210,28 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
   const [stayWarn, setStayWarn] = useState('');
   const isManagerRole = ['SYSTEM_ADMIN', 'HOTEL_MANAGER', 'FRONT_DESK_MANAGER'].includes(user.roleCode);
 
+  // Speed batch B: TRUE server pagination — the server filters,
+  // sorts, counts and returns ONE page of enriched bookings (was:
+  // download 200 enriched bookings, filter/page in the browser).
+  const [serverTotal, setServerTotal] = useState(0);
+  const [serverSummaryCounts, setServerSummaryCounts] = useState<BookingSummaryCounts | null>(null);
+  const [serverChannelOptions, setServerChannelOptions] = useState<ChannelOption[]>([]);
+  const tablePerPage = useViewportPerPage(8, 8, 6);
+  const bookingsPerPage = viewMode === 'cards' ? cardsPerPageAuto : tablePerPage;
+  const bookingsPager = usePagination(
+    serverTotal,
+    bookingsPerPage,
+    [tab, summaryFilter, quickKpiFilter, filterChannel, filterPayment, filterQuick, sortBy, search, filterStatus, filterRoomType, filterSource, filterPayMethod, filterDateFrom, filterDateTo, viewMode, cardsPerPageAuto, manualPerPage].join('|')
+  );
+
   const loadBookings = useCallback(async () => {
     setLoading(true);
     try {
-      const p = new URLSearchParams({ limit: '200' });
+      const p = new URLSearchParams({
+        page: String(bookingsPager.page),
+        perPage: String(bookingsPerPage),
+        sort: sortBy
+      });
       if (filterStatus) p.set('status', filterStatus);
       if (search.trim()) p.set('q', search.trim());
       if (filterRoomType) p.set('roomTypeId', filterRoomType);
@@ -221,12 +239,25 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
       if (filterPayMethod) p.set('paymentMethod', filterPayMethod);
       if (filterDateFrom) p.set('dateFrom', filterDateFrom);
       if (filterDateTo) p.set('dateTo', filterDateTo);
-      const res = await apiFetch<{ bookings: BookingRow[] }>(`/api/reservations/bookings?${p}`);
+      if (summaryFilter) p.set('summary', summaryFilter);
+      if (quickKpiFilter) p.set('kpi', quickKpiFilter);
+      if (filterChannel) p.set('channel', filterChannel);
+      if (filterPayment) p.set('payment', filterPayment);
+      if (filterQuick) p.set('quick', filterQuick);
+      const res = await apiFetch<{
+        bookings: BookingRow[]; total?: number;
+        summaryCounts?: BookingSummaryCounts; channelOptions?: ChannelOption[];
+      }>(`/api/reservations/bookings?${p}`);
       setBookings(res.bookings || []);
+      setServerTotal(typeof res.total === 'number' ? res.total : (res.bookings || []).length);
+      if (res.summaryCounts) setServerSummaryCounts(res.summaryCounts);
+      if (res.channelOptions) setServerChannelOptions(res.channelOptions);
     } catch { /* ignore */ } finally {
       setLoading(false);
     }
-  }, [filterStatus, search, filterRoomType, filterSource, filterPayMethod, filterDateFrom, filterDateTo]);
+  }, [filterStatus, search, filterRoomType, filterSource, filterPayMethod, filterDateFrom, filterDateTo,
+      summaryFilter, quickKpiFilter, filterChannel, filterPayment, filterQuick, sortBy,
+      bookingsPager.page, bookingsPerPage]);
 
   const loadGroups = useCallback(async () => {
     try {
@@ -313,12 +344,12 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
     { key: 'CHECKOUT_TODAY', label: ar ? 'خروج اليوم' : 'Checkout Today', color: 'text-amber-600 border-amber-200 dark:border-amber-900/50' },
   ];
   // Item 15 — counters from the same `bookings` array the list renders.
-  const summaryCounts = useMemo(() => countBookingSummaries(bookings, todayStr), [bookings, todayStr]);
+  const summaryCounts: BookingSummaryCounts = serverSummaryCounts || { ALL: serverTotal, CURRENT: 0, UPCOMING: 0, FINISHED: 0, CHECKOUT_TODAY: 0 };
 
   // D-2 — active advanced filters, shown as one quiet chip row (with a
   // count on the Filters button) instead of a six-field grid.
   // Channel options present in the fetched list (for the filter).
-  const chanOpts = useMemo(() => channelOptions(bookings), [bookings]);
+  const chanOpts = serverChannelOptions;
 
   const activeFilters: Array<{ key: string; label: string; clear: () => void }> = [
     ...(summaryFilter ? [{ key: 'summary', label: summaryCards.find((c) => c.key === summaryFilter)?.label || summaryFilter, clear: () => setSummaryFilter('') }] : []),
@@ -375,29 +406,9 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
     : quickKpiFilter === 'DEPARTURES' ? 'DEPARTURES'
     : 'ALL';
 
-  // Client-side quick KPI filter + Land of Gold filters + Sort
-  const visibleBookings = useMemo(() => {
-    let list = [...bookings];
-    if (summaryFilter) list = filterBookingsBySummary(list, summaryFilter, todayStr);
-    if (quickKpiFilter) list = filterBookingsByKpi(list, quickKpiFilter, todayStr);
-    if (filterChannel) list = filterBookingsByChannel(list, filterChannel);
-    if (filterPayment) list = filterBookingsByPayment(list, filterPayment);
-    if (filterQuick) list = filterBookingsByQuick(list, filterQuick);
-    return sortBookings(list, sortBy, todayStr);
-  }, [bookings, summaryFilter, quickKpiFilter, filterChannel, filterPayment, filterQuick, sortBy, todayStr]);
-
-  // No scrolling: numbered pages. Cards per page adapt to the
-  // resolution (density: columns × measured rows); the table keeps its
-  // historic 8 rows. Groups paginate inside GroupsView (6 per page,
-  // 3-col grid — never an orphan card). Smaller on mobile.
-  const tablePerPage = useViewportPerPage(8, 8, 6);
-  const bookingsPerPage = viewMode === 'cards' ? cardsPerPageAuto : tablePerPage;
-  const bookingsPager = usePagination(
-    visibleBookings.length,
-    bookingsPerPage,
-    [tab, summaryFilter, quickKpiFilter, filterChannel, filterPayment, filterQuick, sortBy, search, filterStatus, filterRoomType, filterSource, filterPayMethod, filterDateFrom, filterDateTo, viewMode, cardsPerPageAuto, manualPerPage].join('|')
-  );
-  const pageBookings = paginate(visibleBookings, bookingsPager.page, bookingsPerPage);
+  // The server already filtered/sorted/paged — `bookings` IS the page.
+  const visibleBookings = bookings;
+  const pageBookings = bookings;
 
   const openStayAction = (booking: BookingRow, stay: StaySummary, action: 'checkin' | 'checkout' | 'edit' | 'cancel') => {
     setStayModal({ booking, stay, action });
@@ -765,7 +776,7 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
                       );
                     })}
                     <span className="text-[11px] text-slate-500 ms-1">
-                      {ar ? `إجمالي المطابق: ${visibleBookings.length}` : `Total matching: ${visibleBookings.length}`}
+                      {ar ? `إجمالي المطابق: ${serverTotal}` : `Total matching: ${serverTotal}`}
                     </span>
                   </div>
                 </section>
@@ -911,7 +922,7 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
               </table>
             </div>
           )}
-          <Pagination page={bookingsPager.page} totalPages={bookingsPager.totalPages} onPage={bookingsPager.setPage} total={visibleBookings.length} perPage={bookingsPerPage} lang={lang} />
+          <Pagination page={bookingsPager.page} totalPages={bookingsPager.totalPages} onPage={bookingsPager.setPage} total={serverTotal} perPage={bookingsPerPage} lang={lang} />
         </div>
       )}
 

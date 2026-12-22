@@ -1,7 +1,7 @@
 import { addDaysISO, formatDateISO, roundMoney } from '../utils/crypto.ts';
 import type { Db } from '../db/database.ts';
 import { getBaseCurrency, getSetting, sumInBaseCurrency } from './fxService.ts';
-import { getBookingFinancialSummary, normalizePaymentSchedule, clampReminderInterval } from './reservationService.ts';
+import { getBookingFinancialSummary, getBookingFinancialSummaries, normalizePaymentSchedule, clampReminderInterval } from './reservationService.ts';
 import type { PaymentSchedule } from './reservationService.ts';
 
 /**
@@ -273,6 +273,11 @@ export async function computeCollections(
   // as the booking card — pending payments never reduce the OFFICIAL due
   // (balanceDue), but they do reduce the GUEST due (guestDue).
   const finCache = new Map<number, { netCollected: number; balanceDue: number; guestDue: number; pendingApprovalAmount: number; pendingCoveredDue: number }>();
+  // Speed batch B: preload every candidate booking's financials in
+  // grouped queries instead of one summary call per booking.
+  for (const [bid, fin] of await getBookingFinancialSummaries(db, stays.map((s) => s.booking_id))) {
+    finCache.set(bid, { netCollected: fin.netCollected, balanceDue: fin.balanceDue, guestDue: fin.guestDue, pendingApprovalAmount: fin.pendingApprovalAmount, pendingCoveredDue: fin.pendingCoveredDue });
+  }
   const finFor = async (bookingId: number) => {
     const hit = finCache.get(bookingId);
     if (hit) return hit;

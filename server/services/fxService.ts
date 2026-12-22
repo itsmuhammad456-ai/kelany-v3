@@ -137,11 +137,15 @@ export async function sumInBaseCurrency(
   const base = await getBaseCurrency(db, propertyId);
   let total = 0;
   const unconverted = new Set<string>();
+  // Speed batch B: one stored-rate lookup per distinct currency, not
+  // per item (the board called this per payment).
+  const rateCache = new Map<string, number | null>();
   for (const it of items) {
     const cur = String(it.currency || base).toUpperCase();
     const amount = Number(it.amount || 0);
     if (amount === 0) continue;
-    const rate = await storedRateOrNull(db, propertyId, cur, base);
+    if (!rateCache.has(cur)) rateCache.set(cur, await storedRateOrNull(db, propertyId, cur, base));
+    const rate = rateCache.get(cur) ?? null;
     if (rate === null) {
       unconverted.add(cur);
       continue;
@@ -319,6 +323,15 @@ export async function fetchLiveRate(
   return null;
 }
 
+/** Speed batch B: a stored rate younger than this is served from the
+ *  DB cache without a live network fetch (payment pricing used to
+ *  fetch live on EVERY call, 600ms+). Older than the TTL we refresh
+ *  live; if the refresh fails the stored rate is the stale fallback
+ *  (flagged by fx_stale_hours, as before). Manual refresh
+ *  (POST /fx/refresh) still forces a live fetch. */
+export const FX_CACHE_TTL_MINUTES = 60;
+const fxInFlight = new Map<string, Promise<{ rate: number; source: string; fetchedAt: string } | null>>();
+
 export async function getExchangeRate(
   db: Db,
   propertyId: number,
@@ -332,11 +345,22 @@ export async function getExchangeRate(
     return { rate: 1, source: '—', fetchedAt: null, stale: false };
   }
   const allowFetch = options?.allowFetch !== false;
+  const storedFirst = await getStoredRate(db, propertyId, fromU, toU);
+  if (storedFirst && rateAgeHours(storedFirst.fetchedAt) * 60 <= FX_CACHE_TTL_MINUTES) {
+    return { rate: storedFirst.rate, source: storedFirst.source, fetchedAt: storedFirst.fetchedAt, stale: false, staleHours: rateAgeHours(storedFirst.fetchedAt) };
+  }
   if (allowFetch) {
-    const live = await fetchLiveRate(fromU, toU, db, propertyId);
+    // Concurrent callers for the same pair share one live fetch.
+    const key = `${propertyId}|${fromU}|${toU}`;
+    let pending = fxInFlight.get(key);
+    if (!pending) {
+      pending = fetchLiveRate(fromU, toU, db, propertyId).finally(() => fxInFlight.delete(key));
+      fxInFlight.set(key, pending);
+    }
+    const live = await pending;
     if (live) return { rate: live.rate, source: live.source, fetchedAt: live.fetchedAt, stale: false };
   }
-  const stored = await getStoredRate(db, propertyId, fromU, toU);
+  const stored = storedFirst;
   if (stored) {
     // Stale means OLDER than the configured threshold (fx_stale_hours,
     // default 24) — a rate fetched 5 minutes ago is NOT stale just because

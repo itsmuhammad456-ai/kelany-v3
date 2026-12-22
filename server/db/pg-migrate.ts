@@ -116,6 +116,13 @@ const FILES: PgMigrationFile[] = [
     name: 'schema-o.sql',
     ids: ['061'],
   },
+  {
+    // Migration 062 (speed indexes, batch B) ships separately:
+    // the live cloud ledger holds 001-061, so 062 must apply alone.
+    file: 'schema-p.sql',
+    name: 'schema-p.sql',
+    ids: ['062'],
+  },
 ];
 
 export async function runPgMigrations(): Promise<string[]> {

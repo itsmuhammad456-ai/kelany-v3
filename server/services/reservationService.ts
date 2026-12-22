@@ -5408,6 +5408,518 @@ export async function getBookingFinancialSummary(db: Db, bookingId: number) {
   };
 }
 
+
+/* ------------------------------------------------------------------ */
+/* Speed batch B (2026-12-22): batched financials / buffet / badges +  */
+/* SQL receivables. Same money rules as getBookingFinancialSummary —  */
+/* approved only, pending never collected, FX never 1:1 — computed    */
+/* with a handful of GROUP BY queries for a whole page/board instead  */
+/* of ~8 queries per booking (dashboard looped ALL 3,003 bookings).   */
+/* ------------------------------------------------------------------ */
+
+export type BookingFinancialSummary = Awaited<ReturnType<typeof getBookingFinancialSummary>>;
+
+function chunkIds(ids: number[], size = 900): number[][] {
+  const uniq = [...new Set(ids.map(Number).filter((n) => Number.isFinite(n) && n > 0))];
+  const out: number[][] = [];
+  for (let i = 0; i < uniq.length; i += size) out.push(uniq.slice(i, i + size));
+  return out;
+}
+const placeholders = (ids: number[]) => ids.map(() => '?').join(',');
+
+/** Batched twin of getBookingFinancialSummary: identical fields/values. */
+export async function getBookingFinancialSummaries(
+  db: Db,
+  bookingIds: number[]
+): Promise<Map<number, BookingFinancialSummary>> {
+  const result = new Map<number, BookingFinancialSummary>();
+  for (const ids of chunkIds(bookingIds)) {
+    const ph = placeholders(ids);
+    const bookingRows = await db
+      .prepare(
+        `SELECT id, property_id, currency, discount_type, discount_value, deposit_expected, primary_guest_id
+         FROM bookings WHERE id IN (${ph})`
+      )
+      .all(...ids) as Array<Record<string, unknown>>;
+    if (bookingRows.length === 0) continue;
+    const propertyId = Number(bookingRows[0].property_id);
+    const baseCurrency = await getBaseCurrency(db, propertyId);
+    const currencies = [...new Set(bookingRows.map((b) => String(b.currency || 'EGP')))];
+    // Stored base→booking rate per distinct currency (few), once.
+    const rateByCurrency = new Map<string, number | null>();
+    for (const cur of currencies) {
+      rateByCurrency.set(cur, await storedRateOrNull(db, propertyId, baseCurrency, cur));
+    }
+    const rateCaseParams: Array<string | number | null> = [];
+    const rateCase = currencies.length
+      ? `(CASE bk.currency ${currencies.map((c) => { rateCaseParams.push(c, rateByCurrency.get(c) ?? null); return 'WHEN ? THEN ?'; }).join(' ')} ELSE NULL END)`
+      : 'NULL';
+    const bookingAmtExpr = `COALESCE(p.amount_booking_currency, CASE WHEN p.currency = bk.currency THEN COALESCE(p.original_amount, p.amount) ELSE round(p.amount * ${rateCase}, 2) END)`;
+
+    const [chargesRows, plannedRows, breakdownRows, paidRows, legacyRows, creditRows] = await Promise.all([
+      db.prepare(
+        `SELECT booking_id,
+           COALESCE(SUM(total_amount), 0) AS total_charges,
+           COALESCE(SUM(CASE WHEN charge_type = 'ROOM'
+                              OR (charge_type = 'ADJUSTMENT' AND description LIKE 'تعديل إقامة %')
+                             THEN total_amount ELSE 0 END), 0) AS room_posted,
+           COALESCE(SUM(CASE WHEN charge_type IN ('BUFFET','POS','LAUNDRY','TOUR','EXTRA')
+                              AND NOT (charge_type = 'EXTRA' AND description LIKE 'نصف يوم%')
+                              AND NOT (charge_type = 'EXTRA' AND description LIKE 'سرير إضافي%')
+                             THEN total_amount ELSE 0 END), 0) AS services_posted,
+           COALESCE(SUM(CASE WHEN (charge_type = 'EXTRA' AND description LIKE 'نصف يوم%')
+                              OR (charge_type = 'ADJUSTMENT' AND description LIKE 'تعديل نصف يوم%')
+                             THEN total_amount ELSE 0 END), 0) AS half_day_posted,
+           COALESCE(SUM(CASE WHEN (charge_type = 'EXTRA' AND description LIKE 'سرير إضافي%')
+                              OR (charge_type = 'ADJUSTMENT' AND description LIKE 'تعديل سرير إضافي%')
+                             THEN total_amount ELSE 0 END), 0) AS extra_bed_posted,
+           COALESCE(SUM(CASE WHEN charge_type = 'CANCELLATION_FEE' THEN total_amount ELSE 0 END), 0) AS cancellation_fee
+         FROM folio_charges WHERE booking_id IN (${ph}) AND status = 'POSTED' GROUP BY booking_id`
+      ).all(...ids),
+      db.prepare(
+        `SELECT booking_id, COALESCE(SUM(total_room_amount), 0) AS planned_rooms,
+                COALESCE(SUM(half_day_amount), 0) AS planned_half_day,
+                COALESCE(SUM(extra_bed_amount), 0) AS planned_extra_bed
+         FROM stays WHERE booking_id IN (${ph}) AND status IN ('CONFIRMED','TENTATIVE') AND collection_mode != 'CHANNEL_COLLECTED'
+         GROUP BY booking_id`
+      ).all(...ids),
+      db.prepare(
+        `SELECT booking_id, COALESCE(SUM(subtotal_room), 0) AS rooms_subtotal,
+                COALESCE(SUM(tax_amount), 0) AS tax_total,
+                COALESCE(SUM(service_charge_amount), 0) AS service_total,
+                COALESCE(SUM(city_tax_amount), 0) AS city_tax_total
+         FROM stays WHERE booking_id IN (${ph}) AND status NOT IN ('CANCELLED','NO_SHOW') GROUP BY booking_id`
+      ).all(...ids),
+      db.prepare(
+        `SELECT p.booking_id,
+           COALESCE(SUM(CASE WHEN p.status = 'APPROVED' AND p.direction = 'INBOUND' AND p.gateway_status != 'PENDING_GATEWAY' THEN ${bookingAmtExpr} ELSE 0 END), 0) AS approved_paid,
+           COALESCE(SUM(CASE WHEN p.status = 'APPROVED' AND p.direction = 'INBOUND' AND p.gateway_status = 'PENDING_GATEWAY' THEN ${bookingAmtExpr} ELSE 0 END), 0) AS approved_awaiting_gateway,
+           COALESCE(SUM(CASE WHEN p.status = 'APPROVED' AND p.direction = 'REFUND' THEN ${bookingAmtExpr} ELSE 0 END), 0) AS approved_refunded,
+           COALESCE(SUM(CASE WHEN p.status = 'PENDING_APPROVAL' AND p.direction = 'INBOUND' THEN ${bookingAmtExpr} ELSE 0 END), 0) AS pending_approval_paid,
+           COALESCE(SUM(CASE WHEN p.status = 'REJECTED' AND p.direction = 'INBOUND' THEN ${bookingAmtExpr} ELSE 0 END), 0) AS rejected_paid,
+           COALESCE(SUM(CASE WHEN p.status = 'APPROVED' AND p.direction = 'INBOUND' AND p.gateway_status != 'PENDING_GATEWAY' THEN p.amount ELSE 0 END), 0) AS approved_paid_base,
+           COALESCE(SUM(CASE WHEN p.status = 'APPROVED' AND p.direction = 'REFUND' THEN p.amount ELSE 0 END), 0) AS approved_refunded_base,
+           COALESCE(SUM(CASE WHEN p.status = 'PENDING_APPROVAL' AND p.direction = 'INBOUND' THEN p.amount ELSE 0 END), 0) AS pending_approval_paid_base
+         FROM payments p JOIN bookings bk ON bk.id = p.booking_id
+         WHERE p.booking_id IN (${ph}) GROUP BY p.booking_id`
+      ).all(...rateCaseParams, ...rateCaseParams, ...rateCaseParams, ...rateCaseParams, ...rateCaseParams, ...ids),
+      db.prepare(
+        `SELECT p.booking_id, UPPER(p.currency) AS c FROM payments p JOIN bookings bk ON bk.id = p.booking_id
+         WHERE p.booking_id IN (${ph}) AND p.amount_booking_currency IS NULL AND UPPER(p.currency) != UPPER(bk.currency)
+         GROUP BY p.booking_id, UPPER(p.currency)`
+      ).all(...ids),
+      db.prepare(
+        `SELECT booking_id,
+           COALESCE(SUM(CASE WHEN status = 'APPROVED' AND type = 'SPEND' AND service_kind = 'FOLIO' THEN amount ELSE 0 END), 0) AS approved_spend_base,
+           COALESCE(SUM(CASE WHEN status = 'PENDING_APPROVAL' AND type = 'SPEND' AND service_kind = 'FOLIO' THEN amount ELSE 0 END), 0) AS pending_spend_base
+         FROM guest_credit_transactions WHERE booking_id IN (${ph}) AND property_id = ? GROUP BY booking_id`
+      ).all(...ids, propertyId)
+    ]) as Array<Array<Record<string, unknown>>>;
+
+    const guestIds = [...new Set(bookingRows.map((b) => Number(b.primary_guest_id)).filter((n) => n > 0))];
+    const guestCreditRows = guestIds.length
+      ? await db.prepare(
+          `SELECT guest_id,
+             COALESCE(SUM(CASE WHEN status = 'APPROVED' AND type = 'TOP_UP' THEN amount ELSE 0 END), 0) AS top_up_base,
+             COALESCE(SUM(CASE WHEN status = 'APPROVED' AND type = 'SPEND' THEN amount ELSE 0 END), 0) AS spend_base,
+             COALESCE(SUM(CASE WHEN status = 'APPROVED' AND type = 'REFUND' THEN amount ELSE 0 END), 0) AS refund_base,
+             COALESCE(SUM(CASE WHEN status = 'PENDING_APPROVAL' AND type = 'TOP_UP' THEN amount ELSE 0 END), 0) AS pending_top_up_base,
+             COALESCE(SUM(CASE WHEN status = 'PENDING_APPROVAL' AND type = 'SPEND' THEN amount ELSE 0 END), 0) AS pending_spend_base,
+             COALESCE(SUM(CASE WHEN status = 'PENDING_APPROVAL' AND type = 'REFUND' THEN amount ELSE 0 END), 0) AS pending_refund_base
+           FROM guest_credit_transactions WHERE guest_id IN (${placeholders(guestIds)}) AND property_id = ? GROUP BY guest_id`
+        ).all(...guestIds, propertyId) as Array<Record<string, unknown>>
+      : [];
+
+    const byBooking = (rows: Array<Record<string, unknown>>) =>
+      new Map(rows.map((r) => [Number(r.booking_id), r]));
+    const chargesBy = byBooking(chargesRows);
+    const plannedBy = byBooking(plannedRows);
+    const breakdownBy = byBooking(breakdownRows);
+    const paidBy = byBooking(paidRows);
+    const creditBy = byBooking(creditRows);
+    const guestCreditBy = new Map(guestCreditRows.map((r) => [Number(r.guest_id), r]));
+    const legacyBy = new Map<number, string[]>();
+    for (const r of legacyRows) {
+      const list = legacyBy.get(Number(r.booking_id)) || [];
+      list.push(String(r.c));
+      legacyBy.set(Number(r.booking_id), list);
+    }
+    const num = (r: Record<string, unknown> | undefined, k: string) => Number(r?.[k] || 0);
+
+    for (const bookingRow of bookingRows) {
+      const bookingId = Number(bookingRow.id);
+      const currency = String(bookingRow.currency || 'EGP');
+      const depositExpected = roundMoney(Number(bookingRow.deposit_expected || 0));
+      const chargesRow = chargesBy.get(bookingId);
+      const plannedRow = plannedBy.get(bookingId);
+      const breakdownRow = breakdownBy.get(bookingId);
+      const paidRow = paidBy.get(bookingId);
+      const creditRow = creditBy.get(bookingId);
+      const legacyRate = rateByCurrency.get(currency) ?? null;
+      const legacyFxCurrencies = legacyRate === null ? (legacyBy.get(bookingId) || []) : [];
+      const legacyFxUnknown = legacyFxCurrencies.length > 0;
+
+      const totalCharges = roundMoney(num(chargesRow, 'total_charges'));
+      const plannedRoom = roundMoney(num(plannedRow, 'planned_rooms'));
+      const plannedHalfDay = roundMoney(num(plannedRow, 'planned_half_day'));
+      const plannedExtraBed = roundMoney(num(plannedRow, 'planned_extra_bed'));
+      const plannedUnpostedRoomAmount = roundMoney(plannedRoom + plannedHalfDay + plannedExtraBed);
+      const roomTotal = roundMoney(num(chargesRow, 'room_posted') + plannedRoom);
+      const halfDayTotal = roundMoney(num(chargesRow, 'half_day_posted') + plannedHalfDay);
+      const extraBedTotal = roundMoney(num(chargesRow, 'extra_bed_posted') + plannedExtraBed);
+      const servicesTotal = roundMoney(num(chargesRow, 'services_posted'));
+      const grossTotal = roundMoney(totalCharges + plannedUnpostedRoomAmount);
+      const cancellationFeeTotal = roundMoney(num(chargesRow, 'cancellation_fee'));
+      const discountBase = roundMoney(Math.max(grossTotal - cancellationFeeTotal, 0));
+      const discountType = String(bookingRow.discount_type || 'NONE');
+      const discountValue = Number(bookingRow.discount_value || 0);
+      const discountAmount =
+        discountType === 'PERCENT'
+          ? roundMoney((discountBase * Math.max(0, discountValue)) / 100)
+          : discountType === 'FIXED'
+            ? roundMoney(Math.min(Math.max(0, discountValue), discountBase))
+            : 0;
+      const totalAmount = roundMoney(Math.max(grossTotal - discountAmount, 0));
+      const netCollected = roundMoney(num(paidRow, 'approved_paid') - num(paidRow, 'approved_refunded'));
+      const netCollectedBase = roundMoney(num(paidRow, 'approved_paid_base') - num(paidRow, 'approved_refunded_base'));
+      const creditRate = currency.toUpperCase() === baseCurrency.toUpperCase() ? 1 : legacyRate;
+      const creditSpendApproved = roundMoney(num(creditRow, 'approved_spend_base') * (creditRate ?? 0));
+      const creditSpendPending = roundMoney(num(creditRow, 'pending_spend_base') * (creditRate ?? 0));
+      const gcRow = guestCreditBy.get(Number(bookingRow.primary_guest_id));
+      const guestCredit =
+        gcRow && creditRate !== null
+          ? {
+              currency,
+              balance: roundMoney((num(gcRow, 'top_up_base') - num(gcRow, 'spend_base') - num(gcRow, 'refund_base')) * creditRate),
+              available: roundMoney((num(gcRow, 'top_up_base') - num(gcRow, 'spend_base') - num(gcRow, 'refund_base') - num(gcRow, 'pending_spend_base') - num(gcRow, 'pending_refund_base')) * creditRate),
+              pendingTopUp: roundMoney(num(gcRow, 'pending_top_up_base') * creditRate)
+            }
+          : null;
+      const balanceDue = roundMoney(Math.max(totalAmount - netCollected - creditSpendApproved, 0));
+      const pendingApprovalAmount = roundMoney(num(paidRow, 'pending_approval_paid'));
+      const guestDue = roundMoney(Math.max(totalAmount - netCollected - pendingApprovalAmount - creditSpendApproved - creditSpendPending, 0));
+      const pendingCoveredDue = roundMoney(Math.min(pendingApprovalAmount, balanceDue));
+      const overpayment = roundMoney(Math.max(netCollected - totalAmount, 0));
+      const depositPaid = depositExpected > 0 ? roundMoney(Math.min(Math.max(netCollected, 0), depositExpected)) : 0;
+      const depositRemaining = roundMoney(Math.max(depositExpected - netCollected, 0));
+      const depositStatus =
+        depositExpected <= 0 ? 'NONE' : depositRemaining <= 0.01 ? 'PAID' : depositPaid > 0 ? 'PARTIAL' : 'UNPAID';
+
+      result.set(bookingId, {
+        totalCharges,
+        plannedUnpostedRoomAmount,
+        approvedCollected: roundMoney(num(paidRow, 'approved_paid')),
+        approvedAwaitingGateway: roundMoney(num(paidRow, 'approved_awaiting_gateway')),
+        approvedRefunded: roundMoney(num(paidRow, 'approved_refunded')),
+        pendingApprovalAmount,
+        pendingApprovalAmountBase: roundMoney(num(paidRow, 'pending_approval_paid_base')),
+        rejectedAmount: roundMoney(num(paidRow, 'rejected_paid')),
+        netCollected,
+        netCollectedBase,
+        balanceDue,
+        guestDue,
+        pendingCoveredDue,
+        depositExpected,
+        depositPaid,
+        depositRemaining,
+        depositStatus,
+        currency,
+        baseCurrency,
+        roomTotal,
+        roomsSubtotal: roundMoney(num(breakdownRow, 'rooms_subtotal')),
+        taxAmount: roundMoney(num(breakdownRow, 'tax_total')),
+        serviceChargeAmount: roundMoney(num(breakdownRow, 'service_total')),
+        cityTaxAmount: roundMoney(num(breakdownRow, 'city_tax_total')),
+        servicesTotal,
+        halfDayTotal,
+        extraBedTotal,
+        grossTotal,
+        cancellationFeeTotal,
+        discountAmount,
+        totalAmount,
+        overpayment,
+        creditSpendApproved,
+        creditSpendPending,
+        creditSpendApprovedBase: roundMoney(num(creditRow, 'approved_spend_base')),
+        creditSpendPendingBase: roundMoney(num(creditRow, 'pending_spend_base')),
+        guestCredit,
+        legacyFxUnknown,
+        legacyFxCurrencies
+      } as BookingFinancialSummary);
+    }
+  }
+  return result;
+}
+
+/** Batched twin of getBookingBuffetSummary. */
+export async function getBookingBuffetSummaries(
+  db: Db,
+  bookingIds: number[]
+): Promise<Map<number, { total: number; paid: number; remaining: number; ordersCount: number }>> {
+  const result = new Map<number, { total: number; paid: number; remaining: number; ordersCount: number }>();
+  for (const id of bookingIds) result.set(Number(id), { total: 0, paid: 0, remaining: 0, ordersCount: 0 });
+  for (const ids of chunkIds(bookingIds)) {
+    const rows = await db
+      .prepare(
+        `SELECT po.booking_id, po.id, po.total_amount,
+           COALESCE(SUM(CASE WHEN p.direction = 'REFUND' THEN -p.amount ELSE p.amount END), 0) AS paid_amount
+         FROM pos_orders po
+         LEFT JOIN payments p ON p.pos_order_id = po.id
+           AND p.status = 'APPROVED' AND p.direction IN ('INBOUND', 'REFUND') AND p.gateway_status != 'PENDING_GATEWAY'
+         WHERE po.booking_id IN (${placeholders(ids)}) AND po.order_type = 'ROOM_CHARGE' AND po.payment_status != 'VOIDED'
+         GROUP BY po.booking_id, po.id, po.total_amount`
+      )
+      .all(...ids) as Array<{ booking_id: number; total_amount: number; paid_amount: number }>;
+    for (const r of rows) {
+      const cur = result.get(Number(r.booking_id)) || { total: 0, paid: 0, remaining: 0, ordersCount: 0 };
+      cur.total = roundMoney(cur.total + Number(r.total_amount || 0));
+      cur.paid = roundMoney(cur.paid + Number(r.paid_amount || 0));
+      cur.ordersCount += 1;
+      cur.remaining = roundMoney(Math.max(0, cur.total - cur.paid));
+      result.set(Number(r.booking_id), cur);
+    }
+  }
+  return result;
+}
+
+/**
+ * Receivables (what guests still owe, base currency) as ONE SQL
+ * aggregate over bookings that still owe money — settled history is
+ * filtered inside SQL (balance > 0), tentative excluded, pending
+ * never reduces the official due, unconvertible currencies excluded
+ * and reported (never 1:1). Replaces the per-booking loop that made
+ * /dashboard and /frontdesk/board scan every booking ever made.
+ */
+export async function getReceivablesBase(
+  db: Db,
+  propertyId: number
+): Promise<{ total: number; unconvertedCurrencies: string[] }> {
+  const base = await getBaseCurrency(db, propertyId);
+  const currencyRows = await db
+    .prepare("SELECT DISTINCT currency FROM bookings WHERE property_id = ? AND status != 'TENTATIVE'")
+    .all(propertyId) as Array<{ currency: string }>;
+  const currencies = [...new Set(currencyRows.map((r) => String(r.currency || base)))];
+  if (currencies.length === 0) return { total: 0, unconvertedCurrencies: [] };
+  const rateByCurrency = new Map<string, number | null>();
+  for (const cur of currencies) {
+    rateByCurrency.set(cur, await storedRateOrNull(db, propertyId, base, cur));
+  }
+  const rateParams: Array<string | number | null> = [];
+  const rateCase = `(CASE bk.currency ${currencies.map((c) => { rateParams.push(c, rateByCurrency.get(c) ?? null); return 'WHEN ? THEN ?'; }).join(' ')} ELSE NULL END)`;
+  const bookingAmtExpr = `COALESCE(p.amount_booking_currency, CASE WHEN p.currency = bk.currency THEN COALESCE(p.original_amount, p.amount) ELSE round(p.amount * ${rateCase}, 2) END)`;
+
+  const rows = await db
+    .prepare(
+      `SELECT currency, COALESCE(SUM(balance_due), 0) AS due FROM (
+         SELECT owed.currency AS currency,
+           round(CASE WHEN total_amount - net_collected - credit_approved > 0
+                      THEN total_amount - net_collected - credit_approved ELSE 0 END, 2) AS balance_due
+         FROM (
+           SELECT bk.id, bk.currency,
+             (CASE WHEN gross - discount_amount > 0 THEN gross - discount_amount ELSE 0 END) AS total_amount,
+             net_collected,
+             round(credit_base * COALESCE(${rateCase}, 0), 2) AS credit_approved
+           FROM (
+             SELECT bk.id, bk.currency, bk.discount_type, bk.discount_value,
+               COALESCE(ch.total_charges, 0) + COALESCE(pl.planned, 0) AS gross,
+               COALESCE(ch.cancellation_fee, 0) AS cancellation_fee,
+               COALESCE(pay.net_collected, 0) AS net_collected,
+               COALESCE(cr.credit_base, 0) AS credit_base,
+               (CASE
+                  WHEN bk.discount_type = 'PERCENT' THEN round(
+                    (CASE WHEN COALESCE(ch.total_charges, 0) + COALESCE(pl.planned, 0) - COALESCE(ch.cancellation_fee, 0) > 0
+                          THEN COALESCE(ch.total_charges, 0) + COALESCE(pl.planned, 0) - COALESCE(ch.cancellation_fee, 0) ELSE 0 END)
+                    * (CASE WHEN bk.discount_value > 0 THEN bk.discount_value ELSE 0 END) / 100, 2)
+                  WHEN bk.discount_type = 'FIXED' THEN
+                    (CASE WHEN bk.discount_value < (CASE WHEN COALESCE(ch.total_charges, 0) + COALESCE(pl.planned, 0) - COALESCE(ch.cancellation_fee, 0) > 0
+                          THEN COALESCE(ch.total_charges, 0) + COALESCE(pl.planned, 0) - COALESCE(ch.cancellation_fee, 0) ELSE 0 END)
+                     THEN (CASE WHEN bk.discount_value > 0 THEN bk.discount_value ELSE 0 END)
+                     ELSE (CASE WHEN COALESCE(ch.total_charges, 0) + COALESCE(pl.planned, 0) - COALESCE(ch.cancellation_fee, 0) > 0
+                          THEN COALESCE(ch.total_charges, 0) + COALESCE(pl.planned, 0) - COALESCE(ch.cancellation_fee, 0) ELSE 0 END) END)
+                  ELSE 0 END) AS discount_amount
+             FROM bookings bk
+             LEFT JOIN (
+               SELECT booking_id, SUM(total_amount) AS total_charges,
+                      SUM(CASE WHEN charge_type = 'CANCELLATION_FEE' THEN total_amount ELSE 0 END) AS cancellation_fee
+               FROM folio_charges WHERE property_id = ? AND status = 'POSTED' GROUP BY booking_id
+             ) ch ON ch.booking_id = bk.id
+             LEFT JOIN (
+               SELECT booking_id, SUM(total_room_amount + half_day_amount + extra_bed_amount) AS planned
+               FROM stays WHERE property_id = ? AND status IN ('CONFIRMED','TENTATIVE') AND collection_mode != 'CHANNEL_COLLECTED'
+               GROUP BY booking_id
+             ) pl ON pl.booking_id = bk.id
+             LEFT JOIN (
+               SELECT p.booking_id,
+                 SUM(CASE WHEN p.status = 'APPROVED' AND p.direction = 'INBOUND' AND p.gateway_status != 'PENDING_GATEWAY' THEN ${bookingAmtExpr} ELSE 0 END)
+                 - SUM(CASE WHEN p.status = 'APPROVED' AND p.direction = 'REFUND' THEN ${bookingAmtExpr} ELSE 0 END) AS net_collected
+               FROM payments p JOIN bookings bk ON bk.id = p.booking_id
+               WHERE p.property_id = ? GROUP BY p.booking_id
+             ) pay ON pay.booking_id = bk.id
+             LEFT JOIN (
+               SELECT booking_id, SUM(amount) AS credit_base
+               FROM guest_credit_transactions
+               WHERE property_id = ? AND status = 'APPROVED' AND type = 'SPEND' AND service_kind = 'FOLIO'
+               GROUP BY booking_id
+             ) cr ON cr.booking_id = bk.id
+             WHERE bk.property_id = ? AND bk.status != 'TENTATIVE'
+           ) bk
+         ) owed
+       ) per_booking
+       WHERE balance_due > 0
+       GROUP BY currency`
+    )
+    .all(...rateParams, propertyId, propertyId, ...rateParams, ...rateParams, propertyId, propertyId, propertyId) as Array<{ currency: string; due: number }>;
+
+  return await sumInBaseCurrency(
+    db,
+    propertyId,
+    rows.map((r) => ({ amount: roundMoney(Number(r.due || 0)), currency: String(r.currency || base) }))
+  );
+}
+
+/** Batched twin of getBookingChannelBadge for a page/board of bookings. */
+export async function getBookingChannelBadges(
+  db: Db,
+  propertyId: number,
+  bookingIds: number[]
+): Promise<Map<number, Awaited<ReturnType<typeof getBookingChannelBadge>>>> {
+  const result = new Map<number, Awaited<ReturnType<typeof getBookingChannelBadge>>>();
+  const baseCurrency = await getBaseCurrency(db, propertyId);
+  // Direct-rate cache shared across the batch: same room/plan/dates/
+  // suite/currency => same standard rate, computed once.
+  const directRateCache = new Map<string, Promise<number | null>>();
+  for (const ids of chunkIds(bookingIds)) {
+    const ph = placeholders(ids);
+    const [bookingRows, stayRows] = await Promise.all([
+      db.prepare(
+        `SELECT bk.id, bk.channel_id, bk.booking_source_id, bk.collection_mode, bk.currency, bk.tax_exempt, bk.suite_mode,
+                c.code AS channel_code, c.name_ar AS channel_name_ar, c.name_en AS channel_name_en,
+                c.settlement_mode AS channel_settlement_mode,
+                bs.code AS source_code, bs.name_ar AS source_name_ar, bs.name_en AS source_name_en
+         FROM bookings bk
+         LEFT JOIN channels c ON c.id = bk.channel_id
+         LEFT JOIN booking_sources bs ON bs.id = bk.booking_source_id
+         WHERE bk.id IN (${ph}) AND bk.property_id = ?`
+      ).all(...ids, propertyId),
+      db.prepare(
+        `SELECT id, booking_id, room_id, room_type_id, rate_plan_id, check_in_date, check_out_date,
+                nightly_rate, base_nightly_rate, status, suite_id, collection_mode,
+                extension_of_stay_id, channel_gross, channel_commission, channel_net_receivable
+         FROM stays WHERE booking_id IN (${ph}) AND property_id = ? ORDER BY id ASC`
+      ).all(...ids, propertyId)
+    ]) as Array<Array<Record<string, unknown>>>;
+    const stayIds = stayRows.map((s) => Number(s.id));
+    const receivedByStay = new Map<number, number>();
+    for (const chunk of chunkIds(stayIds)) {
+      const rows = await db
+        .prepare(
+          `SELECT stay_id, COALESCE(SUM(received), 0) AS received FROM channel_settlement_lines
+           WHERE property_id = ? AND stay_id IN (${placeholders(chunk)}) GROUP BY stay_id`
+        )
+        .all(propertyId, ...chunk) as Array<{ stay_id: number; received: number }>;
+      for (const r of rows) receivedByStay.set(Number(r.stay_id), roundMoney(Number(r.received || 0)));
+    }
+    const staysByBooking = new Map<number, Array<Record<string, unknown>>>();
+    for (const s of stayRows) {
+      const list = staysByBooking.get(Number(s.booking_id)) || [];
+      list.push(s);
+      staysByBooking.set(Number(s.booking_id), list);
+    }
+    const fxByCurrency = new Map<string, number | null>();
+    for (const b of bookingRows) {
+      const cur = String(b.currency || baseCurrency).toUpperCase();
+      if (!fxByCurrency.has(cur)) {
+        fxByCurrency.set(cur, cur === baseCurrency ? 1 : await storedRateOrNull(db, propertyId, baseCurrency, cur));
+      }
+    }
+
+    for (const booking of bookingRows) {
+      const bookingId = Number(booking.id);
+      const currency = String(booking.currency || baseCurrency).toUpperCase();
+      const fxRate = fxByCurrency.get(currency) ?? null;
+      const isChannelBooking = booking.channel_id !== null && booking.channel_id !== undefined;
+      const stays = staysByBooking.get(bookingId) || [];
+      const badges: Record<number, StayChannelBadge> = {};
+      for (const s of stays) {
+        const isChannelStay = isChannelBooking && s.collection_mode === 'CHANNEL_COLLECTED' && !s.extension_of_stay_id;
+        const channelNightlyRate = isChannelStay ? Number(s.base_nightly_rate ?? s.nightly_rate) : null;
+        let directNightlyRate: number | null = null;
+        if (fxRate !== null) {
+          const key = [s.room_id, s.rate_plan_id ?? '', s.check_in_date, s.check_out_date, booking.tax_exempt ? 1 : 0, fxRate, s.room_type_id, s.suite_id ?? '', booking.suite_mode].join('|');
+          let cached = directRateCache.get(key);
+          if (!cached) {
+            cached = computeStandardNightlyRate(db, propertyId, {
+              roomId: Number(s.room_id),
+              ratePlanId: (s.rate_plan_id as number | null) ?? null,
+              checkInDate: String(s.check_in_date),
+              checkOutDate: String(s.check_out_date),
+              taxExempt: Boolean(booking.tax_exempt),
+              fxRate,
+              channelId: null,
+              roomTypeId: Number(s.room_type_id),
+              suiteId: (s.suite_id as number | null) ?? null,
+              suiteMode: String(booking.suite_mode || '')
+            }).catch(() => null);
+            directRateCache.set(key, cached);
+          }
+          directNightlyRate = await cached;
+        }
+        const net = roundMoney(Number(s.channel_net_receivable || 0));
+        const received = roundMoney(receivedByStay.get(Number(s.id)) || 0);
+        const outstanding = roundMoney(Math.max(0, net - received));
+        let settlementStatus: ChannelSettlementStatus | null = null;
+        if (isChannelStay && s.status !== 'CANCELLED' && s.status !== 'NO_SHOW' && net > 0) {
+          settlementStatus = received <= 0.005 ? 'RECEIVABLE' : received < net - 0.005 ? 'PARTIALLY_RECEIVED' : 'RECEIVED';
+        }
+        badges[Number(s.id)] = { channelNightlyRate, directNightlyRate, settlementStatus, channelReceived: received, channelOutstanding: outstanding };
+      }
+      if (!isChannelBooking && (booking.booking_source_id === null || booking.booking_source_id === undefined)) {
+        result.set(bookingId, { channel: null, stays: badges });
+        continue;
+      }
+      let channelGross = 0, channelCommission = 0, channelNetReceivable = 0, channelReceived = 0, channelOutstanding = 0;
+      for (const s of stays) {
+        if (!isChannelBooking || s.collection_mode !== 'CHANNEL_COLLECTED' || s.extension_of_stay_id || s.status === 'CANCELLED' || s.status === 'NO_SHOW') continue;
+        channelGross = roundMoney(channelGross + Number(s.channel_gross || 0));
+        channelCommission = roundMoney(channelCommission + Number(s.channel_commission || 0));
+        channelNetReceivable = roundMoney(channelNetReceivable + Number(s.channel_net_receivable || 0));
+        channelReceived = roundMoney(channelReceived + badges[Number(s.id)].channelReceived);
+        channelOutstanding = roundMoney(channelOutstanding + badges[Number(s.id)].channelOutstanding);
+      }
+      let settlementStatus: ChannelSettlementStatus | null = null;
+      if (isChannelBooking && channelNetReceivable > 0) {
+        settlementStatus =
+          channelReceived <= 0.005 ? 'RECEIVABLE' : channelReceived < channelNetReceivable - 0.005 ? 'PARTIALLY_RECEIVED' : 'RECEIVED';
+      }
+      result.set(bookingId, {
+        channel: {
+          id: isChannelBooking ? Number(booking.channel_id) : null,
+          code: (isChannelBooking ? booking.channel_code : booking.source_code) as string | null,
+          nameAr: (isChannelBooking ? booking.channel_name_ar : booking.source_name_ar) as string | null,
+          nameEn: (isChannelBooking ? booking.channel_name_en : booking.source_name_en) as string | null,
+          sourceCode: booking.source_code as string | null,
+          sourceNameAr: booking.source_name_ar as string | null,
+          sourceNameEn: booking.source_name_en as string | null,
+          isChannel: isChannelBooking,
+          collectionMode: isChannelBooking
+            ? (booking.collection_mode === 'PROPERTY_COLLECTED' ? 'PROPERTY_COLLECTED' : 'CHANNEL_COLLECTED')
+            : 'PROPERTY_COLLECTED',
+          settlementMode: isChannelBooking ? ((booking.channel_settlement_mode as 'MONTHLY' | 'PER_RESERVATION' | null) ?? null) : null,
+          settlementStatus,
+          channelGross,
+          channelCommission,
+          channelNetReceivable,
+          channelReceived,
+          channelOutstanding,
+          currency
+        },
+        stays: badges
+      });
+    }
+  }
+  return result;
+}
+
 /**
  * Guest credit (migration 041): how much of a NEWLY approved inbound
  * payment (base currency) is overpayment — i.e. how much of it must

@@ -13,7 +13,6 @@ import { visibleQuickActions, type QuickActionKey } from '../lib/quickActions';
 import { CollectionReminderWindow } from '../components/reservations/CollectionReminderWindow';
 import { CollectionListModal } from '../components/reservations/CollectionListModal';
 import { GlobalSearch } from '../components/GlobalSearch';
-import type { CollectionsToday } from '../lib/collections';
 
 // New home screen — the top bar + big cards replace the sidebar entirely.
 // Every card carries a REAL quick number from live data (no demo numbers).
@@ -49,6 +48,20 @@ interface DashboardData {
   inventoryValue: number;
   lowStockCount: number;
   openMaintenance: number;
+  // Speed batch B: home badge counters merged into /api/dashboard
+  // (was ~11 separate requests). Null = no permission for that card.
+  homeBadges?: {
+    employeesCount: number | null;
+    usersCount: number | null;
+    rolesCount: number | null;
+    guestsCount: number | null;
+    containersCount: { total: number; shared: number } | null;
+    partnerPayable: number | null;
+    channelSummary: { openConflicts: number; receivable: { total: number } } | null;
+    fbShift: ShiftInfo | null;
+    fdShift: { number: string; name: string; status: string; pendingCount: number; pendingTotal: number } | null;
+    collections: { rows: number; overdueRows: number } | null;
+  };
 }
 
 interface ShiftInfo {
@@ -99,65 +112,37 @@ export const HomePage: React.FC<{
   const { unreadCount } = useNotifications();
   // Daily collections (migration 034): quiet badge count for the card.
   const isManager = ['HOTEL_MANAGER', 'SYSTEM_ADMIN', 'FRONT_DESK_MANAGER'].includes(user.roleCode);
-  const [collections, setCollections] = useState<CollectionsToday | null>(null);
+  const [collections, setCollections] = useState<{ rows: number; overdueRows: number } | null>(null);
   const [listOpen, setListOpen] = useState(false);
-  const loadCollections = () => {
-    apiFetch<CollectionsToday>('/api/collections/today')
-      .then(setCollections)
-      .catch(() => setCollections(null));
+
+  // Speed batch B: ONE dashboard request carries every home badge
+  // counter (homeBadges) — no more hr/overview + admin/users +
+  // admin/roles + guests + containers + profit + channels + shifts +
+  // collections fan-out on every home load.
+  const loadDashboard = () => {
+    apiFetch<DashboardData>('/api/dashboard')
+      .then((r) => {
+        setData(r);
+        const b = r.homeBadges;
+        if (!b) return;
+        setShift(b.fbShift || null);
+        setFdShift(b.fdShift || null);
+        setEmpCount(b.employeesCount);
+        setUsersCount(b.usersCount);
+        setRolesCount(b.rolesCount);
+        setGuestsCount(b.guestsCount);
+        setContainersCount(b.containersCount);
+        setPartnerPayable(b.partnerPayable);
+        setChannelSummary(b.channelSummary);
+        setCollections(b.collections);
+      })
+      .catch(() => undefined);
   };
+  const loadCollections = loadDashboard;
 
   useEffect(() => {
-    apiFetch<DashboardData>('/api/dashboard').then(setData).catch(() => undefined);
-    apiFetch<{ shift: ShiftInfo | null }>('/api/fb/shift/current')
-      .then((r) => setShift(r.shift || null))
-      .catch(() => setShift(null));
-    // FD shift card: current shift + live pending envelope totals.
-    apiFetch<{ shift: { id: number; shift_number: string; shift_name: string; status: string } | null }>('/api/shifts/current')
-      .then(async (r) => {
-        const s = r.shift;
-        if (!s) { setFdShift(null); return; }
-        try {
-          const env = await apiFetch<{ operations: Array<{ status: string; direction: string; amount: number }> }>(`/api/shifts/${s.id}`);
-          const pending = env.operations.filter((o) => o.status === 'PENDING');
-          setFdShift({
-            number: s.shift_number, name: s.shift_name, status: s.status,
-            pendingCount: pending.length,
-            pendingTotal: pending.reduce((sum, o) => sum + (o.direction === 'OUTBOUND' ? -Number(o.amount || 0) : Number(o.amount || 0)), 0)
-          });
-        } catch {
-          setFdShift({ number: s.shift_number, name: s.shift_name, status: s.status, pendingCount: 0, pendingTotal: 0 });
-        }
-      })
-      .catch(() => setFdShift(null));
-    apiFetch<{ employees: Array<unknown> }>('/api/hr/overview')
-      .then((r) => setEmpCount(r.employees?.length ?? null))
-      .catch(() => setEmpCount(null));
-    apiFetch<{ users: Array<unknown> }>('/api/admin/users')
-      .then((r) => setUsersCount(r.users?.length ?? null))
-      .catch(() => setUsersCount(null));
-    apiFetch<{ roles: Array<unknown> }>('/api/admin/roles')
-      .then((r) => setRolesCount(r.roles?.length ?? null))
-      .catch(() => setRolesCount(null));
-    // Guests count for the Guests card — the honest directory total
-    // (Batch C: the endpoint paginates, `total` is the real count).
-    apiFetch<{ guests: Array<unknown>; total?: number }>('/api/guests?q=&perPage=1')
-      .then((r) => setGuestsCount(typeof r.total === 'number' ? r.total : (r.guests?.length ?? null)))
-      .catch(() => setGuestsCount(null));
-    // Containers count for the Containers Management card.
-    apiFetch<{ containers: Array<{ is_shared: number }> }>('/api/cash/containers')
-      .then((r) => setContainersCount({ total: r.containers?.length ?? 0, shared: (r.containers || []).filter((c) => c.is_shared === 1).length }))
-      .catch(() => setContainersCount(null));
-    // Partner payable (2305) for the Profit Distribution card.
-    apiFetch<{ overview: { payable2305: number } }>('/api/profit-distributions/overview')
-      .then((r) => setPartnerPayable(Number(r.overview?.payable2305 || 0)))
-      .catch(() => setPartnerPayable(null));
-    // Channels summary for the Channels card (open conflicts + unreceived channel money).
-    apiFetch<{ openConflicts: number; receivable: { total: number } }>('/api/channels/summary')
-      .then((r) => setChannelSummary(r))
-      .catch(() => setChannelSummary(null));
-    // Daily collections count for the collections card.
-    loadCollections();
+    loadDashboard();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshSignal]);
 
   const perms = new Set(user.permissions);
@@ -197,7 +182,7 @@ export const HomePage: React.FC<{
         { key: 'guests', route: 'guests', icon: Users, tone: 'text-cyan-600 bg-cyan-50 dark:bg-cyan-950/50', perm: 'guests.view', titleAr: 'الضيوف', titleEn: 'Guests', value: guestsCount === null ? '—' : guestsCount >= 100 ? '100+' : String(guestsCount), subAr: 'نزيل مسجل', subEn: 'Registered guests' },
         { key: 'housekeeping', route: 'housekeeping', icon: Sparkles, tone: 'text-violet-600 bg-violet-50 dark:bg-violet-950/50', titleAr: 'النظافة', titleEn: 'Housekeeping', value: String(needCare), subAr: 'غرف تحتاج عناية', subEn: 'Rooms need attention' },
         { key: 'notifications', route: 'notifications', icon: Bell, tone: 'text-rose-600 bg-rose-50 dark:bg-rose-950/50', titleAr: 'الإشعارات', titleEn: 'Notifications', value: String(unreadCount), subAr: 'غير مقروء', subEn: 'Unread' },
-        { key: 'collections', route: 'frontdesk', icon: HandCoins, tone: 'text-amber-600 bg-amber-50 dark:bg-amber-950/50', perm: 'frontdesk.operate', titleAr: 'التحصيل اليومي', titleEn: 'Daily Collections', value: collections ? String(collections.rows.length) : '—', subAr: collections ? `غرف عليها تحصيل${collections.overdueRows.length > 0 ? ` • ${collections.overdueRows.length} متأخرة` : ''}` : 'تحصيل يومي للنزلاء', subEn: collections ? `Rooms due${collections.overdueRows.length > 0 ? ` • ${collections.overdueRows.length} overdue` : ''}` : 'Daily guest collections' }
+        { key: 'collections', route: 'frontdesk', icon: HandCoins, tone: 'text-amber-600 bg-amber-50 dark:bg-amber-950/50', perm: 'frontdesk.operate', titleAr: 'التحصيل اليومي', titleEn: 'Daily Collections', value: collections ? String(collections.rows) : '—', subAr: collections ? `غرف عليها تحصيل${collections.overdueRows > 0 ? ` • ${collections.overdueRows} متأخرة` : ''}` : 'تحصيل يومي للنزلاء', subEn: collections ? `Rooms due${collections.overdueRows > 0 ? ` • ${collections.overdueRows} overdue` : ''}` : 'Daily guest collections' }
       ].filter((c) => c.key === 'housekeeping' ? canHousekeeping : can(c.perm)) as HomeCard[]
     },
     {
