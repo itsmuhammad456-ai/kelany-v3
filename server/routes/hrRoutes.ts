@@ -127,6 +127,53 @@ hrRouter.get('/hr/employees', requireAuth, requirePermission('hr.view'), async (
   res.json({ employees: rows.map((r) => stripSalaryFields(r, req.user!)), total });
 });
 
+// Manager employees-page summary: one light call for the dashboard
+// cards + per-employee today status, leave balance and advance cap
+// remaining (earned = salary/30 x attended days, Muhammad's rule).
+// Money fields are null for callers who may not view salaries.
+hrRouter.get('/hr/employees/manager-summary', requireAuth, requirePermission('hr.view'), async (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const canMoney = canViewSalaries(req.user!);
+  const board = await todayBoard(db, pid);
+  const month = board.date.slice(0, 7);
+  const settings = await getHrSettings(db, pid);
+  const rows = await Promise.all(board.rows.map(async (r) => {
+    const att = await computeMonthAttendance(db, pid, r.employeeId, month, settings);
+    const elig = await advanceEligibility(db, pid, r.employeeId, req.user!);
+    const taken = elig.takenThisMonth;
+    const earned = elig.earnedCap;
+    return {
+      employeeId: r.employeeId,
+      todayStatus: r.status,
+      insideNow: r.insideNow,
+      missingCheckout: r.missingCheckout,
+      lateMinutes: r.lateMinutes,
+      checkInAt: r.checkInAt,
+      checkOutAt: r.checkOutAt,
+      presentDays: att.presentDays,
+      absentDays: att.absentDays,
+      lateDaysCount: att.lateDays.length,
+      lateMinutesMonth: att.lateMinutesTotal,
+      leavePolicy: att.leavePolicy,
+      leaveAllowance: att.leaveAllowance,
+      leaveUsed: att.leaveUsed,
+      leaveRemaining: att.leaveRemaining,
+      restDays: att.restDays,
+      advancesThisMonth: canMoney ? taken : null,
+      advanceCapRemaining: canMoney ? elig.remaining : null,
+      advanceEarned: canMoney ? earned : null
+    };
+  }));
+  res.json({
+    date: board.date,
+    month,
+    counts: { ...board.counts, active: board.rows.length },
+    advancesThisMonthTotal: canMoney ? rows.reduce((sum, r) => sum + Number(r.advancesThisMonth || 0), 0) : null,
+    rows
+  });
+});
+
 hrRouter.post('/hr/employees', requireAuth, requirePermission('hr.employees.manage'), async (req: AuthedRequest, res) => {
   await runIdempotent(req, res, async (db) => {
     const b = req.body || {};

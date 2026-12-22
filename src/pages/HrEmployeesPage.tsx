@@ -1,12 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { UserCog, Plus, Search, QrCode, Printer, Link2, Ban, RotateCcw, Eye, X } from 'lucide-react';
+import { UserCog, Plus, Search, Link2, Ban, RotateCcw, Eye, X, Sparkles, Send, Users, LogIn, UserX, Clock3, DoorOpen, Wallet } from 'lucide-react';
 import type { HotelProperty, Lang, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
 import { fmtHrMoney as fmtMoney } from '../lib/hr';
 import { usePagination, paginate, useViewportPerPage, Pagination } from '../components/Pagination';
-import { PrintModal } from '../components/PrintModal';
 import {
-  canEmployeesManage, canHrView, parseAllowances, salaryHidden, moneyOrHidden, normalizeMonthDay,
+  canEmployeesManage, canHrView, canCorrectAttendance, canAdvancesRequest, parseAllowances, salaryHidden, moneyOrHidden, normalizeMonthDay, normalizeTodayRow, ATT_STATUS_CLS,
   empStatusLabel, advStatusLabel, shiftLabel, attStatusLabel, fmtTime,
   type Employee, type Allowance, type MonthDay, type EmployeeDetail
 } from '../lib/hr';
@@ -15,6 +14,18 @@ import {
   BlockedState, LoadError, errMessage, ContainerSelect, Chip
 } from '../components/HrShared';
 
+interface ManagerSummaryRow {
+  employeeId: number; todayStatus: string; insideNow: boolean; missingCheckout: boolean;
+  lateMinutes: number; checkInAt?: string | null; checkOutAt?: string | null;
+  presentDays: number; absentDays: number; lateDaysCount: number; lateMinutesMonth: number;
+  leavePolicy: string; leaveAllowance: number; leaveUsed: number; leaveRemaining: number; restDays: number;
+  advancesThisMonth: number | null; advanceCapRemaining: number | null; advanceEarned: number | null;
+}
+interface ManagerSummary {
+  date: string; month: string;
+  counts: { active: number; present: number; late: number; absent: number; onLeave: number; rest: number; notStarted: number; insideNow: number; missingCheckout: number };
+  advancesThisMonthTotal: number | null; rows: ManagerSummaryRow[];
+}
 const DEPARTMENTS = ['الاستقبال', 'النظافة', 'المطعم والبوفيه', 'الصيانة', 'المغسلة', 'الرحلات', 'المحاسبة', 'الإدارة', 'المخزن', 'أخرى'];
 
 export const HrEmployeesPage: React.FC<{
@@ -40,9 +51,9 @@ export const HrEmployeesPage: React.FC<{
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState<Employee | null>(null);
   const [detail, setDetail] = useState<Employee | null>(null);
-  const [qrCard, setQrCard] = useState<{ employee: Employee; token: string; qrImage?: string; expiresAt?: string } | null>(null);
-  const [qrPrintOpen, setQrPrintOpen] = useState(false);
-  const [linkCopied, setLinkCopied] = useState(false);
+  const [summary, setSummary] = useState<ManagerSummary | null>(null);
+  const [shiftFilter, setShiftFilter] = useState('');
+  const [todayFilter, setTodayFilter] = useState('');
   const [saving, setSaving] = useState(false);
 
   const load = async () => {
@@ -50,8 +61,12 @@ export const HrEmployeesPage: React.FC<{
     setError('');
     setBlocked(false);
     try {
-      const res = await apiFetch<{ employees: Employee[] }>('/api/hr/employees');
+      const [res, sum] = await Promise.all([
+        apiFetch<{ employees: Employee[] }>('/api/hr/employees'),
+        apiFetch<ManagerSummary>('/api/hr/employees/manager-summary').catch(() => null)
+      ]);
       setEmployees(res.employees || []);
+      setSummary(sum);
     } catch (e) {
       const err = e as { status?: number };
       if (err.status === 403) setBlocked(true);
@@ -66,6 +81,7 @@ export const HrEmployeesPage: React.FC<{
   };
   useEffect(() => { load(); }, [refreshSignal]);
 
+  const summaryBy = useMemo(() => new Map((summary?.rows || []).map((r) => [r.employeeId, r])), [summary]);
   const filtered = useMemo(() => {
     let list = employees;
     if (search.trim()) {
@@ -76,49 +92,21 @@ export const HrEmployeesPage: React.FC<{
     if (status === 'active') list = list.filter((e) => (e.employment_status || 'ACTIVE') === 'ACTIVE' && e.is_active !== 0);
     if (status === 'terminated') list = list.filter((e) => e.employment_status === 'TERMINATED');
     if (status === 'unlinked') list = list.filter((e) => !e.user_id);
+    if (shiftFilter) list = list.filter((e) => (e.shift_name || '') === shiftFilter);
+    if (todayFilter) list = list.filter((e) => {
+      const r = summaryBy.get(e.id);
+      if (!r) return false;
+      if (todayFilter === 'INSIDE') return r.insideNow;
+      if (todayFilter === 'MISSING') return r.missingCheckout;
+      return r.todayStatus === todayFilter;
+    });
     return list;
-  }, [employees, search, dept, status]);
+  }, [employees, search, dept, status, shiftFilter, todayFilter, summaryBy]);
   const perPage = useViewportPerPage(8, 6, 5);
-  const { page, setPage, totalPages } = usePagination(filtered.length, perPage, `${search}|${dept}|${status}`);
+  const { page, setPage, totalPages } = usePagination(filtered.length, perPage, `${search}|${dept}|${status}|${shiftFilter}|${todayFilter}`);
   const pageItems = paginate(filtered, page, perPage);
   const departments = useMemo(() => [...new Set(employees.map((e) => e.department).filter(Boolean))], [employees]);
 
-  const issueQr = async (e: Employee) => {
-    setMsg('');
-    try {
-      const r = await apiFetch<{ token: string; qrImage?: string; expiresAt?: string }>(`/api/hr/employees/${e.id}/qr-issue`, { method: 'POST', idempotent: true, body: '{}' });
-      setQrCard({ employee: e, token: r.token, qrImage: r.qrImage, expiresAt: r.expiresAt });
-    } catch (err) {
-      setMsg(errMessage(err));
-    }
-  };
-  // "نسخ رابط التسجيل" (migration 039 track): builds the public
-  // /check-in?token=<the employee's CURRENT QR token> link from the
-  // token already shown on this card (qrCard.token) and copies it, so
-  // reception can send it to the employee (e.g. on WhatsApp). The
-  // token itself is never logged anywhere.
-  const copyCheckInLink = async () => {
-    if (!qrCard) return;
-    const url = `${window.location.origin}/check-in?token=${encodeURIComponent(qrCard.token)}`;
-    try {
-      await navigator.clipboard.writeText(url);
-      setLinkCopied(true);
-      setTimeout(() => setLinkCopied(false), 3000);
-    } catch {
-      // Clipboard API unavailable (non-secure context): fall back to a
-      // selectable prompt so the link can still be copied by hand.
-      window.prompt(ar ? 'انسخ رابط التسجيل:' : 'Copy the check-in link:', url);
-    }
-  };
-  const revokeQr = async (e: Employee) => {
-    setMsg('');
-    try {
-      await apiFetch(`/api/hr/employees/${e.id}/qr-revoke`, { method: 'POST', idempotent: true, body: '{}' });
-      setMsg(ar ? 'تم إلغاء رمز QR الحالي — أعد إصداره من بطاقة الموظف.' : 'Current QR revoked — re-issue from the employee card.');
-    } catch (err) {
-      setMsg(errMessage(err));
-    }
-  };
   const terminate = async (e: Employee) => {
     if (!window.confirm(ar ? `إنهاء خدمة ${e.full_name}؟ يبقى سجله (رواتب/سلف/نقاط) قابلاً للقراءة، ولا يتعطل حساب دخوله تلقائياً.` : `Terminate ${e.full_name}? History stays readable; login is NOT deactivated automatically.`)) return;
     try {
@@ -144,103 +132,126 @@ export const HrEmployeesPage: React.FC<{
   if (blocked) return <BlockedState lang={lang} />;
   if (error) return <LoadError lang={lang} message={error} onRetry={load} />;
 
+  const counts = summary?.counts;
+  const cards = [
+    { label: 'الموجودون', value: counts?.active ?? employees.filter((e) => e.employment_status === 'ACTIVE').length, icon: Users, cls: 'from-[#0d2a45] to-[#174a73] text-white', filter: '' },
+    { label: 'داخل الآن', value: counts?.insideNow ?? 0, icon: LogIn, cls: 'bg-emerald-50 text-emerald-800 border-emerald-200', filter: 'INSIDE' },
+    { label: 'غائب اليوم', value: counts?.absent ?? 0, icon: UserX, cls: 'bg-rose-50 text-rose-800 border-rose-200', filter: 'ABSENT' },
+    { label: 'متأخر', value: counts?.late ?? 0, icon: Clock3, cls: 'bg-amber-50 text-amber-800 border-amber-200', filter: 'LATE' },
+    { label: 'نسي الخروج', value: counts?.missingCheckout ?? 0, icon: DoorOpen, cls: 'bg-violet-50 text-violet-800 border-violet-200', filter: 'MISSING' },
+    { label: 'سلف هذا الشهر', value: summary?.advancesThisMonthTotal == null ? 'مخفي' : fmtMoney(summary.advancesThisMonthTotal, cur), icon: Wallet, cls: 'bg-sky-50 text-sky-800 border-sky-200', filter: '' }
+  ];
   return (
     <div className="h-full flex flex-col gap-2 text-slate-900 dark:text-slate-100">
       <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-2">
-          <UserCog className="w-5 h-5 text-amber-500" />
-          <h2 className="text-lg font-extrabold">{ar ? 'الموظفون' : 'Employees'}</h2>
-          <span className="text-xs text-slate-500">{filtered.length} {ar ? 'موظف' : 'employees'}</span>
+          <span className="w-9 h-9 rounded-xl bg-[#0d2a45] flex items-center justify-center"><UserCog className="w-5 h-5 text-amber-400" /></span>
+          <div>
+            <h2 className="text-lg font-extrabold leading-5">الموظفون</h2>
+            <span className="text-[11px] text-slate-500">لوحة المدير — الحضور والسلف والإجازات في مكان واحد</span>
+          </div>
         </div>
         {canManage && (
           <button onClick={() => { setEditing(null); setFormOpen(true); }} className={btnGold + ' flex items-center gap-1'}>
-            <Plus className="w-3.5 h-3.5" /> {ar ? 'موظف جديد' : 'New Employee'}
+            <Plus className="w-3.5 h-3.5" /> موظف جديد
           </button>
         )}
       </div>
       {msg && <div className="shrink-0 px-3 py-1.5 rounded-lg bg-amber-50 dark:bg-amber-900/30 text-amber-800 dark:text-amber-200 text-xs font-semibold">{msg}</div>}
-      {!canManage && (
-        <div className="shrink-0 px-3 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-xs font-semibold">
-          {ar ? 'عرض فقط — الرواتب مخفية ولا يمكنك التعديل. التعديل بصلاحية إدارة الموظفين.' : 'Read-only — salaries are hidden and editing is disabled. Editing needs the employee-management permission.'}
-        </div>
-      )}
 
-      {/* Filters */}
+      <div className="grid grid-cols-3 lg:grid-cols-6 gap-2 shrink-0">
+        {cards.map((c) => (
+          <button key={c.label} onClick={() => setTodayFilter(c.filter)} className={`rounded-2xl border bg-gradient-to-br p-2.5 text-start shadow-sm hover:shadow transition ${c.cls} ${todayFilter === c.filter && c.filter ? 'ring-2 ring-amber-400' : ''}`}>
+            <c.icon className="w-4 h-4 mb-1 opacity-80" />
+            <div className="text-lg font-black leading-5 truncate">{c.value}</div>
+            <div className="text-[11px] font-bold opacity-80">{c.label}</div>
+          </button>
+        ))}
+      </div>
+
+      <AiEmployeesPanel summary={summary} employees={employees} currency={cur} />
+
       <div className="flex flex-wrap items-center gap-2 shrink-0">
         <div className="relative flex-1 min-w-[180px] max-w-xs">
           <Search className="w-3.5 h-3.5 absolute top-2.5 start-2.5 text-slate-400" />
-          <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder={ar ? 'بحث بالاسم أو الكود أو الهاتف…' : 'Search name, code or phone…'} className="w-full ps-8 pe-2 py-1.5 rounded-lg border bg-white dark:bg-slate-800 text-xs" />
+          <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="بحث بالاسم أو الكود أو الهاتف…" className="w-full ps-8 pe-2 py-1.5 rounded-lg border bg-white dark:bg-slate-800 text-xs" />
         </div>
         <select value={dept} onChange={(e) => setDept(e.target.value)} className="px-2 py-1.5 rounded-lg border bg-white dark:bg-slate-800 text-xs">
-          <option value="">{ar ? 'كل الأقسام' : 'All departments'}</option>
+          <option value="">كل الأقسام</option>
           {departments.map((d) => <option key={d} value={d}>{d}</option>)}
         </select>
-        <select value={status} onChange={(e) => setStatus(e.target.value)} className="px-2 py-1.5 rounded-lg border bg-white dark:bg-slate-800 text-xs">
-          <option value="">{ar ? 'كل الحالات' : 'All statuses'}</option>
-          <option value="active">{ar ? 'نشط' : 'Active'}</option>
-          <option value="terminated">{ar ? 'منتهي' : 'Terminated'}</option>
-          <option value="unlinked">{ar ? 'بدون حساب دخول' : 'No login account'}</option>
+        <select value={shiftFilter} onChange={(e) => setShiftFilter(e.target.value)} className="px-2 py-1.5 rounded-lg border bg-white dark:bg-slate-800 text-xs">
+          <option value="">كل الورديات</option>
+          {['MORNING', 'DAY', 'EVENING', 'NIGHT', 'SAHAR', 'SPLIT', 'FLEXIBLE'].map((sh) => <option key={sh} value={sh}>{shiftLabel(sh, true)}</option>)}
         </select>
+        <select value={todayFilter} onChange={(e) => setTodayFilter(e.target.value)} className="px-2 py-1.5 rounded-lg border bg-white dark:bg-slate-800 text-xs">
+          <option value="">حالة اليوم: الكل</option>
+          <option value="PRESENT">حاضر</option><option value="INSIDE">داخل الآن</option>
+          <option value="LATE">متأخر</option><option value="ABSENT">غائب</option>
+          <option value="MISSING">نسي الخروج</option><option value="LEAVE">إجازة</option>
+          <option value="REST">راحة أسبوعية</option><option value="NOT_STARTED">لسه ما بدأش</option>
+        </select>
+        <select value={status} onChange={(e) => setStatus(e.target.value)} className="px-2 py-1.5 rounded-lg border bg-white dark:bg-slate-800 text-xs">
+          <option value="">كل الحالات</option>
+          <option value="active">نشط</option>
+          <option value="terminated">منتهي</option>
+          <option value="unlinked">بدون حساب دخول</option>
+        </select>
+        <span className="text-xs text-slate-500">{filtered.length} موظف</span>
       </div>
 
-      {/* List */}
-      <div className="flex-1 min-h-0 flex flex-col gap-1.5">
+      <div className="flex-1 min-h-0 grid sm:grid-cols-2 xl:grid-cols-3 gap-2 content-start overflow-hidden">
         {pageItems.length === 0 && (
-          <div className="flex-1 flex items-center justify-center rounded-xl border bg-white dark:bg-slate-900 text-sm text-slate-500">
-            {ar ? 'لا يوجد موظفون مطابقون — أضف موظفاً جديداً.' : 'No matching employees — add a new one.'}
+          <div className="sm:col-span-2 xl:col-span-3 flex items-center justify-center rounded-2xl border bg-white dark:bg-slate-900 text-sm text-slate-500 py-10">
+            لا يوجد موظفون مطابقون.
           </div>
         )}
         {pageItems.map((e) => {
           const terminated = e.employment_status === 'TERMINATED';
+          const r = summaryBy.get(e.id);
+          const initials = e.full_name.trim().split(/\s+/).slice(0, 2).map((w) => w.charAt(0)).join('');
           return (
-            <div key={e.id} className="flex-1 min-h-0 flex items-center gap-2 px-3 rounded-xl border bg-white dark:bg-slate-900">
-              <span className="w-9 h-9 rounded-full bg-[#0d2a45] text-amber-400 font-black flex items-center justify-center text-sm shrink-0">
-                {e.full_name.trim().charAt(0)}
-              </span>
-              <div className="min-w-0 flex-1">
-                <div className="text-sm font-extrabold truncate">
-                  {e.full_name}
-                  <span className="ms-2 text-[11px] font-mono text-slate-500">{e.employee_code}</span>
+            <div key={e.id} onClick={() => setDetail(e)} className="cursor-pointer rounded-2xl border bg-white dark:bg-slate-900 p-3 shadow-sm hover:shadow-md hover:border-amber-300 transition">
+              <div className="flex items-start gap-2.5">
+                <span className="w-11 h-11 rounded-2xl bg-gradient-to-br from-[#0d2a45] to-[#1d5b8a] text-amber-300 font-black flex items-center justify-center text-base shrink-0">{initials}</span>
+                <div className="min-w-0 flex-1">
+                  <div className="text-sm font-extrabold truncate">{e.full_name}</div>
+                  <div className="text-[11px] text-slate-500 truncate">{e.department} — {e.job_title}{e.shift_name ? ` • ${shiftLabel(e.shift_name, true)}` : ''}</div>
+                  <div className="text-[10px] text-slate-400 font-mono">{e.employee_code}{e.device_person_id ? ` • جهاز ${e.device_person_id}` : ''}</div>
                 </div>
-                <div className="text-[11px] text-slate-500 truncate">
-                  {e.department} — {e.job_title}{e.shift_name ? ` • ${ar ? 'وردية' : 'Shift'} ${shiftLabel(e.shift_name, ar)}` : ''}
-                  {e.user_id ? ` • ${ar ? 'مرتبط بحساب' : 'Linked'}: ${e.username || e.user_name || ''}` : ` • ${ar ? 'بدون حساب دخول' : 'No login account'}`}
-                </div>
-              </div>
-              <div className="text-center shrink-0 hidden sm:block">
-                <div className="font-black text-sm">
-                  {salaryHidden(e.base_salary) ? <span className="text-slate-400 text-xs">{ar ? 'الراتب مخفي' : 'Salary hidden'}</span> : fmtMoney(e.base_salary, cur)}
-                </div>
-                <div className="text-[10px] text-slate-500">{ar ? 'راتب أساسي' : 'base salary'}</div>
-              </div>
-              {(e.open_advances_total ?? 0) > 0 && (
-                <span className="shrink-0 px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[10px] font-bold">
-                  {ar ? `سلف مفتوحة: ${fmtMoney(e.open_advances_total, cur)}` : `Open advances: ${fmtMoney(e.open_advances_total, cur)}`}
-                </span>
-              )}
-              <Chip cls={terminated ? 'bg-slate-100 text-slate-500 border-slate-200' : 'bg-emerald-100 text-emerald-800 border-emerald-200'}>
-                {empStatusLabel(e.employment_status, ar)}
-              </Chip>
-              <div className="flex items-center gap-1 shrink-0">
-                <button onClick={() => setDetail(e)} className={btnGhost + ' flex items-center gap-1'}><Eye className="w-3.5 h-3.5" />{ar ? 'البطاقة' : 'Card'}</button>
-                {canManage && (
-                  <>
-                    <button onClick={() => { setEditing(e); setFormOpen(true); }} className={btnNavy}>{ar ? 'تعديل' : 'Edit'}</button>
-                    <button onClick={() => issueQr(e)} className={btnGhost + ' flex items-center gap-1'} title={ar ? 'إصدار بطاقة QR للحضور' : 'Issue attendance QR card'}>
-                      <QrCode className="w-3.5 h-3.5" /> QR
-                    </button>
-                    {terminated ? (
-                      <button onClick={() => reactivate(e)} className={btnGhost + ' flex items-center gap-1'}><RotateCcw className="w-3.5 h-3.5" />{ar ? 'إعادة تفعيل' : 'Reactivate'}</button>
-                    ) : (
-                      <button onClick={() => terminate(e)} className={btnDanger + ' flex items-center gap-1'}><Ban className="w-3.5 h-3.5" />{ar ? 'إنهاء' : 'Terminate'}</button>
-                    )}
-                  </>
+                {r && !terminated ? (
+                  <Chip cls={r.missingCheckout ? 'bg-violet-100 text-violet-800 border-violet-200' : ATT_STATUS_CLS[r.todayStatus] || 'bg-slate-100 text-slate-600 border-slate-200'}>
+                    {r.missingCheckout ? 'نسي الخروج' : r.insideNow ? 'داخل الآن' : attStatusLabel(r.todayStatus, true)}
+                  </Chip>
+                ) : (
+                  <Chip cls={terminated ? 'bg-slate-100 text-slate-500 border-slate-200' : 'bg-emerald-100 text-emerald-800 border-emerald-200'}>{empStatusLabel(e.employment_status, true)}</Chip>
                 )}
+              </div>
+              <div className="grid grid-cols-3 gap-1.5 mt-2.5 text-center">
+                <div className="rounded-lg bg-slate-50 dark:bg-slate-800 py-1.5">
+                  <div className="text-[10px] text-slate-500">حضور الشهر</div>
+                  <div className="text-xs font-black">{r ? `${r.presentDays} يوم` : '—'}</div>
+                </div>
+                <div className="rounded-lg bg-slate-50 dark:bg-slate-800 py-1.5">
+                  <div className="text-[10px] text-slate-500">رصيد الإجازة</div>
+                  <div className="text-xs font-black">{r ? (r.leavePolicy === 'MONTHLY_DAYS' ? `${r.leaveRemaining} يوم` : r.leavePolicy === 'WEEKLY' ? 'أسبوعية' : 'بدون') : '—'}</div>
+                </div>
+                <div className="rounded-lg bg-slate-50 dark:bg-slate-800 py-1.5">
+                  <div className="text-[10px] text-slate-500">متاح سلفة</div>
+                  <div className="text-xs font-black truncate">{r?.advanceCapRemaining == null ? 'مخفي' : fmtMoney(r.advanceCapRemaining, cur)}</div>
+                </div>
+              </div>
+              <div className="flex items-center gap-1 mt-2.5" onClick={(ev) => ev.stopPropagation()}>
+                <button onClick={() => setDetail(e)} className={btnGhost + ' flex items-center gap-1'}><Eye className="w-3.5 h-3.5" />الملف</button>
+                {canManage && <button onClick={() => { setEditing(e); setFormOpen(true); }} className={btnNavy}>تعديل</button>}
+                {canManage && (terminated
+                  ? <button onClick={() => reactivate(e)} className={btnGhost + ' flex items-center gap-1'}><RotateCcw className="w-3.5 h-3.5" />إعادة تفعيل</button>
+                  : <button onClick={() => terminate(e)} className={btnDanger + ' flex items-center gap-1'}><Ban className="w-3.5 h-3.5" />إنهاء</button>)}
+                <span className="ms-auto text-[11px] font-bold text-slate-500">{salaryHidden(e.base_salary) ? 'الراتب مخفي' : fmtMoney(e.base_salary, cur)}</span>
               </div>
             </div>
           );
         })}
-        {pageItems.length > 0 && pageItems.length < perPage && <div className="flex-1" />}
       </div>
       <div className="shrink-0">
         <Pagination page={page} totalPages={totalPages} onPage={setPage} total={filtered.length} perPage={perPage} lang={lang} />
@@ -273,49 +284,63 @@ export const HrEmployeesPage: React.FC<{
         />
       )}
       {detail && (
-        <EmployeeDetailModal lang={lang} currency={cur} employee={detail} canManage={canManage} onClose={() => setDetail(null)} onIssueQr={issueQr} onRevokeQr={revokeQr} />
-      )}
-      {qrCard && (
-        <ModalShell title={ar ? 'بطاقة حضور QR' : 'Attendance QR Card'} onClose={() => setQrCard(null)}>
-          <div className="text-center space-y-2">
-            <div className="font-extrabold text-base">{qrCard.employee.full_name}</div>
-            <div className="text-xs text-slate-500">{qrCard.employee.employee_code} • {qrCard.employee.department} — {qrCard.employee.job_title}</div>
-            {qrCard.qrImage ? (
-              <img src={qrCard.qrImage} alt="QR" className="w-56 h-56 mx-auto border rounded-xl bg-white p-2" />
-            ) : (
-              <div className="mx-auto max-w-sm p-3 rounded-xl border bg-slate-50 dark:bg-slate-800 font-mono text-[11px] break-all text-start" dir="ltr">
-                {qrCard.token}
-              </div>
-            )}
-            <p className="text-[11px] text-slate-500">
-              {ar ? 'امسح الرمز عند الاستقبال لتسجيل الحضور/الانصراف. الرمز موقع ومحدود الصلاحية — فقدان البطاقة يعني إعادة إصدارها فوراً من بطاقة الموظف.' : 'Scan at reception to clock in/out. The code is signed and time-limited — if the card is lost, re-issue it immediately from the employee card.'}
-              {qrCard.expiresAt ? ` ${ar ? 'صالح حتى' : 'Valid until'} ${qrCard.expiresAt.slice(0, 10)}.` : ''}
-            </p>
-            <div className="flex flex-wrap justify-center gap-2 pt-1">
-              <button onClick={copyCheckInLink} className={btnGold + ' flex items-center gap-1'}><Link2 className="w-3.5 h-3.5" />{linkCopied ? (ar ? 'تم النسخ ✓' : 'Copied ✓') : (ar ? 'نسخ رابط التسجيل' : 'Copy check-in link')}</button>
-              <button onClick={() => setQrPrintOpen(true)} className={btnNavy + ' flex items-center gap-1'}><Printer className="w-3.5 h-3.5" />{ar ? 'طباعة البطاقة' : 'Print card'}</button>
-              <button onClick={() => { revokeQr(qrCard.employee); setQrCard(null); }} className={btnDanger}>{ar ? 'إلغاء الرمز الحالي' : 'Revoke current code'}</button>
-            </div>
-          </div>
-        </ModalShell>
-      )}
-      {qrCard && (
-        <PrintModal open={qrPrintOpen} onClose={() => setQrPrintOpen(false)} title={ar ? 'بطاقة حضور الموظف' : 'Employee Attendance Card'} lang={lang} property={property}>
-          <div className="text-center space-y-3">
-            <div className="font-extrabold text-lg">{qrCard.employee.full_name}</div>
-            <div className="text-sm text-slate-600">{qrCard.employee.employee_code} • {qrCard.employee.department} — {qrCard.employee.job_title}</div>
-            {qrCard.qrImage ? (
-              <img src={qrCard.qrImage} alt="QR" className="w-64 h-64 mx-auto border rounded-xl bg-white p-2" />
-            ) : (
-              <div className="mx-auto max-w-md p-4 rounded-xl border font-mono text-xs break-all text-start" dir="ltr">{qrCard.token}</div>
-            )}
-            <div className="text-xs text-slate-500">{ar ? 'بطاقة حضور — تُمسح عند الاستقبال' : 'Attendance card — scan at reception'}</div>
-          </div>
-        </PrintModal>
+        <EmployeeDetailModal lang={lang} currency={cur} employee={detail} user={user} employees={employees} summaryRow={summaryBy.get(detail.id)} canManage={canManage} onClose={() => setDetail(null)} onChanged={load} />
       )}
     </div>
   );
 };
+
+
+// ===== AI assistant strip: suggested questions, read-only answers =====
+function AiEmployeesPanel({ summary, employees, currency }: { summary: ManagerSummary | null; employees: Employee[]; currency: string }) {
+  const [q, setQ] = useState('');
+  const [answer, setAnswer] = useState('');
+  const [busy, setBusy] = useState(false);
+  const nameOf = (id: number) => employees.find((e) => e.id === id)?.full_name || '';
+  const ask = async (question: string) => {
+    const text = question.trim();
+    if (!text || busy) return;
+    setBusy(true); setAnswer('');
+    try {
+      // Advance-cap question answered from the live summary rows
+      // (manager money fields are null for non-managers, so nothing
+      // salary-derived can leak through this strip).
+      if (/سلف/.test(text) && summary) {
+        const near = summary.rows
+          .filter((r) => r.advanceCapRemaining != null && r.advanceEarned != null && r.advanceEarned > 0)
+          .map((r) => ({ name: nameOf(r.employeeId), remaining: r.advanceCapRemaining!, taken: r.advancesThisMonth || 0, earned: r.advanceEarned! }))
+          .filter((r) => r.taken > 0)
+          .sort((a, b) => a.remaining - b.remaining)
+          .slice(0, 5);
+        setAnswer(near.length
+          ? 'الأقرب لحد سلفته هذا الشهر: ' + near.map((r) => `${r.name} (سحب ${fmtMoney(r.taken, currency)} من مستحق ${fmtMoney(r.earned, currency)}، متبقي له ${fmtMoney(r.remaining, currency)})`).join('، ') + '.'
+          : 'لا يوجد موظف سحب سلفة هذا الشهر لسه، فمفيش حد قرب يخلص حد سلفته.');
+        return;
+      }
+      const { askAssistant } = await import('../lib/assistant');
+      const r = await askAssistant(text, null, 'hr-employees');
+      setAnswer((r as { answer?: string }).answer || 'مش قادر أجاوب على دي من بيانات الموظفين الحالية.');
+    } catch {
+      setAnswer('حصلت مشكلة وأنا بجيب الإجابة، جرّب تاني.');
+    } finally { setBusy(false); }
+  };
+  const chips = ['مين غايب النهاردة؟', 'مين قرب يخلص حد سلفته؟', 'مين متأخر كتير الشهر ده؟'];
+  return (
+    <div className="shrink-0 rounded-2xl border border-amber-200 bg-gradient-to-l from-amber-50 to-white dark:from-amber-900/20 dark:to-slate-900 p-2.5">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="flex items-center gap-1.5 text-xs font-black text-[#0d2a45] dark:text-amber-300"><Sparkles className="w-4 h-4 text-amber-500" />اسأل أسترو عن فريقك</span>
+        {chips.map((c) => (
+          <button key={c} onClick={() => ask(c)} disabled={busy} className="px-2.5 py-1 rounded-full bg-white dark:bg-slate-800 border border-amber-200 text-[11px] font-bold hover:border-amber-400 disabled:opacity-50">{c}</button>
+        ))}
+        <div className="flex items-center gap-1 flex-1 min-w-[200px]">
+          <input value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') ask(q); }} placeholder="أو اكتب سؤالك عن الموظفين…" className="flex-1 px-2.5 py-1.5 rounded-lg border bg-white dark:bg-slate-800 text-xs" />
+          <button onClick={() => ask(q)} disabled={busy || !q.trim()} className={btnNavy + ' flex items-center gap-1 disabled:opacity-50'}><Send className="w-3.5 h-3.5" />{busy ? '…' : 'اسأل'}</button>
+        </div>
+      </div>
+      {answer && <div className="mt-2 text-xs leading-6 bg-white/70 dark:bg-slate-800/70 rounded-xl px-3 py-2">{answer}</div>}
+    </div>
+  );
+}
 
 // ===== Create / edit employee popup =====
 function EmployeeFormModal({ lang, currency, editing, users, saving, linkedUserIds, onClose, onSave }: {
@@ -466,12 +491,14 @@ function EmployeeFormModal({ lang, currency, editing, users, saving, linkedUserI
 }
 
 // ===== Employee detail popup: attendance / advances / payroll / points / buffet =====
-function EmployeeDetailModal({ lang, currency, employee, canManage, onClose, onIssueQr, onRevokeQr }: {
-  lang: Lang; currency: string; employee: Employee; canManage: boolean;
-  onClose: () => void; onIssueQr: (e: Employee) => void; onRevokeQr: (e: Employee) => void;
+function EmployeeDetailModal({ lang, currency, employee, user, employees, summaryRow, canManage, onClose, onChanged }: {
+  lang: Lang; currency: string; employee: Employee; user: UserSession; employees: Employee[];
+  summaryRow?: ManagerSummaryRow; canManage: boolean; onClose: () => void; onChanged: () => void;
 }) {
   const ar = lang === 'ar';
-  const [tab, setTab] = useState<'att' | 'adv' | 'pay' | 'points' | 'buffet'>('att');
+  const [tab, setTab] = useState<'info' | 'att' | 'adv' | 'pay' | 'leave'>('info');
+  const [action, setAction] = useState<'advance' | 'leave' | 'correct' | 'extra' | null>(null);
+  const [leaves, setLeaves] = useState<Array<Record<string, unknown>>>([]);
   const [detail, setDetail] = useState<EmployeeDetail | null>(null);
   const [month, setMonth] = useState(() => new Date().toISOString().slice(0, 7));
   const [monthDays, setMonthDays] = useState<MonthDay[]>([]);
@@ -485,6 +512,7 @@ function EmployeeDetailModal({ lang, currency, employee, canManage, onClose, onI
     // plus { user, buffetBalance: { total, paid, remaining }, pointsTotal,
     // openAdvances, advances, salaryHistory }. No attendance/payroll
     // arrays — attendance comes from the month endpoint below.
+    apiFetch<{ leaves: Array<Record<string, unknown>> }>(`/api/hr/leaves?employeeId=${employee.id}`).then((r) => { if (alive) setLeaves(r.leaves || []); }).catch(() => {});
     apiFetch<{ employee: EmployeeDetail }>(`/api/hr/employees/${employee.id}`)
       .then((d) => { if (alive) { setDetail(d.employee); loadMonth(month); } })
       .catch((e) => { if (alive) setErr(errMessage(e)); })
@@ -515,11 +543,11 @@ function EmployeeDetailModal({ lang, currency, employee, canManage, onClose, onI
   useEffect(() => { if (detail) loadMonth(month); }, [month]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const tabs: Array<{ key: typeof tab; label: string }> = [
-    { key: 'att', label: ar ? 'الحضور' : 'Attendance' },
-    { key: 'adv', label: ar ? 'السلف' : 'Advances' },
-    { key: 'pay', label: ar ? 'الراتب' : 'Payroll' },
-    { key: 'points', label: ar ? 'النقاط' : 'Points' },
-    { key: 'buffet', label: ar ? 'البوفيه' : 'Buffet' }
+    { key: 'info', label: 'بيانات' },
+    { key: 'att', label: 'حضور الشهر' },
+    { key: 'adv', label: 'سلف' },
+    { key: 'pay', label: 'مرتب' },
+    { key: 'leave', label: 'إجازات' }
   ];
   const allowances = parseAllowances(employee);
   return (
@@ -532,9 +560,6 @@ function EmployeeDetailModal({ lang, currency, employee, canManage, onClose, onI
         {employee.user_id || detail?.user
           ? <span className="px-2 py-0.5 rounded-full bg-sky-100 text-sky-800 text-[10px] font-bold flex items-center gap-1"><Link2 className="w-3 h-3" />{ar ? 'مرتبط بحساب' : 'Linked'}: {detail?.user?.username || employee.username || employee.user_name || ''}</span>
           : <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[10px] font-bold">{ar ? 'بدون حساب دخول' : 'No login account'}</span>}
-        {canManage && (
-          <button onClick={() => onIssueQr(employee)} className={btnGhost + ' flex items-center gap-1 ms-auto'}><QrCode className="w-3.5 h-3.5" />{ar ? 'إصدار QR' : 'Issue QR'}</button>
-        )}
       </div>
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center text-xs">
         <div className="rounded-lg border p-2">
@@ -559,10 +584,65 @@ function EmployeeDetailModal({ lang, currency, employee, canManage, onClose, onI
           <button key={t.key} onClick={() => setTab(t.key)} className={`px-3 py-1.5 rounded-lg text-xs font-bold ${tab === t.key ? 'bg-[#0d2a45] text-white' : 'bg-white dark:bg-slate-800 border'}`}>{t.label}</button>
         ))}
       </div>
+      {(canManage || canCorrectAttendance(user) || canAdvancesRequest(user.permissions)) && (
+        <div className="flex flex-wrap gap-1.5">
+          {canAdvancesRequest(user.permissions) && <button onClick={() => setAction('advance')} className={btnGold}>سلفة جديدة</button>}
+          {canManage && <button onClick={() => setAction('leave')} className={btnGhost}>تسجيل إجازة</button>}
+          {canCorrectAttendance(user) && <button onClick={() => setAction('correct')} className={btnGhost}>تصحيح حضور</button>}
+          {canManage && <button onClick={() => setAction('extra')} className={btnGhost}>وردية إضافية</button>}
+        </div>
+      )}
+      {action && (
+        <QuickActionModal kind={action} employee={employee} employees={employees} currency={currency}
+          summaryRow={summaryRow} onClose={() => setAction(null)}
+          onDone={() => { setAction(null); onChanged(); }} />
+      )}
       {loading && <div className="text-xs text-slate-500">{ar ? 'جاري التحميل…' : 'Loading…'}</div>}
       {err && <div className="text-xs text-rose-600">{err}</div>}
       {!loading && !err && (
         <>
+          {tab === 'info' && (
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs">
+              {[
+                ['القسم', employee.department], ['المسمى', employee.job_title],
+                ['الوردية', employee.shift_name ? shiftLabel(employee.shift_name, true) : '—'],
+                ['رقم جهاز البصمة', employee.device_person_id || 'غير مربوط'],
+                ['الهاتف', employee.phone || '—'],
+                ['تاريخ التعيين', employee.hire_date ? String(employee.hire_date).slice(0, 10) : '—'],
+                ['حضور الشهر', summaryRow ? `${summaryRow.presentDays} يوم` : '—'],
+                ['غياب الشهر', summaryRow ? `${summaryRow.absentDays} يوم` : '—'],
+                ['تأخير الشهر', summaryRow ? `${summaryRow.lateDaysCount} مرة (${summaryRow.lateMinutesMonth} دقيقة)` : '—'],
+                ['رصيد الإجازة', summaryRow ? (summaryRow.leavePolicy === 'MONTHLY_DAYS' ? `متبقي ${summaryRow.leaveRemaining} من ${summaryRow.leaveAllowance}` : summaryRow.leavePolicy === 'WEEKLY' ? 'إجازة أسبوعية' : 'بدون إجازة') : '—'],
+                ['متاح سلفة الآن', summaryRow?.advanceCapRemaining == null ? 'مخفي' : fmtMoney(summaryRow.advanceCapRemaining, currency)],
+                ['سلف هذا الشهر', summaryRow?.advancesThisMonth == null ? 'مخفي' : fmtMoney(summaryRow.advancesThisMonth, currency)]
+              ].map(([k, v]) => (
+                <div key={k} className="rounded-xl border bg-slate-50 dark:bg-slate-800 p-2.5">
+                  <div className="text-slate-500 text-[11px]">{k}</div>
+                  <div className="font-extrabold mt-0.5">{v}</div>
+                </div>
+              ))}
+            </div>
+          )}
+          {tab === 'leave' && (
+            <div className="space-y-1.5 text-xs">
+              <div className="rounded-xl border bg-sky-50 dark:bg-sky-900/20 p-2.5 font-bold">
+                {summaryRow
+                  ? summaryRow.leavePolicy === 'MONTHLY_DAYS'
+                    ? `نظام الموظف: ${summaryRow.leaveAllowance} يوم إجازة في الشهر — مستخدم ${summaryRow.leaveUsed}، متبقي ${summaryRow.leaveRemaining}.`
+                    : summaryRow.leavePolicy === 'WEEKLY'
+                      ? `نظام الموظف: إجازة أسبوعية — أيام الراحة هذا الشهر ${summaryRow.restDays}، لا تُحسب غيابًا.`
+                      : 'نظام الموظف: بدون إجازة — يوم بلا بصمة يُحسب غيابًا.'
+                  : 'رصيد الإجازة غير متاح الآن.'}
+              </div>
+              {leaves.length === 0 && <div className="text-slate-500">لا توجد طلبات إجازة مسجلة.</div>}
+              {leaves.map((l, i) => (
+                <div key={i} className="p-2 rounded-lg border flex items-center justify-between gap-2">
+                  <span>{String(l.start_date || '').slice(0, 10)} — {String(l.end_date || '').slice(0, 10)}</span>
+                  <Chip cls="bg-slate-100 text-slate-600 border-slate-200">{String(l.status || '') === 'APPROVED' ? 'معتمدة' : String(l.status || '') === 'PENDING' ? 'بانتظار الاعتماد' : String(l.status || '') === 'REJECTED' ? 'مرفوضة' : 'حالة أخرى'}</Chip>
+                </div>
+              ))}
+            </div>
+          )}
           {tab === 'att' && (
             <div className="space-y-2">
               <div className="flex items-center gap-2">
@@ -608,27 +688,106 @@ function EmployeeDetailModal({ lang, currency, employee, canManage, onClose, onI
               <p className="text-[11px] text-slate-500">{ar ? 'سطور مسير الشهر (إجمالي/صافي/بوفيه/سلف) في صفحة مسير الرواتب.' : 'Monthly run lines (gross/net/buffet/advance) live on the payroll runs page.'}</p>
             </div>
           )}
-          {tab === 'points' && (
-            <div className="space-y-2 text-xs">
-              <div className="font-extrabold">{ar ? 'إجمالي النقاط:' : 'Total points:'} {detail?.pointsTotal ?? (employee.points_total ?? '—')}</div>
-              <p className="text-[11px] text-slate-500">{ar ? 'النقاط تقدير فقط — لا تدخل في الراتب حتى يطلب المدير ربطها بمكافأة. التفصيل حسب النوع في ترتيب النقاط (النظافة ← ترتيب النقاط).' : 'Points are recognition only — they do not enter salary until the manager asks to link them to a bonus. Breakdown by type is in the points ranking (Housekeeping → Points ranking).'}</p>
-            </div>
-          )}
-          {tab === 'buffet' && (
-            <div className="space-y-2 text-xs">
-              <div className="flex justify-between"><span>{ar ? 'رصيد البوفيه المستحق (على الحساب)' : 'Buffet balance due (on account)'}</span><b>{detail?.buffetBalance ? fmtMoney(detail.buffetBalance.remaining, currency) : '—'}</b></div>
-              {detail?.buffetBalance?.total != null && <div className="flex justify-between"><span>{ar ? 'إجمالي طلبات الموظف' : 'Total staff orders'}</span><b>{fmtMoney(detail.buffetBalance.total, currency)}</b></div>}
-              {detail?.buffetBalance?.paid != null && <div className="flex justify-between"><span>{ar ? 'مسدد' : 'Paid'}</span><b>{fmtMoney(detail.buffetBalance.paid, currency)}</b></div>}
-              <p className="text-[11px] text-slate-500">{ar ? 'رصيد البوفيه يظهر هنا كسطر مستقل دائماً — يُسوَّى نقداً أو يُخصم من الراتب في مسير الشهر، ولا يُدمج أبداً داخل رقم آخر.' : 'The buffet balance always shows here as its own line — settled in cash or deducted in the monthly payroll run, never merged into another figure.'}</p>
-            </div>
-          )}
         </>
-      )}
-      {canManage && (
-        <div className="flex justify-end">
-          <button onClick={() => onRevokeQr(employee)} className={btnGhost}>{ar ? 'إلغاء رمز QR الحالي' : 'Revoke current QR'}</button>
-        </div>
       )}
     </ModalShell>
   );
 };
+
+// ===== Manager quick actions from the employee file =====
+function QuickActionModal({ kind, employee, employees, currency, summaryRow, onClose, onDone }: {
+  kind: 'advance' | 'leave' | 'correct' | 'extra';
+  employee: Employee; employees: Employee[]; currency: string;
+  summaryRow?: ManagerSummaryRow; onClose: () => void; onDone: () => void;
+}) {
+  const today = new Date().toISOString().slice(0, 10);
+  const [amount, setAmount] = useState('');
+  const [reason, setReason] = useState('');
+  const [startDate, setStartDate] = useState(today);
+  const [endDate, setEndDate] = useState(today);
+  const [leaveType, setLeaveType] = useState('ANNUAL');
+  const [eventType, setEventType] = useState('IN');
+  const [eventTime, setEventTime] = useState('08:00');
+  const [coveredFor, setCoveredFor] = useState('');
+  const [shiftCode, setShiftCode] = useState('EVENING');
+  const [err, setErr] = useState('');
+  const [busy, setBusy] = useState(false);
+  const titles = { advance: 'سلفة جديدة', leave: 'تسجيل إجازة', correct: 'تصحيح حضور', extra: 'وردية إضافية' } as const;
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault(); setErr(''); setBusy(true);
+    try {
+      if (kind === 'advance') {
+        await apiFetch('/api/hr/advances', { method: 'POST', idempotent: true, body: JSON.stringify({ employeeId: employee.id, amount: Number(amount), installments: 1, reason }) });
+      } else if (kind === 'leave') {
+        await apiFetch('/api/hr/leaves', { method: 'POST', idempotent: true, body: JSON.stringify({ employeeId: employee.id, leaveType, startDate, endDate, reason }) });
+      } else if (kind === 'correct') {
+        await apiFetch('/api/hr/attendance/correct', { method: 'POST', idempotent: true, body: JSON.stringify({ employeeId: employee.id, eventDate: startDate, eventType, eventAt: `${startDate}T${eventTime}:00`, reason }) });
+      } else {
+        await apiFetch('/api/hr/extra-shifts', { method: 'POST', idempotent: true, body: JSON.stringify({ employeeId: employee.id, coveredForEmployeeId: coveredFor ? Number(coveredFor) : null, workDate: startDate, shiftCode, reason }) });
+      }
+      onDone();
+    } catch (e2) { setErr(errMessage(e2)); } finally { setBusy(false); }
+  };
+  return (
+    <ModalShell title={`${titles[kind]} — ${employee.full_name}`} onClose={onClose}>
+      <form onSubmit={submit} className="space-y-3">
+        {err && <div className="p-2.5 rounded-lg bg-rose-50 text-rose-700 text-xs font-semibold">{err}</div>}
+        {kind === 'advance' && (
+          <>
+            {summaryRow?.advanceCapRemaining != null && (
+              <div className="p-2.5 rounded-lg bg-amber-50 text-amber-800 text-xs font-bold">
+                المتاح له الآن حسب أيام حضوره: {fmtMoney(summaryRow.advanceCapRemaining, currency)}
+                {summaryRow.advancesThisMonth ? ` — سحب هذا الشهر ${fmtMoney(summaryRow.advancesThisMonth, currency)}` : ''}
+              </div>
+            )}
+            {field(`المبلغ (${currency})`, <input type="number" min={1} step="0.01" required className={inputCls} value={amount} onChange={(e) => setAmount(e.target.value)} />)}
+          </>
+        )}
+        {kind === 'leave' && (
+          <div className="grid grid-cols-3 gap-3">
+            {field('نوع الإجازة', (
+              <select className={inputCls} value={leaveType} onChange={(e) => setLeaveType(e.target.value)}>
+                <option value="ANNUAL">سنوية</option><option value="SICK">مرضية</option>
+                <option value="EMERGENCY">طارئة</option><option value="UNPAID">بدون أجر</option>
+              </select>
+            ))}
+            {field('من', <input type="date" required className={inputCls} value={startDate} onChange={(e) => setStartDate(e.target.value)} />)}
+            {field('إلى', <input type="date" required className={inputCls} value={endDate} onChange={(e) => setEndDate(e.target.value)} />)}
+          </div>
+        )}
+        {kind === 'correct' && (
+          <div className="grid grid-cols-3 gap-3">
+            {field('اليوم', <input type="date" required className={inputCls} value={startDate} onChange={(e) => setStartDate(e.target.value)} />)}
+            {field('النوع', (
+              <select className={inputCls} value={eventType} onChange={(e) => setEventType(e.target.value)}>
+                <option value="IN">دخول</option><option value="OUT">خروج</option>
+              </select>
+            ))}
+            {field('الوقت', <input type="time" required className={inputCls} value={eventTime} onChange={(e) => setEventTime(e.target.value)} />)}
+          </div>
+        )}
+        {kind === 'extra' && (
+          <div className="grid grid-cols-3 gap-3">
+            {field('اليوم', <input type="date" required className={inputCls} value={startDate} onChange={(e) => setStartDate(e.target.value)} />)}
+            {field('الوردية المغطاة', (
+              <select className={inputCls} value={shiftCode} onChange={(e) => setShiftCode(e.target.value)}>
+                {['MORNING', 'DAY', 'EVENING', 'NIGHT', 'SAHAR', 'SPLIT'].map((sh) => <option key={sh} value={sh}>{shiftLabel(sh, true)}</option>)}
+              </select>
+            ))}
+            {field('غطى بدل', (
+              <select className={inputCls} value={coveredFor} onChange={(e) => setCoveredFor(e.target.value)}>
+                <option value="">بدون تحديد</option>
+                {employees.filter((x) => x.id !== employee.id && x.employment_status === 'ACTIVE').map((x) => <option key={x.id} value={x.id}>{x.full_name}</option>)}
+              </select>
+            ))}
+          </div>
+        )}
+        {field('السبب', <input className={inputCls} value={reason} onChange={(e) => setReason(e.target.value)} placeholder="اكتب السبب باختصار" />)}
+        <div className="flex justify-end gap-2">
+          <button type="button" onClick={onClose} className={btnGhost}>إلغاء</button>
+          <button type="submit" disabled={busy} className={btnGold}>{busy ? '…' : 'حفظ'}</button>
+        </div>
+      </form>
+    </ModalShell>
+  );
+}
