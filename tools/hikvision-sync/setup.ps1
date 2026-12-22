@@ -1,0 +1,263 @@
+﻿# Kelany Hikvision Sync - one-click setup (Windows PowerShell 5.1).
+# Run it by double-clicking setup.bat in this folder. It:
+#   1) checks Node.js is installed (18+)
+#   2) asks for device IP / username / password / Kelany device token
+#      (password and token are typed masked and never printed)
+#   3) writes .env next to sync.mjs
+#   4) tests once with: node sync.mjs --once
+#   5) registers the scheduled task "Kelany Hikvision Sync" to run at
+#      logon (restart on failure every 1 minute, up to 999 times) and
+#      starts it now. Current user only - no admin rights needed.
+# Safe to re-run: existing .env values can be kept, the task is replaced.
+# NOTE: keep this file saved as UTF-8 WITH BOM, otherwise Windows
+# PowerShell 5.1 garbles the Arabic messages below.
+
+$ErrorActionPreference = 'Stop'
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
+$OutputEncoding = [System.Text.Encoding]::UTF8
+
+$Here = Split-Path -Parent $MyInvocation.MyCommand.Path
+if (-not $Here) { $Here = (Get-Location).Path }
+Set-Location $Here
+$EnvPath = Join-Path $Here '.env'
+$KelanyUrl = 'https://kelany-v3.vercel.app'
+$TaskName = 'Kelany Hikvision Sync'
+
+function Say-Ok([string]$Text)   { Write-Host $Text -ForegroundColor Green }
+function Say-Warn([string]$Text) { Write-Host $Text -ForegroundColor Yellow }
+function Say-Err([string]$Text)  { Write-Host $Text -ForegroundColor Red }
+function Say-Step([string]$Text) { Write-Host ''; Write-Host $Text -ForegroundColor Cyan }
+
+function ConvertTo-PlainText([System.Security.SecureString]$Secure) {
+    $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($Secure)
+    try { return [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) }
+    finally { [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+}
+
+function Read-Secret([string]$Prompt) {
+    while ($true) {
+        $plain = ConvertTo-PlainText (Read-Host $Prompt -AsSecureString)
+        if ($plain.Length -gt 0) { return $plain }
+        Say-Warn 'فاضي — اكتب تاني (أو Ctrl+C للخروج)'
+    }
+}
+
+function Test-IPv4([string]$Value) {
+    if ($Value -notmatch '^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$') { return $false }
+    foreach ($part in $Value.Split('.')) {
+        if ([int]$part -gt 255) { return $false }
+    }
+    return $true
+}
+
+function Read-EnvFile([string]$Path) {
+    $map = @{}
+    if (Test-Path $Path) {
+        foreach ($line in [System.IO.File]::ReadAllLines($Path, [System.Text.Encoding]::UTF8)) {
+            if ($line -match '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$') {
+                $map[$Matches[1]] = $Matches[2].Trim().Trim('"').Trim("'")
+            }
+        }
+    }
+    return $map
+}
+
+Write-Host ''
+Write-Host '=== ربط جهاز البصمة بكيلاني ===' -ForegroundColor Cyan
+Write-Host 'هسألك 3 حاجات بس: عنوان الجهاز، كلمة سره، ورمز كيلاني.'
+Write-Host 'كلمة السر والرمز مش هيظهروا وانت بتكتبهم، ومش هيتبعتوا لحد.'
+
+# ---------- 1) Node.js ----------
+$nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+if (-not $nodeCmd) {
+    Say-Err 'Node.js مش متثبت على الكمبيوتر ده، والمزامنة محتاجاه.'
+    Write-Host 'ثبّته من الموقع ده (اختار نسخة LTS):'
+    Write-Host '  https://nodejs.org'
+    Write-Host 'وبعد التثبيت شغّل setup.bat تاني.'
+    exit 1
+}
+$nodePath = $nodeCmd.Source
+$nodeVersion = [string](& node --version)
+$nodeMajor = 0
+if ($nodeVersion -match '^v(\d+)\.') { $nodeMajor = [int]$Matches[1] }
+if ($nodeMajor -lt 18) {
+    Say-Err ('نسخة Node.js اللي عندك قديمة: ' + $nodeVersion)
+    Write-Host 'ثبّت نسخة أحدث (LTS) من:'
+    Write-Host '  https://nodejs.org'
+    Write-Host 'وبعد التثبيت شغّل setup.bat تاني.'
+    exit 1
+}
+Say-Ok ('Node.js تمام: ' + $nodeVersion)
+
+# ---------- 2) Existing .env? ----------
+$oldEnv = Read-EnvFile $EnvPath
+$hasUsableEnv = (Test-IPv4 ([string]$oldEnv['DEVICE_IP'])) -and
+    ([string]$oldEnv['DEVICE_PASS']).Length -gt 0 -and
+    ([string]$oldEnv['DEVICE_TOKEN']).Length -gt 0 -and
+    ([string]$oldEnv['DEVICE_PASS']) -notmatch 'اكتب|الصق' -and
+    ([string]$oldEnv['DEVICE_TOKEN']) -notmatch 'اكتب|الصق'
+
+$keepExisting = $false
+if ($hasUsableEnv) {
+    Say-Step ('لقيت إعدادات موجودة أصلًا للجهاز: ' + [string]$oldEnv['DEVICE_IP'])
+    while ($true) {
+        Write-Host '  [1] أكمل بيها زي ما هي'
+        Write-Host '  [2] أدخل البيانات من جديد'
+        $choice = (Read-Host 'اختيارك (Enter = 1)').Trim()
+        if ($choice -eq '' -or $choice -eq '1') { $keepExisting = $true; break }
+        if ($choice -eq '2') { break }
+        Say-Warn 'اكتب 1 أو 2'
+    }
+}
+
+if (-not $keepExisting) {
+    # ---------- 3) Prompts ----------
+    Say-Step 'بيانات الجهاز:'
+    $deviceIp = ''
+    while (-not (Test-IPv4 $deviceIp)) {
+        $deviceIp = (Read-Host 'عنوان IP جهاز البصمة (مثال 192.168.1.100)').Trim()
+        if (-not (Test-IPv4 $deviceIp)) {
+            Say-Warn 'العنوان ده مش مظبوط — المفروض 4 أرقام بينهم نقط، زي 192.168.1.100'
+        }
+    }
+
+    $deviceUser = (Read-Host 'اسم مستخدم الجهاز (Enter = admin)').Trim()
+    if (-not $deviceUser) { $deviceUser = 'admin' }
+
+    $devicePass = Read-Secret 'كلمة سر الجهاز (مش هتظهر وانت بتكتب)'
+
+    Say-Step 'رمز الجهاز من كيلاني:'
+    Write-Host 'من كيلاني: الحضور والانصراف، تبويب أجهزة الحضور، إضافة جهاز، وانسخ الرمز.'
+    Write-Host 'لو كنت عملت الجهاز قبل كده والرمز ضاع: من نفس التبويب اعمل تجديد الرمز وانسخ الجديد.'
+    while ($true) {
+        $deviceToken = (Read-Secret 'الصق رمز الجهاز هنا بـ Ctrl+V (مش هيظهر)').Trim()
+        if ($deviceToken -match '^kdev_[A-Za-z0-9_-]+$') { break }
+        Say-Warn 'الرمز ده شكله مش رمز جهاز كيلاني (المفروض يبدأ بـ kdev_) — يمكن لصقت حاجة تانية.'
+        $choice = (Read-Host 'Enter = ألصق تاني، أو اكتب 2 = أكمل بيه زي ما هو').Trim()
+        if ($choice -eq '2') { break }
+    }
+
+    # ---------- 4) Write .env ----------
+    # Values are double-quoted: sync.mjs strips one leading/trailing
+    # quote, so passwords with spaces or symbols survive exactly.
+    $lines = @(
+        '# Kelany Hikvision sync - written by setup.bat. Contains secrets: do not share, do not commit.',
+        "DEVICE_IP=$deviceIp",
+        "DEVICE_USER=`"$deviceUser`"",
+        "DEVICE_PASS=`"$devicePass`"",
+        "KELANY_URL=$KelanyUrl",
+        "DEVICE_TOKEN=`"$deviceToken`"",
+        'POLL_SECONDS=30'
+    )
+    # Keep custom event-code settings from a previous .env, if any.
+    if ([string]$oldEnv['GRANTED_MINORS']) { $lines += ('GRANTED_MINORS=' + [string]$oldEnv['GRANTED_MINORS']) }
+    if ([string]$oldEnv['FAILED_MINORS'])  { $lines += ('FAILED_MINORS='  + [string]$oldEnv['FAILED_MINORS']) }
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($EnvPath, (($lines -join "`n") + "`n"), $utf8NoBom)
+    $devicePass = $null
+    $deviceToken = $null
+    Say-Ok 'اتحفظت الإعدادات في ملف .env (ما تبعتوش لحد).'
+}
+
+# ---------- 5) Stop a running copy, then test once ----------
+$existingTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+if ($existingTask -and $existingTask.State -eq 'Running') {
+    try {
+        Stop-ScheduledTask -TaskName $TaskName
+        Say-Warn 'وقفت النسخة اللي كانت شغالة، عشان تبدأ بالإعدادات دي.'
+        Start-Sleep -Seconds 2
+    } catch { }
+}
+# A stray environment variable would override .env inside sync.mjs.
+foreach ($name in 'DEVICE_IP', 'DEVICE_USER', 'DEVICE_PASS', 'DEVICE_TOKEN', 'KELANY_URL', 'POLL_SECONDS') {
+    if (Test-Path "Env:$name") { Remove-Item "Env:$name" }
+}
+
+Say-Step 'بجرّب الاتصال دلوقتي... (ممكن تاخد لحد دقيقتين، استنى)'
+$ErrorActionPreference = 'Continue'
+# Via cmd so stderr arrives as plain text lines, not PowerShell error records.
+$testOutput = [string](& cmd /c 'node sync.mjs --once 2>&1' | Out-String)
+$ErrorActionPreference = 'Stop'
+Write-Host $testOutput.Trim()
+
+# sync.mjs --once logs its result and exits 0 either way, so the
+# verdict comes from its output text (counts only, no secrets).
+$testOk = $testOutput -match 'كيلاني: جديد'
+$punchCount = -1
+if ($testOutput -match 'جهاز:\s*(\d+)\s*بصمة') { $punchCount = [int]$Matches[1] }
+$unmappedCount = 0
+if ($testOutput -match 'غير مرتبط\s*(\d+)') { $unmappedCount = [int]$Matches[1] }
+
+if ($testOk) {
+    if ($punchCount -gt 0) {
+        Say-Ok 'تمام! الاتصال بالجهاز وكيلاني شغال، والبصمات وصلت.'
+        if ($unmappedCount -gt 0) {
+            Say-Warn 'في بصمات لسه مش مربوطة بموظفين — اربطهم من كيلاني: أجهزة الحضور، بصمات غير مرتبطة.'
+        }
+    } else {
+        Say-Ok 'تمام! وصلت للجهاز بنجاح.'
+        Say-Warn 'بس مفيش بصمات في آخر 24 ساعة، فالرمز لسه ما اتجربش فعليًا.'
+        Write-Host 'بصم مرة على الجهاز دلوقتي، واستنى أقل من دقيقة، وشوف بصمتك في كيلاني (حضور اليوم، جنبها جهاز البصمة).'
+    }
+} else {
+    Say-Err 'التجربة ما نجحتش. السبب غالبًا واحد من دول:'
+    if ($testOutput -match 'كيلاني رفض رمز الجهاز|رمز الجهاز \(401\)') {
+        Write-Host 'رمز الجهاز غلط أو اتجدد بعد ما نسخته.'
+        Write-Host 'من كيلاني: أجهزة الحضور، تجديد الرمز، انسخ الجديد، وشغّل setup.bat تاني واختار إدخال البيانات من جديد.'
+    } elseif ($testOutput -match 'الجهاز رفض الدخول|الجهاز رد بخطأ HTTP 40[13]') {
+        Write-Host 'اسم مستخدم الجهاز أو كلمة سره غلط.'
+        Write-Host 'اتأكد منهم (نفس اللي بتدخل بيهم على الجهاز)، وشغّل setup.bat تاني واختار إدخال البيانات من جديد.'
+    } elseif ($testOutput -match 'fetch failed|timed out|TimeoutError|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|ENOTFOUND') {
+        Write-Host 'مش قادر أوصل للجهاز أو لكيلاني.'
+        Write-Host 'اتأكد إن الجهاز شغال، وإن عنوان IP صح، وإن الكمبيوتر والجهاز على نفس الشبكة، وإن النت شغال.'
+        Write-Host 'وبعدين شغّل setup.bat تاني.'
+    } else {
+        Write-Host 'بص على سطر الخطأ اللي فوق، وصلح السبب، وشغّل setup.bat تاني.'
+    }
+}
+
+# ---------- 6) Scheduled task: run at logon, start now ----------
+Say-Step 'بظبط التشغيل التلقائي مع تسجيل دخول الويندوز...'
+$taskOk = $false
+try {
+    $action = New-ScheduledTaskAction -Execute $nodePath -Argument 'sync.mjs' -WorkingDirectory $Here
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+    $settings = New-ScheduledTaskSettingsSet -RestartCount 999 `
+        -RestartInterval (New-TimeSpan -Minutes 1) `
+        -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+        -StartWhenAvailable -MultipleInstances IgnoreNew `
+        -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
+    $principal = New-ScheduledTaskPrincipal -UserId ($env:USERDOMAIN + '\' + $env:USERNAME) `
+        -LogonType Interactive -RunLevel Limited
+    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger `
+        -Settings $settings -Principal $principal -Force | Out-Null
+    Start-ScheduledTask -TaskName $TaskName
+    Start-Sleep -Seconds 3
+    $state = (Get-ScheduledTask -TaskName $TaskName).State
+    if ($state -eq 'Running') {
+        $taskOk = $true
+        Say-Ok 'المزامنة شغالة دلوقتي، وهتشتغل لوحدها كل مرة تسجل دخول الويندوز.'
+        Write-Host 'هتلاقي نافذة سودا مفتوحة فيها سطر كل 30 ثانية — سيبها مفتوحة، لو قفلتها المزامنة تقف لحد تسجيل الدخول الجاي.'
+        Write-Host 'لو كنت مشغّل sync.mjs يدوي في نافذة تانية من قبل، اقفل النافذة القديمة.'
+        if (-not $testOk) {
+            Say-Warn 'هي هتفضل تحاول كل 30 ثانية — بعد ما تصلح السبب اللي فوق، شغّل setup.bat تاني عشان تطبق الإعدادات الجديدة فورًا.'
+        }
+    } else {
+        Say-Warn ('المهمة اتسجلت بس حالتها دلوقتي: ' + $state)
+        Write-Host 'شغّل setup.bat تاني، ولو فضلت كده شغّل المزامنة يدوي من المجلد ده: node sync.mjs'
+    }
+} catch {
+    Say-Warn 'ما قدرتش أسجل مهمة التشغيل التلقائي على المستخدم ده.'
+    Write-Host ('السبب: ' + $_.Exception.Message)
+    Write-Host 'المزامنة نفسها تقدر تشغلها يدوي من المجلد ده وتسيب النافذة مفتوحة:'
+    Write-Host '  node sync.mjs'
+    Write-Host 'أو جرّب تشغّل setup.bat كمسؤول (كليك يمين، Run as administrator).'
+}
+
+Write-Host ''
+if ($testOk -and $taskOk) {
+    Say-Ok 'خلصنا. بصم على الجهاز وشوف بصمتك في كيلاني بعد أقل من دقيقة.'
+    exit 0
+}
+Say-Warn 'لسه في حاجة ناقصة فوق — صلحها وشغّل setup.bat تاني، هو آمن يتشغل أي عدد مرات.'
+exit 1
