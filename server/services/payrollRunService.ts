@@ -32,7 +32,7 @@ import {
 import { computeMonthAttendance, syncAttendanceLogs } from './attendanceService.ts';
 import { approvedExtraShiftsForMonth, nightDifferentialAmount } from './extraShiftService.ts';
 import { assertMonthOpen } from './monthCloseService.ts';
-import { nextInstallmentFor, recomputeAdvanceState, recordRecovery } from './advanceService.ts';
+import { nextInstallmentsFor, recomputeAdvanceState, recordRecovery } from './advanceService.ts';
 import { emitNotification } from './notificationService.ts';
 import { broadcastEvent } from '../ws.ts';
 
@@ -87,6 +87,12 @@ export interface PayrollLineRow {
   paid_container_id: number | null;
   paid_at: string | null;
   excluded: number;
+  advance_allocations_json?: string;
+  early_departure_deduction?: number;
+  late_waived?: number | boolean;
+  late_waiver_reason?: string;
+  late_waived_by?: number | null;
+  late_waived_at?: string | null;
 }
 
 export async function getRunOrThrow(db: Db, propertyId: number, runId: number): Promise<PayrollRunRow> {
@@ -148,20 +154,27 @@ async function upsertLine(
     extraShiftsAmount?: number;
     nightHours?: number;
     nightDifferentialAmount?: number;
+    advanceAllocationsJson?: string;
+    earlyDepartureDeduction?: number;
+    lateWaived?: boolean;
+    lateWaiverReason?: string;
+    lateWaivedBy?: number | null;
+    lateWaivedAt?: string | null;
     netSalary: number;
     payslipNumber: string;
   },
   preparedBy: number
 ): Promise<void> {
-  const deductions = roundMoney(values.lateDeduction + values.absenceDeduction);
+  const deductions = roundMoney(values.lateDeduction + (values.earlyDepartureDeduction ?? 0) + values.absenceDeduction);
   await db.prepare(
     `INSERT INTO payroll_entries (
        property_id, employee_id, period_month, base_salary, bonuses, advances, deductions, net_salary,
        status, created_by, run_id, allowances, overtime_amount, overtime_hours, late_minutes, late_deduction,
        absent_days, absence_deduction, buffet_deduction, advance_installment, advance_id, gross_salary,
        present_days, payslip_number, excluded, rest_days, paid_leave_days, leave_policy, shift_name, worked_hours,
-       extra_shifts_count, extra_shifts_amount, night_hours, night_differential_amount
-     ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, 'DRAFT', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, false, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       extra_shifts_count, extra_shifts_amount, night_hours, night_differential_amount,
+       advance_allocations_json, early_departure_deduction, late_waived, late_waiver_reason, late_waived_by, late_waived_at
+     ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, 'DRAFT', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, false, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(employee_id, period_month) DO UPDATE SET
        run_id = excluded.run_id, base_salary = excluded.base_salary, advances = excluded.advances,
        deductions = excluded.deductions, net_salary = excluded.net_salary, status = 'DRAFT',
@@ -179,14 +192,22 @@ async function upsertLine(
        extra_shifts_count = excluded.extra_shifts_count,
        extra_shifts_amount = excluded.extra_shifts_amount,
        night_hours = excluded.night_hours,
-       night_differential_amount = excluded.night_differential_amount`
+       night_differential_amount = excluded.night_differential_amount,
+       advance_allocations_json = excluded.advance_allocations_json,
+       early_departure_deduction = excluded.early_departure_deduction,
+       late_waived = excluded.late_waived,
+       late_waiver_reason = excluded.late_waiver_reason,
+       late_waived_by = excluded.late_waived_by,
+       late_waived_at = excluded.late_waived_at`
   ).run(
     propertyId, empId, run.period_month, values.baseSalary, values.advanceInstallment, deductions, values.netSalary,
     preparedBy, run.id, values.allowances, values.overtimeAmount, values.overtimeHours, values.lateMinutes,
     values.lateDeduction, values.absentDays, values.absenceDeduction, values.buffetDeduction,
     values.advanceInstallment, values.advanceId, values.grossSalary, values.presentDays, values.payslipNumber,
     values.restDays ?? 0, values.paidLeaveDays ?? 0, values.leavePolicy ?? '', values.shiftName ?? '', values.workedHours ?? 0,
-    values.extraShiftsCount ?? 0, values.extraShiftsAmount ?? 0, values.nightHours ?? 0, values.nightDifferentialAmount ?? 0
+    values.extraShiftsCount ?? 0, values.extraShiftsAmount ?? 0, values.nightHours ?? 0, values.nightDifferentialAmount ?? 0,
+    values.advanceAllocationsJson ?? '[]', values.earlyDepartureDeduction ?? 0, values.lateWaived ? true : false,
+    values.lateWaiverReason ?? '', values.lateWaivedBy ?? null, values.lateWaivedAt ?? null
   );
 }
 
@@ -213,7 +234,12 @@ export async function computeRunLines(
     const salary = await salaryOnDate(db, propertyId, emp.id, monthStart(run.period_month));
     const att = await computeMonthAttendance(db, propertyId, emp.id, run.period_month, settings);
     await syncAttendanceLogs(db, propertyId, emp.id, run.period_month, att);
-    const advance = await nextInstallmentFor(db, propertyId, emp.id);
+    const advancesDue = await nextInstallmentsFor(db, propertyId, emp.id);
+    const advanceTotal = roundMoney(advancesDue.reduce((sum, a) => sum + a.installment, 0));
+    const existingLine = await db
+      .prepare('SELECT late_waived, late_waiver_reason, late_waived_by, late_waived_at FROM payroll_entries WHERE property_id = ? AND employee_id = ? AND period_month = ?')
+      .get(propertyId, emp.id, run.period_month) as { late_waived?: number | boolean; late_waiver_reason?: string; late_waived_by?: number | null; late_waived_at?: string | null } | undefined;
+    const lateWaived = existingLine?.late_waived === true || Number(existingLine?.late_waived || 0) === 1;
     const buffetBalance =
       settings.buffetSettleDefault === 'payroll' ? (await staffBuffetBalance(db, propertyId, emp.id)).remaining : 0;
     // Shift coverage: only APPROVED extra shifts enter payroll, as
@@ -230,25 +256,34 @@ export async function computeRunLines(
       lateDays: att.lateDays,
       earlyDays: att.earlyDays,
       absentDays: att.absentDays,
-      advanceInstallment: advance?.installment ?? 0,
+      advanceInstallment: advanceTotal,
       buffetBalance,
       extraShiftsAmount: extra.amount,
       nightDifferentialAmount: nightAmount,
       settings
     });
+    const waivedLateAmount = lateWaived ? line.lateDeduction : 0;
+    const grossSalary = roundMoney(line.gross + waivedLateAmount);
+    const netSalary = roundMoney(line.net + waivedLateAmount);
     await upsertLine(db, propertyId, run, emp.id, {
       baseSalary: salary.baseSalary,
       allowances: line.allowances,
       overtimeAmount: line.overtimeAmount,
       overtimeHours,
       lateMinutes: line.lateMinutes,
-      lateDeduction: roundMoney(line.lateDeduction + line.earlyDepartureDeduction),
+      lateDeduction: lateWaived ? 0 : line.lateDeduction,
+      earlyDepartureDeduction: line.earlyDepartureDeduction,
+      lateWaived,
+      lateWaiverReason: lateWaived ? String(existingLine?.late_waiver_reason || '') : '',
+      lateWaivedBy: lateWaived ? existingLine?.late_waived_by ?? null : null,
+      lateWaivedAt: lateWaived ? existingLine?.late_waived_at ?? null : null,
       absentDays: att.absentDays,
       absenceDeduction: line.absenceDeduction,
       buffetDeduction: line.buffetDeduction,
       advanceInstallment: line.advanceInstallment,
-      advanceId: advance?.advance.id ?? null,
-      grossSalary: line.gross,
+      advanceId: advancesDue[0]?.advance.id ?? null,
+      advanceAllocationsJson: JSON.stringify(advancesDue.map((a) => ({ advanceId: a.advance.id, voucherNumber: a.advance.voucher_number, amount: a.installment }))),
+      grossSalary,
       presentDays: att.presentDays,
       restDays: att.restDays,
       paidLeaveDays: att.paidLeaveDays,
@@ -259,7 +294,7 @@ export async function computeRunLines(
       extraShiftsAmount: extra.amount,
       nightHours,
       nightDifferentialAmount: nightAmount,
-      netSalary: line.net,
+      netSalary,
       payslipNumber: `${run.voucher_number}/E${String(seq).padStart(2, '0')}`
     }, run.prepared_by);
   }
@@ -652,8 +687,18 @@ export async function payRun(
   }
   // Per-line effects: advance recoveries + buffet settlements.
   for (const line of lines) {
-    if (Number(line.advance_installment || 0) > 0 && line.advance_id) {
-      await recordRecovery(db, propertyId, line.advance_id, run.id, Number(line.advance_installment));
+    if (Number(line.advance_installment || 0) > 0) {
+      let allocations: Array<{ advanceId: number; amount: number }> = [];
+      try { allocations = JSON.parse(String(line.advance_allocations_json || '[]')); } catch { allocations = []; }
+      if (!allocations.length && line.advance_id) allocations = [{ advanceId: line.advance_id, amount: Number(line.advance_installment) }];
+      let left = roundMoney(Number(line.advance_installment || 0));
+      for (const alloc of allocations) {
+        if (left <= 0) break;
+        const take = roundMoney(Math.min(left, Number(alloc.amount || 0)));
+        if (take > 0) await recordRecovery(db, propertyId, Number(alloc.advanceId), run.id, take);
+        left = roundMoney(left - take);
+      }
+      if (left > 0 && allocations[0]) await recordRecovery(db, propertyId, Number(allocations[0].advanceId), run.id, left);
     }
     if (Number(line.buffet_deduction || 0) > 0) {
       await settleBuffetForLine(db, propertyId, run, line, actor);
@@ -904,7 +949,7 @@ export async function correctLine(
     input.presentDays !== undefined ? roundMoney(Number(input.presentDays)) : Number(line.present_days || 0),
     input.excluded !== undefined ? Boolean(input.excluded) : Boolean(line.excluded),
     input.paidContainerId !== undefined ? (input.paidContainerId ? Number(input.paidContainerId) : null) : line.paid_container_id,
-    roundMoney(num(input.lateDeduction, Number(line.late_deduction || 0)) + num(input.absenceDeduction, Number(line.absence_deduction || 0))),
+    roundMoney(num(input.lateDeduction, Number(line.late_deduction || 0)) + Number(line.early_departure_deduction || 0) + num(input.absenceDeduction, Number(line.absence_deduction || 0))),
     lineId, propertyId
   );
   await recalcRunTotals(db, propertyId, runId);
@@ -916,6 +961,54 @@ export async function correctLine(
     reason: input.reason,
     before: { grossSalary: before.gross_salary, netSalary: before.net_salary, advanceInstallment: before.advance_installment, buffetDeduction: before.buffet_deduction },
     after: { grossSalary: after.gross_salary, netSalary: after.net_salary, advanceInstallment: after.advance_installment, buffetDeduction: after.buffet_deduction }
+  });
+  return after;
+}
+
+// ---------- manager late-deduction waiver (DRAFT only) ----------
+
+/** Manager exempts one employee in one run from the late deduction.
+ *  Recorded late minutes stay untouched; only the money is waived,
+ *  with a mandatory reason in the audit log. */
+export async function waiveLateLine(
+  db: Db,
+  propertyId: number,
+  runId: number,
+  lineId: number,
+  reason: string,
+  actor: AuthUser
+): Promise<PayrollLineRow> {
+  if (actor.roleCode !== 'HOTEL_MANAGER' && actor.roleCode !== 'SYSTEM_ADMIN') {
+    throw hrError('FORBIDDEN', 'إعفاء خصم التأخير للمدير فقط', 403);
+  }
+  if (!String(reason || '').trim()) throw hrError('VALIDATION_ERROR', 'سبب إعفاء خصم التأخير مطلوب', 400);
+  const run = await getRunOrThrow(db, propertyId, runId);
+  if (run.status !== 'DRAFT') {
+    throw hrError('INVALID_RUN_STATE', `إعفاء التأخير قبل اعتماد المسير فقط — حالة ${run.voucher_number}: ${run.status}`, 409);
+  }
+  const line = await db.prepare('SELECT * FROM payroll_entries WHERE id = ? AND run_id = ? AND property_id = ?').get(lineId, runId, propertyId) as PayrollLineRow | undefined;
+  if (!line) throw hrError('NOT_FOUND', 'سطر المسير غير موجود', 404);
+  const waivedAmount = roundMoney(Number(line.late_deduction || 0));
+  await db.prepare(
+    `UPDATE payroll_entries SET
+       gross_salary = ?, net_salary = ?, late_deduction = 0, deductions = ?,
+       late_waived = ?, late_waiver_reason = ?, late_waived_by = ?, late_waived_at = ?
+     WHERE id = ? AND property_id = ?`
+  ).run(
+    roundMoney(Number(line.gross_salary || 0) + waivedAmount),
+    roundMoney(Number(line.net_salary || 0) + waivedAmount),
+    roundMoney(Number(line.absence_deduction || 0) + Number(line.early_departure_deduction || 0)),
+    true, String(reason).trim(), actor.id, nowSql(), lineId, propertyId
+  );
+  await recalcRunTotals(db, propertyId, runId);
+  const after = await db.prepare('SELECT * FROM payroll_entries WHERE id = ?').get(lineId) as unknown as PayrollLineRow;
+  await logHrArabic(db, {
+    propertyId, user: actor, action: 'PAYROLL_LATE_WAIVED', entityType: 'PAYROLL_RUN', entityId: run.id,
+    entityLabel: run.voucher_number,
+    messageAr: `المدير أعفى موظفًا من خصم التأخير ${waivedAmount} في مسير ${run.voucher_number} (دقائق التأخير المسجلة ${line.late_minutes} كما هي) — السبب: ${String(reason).trim()}`,
+    reason: String(reason).trim(),
+    before: { lateMinutes: line.late_minutes, lateDeduction: line.late_deduction, netSalary: line.net_salary },
+    after: { lateMinutes: after.late_minutes, lateDeduction: after.late_deduction, netSalary: after.net_salary }
   });
   return after;
 }
@@ -944,11 +1037,17 @@ export async function getPayslip(db: Db, propertyId: number, runId: number, empl
     .get(runId, employeeId, propertyId) as PayrollLineRow | undefined;
   if (!line) throw hrError('NOT_FOUND', 'لا يوجد سطر لهذا الموظف في المسير', 404);
   const emp = await getEmployeeOrThrow(db, propertyId, employeeId);
-  const advance = line.advance_id
-    ? (await db.prepare('SELECT voucher_number, amount, remaining FROM employee_advances WHERE id = ?').get(line.advance_id) as
-        | { voucher_number: string; amount: number; remaining: number }
-        | undefined)
-    : null;
+  let allocations: Array<{ advanceId: number; voucherNumber?: string; amount: number }> = [];
+  try { allocations = JSON.parse(String(line.advance_allocations_json || '[]')); } catch { allocations = []; }
+  if (!allocations.length && line.advance_id) allocations = [{ advanceId: line.advance_id, amount: Number(line.advance_installment || 0) }];
+  const advances = [] as Array<{ id: number; voucher_number: string; amount: number; remaining: number; deducted: number }>;
+  for (const alloc of allocations) {
+    const row = await db.prepare('SELECT id, voucher_number, amount, remaining FROM employee_advances WHERE id = ?').get(Number(alloc.advanceId)) as
+      | { id: number; voucher_number: string; amount: number; remaining: number }
+      | undefined;
+    if (row) advances.push({ ...row, deducted: roundMoney(Number(alloc.amount || 0)) });
+  }
+  const advance = advances[0] ?? null;
   let settingsSnapshot: HrSettings | null = null;
   try {
     settingsSnapshot = JSON.parse(run.settings_snapshot || '{}') as HrSettings;
@@ -960,6 +1059,7 @@ export async function getPayslip(db: Db, propertyId: number, runId: number, empl
     employee: { id: emp.id, employeeCode: emp.employee_code, fullName: emp.full_name, department: emp.department, jobTitle: emp.job_title },
     line,
     advance,
+    advances,
     settingsSnapshot,
     baseCurrency: await getBaseCurrency(db, propertyId)
   };

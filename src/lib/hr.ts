@@ -391,6 +391,9 @@ export interface PayrollLine {
   night_differential_amount?: number | null;
   late_minutes?: number;
   late_deduction?: number | null;
+  early_departure_deduction?: number | null;
+  late_waived?: number | boolean | null;
+  late_waiver_reason?: string | null;
   absent_days?: number;
   absence_deduction?: number | null;
   buffet_deduction?: number | null;

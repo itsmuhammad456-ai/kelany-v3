@@ -97,6 +97,18 @@ const FILES: PgMigrationFile[] = [
     name: 'schema-l.sql',
     ids: ['058'],
   },
+  {
+    // Migration 059 (attendance control permissions) ships separately.
+    file: 'schema-m.sql',
+    name: 'schema-m.sql',
+    ids: ['059'],
+  },
+  {
+    // Migration 060 (earned-days advance cap + late waiver).
+    file: 'schema-n.sql',
+    name: 'schema-n.sql',
+    ids: ['060'],
+  },
 ];
 
 export async function runPgMigrations(): Promise<string[]> {

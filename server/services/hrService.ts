@@ -53,6 +53,8 @@ export interface HrSettings {
   payDay: number;
   workdaysPerMonth: number;
   lateGraceMinutes: number;
+  /** Manager's choice: apply late deduction at all (default on). */
+  lateDeductionEnabled: boolean;
   lateDeductionMode: 'per_minute' | 'per_hour' | 'flat';
   latePerMinute: number;
   latePerHour: number;
@@ -65,6 +67,9 @@ export interface HrSettings {
   advanceMaxMonths: number;
   advanceMaxInstallments: number;
   advanceAllowMultiple: boolean;
+  /** Earned-days advance cap (Muhammad 2026-12-22), default on. */
+  advanceEarnedCapEnabled: boolean;
+  advanceEarnedDayDivisor: number;
   qrTokenDays: number;
   selfScanEnabled: boolean;
   duplicateWindowMinutes: number;
@@ -179,6 +184,7 @@ export async function getHrSettings(db: Db, propertyId: number): Promise<HrSetti
     payDay: Math.min(28, Math.max(1, await num('hr_pay_day', 28))),
     workdaysPerMonth: await num('hr_workdays_per_month', 30) || 30,
     lateGraceMinutes: await num('hr_late_grace_minutes', 15),
+    lateDeductionEnabled: await getSetting(db, propertyId, 'hr_late_deduction_enabled', '1') === '1',
     lateDeductionMode: mode === 'per_hour' || mode === 'flat' ? mode : 'per_minute',
     latePerMinute: await num('hr_late_deduction_per_minute', 0.5),
     latePerHour: await num('hr_late_deduction_per_hour', 25),
@@ -190,6 +196,8 @@ export async function getHrSettings(db: Db, propertyId: number): Promise<HrSetti
     advanceMaxMonths: await num('hr_advance_max_months', 1) || 1,
     advanceMaxInstallments: Math.max(1, await num('hr_advance_max_installments', 3)),
     advanceAllowMultiple: await getSetting(db, propertyId, 'hr_advance_allow_multiple', '0') === '1',
+    advanceEarnedCapEnabled: await getSetting(db, propertyId, 'hr_advance_earned_cap_enabled', '1') === '1',
+    advanceEarnedDayDivisor: Math.max(1, await num('hr_advance_earned_day_divisor', 30) || 30),
     qrTokenDays: await num('hr_qr_token_days', 90) || 90,
     selfScanEnabled: await getSetting(db, propertyId, 'hr_self_scan_enabled', '0') === '1',
     duplicateWindowMinutes: await num('hr_scan_duplicate_window_minutes', 5),
@@ -803,7 +811,7 @@ export function computeSalaryLine(input: SalaryLineInput): SalaryLineResult {
   const absenceDeduction = roundMoney(input.absentDays * absencePerDay);
   const lateMinutes = input.lateDays.reduce((sum, d) => sum + Math.max(0, d.minutes), 0);
   let lateDeduction = 0;
-  for (const d of input.lateDays) {
+  for (const d of s.lateDeductionEnabled === false ? [] : input.lateDays) {
     const mins = Math.max(0, d.minutes);
     if (mins <= 0) continue;
     let dayAmount = 0;

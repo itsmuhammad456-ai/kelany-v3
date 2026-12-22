@@ -11,13 +11,18 @@ import {
 import { getBaseCurrency } from './fxService.ts';
 import {
   assertBaseCurrencyContainer,
+  cairoToday,
   getEmployeeOrThrow,
   getHrSettings,
   hrError,
   logHrArabic,
+  monthEnd,
+  monthStart,
   nextHrVoucher,
-  nowSql
+  nowSql,
+  salaryOnDate
 } from './hrService.ts';
+import { computeMonthAttendance } from './attendanceService.ts';
 import { emitNotification } from './notificationService.ts';
 import { broadcastEvent } from '../ws.ts';
 
@@ -39,6 +44,12 @@ export interface AdvanceRow {
   disbursed_container_id: number | null;
   disbursed_journal_entry_id: number | null;
   requested_by: number;
+  earned_period_month?: string;
+  earned_days_at_request?: number;
+  earned_cap_amount?: number;
+  taken_before_amount?: number;
+  cap_override?: number | boolean;
+  cap_override_reason?: string;
   rejection_reason: string;
   created_at: string;
 }
@@ -73,6 +84,96 @@ export async function nextInstallmentFor(
   const isLast = adv.installments_paid + 1 >= adv.installments;
   const installment = isLast ? remaining : roundMoney(Math.min(adv.installment_amount, remaining));
   return { advance: adv, installment };
+}
+
+/** Every open advance's installment due this run (oldest first).
+ *  Earned-days advances are single-installment, so month-end deducts
+ *  everything drawn; older multi-installment advances keep theirs. */
+export async function nextInstallmentsFor(
+  db: Db,
+  propertyId: number,
+  employeeId: number
+): Promise<Array<{ advance: AdvanceRow; installment: number }>> {
+  const rows = await db
+    .prepare(
+      `SELECT * FROM employee_advances
+       WHERE property_id = ? AND employee_id = ? AND status IN ('DISBURSED','RECOVERING')
+       ORDER BY id ASC`
+    )
+    .all(propertyId, employeeId) as unknown as AdvanceRow[];
+  const out: Array<{ advance: AdvanceRow; installment: number }> = [];
+  for (const adv of rows) {
+    const remaining = roundMoney(adv.remaining);
+    if (remaining <= 0) continue;
+    const isLast = adv.installments_paid + 1 >= adv.installments;
+    out.push({ advance: adv, installment: isLast ? remaining : roundMoney(Math.min(adv.installment_amount, remaining)) });
+  }
+  return out;
+}
+
+export interface AdvanceEligibility {
+  employeeId: number;
+  periodMonth: string;
+  asOfDate: string;
+  enabled: boolean;
+  baseSalary: number;
+  divisor: number;
+  dailyRate: number;
+  attendedDays: number;
+  earnedCap: number;
+  takenThisMonth: number;
+  remaining: number;
+  canExceedCap: boolean;
+}
+
+/** Earned-days cap: (base ÷ divisor) × days actually attended so far
+ *  this month − advances already taken this month (pending counts, so
+ *  two requests cannot each pass against the same earned money). */
+export async function advanceEligibility(
+  db: Db,
+  propertyId: number,
+  employeeId: number,
+  user?: AuthUser,
+  asOfDate?: string
+): Promise<AdvanceEligibility> {
+  const emp = await getEmployeeOrThrow(db, propertyId, employeeId);
+  const settings = await getHrSettings(db, propertyId);
+  const today = asOfDate && /^\d{4}-\d{2}-\d{2}$/.test(asOfDate) ? asOfDate : cairoToday();
+  const periodMonth = today.slice(0, 7);
+  const salary = await salaryOnDate(db, propertyId, employeeId, today);
+  const baseSalary = roundMoney(salary.baseSalary || Number(emp.base_salary || 0));
+  const divisor = Math.max(1, settings.advanceEarnedDayDivisor || 30);
+  const dailyRate = roundMoney(baseSalary / divisor);
+  const att = await computeMonthAttendance(db, propertyId, employeeId, periodMonth, settings);
+  const attendedDays = att.days.filter(
+    (d) => d.date <= today && !!d.checkInAt && (d.status === 'PRESENT' || d.status === 'LATE')
+  ).length;
+  const earnedCap = settings.advanceEarnedCapEnabled
+    ? roundMoney((baseSalary / divisor) * attendedDays)
+    : roundMoney(settings.advanceMaxMonths * baseSalary);
+  const takenRow = await db
+    .prepare(
+      `SELECT COALESCE(SUM(amount), 0) AS total FROM employee_advances
+       WHERE property_id = ? AND employee_id = ?
+         AND status IN ('PENDING_APPROVAL','APPROVED','DISBURSED','RECOVERING','SETTLED')
+         AND COALESCE(NULLIF(earned_period_month, ''), substr(COALESCE(disbursed_at, created_at), 1, 7)) = ?`
+    )
+    .get(propertyId, employeeId, periodMonth) as { total: number };
+  const takenThisMonth = roundMoney(Number(takenRow.total || 0));
+  return {
+    employeeId,
+    periodMonth,
+    asOfDate: today,
+    enabled: settings.advanceEarnedCapEnabled,
+    baseSalary,
+    divisor,
+    dailyRate,
+    attendedDays,
+    earnedCap,
+    takenThisMonth,
+    remaining: roundMoney(Math.max(0, earnedCap - takenThisMonth)),
+    canExceedCap: !!user && (user.roleCode === 'HOTEL_MANAGER' || user.roleCode === 'SYSTEM_ADMIN' || user.permissions.includes('hr.advances.exceed_cap'))
+  };
 }
 
 /**
@@ -119,7 +220,7 @@ export async function recordRecovery(
 export async function requestAdvance(
   db: Db,
   propertyId: number,
-  input: { employeeId: number; amount: number; installments?: number; reason?: string },
+  input: { employeeId: number; amount: number; installments?: number; reason?: string; capOverrideReason?: string; asOfDate?: string },
   requester: AuthUser
 ): Promise<AdvanceRow> {
   const emp = await getEmployeeOrThrow(db, propertyId, input.employeeId);
@@ -137,6 +238,23 @@ export async function requestAdvance(
       409
     );
   }
+  const eligibility = await advanceEligibility(db, propertyId, emp.id, requester, input.asOfDate);
+  const overrideReason = String(input.capOverrideReason || '').trim();
+  const exceedsEarnedCap = settings.advanceEarnedCapEnabled && roundMoney(eligibility.takenThisMonth + amount) > eligibility.earnedCap;
+  if (exceedsEarnedCap && !eligibility.canExceedCap) {
+    throw hrError(
+      'ADVANCE_OVER_EARNED_CAP',
+      `السلفة تتجاوز المستحق عن أيام الحضور: الراتب ${eligibility.baseSalary} ÷ ${eligibility.divisor} × ${eligibility.attendedDays} يوم حضور = ${eligibility.earnedCap}، والمسحوب هذا الشهر ${eligibility.takenThisMonth}، والمتبقي ${eligibility.remaining} — التجاوز يحتاج صلاحية «تجاوز حد السلفة المستحقة»`,
+      409
+    );
+  }
+  if (exceedsEarnedCap && !overrideReason) {
+    throw hrError('ADVANCE_CAP_OVERRIDE_REASON_REQUIRED', 'تجاوز حد السلفة المستحقة يحتاج سببًا مسجلًا', 400);
+  }
+  const capOverride = exceedsEarnedCap && eligibility.canExceedCap;
+  if (settings.advanceEarnedCapEnabled && !capOverride && Number(input.installments || 1) > 1) {
+    throw hrError('ADVANCE_EARNED_SINGLE_INSTALLMENT', 'سلفة الراتب المستحق تُخصم كاملة من مرتب آخر الشهر — قسط واحد فقط', 409);
+  }
   const installments = Math.max(1, Math.min(Number(input.installments || 1), settings.advanceMaxInstallments));
   if (Number(input.installments || 1) > settings.advanceMaxInstallments) {
     throw hrError(
@@ -145,7 +263,7 @@ export async function requestAdvance(
       409
     );
   }
-  if (!settings.advanceAllowMultiple) {
+  if (!settings.advanceAllowMultiple && !settings.advanceEarnedCapEnabled) {
     const open = await openAdvanceFor(db, propertyId, emp.id);
     if (open) {
       throw hrError(
@@ -159,10 +277,11 @@ export async function requestAdvance(
   const installmentAmount = roundMoney(amount / installments);
   const res = await db
     .prepare(
-      `INSERT INTO employee_advances (property_id, voucher_number, employee_id, amount, installments, installment_amount, remaining, reason, status, requested_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', ?)`
+      `INSERT INTO employee_advances (property_id, voucher_number, employee_id, amount, installments, installment_amount, remaining, reason, status, requested_by, earned_period_month, earned_days_at_request, earned_cap_amount, taken_before_amount, cap_override, cap_override_reason)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', ?, ?, ?, ?, ?, ?, ?)`
     )
-    .run(propertyId, voucher, emp.id, amount, installments, installmentAmount, amount, String(input.reason || ''), requester.id);
+    .run(propertyId, voucher, emp.id, amount, installments, installmentAmount, amount, String(input.reason || ''), requester.id,
+      eligibility.periodMonth, eligibility.attendedDays, eligibility.earnedCap, eligibility.takenThisMonth, capOverride ? true : false, capOverride ? overrideReason : '');
   const id = Number(res.lastInsertRowid);
   const adv = await getAdvanceOrThrow(db, propertyId, id);
   await emitNotification(db, {
@@ -171,7 +290,7 @@ export async function requestAdvance(
     audience: { roleCode: 'HOTEL_MANAGER' },
     titleAr: `طلب سلفة جديد (${voucher})`,
     titleEn: `New Advance Request (${voucher})`,
-    bodyAr: `الموظف ${emp.full_name} طلب سلفة ${amount} على ${installments} قسط — ${String(input.reason || '')}`,
+    bodyAr: `الموظف ${emp.full_name} طلب سلفة ${amount} على ${installments} قسط — المستحق عن ${eligibility.attendedDays} يوم حضور ${eligibility.earnedCap} والمسحوب قبلها ${eligibility.takenThisMonth}${capOverride ? ` — تجاوز للحد بصلاحية، السبب: ${overrideReason}` : ''} — ${String(input.reason || '')}`,
     bodyEn: `${emp.full_name} requested an advance of ${amount} in ${installments} installments`,
     linkRoute: '/approvals',
     entityType: 'EMPLOYEE_ADVANCE',
@@ -182,7 +301,8 @@ export async function requestAdvance(
   await logHrArabic(db, {
     propertyId, user: requester, action: 'ADVANCE_REQUESTED', entityType: 'EMPLOYEE_ADVANCE', entityId: id,
     entityLabel: voucher, messageAr: `تم طلب سلفة ${voucher} للموظف ${emp.full_name} بقيمة ${amount} على ${installments} قسط — ${String(input.reason || '')}`,
-    after: { voucherNumber: voucher, amount, installments }
+    reason: capOverride ? overrideReason : undefined,
+    after: { voucherNumber: voucher, amount, installments, attendedDays: eligibility.attendedDays, earnedCap: eligibility.earnedCap, takenBefore: eligibility.takenThisMonth, capOverride, capOverrideReason: capOverride ? overrideReason : '' }
   });
   return adv;
 }

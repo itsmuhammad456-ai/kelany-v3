@@ -200,9 +200,23 @@ function AdvanceRequestModal({ lang, currency, employees, onClose, onDone }: {
   const [amount, setAmount] = useState('');
   const [installments, setInstallments] = useState('1');
   const [reason, setReason] = useState('');
+  const [capOverrideReason, setCapOverrideReason] = useState('');
+  const [eligibility, setEligibility] = useState<null | { enabled: boolean; baseSalary: number; divisor: number; dailyRate: number; attendedDays: number; earnedCap: number; takenThisMonth: number; remaining: number; canExceedCap: boolean }>(null);
+  const [eligLoading, setEligLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   const emp = employees.find((e) => String(e.id) === empId);
+  useEffect(() => {
+    if (!empId) { setEligibility(null); return; }
+    let alive = true;
+    setEligLoading(true);
+    apiFetch<{ eligibility: typeof eligibility }>(`/api/hr/advances/eligibility?employeeId=${empId}`)
+      .then((r) => { if (alive) setEligibility(r.eligibility); })
+      .catch((e) => { if (alive) setErr(errMessage(e)); })
+      .finally(() => { if (alive) setEligLoading(false); });
+    return () => { alive = false; };
+  }, [empId]);
+  const exceedsCap = !!eligibility?.enabled && Number(amount || 0) > eligibility.remaining;
   const installmentAmount = amount && Number(installments) > 0 ? Math.round((Number(amount) / Number(installments)) * 100) / 100 : 0;
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -212,7 +226,7 @@ function AdvanceRequestModal({ lang, currency, employees, onClose, onDone }: {
     try {
       const r = await apiFetch<{ advance?: Advance; voucherNumber?: string }>(
         '/api/hr/advances',
-        { method: 'POST', idempotent: true, body: JSON.stringify({ employeeId: Number(empId), amount: Number(amount), installments: Number(installments), reason: reason.trim() }) }
+        { method: 'POST', idempotent: true, body: JSON.stringify({ employeeId: Number(empId), amount: Number(amount), installments: eligibility?.enabled && !exceedsCap ? 1 : Number(installments), reason: reason.trim(), capOverrideReason: capOverrideReason.trim() }) }
       );
       const v = r.advance?.voucher_number || r.voucherNumber || '';
       onDone(ar ? `تم إرسال طلب السلفة ${v} للاعتماد — لم يتحرك أي مال بعد.` : `Advance request ${v} submitted for approval — no money moved yet.`);
@@ -227,7 +241,7 @@ function AdvanceRequestModal({ lang, currency, employees, onClose, onDone }: {
       <form onSubmit={submit} className="space-y-3">
         {err && <div className="p-2.5 rounded-lg bg-rose-50 text-rose-700 text-xs font-semibold">{err}</div>}
         <p className="text-[11px] text-slate-500">
-          {ar ? 'الحد: شهر واحد من الراتب الأساسي كحد أقصى، و3 أقساط كحد أقصى — وسلفة واحدة مفتوحة لكل موظف. الخادم يرفض ما يتجاوز الحد مع ذكر الحد.' : 'Cap: at most one month of base salary, at most 3 installments — and one open advance per employee. The server refuses anything above the cap, naming the cap.'}
+          {ar ? 'السلفة من الراتب المستحق عن أيام الحضور الفعلية هذا الشهر، وتُخصم كاملة من مرتب آخر الشهر. التجاوز يحتاج صلاحية وسببًا مسجلًا.' : 'The advance draws on salary earned by actual attendance this month and is deducted in full at month-end. Exceeding it needs permission and a recorded reason.'}
         </p>
         {field(ar ? 'الموظف' : 'Employee', (
           <select className={inputCls} value={empId} onChange={(e) => setEmpId(e.target.value)}>
@@ -237,13 +251,28 @@ function AdvanceRequestModal({ lang, currency, employees, onClose, onDone }: {
             ))}
           </select>
         ))}
-        {emp && emp.base_salary != null && (
-          <div className="text-[11px] text-slate-500">{ar ? 'الحد الأقصى للسلفة (راتب شهر):' : 'Maximum advance (one month salary):'} <b>{fmtMoney(emp.base_salary, currency)}</b></div>
+        {eligLoading && <div className="text-[11px] text-slate-500">{ar ? 'جاري حساب المستحق…' : 'Calculating earned amount…'}</div>}
+        {eligibility && (
+          <div className="grid grid-cols-3 gap-2 text-center">
+            {[
+              [ar ? 'الراتب' : 'Salary', fmtMoney(eligibility.baseSalary, currency)],
+              [ar ? 'أجر اليوم' : 'Daily rate', fmtMoney(eligibility.dailyRate, currency)],
+              [ar ? 'أيام الحضور' : 'Attended days', String(eligibility.attendedDays)],
+              [ar ? 'الحد المتاح للسلفة' : 'Earned cap', fmtMoney(eligibility.earnedCap, currency)],
+              [ar ? 'المسحوب قبل كده' : 'Already taken', fmtMoney(eligibility.takenThisMonth, currency)],
+              [ar ? 'المتبقي' : 'Remaining', fmtMoney(eligibility.remaining, currency)]
+            ].map(([label, value]) => (
+              <div key={label} className="rounded-lg border bg-slate-50 dark:bg-slate-800 px-2 py-1.5">
+                <div className="text-[10px] font-bold text-slate-500">{label}</div>
+                <div className="text-sm font-black">{value}</div>
+              </div>
+            ))}
+          </div>
         )}
         <div className="grid grid-cols-2 gap-3">
           {field(ar ? `المبلغ (${currency})` : `Amount (${currency})`, <input type="number" min={1} step="0.01" className={inputCls} value={amount} onChange={(e) => setAmount(e.target.value)} />)}
           {field(ar ? 'عدد الأقساط (1–3)' : 'Installments (1–3)', (
-            <select className={inputCls} value={installments} onChange={(e) => setInstallments(e.target.value)}>
+            <select className={inputCls} value={eligibility?.enabled && !exceedsCap ? '1' : installments} disabled={!!eligibility?.enabled && !exceedsCap} onChange={(e) => setInstallments(e.target.value)}>
               {[1, 2, 3].map((n) => <option key={n} value={n}>{n}</option>)}
             </select>
           ))}
@@ -251,10 +280,19 @@ function AdvanceRequestModal({ lang, currency, employees, onClose, onDone }: {
         {amount && (
           <div className="text-xs font-bold">{ar ? 'قسط شهري تقريبي:' : 'Monthly installment (approx):'} {fmtMoney(installmentAmount, currency)} {ar ? '— القسط الأخير يمتص فروق التقريب' : '— last installment absorbs rounding'}</div>
         )}
+        {exceedsCap && eligibility && (
+          <div className="p-2.5 rounded-lg bg-rose-50 text-rose-700 text-xs font-semibold">
+            {ar ? `المبلغ يتجاوز المتبقي المستحق (${fmtMoney(eligibility.remaining, currency)}).` : `Amount exceeds the earned remainder (${fmtMoney(eligibility.remaining, currency)}).`}
+            {eligibility.canExceedCap
+              ? (ar ? ' عندك صلاحية التجاوز — اكتب السبب.' : ' You may exceed it — record the reason.')
+              : (ar ? ' التجاوز يحتاج صلاحية «تجاوز حد السلفة المستحقة».' : ' Exceeding needs the exceed-cap permission.')}
+          </div>
+        )}
+        {exceedsCap && eligibility?.canExceedCap && field(ar ? 'سبب تجاوز الحد (مطلوب)' : 'Cap override reason (required)', <textarea rows={2} className={inputCls} value={capOverrideReason} onChange={(e) => setCapOverrideReason(e.target.value)} />)}
         {field(ar ? 'السبب' : 'Reason', <textarea rows={2} className={inputCls} value={reason} onChange={(e) => setReason(e.target.value)} placeholder={ar ? 'سبب السلفة…' : 'Reason for the advance…'} />)}
         <div className="flex justify-end gap-2">
           <button type="button" onClick={onClose} className={btnGhost}>{ar ? 'إلغاء' : 'Cancel'}</button>
-          <button type="submit" disabled={busy} className={btnGold}>{busy ? '…' : ar ? 'إرسال للاعتماد' : 'Submit for approval'}</button>
+          <button type="submit" disabled={busy || eligLoading || (exceedsCap && !eligibility?.canExceedCap) || (exceedsCap && !capOverrideReason.trim())} className={btnGold}>{busy ? '…' : ar ? 'إرسال للاعتماد' : 'Submit for approval'}</button>
         </div>
       </form>
     </ModalShell>

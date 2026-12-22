@@ -345,6 +345,7 @@ export async function getEffectiveSettings(db: Db, propertyId: number) {
       hr_pay_day: settings.hr_pay_day ?? '28',
       hr_workdays_per_month: settings.hr_workdays_per_month ?? '30',
       hr_late_grace_minutes: settings.hr_late_grace_minutes ?? '15',
+      hr_late_deduction_enabled: settings.hr_late_deduction_enabled ?? '1',
       hr_late_deduction_mode: settings.hr_late_deduction_mode ?? 'per_minute',
       hr_late_deduction_per_minute: settings.hr_late_deduction_per_minute ?? '0.5',
       hr_late_deduction_per_hour: settings.hr_late_deduction_per_hour ?? '25',
@@ -356,6 +357,8 @@ export async function getEffectiveSettings(db: Db, propertyId: number) {
       hr_advance_max_months: settings.hr_advance_max_months ?? '1',
       hr_advance_max_installments: settings.hr_advance_max_installments ?? '3',
       hr_advance_allow_multiple: settings.hr_advance_allow_multiple ?? '0',
+      hr_advance_earned_cap_enabled: settings.hr_advance_earned_cap_enabled ?? '1',
+      hr_advance_earned_day_divisor: settings.hr_advance_earned_day_divisor ?? '30',
       hr_qr_token_days: settings.hr_qr_token_days ?? '90',
       hr_self_scan_enabled: settings.hr_self_scan_enabled ?? '0',
       hr_scan_duplicate_window_minutes: settings.hr_scan_duplicate_window_minutes ?? '5',
@@ -461,10 +464,10 @@ const KV_FIELDS = ['half_day_percent', 'extra_bed_price', 'tentative_hold_hours'
   'hk_max_rooms_per_housekeeper_per_shift', 'hk_default_deadline_time', 'hk_sla_minutes_turnover', 'hk_zones', 'hk_require_clean_for_checkin',
   // HR rules (migration 037, design §3.1) — without these, PUT /api/settings
   // silently drops every hr_* key and the Settings → HR section is a no-op.
-  'hr_pay_day', 'hr_workdays_per_month', 'hr_late_grace_minutes', 'hr_late_deduction_mode',
+  'hr_pay_day', 'hr_workdays_per_month', 'hr_late_grace_minutes', 'hr_late_deduction_enabled', 'hr_late_deduction_mode',
   'hr_late_deduction_per_minute', 'hr_late_deduction_per_hour', 'hr_late_flat_amount', 'hr_late_max_per_day',
   'hr_absence_deduction_per_day', 'hr_overtime_enabled', 'hr_overtime_rate_per_hour',
-  'hr_advance_max_months', 'hr_advance_max_installments', 'hr_advance_allow_multiple',
+  'hr_advance_max_months', 'hr_advance_max_installments', 'hr_advance_allow_multiple', 'hr_advance_earned_cap_enabled', 'hr_advance_earned_day_divisor',
   'hr_qr_token_days', 'hr_self_scan_enabled', 'hr_scan_duplicate_window_minutes', 'hr_auto_checkout_time',
   'hr_buffet_settle_default',
   'hr_shift_start_MORNING', 'hr_shift_start_DAY', 'hr_shift_start_EVENING', 'hr_shift_start_NIGHT',
@@ -619,6 +622,7 @@ export async function updateEffectiveSettings(
   if (kv.hr_overtime_rate_per_hour !== undefined) kv.hr_overtime_rate_per_hour = String(clamp(Number(kv.hr_overtime_rate_per_hour), 0, 1000, 'hr_overtime_rate_per_hour'));
   if (kv.hr_advance_max_months !== undefined) kv.hr_advance_max_months = String(clamp(Number(kv.hr_advance_max_months), 0, 12, 'hr_advance_max_months'));
   if (kv.hr_advance_max_installments !== undefined) kv.hr_advance_max_installments = String(clamp(Math.round(Number(kv.hr_advance_max_installments)), 1, 12, 'hr_advance_max_installments'));
+  if (kv.hr_advance_earned_day_divisor !== undefined) kv.hr_advance_earned_day_divisor = String(clamp(Math.round(Number(kv.hr_advance_earned_day_divisor)), 1, 31, 'hr_advance_earned_day_divisor'));
   if (kv.hr_qr_token_days !== undefined) kv.hr_qr_token_days = String(clamp(Math.round(Number(kv.hr_qr_token_days)), 1, 365, 'hr_qr_token_days'));
   if (kv.hr_scan_duplicate_window_minutes !== undefined) kv.hr_scan_duplicate_window_minutes = String(clamp(Math.round(Number(kv.hr_scan_duplicate_window_minutes)), 0, 60, 'hr_scan_duplicate_window_minutes'));
   if (kv.hr_buffet_settle_default !== undefined && !['payroll', 'cash'].includes(kv.hr_buffet_settle_default)) throw new Error('INVALID_SETTING_hr_buffet_settle_default');
@@ -655,7 +659,7 @@ export async function updateEffectiveSettings(
   hrNum('hr_risk_high_threshold', 1, 31, true);
   if (kv.hr_salary_rounding !== undefined && !['cent', 'pound', 'five'].includes(kv.hr_salary_rounding)) throw new Error('INVALID_SETTING_hr_salary_rounding');
   if (kv.hr_auto_checkout_mode !== undefined && !['shift_end', 'fixed_time'].includes(kv.hr_auto_checkout_mode)) throw new Error('INVALID_SETTING_hr_auto_checkout_mode');
-  for (const k of ['hr_overtime_enabled', 'hr_advance_allow_multiple', 'hr_self_scan_enabled', 'hr_early_departure_enabled']) {
+  for (const k of ['hr_overtime_enabled', 'hr_advance_allow_multiple', 'hr_advance_earned_cap_enabled', 'hr_late_deduction_enabled', 'hr_self_scan_enabled', 'hr_early_departure_enabled']) {
     if (kv[k] !== undefined) {
       const v = String(kv[k]).trim().toLowerCase();
       if (['1', 'true'].includes(v)) kv[k] = '1';

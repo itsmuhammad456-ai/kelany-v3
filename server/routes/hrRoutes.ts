@@ -33,6 +33,7 @@ import { attendanceRisks, teamMonthMatrix } from '../services/teamMatrixService.
 import { bulkDecideHrApprovals, listPendingHrApprovals } from '../services/hrBulkApprovalService.ts';
 import { closeMonth, monthReview, reopenMonth } from '../services/monthCloseService.ts';
 import {
+  advanceEligibility,
   cancelAdvance,
   disburseAdvance,
   getAdvanceOrThrow,
@@ -58,7 +59,8 @@ import {
   prepareSubmit,
   recomputeRun,
   reopenRejectedRun,
-  reverseRun
+  reverseRun,
+  waiveLateLine
 } from '../services/payrollRunService.ts';
 import { getHrSettings, monthStart, nextMonthStart } from '../services/hrService.ts';
 import { listGeofenceAttempts } from '../services/myBoardService.ts';
@@ -86,7 +88,7 @@ function redactRun(detail: { run: Record<string, unknown>; lines: Array<Record<s
   delete run.net_total;
   const lines = detail.lines.map((l) => {
     const c = { ...l };
-    for (const k of ['base_salary', 'allowances', 'gross_salary', 'net_salary', 'overtime_amount', 'late_deduction', 'absence_deduction', 'buffet_deduction', 'advance_installment', 'bonuses', 'advances', 'deductions', 'extra_shifts_amount', 'night_differential_amount']) delete c[k];
+    for (const k of ['base_salary', 'allowances', 'gross_salary', 'net_salary', 'overtime_amount', 'late_deduction', 'absence_deduction', 'buffet_deduction', 'advance_installment', 'bonuses', 'advances', 'deductions', 'extra_shifts_amount', 'night_differential_amount', 'early_departure_deduction', 'advance_allocations_json']) delete c[k];
     return c;
   });
   return { run, lines };
@@ -577,6 +579,12 @@ hrRouter.get('/hr/advances', requireAuth, requirePermission('hr.view'), async (r
   res.json({ advances: rows });
 });
 
+hrRouter.get('/hr/advances/eligibility', requireAuth, requirePermission('hr.advances.request'), async (req: AuthedRequest, res) => {
+  const db = getDb();
+  const eligibility = await advanceEligibility(db, req.user!.propertyId, Number(req.query.employeeId), req.user!);
+  res.json({ eligibility });
+});
+
 hrRouter.post('/hr/advances', requireAuth, requirePermission('hr.advances.request'), async (req: AuthedRequest, res) => {
   await runIdempotent(req, res, async (db) => {
     const b = req.body || {};
@@ -584,7 +592,8 @@ hrRouter.post('/hr/advances', requireAuth, requirePermission('hr.advances.reques
       employeeId: Number(b.employeeId),
       amount: Number(b.amount),
       installments: b.installments !== undefined ? Number(b.installments) : 1,
-      reason: String(b.reason || '')
+      reason: String(b.reason || ''),
+      capOverrideReason: String(b.capOverrideReason || '')
     }, req.user!);
     const emp = await getEmployeeOrThrow(db, req.user!.propertyId, adv.employee_id);
     const approval = await createApprovalRequest(db, {
@@ -594,7 +603,7 @@ hrRouter.post('/hr/advances', requireAuth, requirePermission('hr.advances.reques
       entityId: adv.id,
       amount: adv.amount,
       currency: 'EGP',
-      reason: `سلفة ${adv.voucher_number} للموظف ${emp.full_name} — ${adv.amount} على ${adv.installments} قسط (${adv.installment_amount}/قسط) — ${adv.reason || ''}`,
+      reason: `سلفة ${adv.voucher_number} للموظف ${emp.full_name} — ${adv.amount} على ${adv.installments} قسط (${adv.installment_amount}/قسط) — المستحق عن ${adv.earned_days_at_request ?? 0} يوم حضور ${adv.earned_cap_amount ?? 0} والمسحوب قبلها ${adv.taken_before_amount ?? 0}${adv.cap_override ? ` — تجاوز للحد بصلاحية، السبب: ${adv.cap_override_reason || ''}` : ''} — ${adv.reason || ''}`,
       payload: { advanceId: adv.id, employeeId: adv.employee_id, installments: adv.installments, installmentAmount: adv.installment_amount, voucherNumber: adv.voucher_number },
       requestedBy: req.user!.id
     });
@@ -811,12 +820,23 @@ hrRouter.put('/hr/payroll/runs/:id/lines/:lineId', requireAuth, requirePermissio
   });
 });
 
+hrRouter.post('/hr/payroll/runs/:id/lines/:lineId/waive-late', requireAuth, requirePermission('hr.payroll.prepare'), async (req: AuthedRequest, res) => {
+  if (!isManager(req.user!)) {
+    res.status(403).json({ error: 'FORBIDDEN', message: 'إعفاء خصم التأخير للمدير فقط' });
+    return;
+  }
+  await runIdempotent(req, res, async (db) => {
+    const line = await waiveLateLine(db, req.user!.propertyId, Number(req.params.id), Number(req.params.lineId), String(req.body?.reason || ''), req.user!);
+    return { body: { line } };
+  });
+});
+
 hrRouter.get('/hr/payroll/runs/:id/payslip/:employeeId', requireAuth, requirePermission('hr.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const slip = await getPayslip(db, req.user!.propertyId, Number(req.params.id), Number(req.params.employeeId));
   if (!canViewSalaries(req.user!)) {
     const line = { ...(slip.line as unknown as Record<string, unknown>) };
-    for (const k of ['base_salary', 'allowances', 'gross_salary', 'net_salary', 'overtime_amount', 'late_deduction', 'absence_deduction', 'buffet_deduction', 'advance_installment']) delete line[k];
+    for (const k of ['base_salary', 'allowances', 'gross_salary', 'net_salary', 'overtime_amount', 'late_deduction', 'early_departure_deduction', 'absence_deduction', 'buffet_deduction', 'advance_installment', 'advance_allocations_json']) delete line[k];
     res.json({ payslip: { ...slip, line } });
     return;
   }

@@ -18,6 +18,14 @@ async function bootFresh(): Promise<{ baseUrl: string; close: () => Promise<void
   bootN += 1;
   const dbPath = path.resolve(`./data/kelany-appr-corr-${Date.now()}-${bootN}.db`);
   const app = createApp({ dbPath, seed: true });
+  // Legacy advance scenarios predate the earned-days cap (migration
+  // 060, covered in advance_earned_cap.test.ts) — cap off here.
+  {
+    const db0 = getDb();
+    const pid0 = (db0.prepare('SELECT id FROM properties LIMIT 1').get() as { id: number }).id;
+    db0.prepare(`INSERT INTO hotel_settings (property_id, setting_key, setting_value) VALUES (?, 'hr_advance_earned_cap_enabled', '0')
+      ON CONFLICT(property_id, setting_key) DO UPDATE SET setting_value = '0'`).run(pid0);
+  }
   const server = http.createServer(app);
   setupWebSocket(server);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));

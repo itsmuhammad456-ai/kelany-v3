@@ -175,13 +175,13 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
       },
       hr: {
         hr_pay_day: Number(s.hr_pay_day ?? 28), hr_workdays_per_month: Number(s.hr_workdays_per_month ?? 30),
-        hr_late_grace_minutes: Number(s.hr_late_grace_minutes ?? 15), hr_late_deduction_mode: s.hr_late_deduction_mode || 'per_minute',
+        hr_late_grace_minutes: Number(s.hr_late_grace_minutes ?? 15), hr_late_deduction_enabled: s.hr_late_deduction_enabled !== '0', hr_late_deduction_mode: s.hr_late_deduction_mode || 'per_minute',
         hr_late_deduction_per_minute: Number(s.hr_late_deduction_per_minute ?? 0.5), hr_late_deduction_per_hour: Number(s.hr_late_deduction_per_hour ?? 25),
         hr_late_flat_amount: Number(s.hr_late_flat_amount ?? 50), hr_late_max_per_day: Number(s.hr_late_max_per_day ?? 200),
         hr_absence_deduction_per_day: s.hr_absence_deduction_per_day ?? '',
         hr_overtime_enabled: s.hr_overtime_enabled === '1', hr_overtime_rate_per_hour: Number(s.hr_overtime_rate_per_hour ?? 30),
         hr_advance_max_months: Number(s.hr_advance_max_months ?? 1), hr_advance_max_installments: Number(s.hr_advance_max_installments ?? 3),
-        hr_advance_allow_multiple: s.hr_advance_allow_multiple === '1', hr_qr_token_days: Number(s.hr_qr_token_days ?? 90),
+        hr_advance_allow_multiple: s.hr_advance_allow_multiple === '1', hr_advance_earned_cap_enabled: s.hr_advance_earned_cap_enabled !== '0', hr_advance_earned_day_divisor: Number(s.hr_advance_earned_day_divisor ?? 30), hr_qr_token_days: Number(s.hr_qr_token_days ?? 90),
         hr_self_scan_enabled: s.hr_self_scan_enabled === '1', hr_scan_duplicate_window_minutes: Number(s.hr_scan_duplicate_window_minutes ?? 5),
         hr_auto_checkout_time: s.hr_auto_checkout_time || '23:59', hr_buffet_settle_default: s.hr_buffet_settle_default || 'payroll',
         // Geofence (migration 039 track) — hotel coordinates + radius
@@ -266,6 +266,7 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
       settings.hr_pay_day = String(Math.min(28, Math.max(1, Number(form.hr_pay_day ?? 28))));
       settings.hr_workdays_per_month = String(Number(form.hr_workdays_per_month ?? 30));
       settings.hr_late_grace_minutes = String(Number(form.hr_late_grace_minutes ?? 15));
+      settings.hr_late_deduction_enabled = form.hr_late_deduction_enabled ? '1' : '0';
       settings.hr_late_deduction_mode = String(form.hr_late_deduction_mode || 'per_minute');
       settings.hr_late_deduction_per_minute = String(Number(form.hr_late_deduction_per_minute ?? 0.5));
       settings.hr_late_deduction_per_hour = String(Number(form.hr_late_deduction_per_hour ?? 25));
@@ -277,6 +278,8 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
       settings.hr_advance_max_months = String(Number(form.hr_advance_max_months ?? 1));
       settings.hr_advance_max_installments = String(Number(form.hr_advance_max_installments ?? 3));
       settings.hr_advance_allow_multiple = form.hr_advance_allow_multiple ? '1' : '0';
+      settings.hr_advance_earned_cap_enabled = form.hr_advance_earned_cap_enabled ? '1' : '0';
+      settings.hr_advance_earned_day_divisor = String(Number(form.hr_advance_earned_day_divisor ?? 30));
       settings.hr_qr_token_days = String(Number(form.hr_qr_token_days ?? 90));
       settings.hr_self_scan_enabled = form.hr_self_scan_enabled ? '1' : '0';
       settings.hr_scan_duplicate_window_minutes = String(Number(form.hr_scan_duplicate_window_minutes ?? 5));
@@ -569,6 +572,7 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
           {!canHrSettings && <p className="text-[11px] text-amber-700 mb-2">{ar ? 'التعديل بصلاحية إدارة إعدادات الموارد البشرية فقط.' : 'Editing needs the HR settings permission.'}</p>}
           {row(ar ? 'يوم صرف الراتب من الشهر' : 'Pay day of month', `${Number(s.hr_pay_day ?? 28)}`)}
           {row(ar ? 'أيام العمل في الشهر (مقسوم الراتب اليومي)' : 'Workdays per month (daily-rate divisor)', `${Number(s.hr_workdays_per_month ?? 30)}`)}
+          {row(ar ? 'تفعيل خصم التأخير' : 'Late deduction enabled', boolBadge(s.hr_late_deduction_enabled !== '0'))}
           {row(ar ? 'فترة السماح للتأخير (دقيقة)' : 'Late grace (minutes)', `${Number(s.hr_late_grace_minutes ?? 15)}`)}
           {row(ar ? 'طريقة خصم التأخير' : 'Late deduction mode', (s.hr_late_deduction_mode || 'per_minute') === 'per_minute' ? (ar ? 'لكل دقيقة' : 'Per minute') : (s.hr_late_deduction_mode === 'per_hour' ? (ar ? 'لكل ساعة' : 'Per hour') : (ar ? 'مبلغ ثابت لليوم' : 'Flat per day')))}
           {row(ar ? `خصم الدقيقة المتأخرة (${data.fxPolicy.baseCurrency})` : `Late deduction per minute (${data.fxPolicy.baseCurrency})`, `${Number(s.hr_late_deduction_per_minute ?? 0.5)}`)}
@@ -580,6 +584,8 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
           {row(ar ? 'أقصى سلفة (× الراتب الأساسي)' : 'Max advance (× base salary)', `${Number(s.hr_advance_max_months ?? 1)}`)}
           {row(ar ? 'أقصى أقساط للسلفة' : 'Max advance installments', `${Number(s.hr_advance_max_installments ?? 3)}`)}
           {row(ar ? 'سلف مفتوحة متعددة للموظف' : 'Multiple open advances per employee', boolBadge(s.hr_advance_allow_multiple === '1'))}
+          {row(ar ? 'حد السلفة بأيام الحضور المستحقة' : 'Earned-days advance cap', boolBadge(s.hr_advance_earned_cap_enabled !== '0'))}
+          {row(ar ? 'مقسوم أجر اليوم للسلفة' : 'Advance daily-rate divisor', `${Number(s.hr_advance_earned_day_divisor ?? 30)}`)}
           {row(ar ? 'صلاحية رمز QR (يوم)' : 'QR token validity (days)', `${Number(s.hr_qr_token_days ?? 90)}`)}
           {row(ar ? 'مسح ذاتي من هاتف الموظف' : 'Employee self-scan from phone', boolBadge(s.hr_self_scan_enabled === '1'))}
           {row(ar ? 'نافذة تكرار المسح (دقيقة)' : 'Scan duplicate window (minutes)', `${Number(s.hr_scan_duplicate_window_minutes ?? 5)}`)}
@@ -726,6 +732,7 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
                   {field(ar ? `أجر الساعة الإضافية (${data.fxPolicy.baseCurrency})` : `Overtime rate/hour (${data.fxPolicy.baseCurrency})`, <input type="number" min={0} step="0.01" className={inputCls} value={Number(form.hr_overtime_rate_per_hour ?? 30)} onChange={(e) => set('hr_overtime_rate_per_hour', Number(e.target.value))} />)}
                   {field(ar ? 'أقصى سلفة (× الراتب)' : 'Max advance (× salary)', <input type="number" min={0} max={12} step="0.5" className={inputCls} value={Number(form.hr_advance_max_months ?? 1)} onChange={(e) => set('hr_advance_max_months', Number(e.target.value))} />)}
                   {field(ar ? 'أقصى أقساط للسلفة' : 'Max advance installments', <input type="number" min={1} max={12} className={inputCls} value={Number(form.hr_advance_max_installments ?? 3)} onChange={(e) => set('hr_advance_max_installments', Number(e.target.value))} />)}
+                  {field(ar ? 'مقسوم أجر اليوم للسلفة' : 'Advance daily-rate divisor', <input type="number" min={1} max={31} className={inputCls} value={Number(form.hr_advance_earned_day_divisor ?? 30)} onChange={(e) => set('hr_advance_earned_day_divisor', Number(e.target.value))} />)}
                   {field(ar ? 'صلاحية رمز QR (يوم)' : 'QR token validity (days)', <input type="number" min={1} max={365} className={inputCls} value={Number(form.hr_qr_token_days ?? 90)} onChange={(e) => set('hr_qr_token_days', Number(e.target.value))} />)}
                   {field(ar ? 'نافذة تكرار المسح (دقيقة)' : 'Scan duplicate window (min)', <input type="number" min={1} max={60} className={inputCls} value={Number(form.hr_scan_duplicate_window_minutes ?? 5)} onChange={(e) => set('hr_scan_duplicate_window_minutes', Number(e.target.value))} />)}
                   {field(ar ? 'وقت الخروج التلقائي' : 'Auto check-out time', <input type="time" className={inputCls} value={String(form.hr_auto_checkout_time || '23:59')} onChange={(e) => set('hr_auto_checkout_time', e.target.value)} />)}
@@ -831,7 +838,9 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
                 {checkField(ar ? 'الموظف يرى مرتبه الخاص' : 'Employee sees own salary', ar ? 'ظاهر افتراضياً — يرى الموظف مرتبه ومسيره فقط، لا مرتبات زملائه. إيقافه يعرض «المرتب مخفي بقرار الإدارة» في لوحته.' : 'Visible by default — the employee sees only his own salary and payslip, never colleagues’. Off shows “Salary hidden by management decision” on his board.', 'hr_employee_sees_own_salary')}
                 </div>
                 {checkField(ar ? 'تفعيل الإضافي (أوفر تايم)' : 'Enable overtime', ar ? 'متوقف افتراضياً — يُدفع فقط عند التفعيل، ولساعات الخروج المسجلة فقط (لا خروج تلقائي).' : 'Off by default — paid only when enabled, and only for recorded check-outs (never auto-closed).', 'hr_overtime_enabled')}
-                {checkField(ar ? 'السماح بسلف مفتوحة متعددة للموظف' : 'Allow multiple open advances per employee', ar ? 'متوقف افتراضياً — سلفة واحدة مفتوحة لكل موظف.' : 'Off by default — one open advance per employee.', 'hr_advance_allow_multiple')}
+                                {checkField(ar ? 'تفعيل خصم التأخير' : 'Enable late deduction', ar ? 'قرار المدير: إيقافه يجعل خصم التأخير صفرًا في المسيرات الجديدة، ودقائق التأخير تبقى مسجلة. ويمكن للمدير إعفاء موظف معين في مسير معين قبل الاعتماد بسبب مسجل.' : 'Manager choice: off means zero late deduction in new runs; recorded late minutes stay. A manager can also waive one employee in one draft run with a reason.', 'hr_late_deduction_enabled')}
+                {checkField(ar ? 'حد السلفة بأيام الحضور المستحقة' : 'Earned-days advance cap', ar ? 'الحد التراكمي هذا الشهر = الراتب ÷ المقسوم × أيام الحضور الفعلية. التجاوز بصلاحية وسبب مسجل فقط، والسلفة تُخصم كاملة آخر الشهر.' : 'Cumulative cap = salary ÷ divisor × actual attended days. Exceeding needs permission and a recorded reason; deducted in full at month-end.', 'hr_advance_earned_cap_enabled')}
+{checkField(ar ? 'السماح بسلف مفتوحة متعددة للموظف' : 'Allow multiple open advances per employee', ar ? 'متوقف افتراضياً — سلفة واحدة مفتوحة لكل موظف.' : 'Off by default — one open advance per employee.', 'hr_advance_allow_multiple')}
                 {checkField(ar ? 'السماح بالمسح الذاتي من هاتف الموظف' : 'Allow employee self-scan from phone', ar ? 'متوقف افتراضياً — المسح عند الاستقبال أولاً.' : 'Off by default — reception-desk scanning first.', 'hr_self_scan_enabled')}
               </>)}
             </div>

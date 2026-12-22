@@ -325,7 +325,7 @@ function RunDetail({ lang, property, run, user, currency, onBack, onMsg }: {
         </div>
       </div>
       <p className="text-[11px] text-slate-500 shrink-0">
-        {ar ? 'المعادلة: الإجمالي = أساسي + بدلات + إضافي − خصم غياب − خصم تأخير. الصافي = الإجمالي − قسط السلفة − خصم البوفيه (سطر مستقل دائماً). عند الاعتماد يُرحَّل قيد واحد: مدين 5301 الإجمالي / دائن 2302 الصافي + 1207 السلف + 1203 البوفيه.' : 'Formula: gross = base + allowances + overtime − absence − late. Net = gross − advance installment − buffet deduction (always its own line). On approval one journal posts: Dr 5301 gross / Cr 2302 net + 1207 advances + 1203 buffet.'}
+        {ar ? 'المعادلة: الصافي المستحق للصرف = المستحق − (سلف مسحوبة + خصم غياب + خصم تأخير + خصم بوفيه). عند الاعتماد يُرحَّل قيد واحد: مدين 5301 الإجمالي / دائن 2302 الصافي + 1207 السلف + 1203 البوفيه.' : 'Formula: net payable = entitlement − (advances drawn + absence + late + buffet). On approval one journal posts: Dr 5301 gross / Cr 2302 net + 1207 advances + 1203 buffet.'}
       </p>
 
       {loading && <div className="text-xs text-slate-500">{ar ? 'جاري التحميل…' : 'Loading…'}</div>}
@@ -366,6 +366,12 @@ function RunDetail({ lang, property, run, user, currency, onBack, onMsg }: {
                   <div className="flex gap-1.5 pt-1">
                     {canPrepare && isDraft && (
                       <button onClick={() => setCorrectLine(l)} className={btnGhost}>{ar ? 'تصحيح السطر (بسبب)' : 'Correct line (with reason)'}</button>
+                    )}
+                    {isManagerRole(user) && isDraft && (l.late_deduction || 0) > 0 && (
+                      <button disabled={busy} onClick={() => {
+                        const reason = window.prompt(ar ? 'سبب إعفاء خصم التأخير (دقائق التأخير المسجلة لن تتغير):' : 'Reason for waiving the late deduction (recorded minutes stay):');
+                        if (reason?.trim()) act(`/api/hr/payroll/runs/${r.id}/lines/${l.id}/waive-late`, { reason: reason.trim() }, ar ? 'تم إعفاء خصم التأخير بقرار المدير.' : 'Late deduction waived by manager decision.');
+                      }} className={btnGhost}>{ar ? 'إعفاء خصم التأخير' : 'Waive late deduction'}</button>
                     )}
                     <button onClick={() => setPayslip({ line: l, run: r })} className={btnNavy + ' flex items-center gap-1'}>
                       <Printer className="w-3.5 h-3.5" />{ar ? 'كشف الراتب' : 'Payslip'}
@@ -409,19 +415,19 @@ function LineBreakdown({ lang, currency, line }: { lang: Lang; currency: string;
       {(line.overtime_hours || 0) > 0 && row(ar ? `إضافي (${line.overtime_hours} ساعة)` : `Overtime (${line.overtime_hours}h)`, moneyOrHidden(line.overtime_amount, currency))}
       {(line.extra_shifts_count || 0) > 0 && row(ar ? `ورديات إضافية: ${line.extra_shifts_count} × ${line.extra_shifts_amount && line.extra_shifts_count ? Math.round((line.extra_shifts_amount / line.extra_shifts_count) * 100) / 100 : 0}` : `Extra shifts: ${line.extra_shifts_count}`, moneyOrHidden(line.extra_shifts_amount, currency))}
       {(line.night_differential_amount || 0) > 0 && row(ar ? `بدل ليلي (${line.night_hours || 0} ساعة)` : `Night differential (${line.night_hours || 0}h)`, moneyOrHidden(line.night_differential_amount, currency))}
-      {row(ar ? `خصم تأخير (${line.late_minutes || 0} دقيقة)` : `Late deduction (${line.late_minutes || 0} min)`, `− ${moneyOrHidden(line.late_deduction, currency)}`)}
+      {row(ar ? 'المستحق قبل الخصومات' : 'Entitlement before deductions', moneyOrHidden(line.gross_salary == null ? null : (line.gross_salary || 0) + (line.absence_deduction || 0) + (line.late_deduction || 0) + (line.early_departure_deduction || 0), currency))}
+      {row(ar ? 'سلف مسحوبة' : 'Advances drawn', `− ${moneyOrHidden(line.advance_installment, currency)}`)}
       {row(ar ? `خصم غياب (${line.absent_days || 0} يوم)` : `Absence deduction (${line.absent_days || 0} days)`, `− ${moneyOrHidden(line.absence_deduction, currency)}`)}
-      {row(ar ? 'الإجمالي' : 'Gross', moneyOrHidden(line.gross_salary, currency))}
-      {(line.advance_installment || 0) > 0 && row(
-        ar ? `قسط سلفة${line.advance_voucher ? ` (${line.advance_voucher})` : ''}` : `Advance installment${line.advance_voucher ? ` (${line.advance_voucher})` : ''}`,
-        `− ${moneyOrHidden(line.advance_installment, currency)}`
+      {row(
+        line.late_waived
+          ? (ar ? `خصم تأخير (${line.late_minutes || 0} دقيقة) — معفى بقرار المدير` : `Late deduction (${line.late_minutes || 0} min) — waived by manager`)
+          : (ar ? `خصم تأخير (${line.late_minutes || 0} دقيقة)` : `Late deduction (${line.late_minutes || 0} min)`),
+        `− ${moneyOrHidden(line.late_deduction, currency)}`
       )}
-      {(line.buffet_deduction || 0) > 0 && row(
-        ar ? `خصم بوفيه — رصيد مستحق ${moneyOrHidden(line.buffet_balance, currency)}، خُصم ${moneyOrHidden(line.buffet_deduction, currency)}، متبقٍ ${moneyOrHidden(line.buffet_remaining, currency)}` : `Buffet deduction — balance ${moneyOrHidden(line.buffet_balance, currency)}, deducted ${moneyOrHidden(line.buffet_deduction, currency)}, remaining ${moneyOrHidden(line.buffet_remaining, currency)}`,
-        `− ${moneyOrHidden(line.buffet_deduction, currency)}`
-      )}
+      {row(ar ? 'خصم بوفيه' : 'Buffet deduction', `− ${moneyOrHidden(line.buffet_deduction, currency)}`)}
+      {(line.early_departure_deduction || 0) > 0 && row(ar ? 'خصم انصراف مبكر' : 'Early departure deduction', `− ${moneyOrHidden(line.early_departure_deduction, currency)}`)}
       <div className="flex justify-between gap-2 py-1">
-        <span className="font-extrabold">{ar ? 'الصافي' : 'Net'}</span>
+        <span className="font-extrabold">{ar ? 'الصافي المستحق للصرف' : 'Net payable'}</span>
         <span className="font-black text-emerald-700">{moneyOrHidden(line.net_salary, currency)}</span>
       </div>
       <div className="text-[11px] text-slate-500">
@@ -554,13 +560,14 @@ function PayslipModal({ lang, property, currency, line, run, onClose }: {
   const [slip, setSlip] = useState<{
     line: PayrollLine;
     advance?: { voucher_number?: string; amount?: number; remaining?: number } | null;
+    advances?: Array<{ voucher_number?: string; deducted?: number }>;
     employee?: { fullName?: string; employeeCode?: string };
   } | null>(null);
   const [loading, setLoading] = useState(true);
   const [failed, setFailed] = useState(false);
   useEffect(() => {
     let alive = true;
-    apiFetch<{ payslip: { line: PayrollLine; advance?: { voucher_number?: string; amount?: number; remaining?: number } | null; employee?: { fullName?: string; employeeCode?: string } } }>(
+    apiFetch<{ payslip: { line: PayrollLine; advance?: { voucher_number?: string; amount?: number; remaining?: number } | null; advances?: Array<{ voucher_number?: string; deducted?: number }>; employee?: { fullName?: string; employeeCode?: string } } }>(
       `/api/hr/payroll/runs/${run.id}/payslip/${line.employee_id}`
     )
       .then((r) => { if (alive) { setSlip(r.payslip); setLoading(false); } })
@@ -569,7 +576,7 @@ function PayslipModal({ lang, property, currency, line, run, onClose }: {
   }, [run.id, line.employee_id]);
   // Fallback: the run line passed in (same figures, no advance voucher).
   const l = slip?.line || line;
-  const advanceVoucher = slip?.advance?.voucher_number || line.advance_voucher || '';
+  const advanceVoucher = (slip?.advances?.map((a) => a.voucher_number).filter(Boolean).join('، ')) || slip?.advance?.voucher_number || line.advance_voucher || '';
   const row = (label: string, value: string, bold = false) => (
     <div className="flex justify-between py-1 border-b border-slate-100 last:border-0">
       <span className="text-slate-600">{label}</span>
@@ -595,24 +602,26 @@ function PayslipModal({ lang, property, currency, line, run, onClose }: {
           {(l.overtime_amount || 0) > 0 && row(ar ? 'إضافي' : 'Overtime', moneyOrHidden(l.overtime_amount, currency))}
           {(l.extra_shifts_count || 0) > 0 && row(ar ? `ورديات إضافية: ${l.extra_shifts_count} × ${l.extra_shifts_amount && l.extra_shifts_count ? Math.round((l.extra_shifts_amount / l.extra_shifts_count) * 100) / 100 : 0}` : `Extra shifts: ${l.extra_shifts_count}`, moneyOrHidden(l.extra_shifts_amount, currency))}
           {(l.night_differential_amount || 0) > 0 && row(ar ? `بدل ليلي (${l.night_hours || 0} ساعة)` : `Night differential (${l.night_hours || 0}h)`, moneyOrHidden(l.night_differential_amount, currency))}
-          {row(ar ? `خصم تأخير (${l.late_minutes || 0} دقيقة)` : `Late deduction (${l.late_minutes || 0} min)`, `− ${moneyOrHidden(l.late_deduction, currency)}`)}
-          {row(ar ? `خصم غياب (${l.absent_days || 0} يوم)` : `Absence deduction (${l.absent_days || 0} days)`, `− ${moneyOrHidden(l.absence_deduction, currency)}`)}
-          {row(ar ? 'الإجمالي' : 'Gross', moneyOrHidden(l.gross_salary, currency), true)}
+          {row(ar ? 'المستحق قبل الخصومات' : 'Entitlement before deductions', moneyOrHidden(l.gross_salary == null ? null : (l.gross_salary || 0) + (l.absence_deduction || 0) + (l.late_deduction || 0) + (l.early_departure_deduction || 0), currency), true)}
         </div>
         <div>
           <div className="font-extrabold text-xs text-slate-500 mb-1">{ar ? 'الخصومات' : 'Deductions'}</div>
-          {(l.advance_installment || 0) > 0 && row(
-            ar ? `قسط سلفة${advanceVoucher ? ` (${advanceVoucher})` : ''}` : `Advance installment${advanceVoucher ? ` (${advanceVoucher})` : ''}`,
+          {row(
+            ar ? `سلف مسحوبة${advanceVoucher ? ` (${advanceVoucher})` : ''}` : `Advances drawn${advanceVoucher ? ` (${advanceVoucher})` : ''}`,
             `− ${moneyOrHidden(l.advance_installment, currency)}`
           )}
-          {/* Buffet deduction is ALWAYS its own line — never merged into "deductions". */}
+          {row(ar ? `خصم غياب (${l.absent_days || 0} يوم)` : `Absence deduction (${l.absent_days || 0} days)`, `− ${moneyOrHidden(l.absence_deduction, currency)}`)}
           {row(
-            ar ? `خصم بوفيه — رصيد مستحق ${moneyOrHidden(l.buffet_balance, currency)}، خُصم ${moneyOrHidden(l.buffet_deduction, currency)}، متبقٍ ${moneyOrHidden(l.buffet_remaining, currency)}` : `Buffet deduction — balance ${moneyOrHidden(l.buffet_balance, currency)}, deducted ${moneyOrHidden(l.buffet_deduction, currency)}, remaining ${moneyOrHidden(l.buffet_remaining, currency)}`,
-            `− ${moneyOrHidden(l.buffet_deduction, currency)}`
+            l.late_waived
+              ? (ar ? `خصم تأخير (${l.late_minutes || 0} دقيقة) — معفى بقرار المدير` : `Late deduction (${l.late_minutes || 0} min) — waived by manager`)
+              : (ar ? `خصم تأخير (${l.late_minutes || 0} دقيقة)` : `Late deduction (${l.late_minutes || 0} min)`),
+            `− ${moneyOrHidden(l.late_deduction, currency)}`
           )}
+          {row(ar ? 'خصم بوفيه' : 'Buffet deduction', `− ${moneyOrHidden(l.buffet_deduction, currency)}`)}
+          {(l.early_departure_deduction || 0) > 0 && row(ar ? 'خصم انصراف مبكر' : 'Early departure deduction', `− ${moneyOrHidden(l.early_departure_deduction, currency)}`)}
         </div>
         <div className="flex justify-between pt-2 border-t-2 border-slate-900">
-          <span className="font-extrabold">{ar ? 'صافي الراتب' : 'Net salary'}</span>
+          <span className="font-extrabold">{ar ? 'الصافي المستحق للصرف' : 'Net payable'}</span>
           <span className="font-black text-base">{moneyOrHidden(l.net_salary, currency)}</span>
         </div>
         <div className="text-[11px] text-slate-500">

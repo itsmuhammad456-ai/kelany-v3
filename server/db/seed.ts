@@ -101,6 +101,7 @@ export const PERMISSIONS_SEED = [
   { code: 'hr.attendance.view', module: 'hr', name_ar: 'عرض لوحة الحضور', name_en: 'View Attendance Board' },
   { code: 'hr.advances.request', module: 'hr', name_ar: 'طلب سلفة', name_en: 'Request Salary Advance' },
   { code: 'hr.advances.disburse', module: 'hr', name_ar: 'صرف سلفة', name_en: 'Disburse Salary Advance' },
+  { code: 'hr.advances.exceed_cap', module: 'hr', name_ar: 'تجاوز حد السلفة المستحقة', name_en: 'Exceed Earned Advance Cap' },
   { code: 'hr.payroll.prepare', module: 'hr', name_ar: 'إعداد مسير الرواتب', name_en: 'Prepare Payroll Runs' },
   { code: 'hr.payroll.approve', module: 'hr', name_ar: 'اعتماد مسير الرواتب', name_en: 'Approve Payroll Runs' },
   { code: 'hr.payroll.pay', module: 'hr', name_ar: 'صرف الرواتب', name_en: 'Pay Salaries' },
