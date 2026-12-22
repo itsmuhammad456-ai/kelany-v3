@@ -2,12 +2,12 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Calculator, Plus, Eye, Printer, RefreshCw, Send, Banknote, Undo2, ChevronDown, ChevronLeft, Lock, LockOpen } from 'lucide-react';
 import type { HotelProperty, Lang, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
-import { fmtMoney } from '../i18n';
+import { fmtHrMoney as fmtMoney } from '../lib/hr';
 import { usePagination, paginate, useViewportPerPage, Pagination } from '../components/Pagination';
 import { PrintModal } from '../components/PrintModal';
 import {
   canPayrollPrepare, canPayrollPay, canHrView, isManagerRole, salaryHidden, moneyOrHidden,
-  RUN_STATUS_AR, RUN_STATUS_CLS, MONTH_AR, type PayrollRun, type PayrollLine, type MonthReview
+  RUN_STATUS_CLS, runStatusLabel, MONTH_AR, type PayrollRun, type PayrollLine, type MonthReview
 } from '../lib/hr';
 import {
   ModalShell, inputCls, btnNavy, btnGold, btnGhost, btnDanger, btnGreen, field,
@@ -130,7 +130,7 @@ export const HrPayrollPage: React.FC<{
               <div className="font-black text-sm text-emerald-700">{salaryHidden(r.net_total) ? (ar ? 'مخفي' : 'Hidden') : fmtMoney(r.net_total, cur)}</div>
               <div className="text-[10px] text-slate-500">{ar ? 'صافي مستحق' : 'Net payable'}</div>
             </div>
-            <Chip cls={RUN_STATUS_CLS[r.status] || 'bg-slate-100 text-slate-600 border-slate-200'}>{RUN_STATUS_AR[r.status] || r.status}</Chip>
+            <Chip cls={RUN_STATUS_CLS[r.status] || 'bg-slate-100 text-slate-600 border-slate-200'}>{runStatusLabel(r.status, ar)}</Chip>
             <button onClick={() => setSelected(r)} className={btnNavy + ' flex items-center gap-1 shrink-0'}><Eye className="w-3.5 h-3.5" />{ar ? 'فتح المسير' : 'Open run'}</button>
           </div>
         ))}
@@ -275,7 +275,7 @@ function RunDetail({ lang, property, run, user, currency, onBack, onMsg }: {
         <button onClick={onBack} className={btnGhost + ' flex items-center gap-1'}><ChevronLeft className="w-3.5 h-3.5" />{ar ? 'كل المسيرات' : 'All runs'}</button>
         <h2 className="text-lg font-extrabold">{ar ? 'مسير' : 'Run'} {MONTH_AR(r.period_month)}</h2>
         <span className="text-xs font-mono text-slate-500">{r.voucher_number}</span>
-        <Chip cls={RUN_STATUS_CLS[r.status] || 'bg-slate-100 text-slate-600 border-slate-200'}>{RUN_STATUS_AR[r.status] || r.status}</Chip>
+        <Chip cls={RUN_STATUS_CLS[r.status] || 'bg-slate-100 text-slate-600 border-slate-200'}>{runStatusLabel(r.status, ar)}</Chip>
         <div className="flex gap-1.5 ms-auto flex-wrap">
           {canPrepare && isDraft && (
             <>
@@ -696,7 +696,7 @@ function MonthCloseModal({ lang, currency, onClose, onDone }: {
         {review && (
           <>
             <div className="rounded-xl border px-3 py-2 text-xs space-y-1">
-              <div className="flex justify-between"><span className="text-slate-500">{ar ? 'مسير الشهر' : 'Month run'}</span><span className="font-bold">{review.run ? `${review.run.voucherNumber} — ${RUN_STATUS_AR[review.run.status] || review.run.status}` : (ar ? 'لا يوجد مسير' : 'No run')}</span></div>
+              <div className="flex justify-between"><span className="text-slate-500">{ar ? 'مسير الشهر' : 'Month run'}</span><span className="font-bold">{review.run ? `${review.run.voucherNumber} — ${runStatusLabel(review.run.status, ar)}` : (ar ? 'لا يوجد مسير' : 'No run')}</span></div>
               {review.run && (
                 <>
                   <div className="flex justify-between"><span className="text-slate-500">{ar ? 'إجمالي / صافي' : 'Gross / net'}</span><span className="font-bold">{moneyOrHidden(review.run.grossTotal, currency)} / {moneyOrHidden(review.run.netTotal, currency)}</span></div>

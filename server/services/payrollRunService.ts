@@ -273,7 +273,7 @@ export async function createRun(
   preparedBy: AuthUser,
   notes?: string
 ): Promise<PayrollRunRow> {
-  if (!isValidPeriodMonth(periodMonth)) throw hrError('VALIDATION_ERROR', 'periodMonth must be YYYY-MM', 400);
+  if (!isValidPeriodMonth(periodMonth)) throw hrError('VALIDATION_ERROR', 'الشهر لازم يكون بصيغة سنة-شهر', 400);
   // A closed month never gets a new run (migration 044): reopen it
   // first (manager, reason required, audited).
   await assertMonthOpen(db, propertyId, periodMonth);

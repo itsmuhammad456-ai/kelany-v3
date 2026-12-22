@@ -23,6 +23,7 @@ import { getChannelOutstanding } from './channelService.ts';
 import { leaderboard as hkLeaderboard } from './housekeepingService.ts';
 import { getBookingFinancialSummary } from './reservationService.ts';
 import { getBaseCurrency, getSetting, storedRateOrNull, sumInBaseCurrency } from './fxService.ts';
+import { cairoMinutesOfDay, cairoTimeString, SHIFT_LABELS_AR } from './hrService.ts';
 import {
   checkRoomAvailability,
   extractGroupSize,
@@ -3987,6 +3988,16 @@ export async function getLateToday(db: Db, propertyId: number): Promise<LateToda
 
   const late: LateTodayResult['late'] = [];
   const absent: LateTodayResult['absent'] = [];
+  const nowMin = cairoMinutesOfDay(new Date().toISOString());
+  // Before his shift starts (+grace) an employee is «لسه ما بدأش»,
+  // never «غائب» — evening/night/flexible staff included.
+  const notStartedYet = async (shiftName: string): Promise<boolean> => {
+    const shift = String(shiftName || 'MORNING').toUpperCase();
+    if (shift === 'FLEXIBLE') return true;
+    const startStr = await getSetting(db, propertyId, `hr_shift_start_${shift}`, SHIFT_START_DEFAULTS[shift] || (shift === 'SAHAR' ? '00:00' : '08:00'));
+    const [sh, sm] = String(startStr).split(':').map((x) => Number(x) || 0);
+    return nowMin < sh * 60 + sm + grace;
+  };
   for (const emp of employees) {
     const log = logByEmp.get(Number(emp.id));
     if (!log) {
@@ -3996,13 +4007,13 @@ export async function getLateToday(db: Db, propertyId: number): Promise<LateToda
            AND start_date <= ? AND end_date >= ? LIMIT 1`
         )
         .get(propertyId, emp.id, today, today);
-      if (!onLeave) {
+      if (!onLeave && !(await notStartedYet(emp.shift_name))) {
         absent.push({ employee_id: Number(emp.id), full_name: emp.full_name, department: emp.department, shift_name: emp.shift_name });
       }
       continue;
     }
     if (log.status === 'LEAVE' || log.status === 'ABSENT') {
-      if (log.status === 'ABSENT') {
+      if (log.status === 'ABSENT' && !(await notStartedYet(emp.shift_name))) {
         absent.push({ employee_id: Number(emp.id), full_name: emp.full_name, department: emp.department, shift_name: emp.shift_name });
       }
       continue;
@@ -4014,11 +4025,10 @@ export async function getLateToday(db: Db, propertyId: number): Promise<LateToda
       const startStr = await getSetting(db, propertyId, `hr_shift_start_${shift}`, SHIFT_START_DEFAULTS[shift] || '08:00');
       const [sh, sm] = startStr.split(':').map((x) => Number(x) || 0);
       const startMin = sh * 60 + sm + grace;
-      const timePart = String(log.check_in_at).slice(11, 16);
-      const [ch, cm] = timePart.split(':').map((x) => Number(x) || 0);
       // Night shift crosses midnight: a 00:30 check-in is 30 min into
-      // the shift that started at 22:00, not 21.5h late.
-      let checkMin = ch * 60 + cm;
+      // the shift that started at 22:00, not 21.5h late. Cairo minutes:
+      // the stored timestamp is UTC, slicing it raw is 2-3h behind.
+      let checkMin = cairoMinutesOfDay(String(log.check_in_at));
       if (shift === 'NIGHT' && checkMin < startMin - grace) checkMin += 24 * 60;
       minutesLate = Math.max(0, checkMin - startMin);
     }
@@ -6882,7 +6892,7 @@ async function answerQuestionInner(
         const parts: string[] = [];
         if (res.late.length === 0) parts.push('لا يوجد متأخرون اليوم');
         else {
-          parts.push(`المتأخرون اليوم (${res.late.length}): ` + res.late.slice(0, 10).map((l) => `${l.full_name} (${l.department} — وردية ${l.shift_name}${l.minutes_late !== null ? ` — متأخر ${l.minutes_late} دقيقة` : ''}${l.check_in_at ? ` — حضر ${String(l.check_in_at).slice(11, 16)}` : ''})`).join('، '));
+          parts.push(`المتأخرون اليوم (${res.late.length}): ` + res.late.slice(0, 10).map((l) => `${l.full_name} (${l.department} — وردية ${SHIFT_LABELS_AR[l.shift_name] || 'أخرى'}${l.minutes_late !== null ? ` — متأخر ${l.minutes_late} دقيقة` : ''}${l.check_in_at ? ` — حضر ${cairoTimeString(String(l.check_in_at))}` : ''})`).join('، '));
         }
         if (res.absent.length > 0) {
           parts.push(`الغائبون اليوم (${res.absent.length}): ` + res.absent.slice(0, 10).map((a) => `${a.full_name} (${a.department})`).join('، '));

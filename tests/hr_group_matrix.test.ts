@@ -256,6 +256,7 @@ test('matrix: whole-team daily grid matches the per-employee month view', async 
         presentDays: number;
         lateDays: number;
         absentDays: number;
+        restDays: number;
         lateMinutesTotal: number;
       }>;
       dayTotals: Array<{ date: string; present: number; late: number; absent: number }>;
@@ -265,18 +266,22 @@ test('matrix: whole-team daily grid matches the per-employee month view', async 
     const rowA = matrix.employees.find((r) => r.employeeId === empA)!;
     const rowB = matrix.employees.find((r) => r.employeeId === empB)!;
     assert.ok(rowA && rowB, 'matrix rows missing');
-    // Nov 5 is late (45 min), Nov 1 present, Nov 26 absent, Nov 30 absent.
+    // Nov 5 is late (45 min), Nov 1 present, Nov 26 absent, Nov 30
+    // absent, Nov 27 (Friday) is weekly rest — never an absence.
     assert.equal(rowA.days[4].code, 'L');
     assert.equal(rowA.days[4].lateMinutes, 45);
     assert.equal(rowA.days[0].code, 'P');
     assert.equal(rowA.days[25].code, 'A');
+    assert.equal(rowA.days[26].code, 'R');
     assert.equal(rowA.days[29].code, 'A');
     assert.equal(rowA.presentDays, 25);
     assert.equal(rowA.lateDays, 1);
-    assert.equal(rowA.absentDays, 5);
+    assert.equal(rowA.absentDays, 4);
+    assert.equal(rowA.restDays, 1);
     assert.equal(rowA.lateMinutesTotal, 45);
     assert.equal(rowB.presentDays, 10);
-    assert.equal(rowB.absentDays, 20);
+    assert.equal(rowB.absentDays, 17);
+    assert.equal(rowB.restDays, 3);
     // Day totals: Nov 1 has A + B present (seed employees are absent
     // all month — they add to the absent column, never to present).
     assert.equal(matrix.dayTotals[0].present, 2);
@@ -285,7 +290,9 @@ test('matrix: whole-team daily grid matches the per-employee month view', async 
     // Same numbers as the per-employee month endpoint (one source).
     const one = await ctx.api(`/api/hr/attendance/month?employeeId=${empA}&month=2026-11`, { token: ctx.mgr });
     const att = (one.json as { attendance: { presentDays: number; absentDays: number; lateMinutesTotal: number } }).attendance;
-    assert.equal(att.presentDays, rowA.presentDays);
+    // Month presentDays counts the paid rest day as present (payroll);
+    // the matrix splits it out as R. Absence agrees exactly.
+    assert.equal(att.presentDays, rowA.presentDays + rowA.restDays);
     assert.equal(att.absentDays, rowA.absentDays);
     assert.equal(att.lateMinutesTotal, rowA.lateMinutesTotal);
     // HR (hr.attendance.view) can read the matrix; the receptionist
@@ -336,7 +343,8 @@ test('risks: repeated absence / lateness / missing checkout / no-registration da
   const { baseUrl, close } = await bootFresh();
   try {
     const ctx = await setupCtx(baseUrl);
-    // A: present 1–20 only (10 absences) + late on 3 days.
+    // A: present 1–20 only (9 absences; Nov 27 Friday is weekly
+    // rest, not absence) + late on 3 days.
     const empA = await createEmployee(ctx, 'EMP-R1', 'موظف المخاطر أ');
     plantDays(ctx, empA, Array.from({ length: 20 }, (_, i) => i + 1), { 2: '09:00', 3: '09:30', 4: '09:00' });
     // B: present 1–5 + open session on Nov 6 (missing checkout).
@@ -349,7 +357,7 @@ test('risks: repeated absence / lateness / missing checkout / no-registration da
     const byKind = (kind: string, empId?: number) => items.find((i) => i.kind === kind && (empId === undefined || i.employeeId === empId));
     const repAbs = byKind('REPEATED_ABSENCE', empA)!;
     assert.ok(repAbs, 'REPEATED_ABSENCE missing for A');
-    assert.equal(repAbs.count, 10);
+    assert.equal(repAbs.count, 9);
     assert.equal(repAbs.severity, 'high');
     const repLate = byKind('REPEATED_LATE', empA)!;
     assert.ok(repLate, 'REPEATED_LATE missing for A');

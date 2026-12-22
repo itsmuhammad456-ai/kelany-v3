@@ -30,6 +30,30 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+/** Common network failures in plain Arabic (never raw English). */
+export function arabicErrorMessage(err) {
+  const raw = String(err?.cause?.code || err?.code || err?.name || err?.message || err || '');
+  const msg = String(err?.message || '');
+  if (/TimeoutError|AbortError|timed out/i.test(raw + msg)) {
+    return 'انتهت مهلة الاتصال — الجهاز أو كيلاني ما ردش في الوقت المحدد، هحاول تاني.';
+  }
+  if (/ECONNREFUSED/i.test(raw + msg)) {
+    return 'الاتصال اترفض — اتأكد إن الجهاز شغال وإن عنوانه صح وإن الكمبيوتر والجهاز على نفس الشبكة.';
+  }
+  if (/ENOTFOUND|EAI_AGAIN/i.test(raw + msg)) {
+    return 'مش قادر أوصل للعنوان — اتأكد إن النت شغال وإن عنوان كيلاني صح.';
+  }
+  if (/EHOSTUNREACH|ENETUNREACH|ECONNRESET|EPIPE/i.test(raw + msg)) {
+    return 'الشبكة قطعت أثناء الاتصال — اتأكد من الشبكة والنت، هحاول تاني.';
+  }
+  if (/fetch failed/i.test(msg)) {
+    return 'فشل الاتصال — اتأكد إن الجهاز شغال، وإن الكمبيوتر والجهاز على نفس الشبكة، وإن النت شغال.';
+  }
+  // Our own Arabic messages pass through; anything else stays generic.
+  if (/[\u0600-\u06FF]/.test(msg)) return msg;
+  return 'حصل خطأ غير متوقع أثناء المزامنة — هحاول تاني.';
+}
+
 export const DEFAULT_GRANTED_MINORS = [1, 38, 40, 43, 46, 54, 63, 66, 69, 72, 75, 77];
 export const DEFAULT_FAILED_MINORS = [39, 41, 76];
 
@@ -148,7 +172,7 @@ async function devicePost(cfg, uri, bodyObj) {
   });
   if (res.status === 401) {
     const challenge = res.headers.get('www-authenticate') || '';
-    if (!/digest/i.test(challenge)) throw new Error('الجهاز رفض الدخول ولم يطلب Digest — راجع اسم المستخدم وكلمة السر');
+    if (!/digest/i.test(challenge)) throw new Error('الجهاز رفض الدخول — راجع اسم المستخدم وكلمة السر');
     res = await fetch(url, {
       method: 'POST',
       headers: {
@@ -159,7 +183,7 @@ async function devicePost(cfg, uri, bodyObj) {
       signal: AbortSignal.timeout(15000)
     });
   }
-  if (!res.ok) throw new Error(`الجهاز رد بخطأ HTTP ${res.status}`);
+  if (!res.ok) throw new Error(`الجهاز رد بخطأ (رمز ${res.status}) — راجع بيانات الجهاز وحاول تاني`);
   return await res.json();
 }
 
@@ -221,7 +245,7 @@ async function pushToKelany(cfg, events) {
         signal: AbortSignal.timeout(20000)
       });
       if (res.status === 401) throw new Error('كيلاني رفض رمز الجهاز (401) — راجع DEVICE_TOKEN في .env');
-      if (!res.ok) throw new Error(`كيلاني رد بخطأ HTTP ${res.status}`);
+      if (!res.ok) throw new Error(`كيلاني رد بخطأ (رمز ${res.status}) — هحاول تاني`);
       return await res.json();
     } catch (err) {
       lastErr = err;
@@ -335,7 +359,7 @@ async function main() {
     try {
       await syncOnce(cfg, statePath);
     } catch (err) {
-      console.error(`[${new Date().toLocaleTimeString('en-GB')}] خطأ: ${err.message} — هحاول تاني بعد ${cfg.pollSeconds} ثانية`);
+      console.error(`[${new Date().toLocaleTimeString('en-GB')}] خطأ: ${arabicErrorMessage(err)} — هحاول تاني بعد ${cfg.pollSeconds} ثانية`);
     }
     if (once) break;
     await new Promise((r) => setTimeout(r, cfg.pollSeconds * 1000));

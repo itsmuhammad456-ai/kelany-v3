@@ -3,8 +3,8 @@ import type { Db } from '../db/database.ts';
 import { type AuthUser } from '../middleware/auth.ts';
 import { AccountingError } from './accountingService.ts';
 import { getBaseCurrency, getSetting } from './fxService.ts';
-import { cairoToday, getEmployeeOrThrow, type EmployeeRow } from './hrService.ts';
-import { computeMonthAttendance, recordAttendanceEvent, type AttendanceEventRow } from './attendanceService.ts';
+import { cairoMinutesOfDay, cairoToday, getEmployeeOrThrow, getHrSettings, type EmployeeRow } from './hrService.ts';
+import { computeMonthAttendance, recordAttendanceEvent, resolveTodayStatus, type AttendanceEventRow } from './attendanceService.ts';
 import { getBookingFinancialSummary } from './reservationService.ts';
 import { computeCollections } from './collectionService.ts';
 import { checkGeofence, type GeofenceCheck } from './geofenceService.ts';
@@ -121,7 +121,19 @@ export async function getMyBoard(db: Db, propertyId: number, employee: EmployeeR
       `SELECT * FROM attendance_events WHERE property_id = ? AND employee_id = ? AND event_date = ? ORDER BY event_at DESC, id DESC LIMIT 1`
     )
     .get(propertyId, employee.id, cairo) as AttendanceEventRow | undefined;
-  const absentDates = month.days.filter((d) => d.status === 'ABSENT' && d.date <= cairo).map((d) => d.date);
+  const hrSettings = await getHrSettings(db, propertyId);
+  const resolvedToday = resolveTodayStatus({
+    dayStatus: todayDay?.status || 'ABSENT',
+    checkInAt: todayDay?.checkInAt || null,
+    checkOutAt: todayDay?.checkOutAt || null,
+    tpl: hrSettings.shiftTemplates?.[employee.shift_name],
+    nowMinutes: cairoMinutesOfDay(new Date().toISOString()),
+    fallbackGrace: hrSettings.lateGraceMinutes
+  });
+  // Today before the shift starts (or on weekly rest) is not an absence.
+  const absentDates = month.days
+    .filter((d) => d.status === 'ABSENT' && d.date <= cairo && !(d.date === cairo && resolvedToday.status !== 'ABSENT'))
+    .map((d) => d.date);
   // absentDays counts ELAPSED days only: month.absentDays is
   // totalDays - presentDays, i.e. it counts the whole month INCLUDING
   // future days (a fresh December shows 31 on the 3rd) — wrong on a
@@ -156,11 +168,12 @@ export async function getMyBoard(db: Db, propertyId: number, employee: EmployeeR
     },
     attendance: {
       date: cairo,
-      status: todayDay?.status || 'ABSENT',
+      status: resolvedToday.status,
       checkInAt: todayDay?.checkInAt || null,
       checkOutAt: todayDay?.checkOutAt || null,
       lateMinutes: todayDay?.lateMinutes || 0,
-      missingCheckout: todayDay?.missingCheckout || false,
+      missingCheckout: resolvedToday.missingCheckout,
+      insideNow: resolvedToday.insideNow,
       lastEvent: lastEventToday
         ? { id: lastEventToday.id, eventType: lastEventToday.event_type, eventAt: lastEventToday.event_at, method: lastEventToday.method }
         : null

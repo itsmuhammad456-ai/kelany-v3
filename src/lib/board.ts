@@ -45,6 +45,7 @@
  * employee taps check-in/out, is sent only in that one request, and is
  * never stored anywhere on the client.
  */
+import { fmtTime } from './hr';
 import { apiFetch, ApiError } from './api';
 
 export type BoardCheckType = 'IN' | 'OUT';
@@ -184,13 +185,9 @@ export const itemRoom = (i: BoardStayRow | BoardCollectionRow): string => String
 /** Amount to collect for a collections row: total due (today + overdue). */
 export const itemAmount = (i: BoardCollectionRow): number => Number(i.totalDue ?? 0);
 
-export const fmtClock = (v?: string | null): string => {
-  if (!v) return '—';
-  const s = String(v);
-  // '2026-12-03T08:05:00' or '08:05:00' or '08:05' — keep HH:MM.
-  const m = s.match(/(\d{2}):(\d{2})/);
-  return m ? `${m[1]}:${m[2]}` : s;
-};
+// Cairo wall time (server timestamps are UTC ISO; slicing them raw
+// showed punches two hours behind). Same helper as the HR board.
+export const fmtClock = (v?: string | null): string => fmtTime(v);
 
 // ---- Geolocation: requested ONLY at the check-in/out moment ----
 export function getCurrentPosition(timeoutMs = 15000): Promise<GeolocationPosition> {
@@ -262,6 +259,10 @@ export function readBoardRejection(err: unknown): { code?: string; message?: str
 export function friendlyErrorMessage(err: unknown, fallbackAr: string): string {
   const raw = err instanceof Error ? err.message : String(err ?? '');
   if (!raw || raw.includes('<') || raw.includes('Cannot GET') || raw.length > 200) return fallbackAr;
+  // Arabic mode never shows a raw English server/network message:
+  // a message with no Arabic letters becomes the Arabic fallback.
+  const fallbackIsArabic = /[\u0600-\u06FF]/.test(fallbackAr);
+  if (fallbackIsArabic && !/[\u0600-\u06FF]/.test(raw)) return fallbackAr;
   return raw;
 }
 

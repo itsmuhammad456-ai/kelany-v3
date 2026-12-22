@@ -6,9 +6,10 @@ import { usePagination, paginate, useViewportPerPage, Pagination } from '../comp
 import {
   canAttendanceView, canAttendanceManage, canDecideApprovals, canCorrectAttendance,
   normalizeTodayRow, normalizeMonthDay,
-  ATT_STATUS_AR, ATT_STATUS_CLS, LEAVE_TYPE_AR,
-  MATRIX_CELL_AR, MATRIX_CELL_CLS, RISK_KIND_AR, RISK_SEVERITY_CLS, MONTH_AR, moneyOrHidden,
-  SHIFT_LABEL_AR, GUARDRAIL_FLAG_AR,
+  ATT_STATUS_AR, ATT_STATUS_CLS, attStatusLabel, leaveTypeLabel, LEAVE_TYPE_AR,
+  MATRIX_CELL_AR, MATRIX_CELL_CLS, MATRIX_CELL_LETTER_AR, riskKindLabel, RISK_SEVERITY_CLS, MONTH_AR, moneyOrHidden,
+  SHIFT_LABEL_AR, shiftLabel, methodLabel, guardrailLabel,
+  cairoTodayStr, cairoNowTime, cairoWallTimeToIso,
   type AttendanceRow, type AttendanceCounts, type MonthDay, type LeaveRequest, type Employee,
   type TeamMatrix, type RiskItem, type PendingHrApproval, type ExtraShift, fmtTime
 } from '../lib/hr';
@@ -39,7 +40,7 @@ export const HrAttendancePage: React.FC<{
   const [subTab, setSubTab] = useState<SubTab>('today');
   const [rows, setRows] = useState<AttendanceRow[]>([]);
   const [counts, setCounts] = useState<AttendanceCounts | null>(null);
-  const [workDate, setWorkDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [workDate, setWorkDate] = useState(() => cairoTodayStr());
   const [clock, setClock] = useState(() => new Date());
   const [loading, setLoading] = useState(true);
   const [blocked, setBlocked] = useState(false);
@@ -53,7 +54,7 @@ export const HrAttendancePage: React.FC<{
   const [leaveFormOpen, setLeaveFormOpen] = useState(false);
   const [extraShifts, setExtraShifts] = useState<ExtraShift[]>([]);
   const [extraFormOpen, setExtraFormOpen] = useState(false);
-  const [extraMonth, setExtraMonth] = useState(() => new Date().toISOString().slice(0, 7));
+  const [extraMonth, setExtraMonth] = useState(() => cairoTodayStr().slice(0, 7));
   const [employees, setEmployees] = useState<Employee[]>([]);
 
   const loadToday = async () => {
@@ -64,7 +65,7 @@ export const HrAttendancePage: React.FC<{
       // lateMinutes, missingCheckout, method }] } — camelCase rows.
       const res = await apiFetch<{
         date: string;
-        counts: { present?: number; late?: number; absent?: number; onLeave?: number; missingCheckout?: number };
+        counts: { present?: number; late?: number; absent?: number; onLeave?: number; rest?: number; notStarted?: number; insideNow?: number; missingCheckout?: number };
         rows: Array<Record<string, unknown>>;
       }>('/api/hr/attendance/today');
       const rows = (res.rows || []).map((r) => normalizeTodayRow(r));
@@ -74,6 +75,9 @@ export const HrAttendancePage: React.FC<{
         late: res.counts?.late || 0,
         absent: res.counts?.absent || 0,
         onLeave: res.counts?.onLeave || 0,
+        rest: res.counts?.rest || 0,
+        notStarted: res.counts?.notStarted || 0,
+        insideNow: res.counts?.insideNow || 0,
         notCheckedOut: res.counts?.missingCheckout || 0,
         total: rows.length
       });
@@ -203,7 +207,7 @@ export const HrAttendancePage: React.FC<{
         </div>
         <div className="flex items-center gap-2">
           <span className="px-3 py-1.5 rounded-lg bg-[#0d2a45] text-white text-sm font-black font-mono" dir="ltr">
-            {clock.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+            {clock.toLocaleTimeString('en-GB', { timeZone: 'Africa/Cairo', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })}
           </span>
           {canManage && (
             <button onClick={() => setScanOpen(true)} className={btnGold + ' flex items-center gap-1 !py-2 !px-4 !text-sm'}>
@@ -243,14 +247,16 @@ export const HrAttendancePage: React.FC<{
         <>
           {/* Counts strip */}
           {counts && (
-            <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 shrink-0 text-center">
+            <div className="grid grid-cols-4 sm:grid-cols-8 gap-2 shrink-0 text-center">
               {([
                 [ar ? 'حاضر' : 'Present', counts.present, 'text-emerald-600'],
+                [ar ? 'داخل الآن' : 'Inside now', counts.insideNow, 'text-emerald-700'],
                 [ar ? 'متأخر' : 'Late', counts.late, 'text-amber-600'],
                 [ar ? 'غائب' : 'Absent', counts.absent, 'text-rose-600'],
+                [ar ? 'لسه ما بدأش' : 'Not started', counts.notStarted, 'text-slate-500'],
+                [ar ? 'راحة أسبوعية' : 'Weekly rest', counts.rest, 'text-teal-600'],
                 [ar ? 'إجازة' : 'On leave', counts.onLeave, 'text-sky-600'],
-                [ar ? 'لم يسجلوا خروجًا' : 'No check-out', counts.notCheckedOut, 'text-violet-600'],
-                [ar ? 'الإجمالي' : 'Total', counts.total, 'text-slate-900 dark:text-slate-100']
+                [ar ? 'نسي الخروج' : 'Forgot check-out', counts.notCheckedOut, 'text-violet-600']
               ] as Array<[string, number, string]>).map(([label, v, cls]) => (
                 <div key={label} className="rounded-xl border bg-white dark:bg-slate-900 px-2 py-1.5">
                   <div className="text-[11px] font-bold text-slate-500 truncate">{label}</div>
@@ -266,7 +272,7 @@ export const HrAttendancePage: React.FC<{
             </select>
             <select value={statusF} onChange={(e) => setStatusF(e.target.value)} className="px-2 py-1.5 rounded-lg border bg-white dark:bg-slate-800 text-xs">
               <option value="">{ar ? 'كل الحالات' : 'All statuses'}</option>
-              {Object.keys(ATT_STATUS_AR).map((s) => <option key={s} value={s}>{ATT_STATUS_AR[s]}</option>)}
+              {Object.keys(ATT_STATUS_AR).filter((s) => s !== 'NOT_CHECKED_OUT').map((s) => <option key={s} value={s}>{attStatusLabel(s, ar)}</option>)}
             </select>
             <button onClick={loadToday} className={btnGhost}>{ar ? 'تحديث الآن' : 'Refresh now'}</button>
             {!canCorrect && <span className="text-[11px] text-slate-500">{ar ? 'التصحيح اليدوي للمدير/الموارد البشرية فقط.' : 'Manual corrections are manager/HR only.'}</span>}
@@ -284,7 +290,7 @@ export const HrAttendancePage: React.FC<{
                 </span>
                 <div className="min-w-0 flex-1">
                   <div className="text-sm font-extrabold truncate">{r.full_name} <span className="text-[11px] font-mono text-slate-500">{r.employee_code || ''}</span></div>
-                  <div className="text-[11px] text-slate-500 truncate">{r.department || ''}{r.shift_name ? ` • ${r.shift_name}` : ''}{r.scheduled_start ? ` • ${ar ? 'يبدأ' : 'starts'} ${r.scheduled_start}` : ''}</div>
+                  <div className="text-[11px] text-slate-500 truncate">{r.department || ''}{r.shift_name ? ` • ${ar ? 'وردية' : 'Shift'} ${shiftLabel(r.shift_name, ar)}` : ''}{r.scheduled_start ? ` • ${ar ? 'يبدأ' : 'starts'} ${r.scheduled_start}` : ''}</div>
                 </div>
                 <div className="text-center shrink-0">
                   <div className="font-black text-sm" dir="ltr">{fmtTime(r.in_at)}</div>
@@ -295,12 +301,20 @@ export const HrAttendancePage: React.FC<{
                   <div className="text-[10px] text-slate-500">{ar ? 'خروج' : 'OUT'}</div>
                 </div>
                 <div className="shrink-0 hidden sm:block text-[11px] text-slate-500">
-                  {r.method ? (r.method === 'QR' ? 'QR' : r.method === 'FINGERPRINT' ? (ar ? 'جهاز البصمة' : 'Fingerprint device') : r.method === 'KIOSK_PIN' ? (ar ? 'لوحة أرقام' : 'Kiosk PIN') : r.method === 'MANUAL' ? (ar ? 'يدوي' : 'Manual') : r.method) : '—'}
+                  {r.method ? methodLabel(r.method, ar) : '—'}
                 </div>
-                <Chip cls={ATT_STATUS_CLS[r.status] || 'bg-slate-100 text-slate-600 border-slate-200'}>
-                  {ATT_STATUS_AR[r.status] || r.status}
-                  {r.status === 'LATE' && r.late_minutes ? ` ${r.late_minutes} ${ar ? 'دقيقة' : 'min'}` : ''}
-                </Chip>
+                <span className="flex flex-wrap gap-1 shrink-0">
+                  <Chip cls={ATT_STATUS_CLS[r.status] || 'bg-slate-100 text-slate-600 border-slate-200'}>
+                    {attStatusLabel(r.status, ar)}
+                    {r.status === 'LATE' && r.late_minutes ? ` ${r.late_minutes} ${ar ? 'دقيقة' : 'min'}` : ''}
+                  </Chip>
+                  {r.inside_now && (
+                    <Chip cls="bg-emerald-600 text-white border-emerald-600">{ar ? 'داخل الآن' : 'Inside now'}</Chip>
+                  )}
+                  {r.missing_checkout && (
+                    <Chip cls={ATT_STATUS_CLS.NOT_CHECKED_OUT}>{ar ? 'نسي الخروج' : 'Forgot check-out'}</Chip>
+                  )}
+                </span>
                 {canCorrect && (
                   <button onClick={() => setCorrectOpen(r)} className={btnGhost}>{ar ? 'تصحيح' : 'Correct'}</button>
                 )}
@@ -345,7 +359,7 @@ export const HrAttendancePage: React.FC<{
                 <CalendarDays className="w-4 h-4 text-amber-600 shrink-0" />
                 <div className="min-w-0 flex-1">
                   <div className="text-sm font-extrabold truncate">
-                    {x.employee_name || `#${x.employee_id}`} — {ar ? 'غطّى' : 'covered'} {SHIFT_LABEL_AR[x.shift_code] || x.shift_code}
+                    {x.employee_name || `#${x.employee_id}`} — {ar ? 'غطّى' : 'covered'} {shiftLabel(x.shift_code, ar)}
                     {x.covered_for_name ? ` ${ar ? 'بدل' : 'for'} ${x.covered_for_name}` : ''}
                   </div>
                   <div className="text-[11px] text-slate-500 truncate">
@@ -356,7 +370,7 @@ export const HrAttendancePage: React.FC<{
                   </div>
                   {(x.flags || []).length > 0 && (
                     <div className="text-[11px] font-bold text-rose-600 truncate">
-                      ⚠ {(x.flags || []).map((f) => GUARDRAIL_FLAG_AR[f] || f).join(' • ')}
+                      ⚠ {(x.flags || []).map((f) => guardrailLabel(f, ar)).join(' • ')}
                     </div>
                   )}
                   {x.status === 'REJECTED' && x.decision_reason && (
@@ -394,7 +408,7 @@ export const HrAttendancePage: React.FC<{
               <div key={l.id} className="flex-1 min-h-0 flex items-center gap-2 px-3 rounded-xl border bg-white dark:bg-slate-900">
                 <CalendarDays className="w-4 h-4 text-sky-600 shrink-0" />
                 <div className="min-w-0 flex-1">
-                  <div className="text-sm font-extrabold truncate">{l.full_name || `#${l.employee_id}`} — {LEAVE_TYPE_AR[l.leave_type] || l.leave_type}</div>
+                  <div className="text-sm font-extrabold truncate">{l.full_name || `#${l.employee_id}`} — {leaveTypeLabel(l.leave_type, ar)}</div>
                   <div className="text-[11px] text-slate-500 truncate" dir="ltr">{l.start_date.slice(0, 10)} → {l.end_date.slice(0, 10)}</div>
                   {l.reason && <div className="text-[11px] text-slate-500 truncate">{l.reason}</div>}
                 </div>
@@ -488,9 +502,11 @@ function GeofenceAttemptsView({ lang }: { lang: Lang }) {
           return (
             <div key={i} className="flex items-center gap-2 px-3 py-2 rounded-xl border bg-white dark:bg-slate-900 text-xs">
               <span className="font-extrabold text-sm flex-1 min-w-0 truncate">{name}</span>
-              <span className="text-slate-500 shrink-0" dir="ltr">{at ? String(at).slice(0, 16).replace('T', ' ') : '—'}</span>
-              <span className="font-black text-rose-600 shrink-0" dir="ltr">{dist !== undefined && dist !== null ? `${Math.round(Number(dist)).toLocaleString('en-US')} m` : '—'}</span>
-              {reason === 'NOT_CONFIGURED' && <span className="font-bold text-amber-600 shrink-0">{ar ? 'الموقع غير مضبوط' : 'Not configured'}</span>}
+              <span className="text-slate-500 shrink-0" dir="ltr">{at ? `${String(at).slice(0, 10)} ${fmtTime(String(at))}` : '—'}</span>
+              <span className="font-black text-rose-600 shrink-0" dir="ltr">{dist !== undefined && dist !== null ? `${Math.round(Number(dist)).toLocaleString('en-US')} ${ar ? 'م' : 'm'}` : '—'}</span>
+              {reason === 'NOT_CONFIGURED'
+                ? <span className="font-bold text-amber-600 shrink-0">{ar ? 'الموقع غير مضبوط' : 'Not configured'}</span>
+                : reason ? <span className="font-bold text-amber-600 shrink-0">{ar ? 'خارج النطاق' : 'Out of range'}</span> : null}
               <span className="text-slate-500 shrink-0 truncate max-w-32" dir="ltr">{device}</span>
             </div>
           );
@@ -512,7 +528,7 @@ function MonthView({ lang, employees, canCorrect, onCorrect }: {
 }) {
   const ar = lang === 'ar';
   const [empId, setEmpId] = useState<string>('');
-  const [month, setMonth] = useState(() => new Date().toISOString().slice(0, 7));
+  const [month, setMonth] = useState(() => cairoTodayStr().slice(0, 7));
   const [days, setDays] = useState<MonthDay[]>([]);
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState('');
@@ -555,12 +571,12 @@ function MonthView({ lang, employees, canCorrect, onCorrect }: {
       const res = await fetch(apiUrl(`/api/hr/attendance/month-report/export?${qs}`), {
         headers: { Authorization: `Bearer ${getStoredToken() || ''}` }
       });
-      if (!res.ok) throw new Error(ar ? `تعذر التصدير (HTTP ${res.status})` : `Export failed (HTTP ${res.status})`);
+      if (!res.ok) throw new Error(ar ? 'تعذر تصدير الملف — حاول تاني' : `Export failed (HTTP ${res.status})`);
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `attendance-${month}.xlsx`;
+      a.download = ar ? `حضور-${month}.xlsx` : `attendance-${month}.xlsx`;
       a.click();
       URL.revokeObjectURL(url);
     } catch (e) {
@@ -570,12 +586,13 @@ function MonthView({ lang, employees, canCorrect, onCorrect }: {
     }
   };
   // The server fills the whole month — future days are not absences.
-  const todayStr = new Date().toISOString().slice(0, 10);
+  const todayStr = cairoTodayStr();
   const pastDays = days.filter((d) => d.date <= todayStr);
   const present = pastDays.filter((d) => d.status === 'PRESENT' || d.status === 'LATE').length;
   const late = pastDays.filter((d) => d.status === 'LATE').length;
   const absent = pastDays.filter((d) => d.status === 'ABSENT').length;
   const leave = pastDays.filter((d) => d.status === 'LEAVE').length;
+  const rest = pastDays.filter((d) => d.status === 'REST').length;
   return (
     <div className="flex-1 min-h-0 flex flex-col gap-2">
       <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -584,7 +601,7 @@ function MonthView({ lang, employees, canCorrect, onCorrect }: {
           {employees.map((e) => <option key={e.id} value={e.id}>{e.full_name} ({e.employee_code})</option>)}
         </select>
         <input type="month" value={month} onChange={(e) => setMonth(e.target.value)} className="px-2 py-1.5 rounded-lg border bg-white dark:bg-slate-800 text-xs" />
-        {emp && <span className="text-xs font-bold text-slate-500">{ar ? 'حاضر' : 'Present'} {present} • {ar ? 'متأخر' : 'Late'} {late} • {ar ? 'غائب' : 'Absent'} {absent} • {ar ? 'إجازة' : 'Leave'} {leave}</span>}
+        {emp && <span className="text-xs font-bold text-slate-500">{ar ? 'حاضر' : 'Present'} {present} • {ar ? 'متأخر' : 'Late'} {late} • {ar ? 'غائب' : 'Absent'} {absent} • {ar ? 'إجازة' : 'Leave'} {leave} • {ar ? 'راحة أسبوعية' : 'Weekly rest'} {rest}</span>}
         <button onClick={exportExcel} disabled={exporting} className={btnGhost + ' ms-auto'}>
           {exporting ? '…' : ar ? (empId ? 'تصدير Excel — الموظف ده' : 'تصدير Excel — كل الموظفين') : (empId ? 'Export Excel — this employee' : 'Export Excel — all employees')}
         </button>
@@ -597,17 +614,17 @@ function MonthView({ lang, employees, canCorrect, onCorrect }: {
           {days.map((d) => {
             const future = d.date > todayStr;
             return (
-            <div key={d.date} className={`p-2 rounded-lg border ${future ? 'bg-slate-50 dark:bg-slate-800/50 border-slate-200 text-slate-400' : d.status === 'PRESENT' ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200' : d.status === 'LATE' ? 'bg-amber-50 dark:bg-amber-950/30 border-amber-200' : d.status === 'LEAVE' ? 'bg-sky-50 dark:bg-sky-950/30 border-sky-200' : 'bg-rose-50 dark:bg-rose-950/30 border-rose-200'}`}>
+            <div key={d.date} className={`p-2 rounded-lg border ${future ? 'bg-slate-50 dark:bg-slate-800/50 border-slate-200 text-slate-400' : d.status === 'PRESENT' ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200' : d.status === 'LATE' ? 'bg-amber-50 dark:bg-amber-950/30 border-amber-200' : d.status === 'LEAVE' ? 'bg-sky-50 dark:bg-sky-950/30 border-sky-200' : d.status === 'REST' ? 'bg-teal-50 dark:bg-teal-950/30 border-teal-200' : 'bg-rose-50 dark:bg-rose-950/30 border-rose-200'}`}>
               <div className="font-bold">{d.date.slice(8)} <span className="text-slate-400 font-normal">{d.date.slice(0, 7)}</span></div>
-              <div className="font-bold">{future ? '—' : d.status === 'PRESENT' ? 'حاضر' : d.status === 'LATE' ? `متأخر ${d.late_minutes || 0}د` : d.status === 'LEAVE' ? 'إجازة' : 'غائب'}</div>
-              <div className="text-slate-500" dir="ltr">{d.in_at ? String(d.in_at).slice(11, 16) : '—'}{d.out_at ? ` – ${String(d.out_at).slice(11, 16)}` : ''}</div>
-              <div className="text-slate-500">{d.method ? (d.method === 'QR' ? 'QR' : d.method === 'FINGERPRINT' ? 'جهاز البصمة' : d.method === 'KIOSK_PIN' ? 'لوحة أرقام' : d.method === 'MANUAL' ? 'يدوي' : d.method) : ''}{d.is_correction ? ` • ${ar ? 'تصحيح' : 'correction'}` : ''}</div>
+              <div className="font-bold">{future ? '—' : d.status === 'LATE' ? `${attStatusLabel(d.status, ar)} ${d.late_minutes || 0}${ar ? 'د' : 'm'}` : attStatusLabel(d.status, ar)}{!future && d.missing_checkout ? ` • ${ar ? 'نسي الخروج' : 'forgot check-out'}` : ''}{!future && d.inside_now ? ` • ${ar ? 'داخل الآن' : 'inside now'}` : ''}</div>
+              <div className="text-slate-500" dir="ltr">{d.in_at ? fmtTime(d.in_at) : '—'}{d.out_at ? ` – ${fmtTime(d.out_at)}` : ''}</div>
+              <div className="text-slate-500">{d.method ? methodLabel(d.method, ar) : ''}{d.is_correction ? ` • ${ar ? 'تصحيح' : 'correction'}` : ''}</div>
               {!future && (d.flags || []).length > 0 && (
-                <div className="text-rose-600 font-bold">⚠ {(d.flags || []).map((f) => GUARDRAIL_FLAG_AR[f] || f).join(' • ')}</div>
+                <div className="text-rose-600 font-bold">⚠ {(d.flags || []).map((f) => guardrailLabel(f, ar)).join(' • ')}</div>
               )}
               {canCorrect && !future && (
                 <button
-                  onClick={() => onCorrect({ employee_id: emp!.id, full_name: emp!.full_name, status: d.status, in_at: d.in_at, out_at: d.out_at })}
+                  onClick={() => onCorrect({ employee_id: emp!.id, full_name: emp!.full_name, status: d.status, in_at: d.in_at, out_at: d.out_at, date: d.date })}
                   className="mt-1 px-2 py-0.5 rounded bg-white dark:bg-slate-800 border text-[10px] font-bold"
                 >{ar ? 'تصحيح' : 'Correct'}</button>
               )}
@@ -684,7 +701,7 @@ function ScanModal({ lang, employees, canCorrect, onClose, onRecorded }: {
         { method: 'POST', idempotent: true, body: JSON.stringify({ token: token.trim(), deviceId: 'DESK-WEB' }) }
       );
       const type = r.eventType || r.event?.event_type || 'IN';
-      const time = String(r.event?.event_at || '').slice(11, 16);
+      const time = fmtTime(r.event?.event_at);
       const lateMinutes = Number(r.lateMinutes || 0);
       setLast({ name: r.employee?.fullName || r.employee?.full_name || '', type, time, late: lateMinutes > 0, lateMinutes, dup: r.isDuplicate });
       setToken('');
@@ -711,11 +728,11 @@ function ScanModal({ lang, employees, canCorrect, onClose, onRecorded }: {
     try {
       // Manual entry = a correction event (manager/HR only): the scan
       // endpoint rejects method MANUAL with 400, so it cannot go there.
-      const today = new Date().toISOString().slice(0, 10);
-      const now = new Date().toTimeString().slice(0, 5);
+      const today = cairoTodayStr();
+      const now = cairoNowTime();
       await apiFetch('/api/hr/attendance/correct', {
         method: 'POST', idempotent: true,
-        body: JSON.stringify({ employeeId: emp.id, eventDate: today, eventType: codeType, eventAt: `${today}T${now}:00`, reason: codeReason.trim() })
+        body: JSON.stringify({ employeeId: emp.id, eventDate: today, eventType: codeType, eventAt: cairoWallTimeToIso(today, now), reason: codeReason.trim() })
       });
       setLast({ name: emp.full_name, type: codeType, time: now, late: false });
       setCode('');
@@ -788,8 +805,9 @@ function CorrectionModal({ lang, row, onClose, onDone }: {
 }) {
   const ar = lang === 'ar';
   const [eventType, setEventType] = useState<'IN' | 'OUT'>('IN');
-  const [time, setTime] = useState(() => new Date().toTimeString().slice(0, 5));
-  const [date, setDate] = useState(() => new Date().toISOString().slice(0, 10));
+  // Prefill the clicked day (month view), not today; times are Cairo.
+  const [date, setDate] = useState(() => row.date || cairoTodayStr());
+  const [time, setTime] = useState(() => (row.in_at ? fmtTime(row.in_at) : cairoNowTime()));
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
@@ -800,7 +818,7 @@ function CorrectionModal({ lang, row, onClose, onDone }: {
     try {
       // Server body: { employeeId, eventDate, eventType, eventAt, reason,
       // correctsEventId? } — eventAt is a timestamp, eventDate YYYY-MM-DD.
-      await apiFetch('/api/hr/attendance/correct', { method: 'POST', idempotent: true, body: JSON.stringify({ employeeId: row.employee_id, eventDate: date, eventType, eventAt: `${date}T${time}:00`, reason: reason.trim() }) });
+      await apiFetch('/api/hr/attendance/correct', { method: 'POST', idempotent: true, body: JSON.stringify({ employeeId: row.employee_id, eventDate: date, eventType, eventAt: cairoWallTimeToIso(date, time), reason: reason.trim() }) });
       onDone(ar ? 'تم تسجيل التصحيح — يظهر كحدث تصحيح ولا يمحو الحدث الأصلي.' : 'Correction recorded — it shows as a correction event and never overwrites the original.');
     } catch (e2) {
       setErr(errMessage(e2));
@@ -813,10 +831,10 @@ function CorrectionModal({ lang, row, onClose, onDone }: {
       <form onSubmit={submit} className="space-y-3">
         {err && <div className="p-2.5 rounded-lg bg-rose-50 text-rose-700 text-xs font-semibold">{err}</div>}
         <p className="text-[11px] text-slate-500">
-          {ar ? 'التصحيح حدث جديد يُضاف للسجل (is_correction) ويُعتمد باسمك — لا يمحو الحدث الأصلي أبداً. الاستقبال لا يستطيع إسقاط التأخير؛ التصحيح للمدير/الموارد البشرية فقط.' : 'A correction is a new appended event (is_correction) verified under your name — it never overwrites the original. Reception cannot waive lateness; corrections are manager/HR only.'}
+          {ar ? 'التصحيح حدث جديد يُضاف للسجل ويُعتمد باسمك — لا يمحو الحدث الأصلي أبداً. الاستقبال لا يستطيع إسقاط التأخير؛ التصحيح للمدير/الموارد البشرية فقط.' : 'A correction is a new appended event verified under your name — it never overwrites the original. Reception cannot waive lateness; corrections are manager/HR only.'}
         </p>
         <div className="grid grid-cols-3 gap-3">
-          {field(ar ? 'التاريخ' : 'Date', <input type="date" className={inputCls} value={date} onChange={(e) => setDate(e.target.value)} />)}
+          {field(ar ? 'التاريخ' : 'Date', <input type="date" className={inputCls} value={date} max={cairoTodayStr()} onChange={(e) => setDate(e.target.value)} />)}
           {field(ar ? 'النوع' : 'Type', (
             <select className={inputCls} value={eventType} onChange={(e) => setEventType(e.target.value as 'IN' | 'OUT')}>
               <option value="IN">{ar ? 'دخول' : 'Check-in'}</option>
@@ -844,7 +862,7 @@ function ExtraShiftFormModal({ lang, employees, onClose, onDone }: {
   const ar = lang === 'ar';
   const [empId, setEmpId] = useState('');
   const [coveredForId, setCoveredForId] = useState('');
-  const [date, setDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [date, setDate] = useState(() => cairoTodayStr());
   const [shiftCode, setShiftCode] = useState('EVENING');
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
@@ -921,8 +939,8 @@ function LeaveFormModal({ lang, employees, onClose, onDone }: {
   const ar = lang === 'ar';
   const [empId, setEmpId] = useState('');
   const [type, setType] = useState('ANNUAL');
-  const [start, setStart] = useState(() => new Date().toISOString().slice(0, 10));
-  const [end, setEnd] = useState(() => new Date().toISOString().slice(0, 10));
+  const [start, setStart] = useState(() => cairoTodayStr());
+  const [end, setEnd] = useState(() => cairoTodayStr());
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
@@ -972,7 +990,7 @@ function LeaveFormModal({ lang, employees, onClose, onDone }: {
         )}
         {field(ar ? 'نوع الإجازة' : 'Leave type', (
           <select className={inputCls} value={type} onChange={(e) => setType(e.target.value)}>
-            {Object.keys(LEAVE_TYPE_AR).map((t) => <option key={t} value={t}>{LEAVE_TYPE_AR[t]}</option>)}
+            {Object.keys(LEAVE_TYPE_AR).map((t) => <option key={t} value={t}>{leaveTypeLabel(t, ar)}</option>)}
           </select>
         ))}
         <div className="grid grid-cols-2 gap-3">
@@ -996,11 +1014,11 @@ function LeaveFormModal({ lang, employees, onClose, onDone }: {
 // log, same computation — no second source of truth). Compact cells
 // so a 31-day month fits 1366px without horizontal scrolling;
 // employee rows are paginated so the page never scrolls either.
-// Letters: P حاضر / L متأخر / A غائب / V إجازة مدفوعة / U إجازة
-// بدون أجر / · يوم قادم (ليس غيابًا).
+// Arabic letters: ح حاضر / م متأخر / غ غائب / إ إجازة مدفوعة /
+// ب إجازة بدون أجر / ر راحة أسبوعية / ل لسه ما بدأش / · يوم قادم.
 function TeamMatrixView({ lang }: { lang: Lang }) {
   const ar = lang === 'ar';
-  const [month, setMonth] = useState(() => new Date().toISOString().slice(0, 7));
+  const [month, setMonth] = useState(() => cairoTodayStr().slice(0, 7));
   const [matrix, setMatrix] = useState<TeamMatrix | null>(null);
   const [dept, setDept] = useState('');
   const [loading, setLoading] = useState(false);
@@ -1029,7 +1047,7 @@ function TeamMatrixView({ lang }: { lang: Lang }) {
   const days = matrix ? Array.from({ length: matrix.daysInMonth }, (_, i) => i + 1) : [];
   const cols = `minmax(140px, 1.5fr) repeat(${days.length}, minmax(20px, 1fr)) repeat(4, 30px)`;
   const cellTitle = (r: { fullName: string }, c: { date: string; code: string; lateMinutes: number; missingCheckout: boolean }) =>
-    `${r.fullName} — ${c.date} — ${MATRIX_CELL_AR[c.code as keyof typeof MATRIX_CELL_AR] || c.code}${c.lateMinutes ? ` — ${ar ? 'تأخير' : 'late'} ${c.lateMinutes} ${ar ? 'دقيقة' : 'min'}` : ''}${c.missingCheckout ? ` — ${ar ? 'لم يسجل خروجًا' : 'no check-out'}` : ''}`;
+    `${r.fullName} — ${c.date} — ${ar ? (MATRIX_CELL_AR[c.code as keyof typeof MATRIX_CELL_AR] || 'حالة أخرى') : c.code}${c.lateMinutes ? ` — ${ar ? 'تأخير' : 'late'} ${c.lateMinutes} ${ar ? 'دقيقة' : 'min'}` : ''}${c.missingCheckout ? ` — ${ar ? 'نسي الخروج' : 'forgot check-out'}` : ''}`;
   return (
     <div className="flex-1 min-h-0 flex flex-col gap-2">
       <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -1038,7 +1056,7 @@ function TeamMatrixView({ lang }: { lang: Lang }) {
           <option value="">{ar ? 'كل الأقسام' : 'All departments'}</option>
           {departments.map((d) => <option key={d} value={d}>{d}</option>)}
         </select>
-        <span className="text-[11px] text-slate-500">{ar ? 'المصفوفة عرض تشغيلي فوق نفس سجل الحضور — أرقامها تطابق «شهر موظف» تمامًا. لا يوجد يوم راحة في النظام بعد (لا تقويم راحة أسبوعي) فلا يُخترع.' : 'The matrix is an operational view over the same attendance log — its numbers match the per-employee month view exactly. There is no weekly-off calendar yet, so no rest day is invented.'}</span>
+        <span className="text-[11px] text-slate-500">{ar ? 'المصفوفة عرض تشغيلي فوق نفس سجل الحضور — أرقامها تطابق «شهر موظف» تمامًا. يوم الراحة الأسبوعية لا يُحسب غيابًا، ووردية اليوم اللي لسه ما بدأتش لا تُحسب غيابًا.' : 'The matrix is an operational view over the same attendance log — its numbers match the per-employee month view exactly. Weekly rest and a shift that has not started yet never count as absence.'}</span>
         <button onClick={() => load(month)} className={btnGhost}>{ar ? 'تحديث' : 'Refresh'}</button>
       </div>
       {loading && <div className="text-xs text-slate-500">{ar ? 'جاري التحميل…' : 'Loading…'}</div>}
@@ -1061,7 +1079,7 @@ function TeamMatrixView({ lang }: { lang: Lang }) {
                 </div>
                 {r.days.map((c) => (
                   <div key={c.date} title={cellTitle(r, c)} className={`mx-px my-0.5 h-5 leading-5 rounded text-[10px] font-black ${MATRIX_CELL_CLS[c.code]}${c.missingCheckout ? ' ring-1 ring-violet-500' : ''}`}>
-                    {c.code === 'F' ? '·' : c.code}
+                    {ar ? MATRIX_CELL_LETTER_AR[c.code] : (c.code === 'F' ? '·' : c.code)}
                   </div>
                 ))}
                 <div className="text-[11px] font-black text-emerald-700">{r.presentDays}</div>
@@ -1080,10 +1098,10 @@ function TeamMatrixView({ lang }: { lang: Lang }) {
             </div>
           </div>
           <div className="flex flex-wrap gap-2 shrink-0 text-[11px] font-bold text-slate-500">
-            {(['P', 'L', 'A', 'V', 'U'] as const).map((c) => (
-              <span key={c} className="flex items-center gap-1"><span className={`inline-block w-4 h-4 leading-4 text-center rounded text-[10px] font-black ${MATRIX_CELL_CLS[c]}`}>{c}</span> {MATRIX_CELL_AR[c]}</span>
+            {(['P', 'L', 'A', 'V', 'U', 'R', 'N'] as const).map((c) => (
+              <span key={c} className="flex items-center gap-1"><span className={`inline-block w-4 h-4 leading-4 text-center rounded text-[10px] font-black ${MATRIX_CELL_CLS[c]}`}>{ar ? MATRIX_CELL_LETTER_AR[c] : c}</span> {ar ? MATRIX_CELL_AR[c] : c}</span>
             ))}
-            <span className="flex items-center gap-1"><span className="inline-block w-4 h-4 leading-4 text-center rounded text-[10px] font-black ring-1 ring-violet-500 bg-white">·</span> {ar ? 'حلقة بنفسجية = لم يسجل خروجًا' : 'violet ring = no check-out'}</span>
+            <span className="flex items-center gap-1"><span className="inline-block w-4 h-4 leading-4 text-center rounded text-[10px] font-black ring-1 ring-violet-500 bg-white">·</span> {ar ? 'حلقة بنفسجية = نسي الخروج' : 'violet ring = forgot check-out'}</span>
           </div>
           <div className="shrink-0">
             <Pagination page={page} totalPages={totalPages} onPage={setPage} total={rows.length} perPage={perPage} lang={lang} />
@@ -1099,7 +1117,7 @@ function TeamMatrixView({ lang }: { lang: Lang }) {
 // rows to go stale. Ordered high → warning → info.
 function RisksView({ lang }: { lang: Lang }) {
   const ar = lang === 'ar';
-  const [month, setMonth] = useState(() => new Date().toISOString().slice(0, 7));
+  const [month, setMonth] = useState(() => cairoTodayStr().slice(0, 7));
   const [items, setItems] = useState<RiskItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState('');
@@ -1149,7 +1167,7 @@ function RisksView({ lang }: { lang: Lang }) {
             <Chip cls={RISK_SEVERITY_CLS[it.severity] || 'bg-slate-100 text-slate-600 border-slate-200'}>
               {it.severity === 'high' ? (ar ? 'عالية' : 'High') : it.severity === 'warning' ? (ar ? 'تحذير' : 'Warning') : (ar ? 'معلومة' : 'Info')}
             </Chip>
-            <span className="text-xs font-extrabold shrink-0">{RISK_KIND_AR[it.kind] || it.kind}</span>
+            <span className="text-xs font-extrabold shrink-0">{riskKindLabel(it.kind, ar)}</span>
             <span className="text-xs flex-1 min-w-0">{it.detailAr}</span>
             {it.employeeCode && <span className="text-[11px] font-mono text-slate-500 shrink-0">{it.employeeCode}</span>}
           </div>
@@ -1246,7 +1264,7 @@ function BulkApprovalView({ lang }: { lang: Lang }) {
       {results && results.filter((r) => !r.ok).length > 0 && (
         <div className="shrink-0 p-2.5 rounded-lg bg-rose-50 text-rose-700 text-xs font-semibold space-y-0.5">
           {results.filter((r) => !r.ok).map((r) => (
-            <div key={r.approvalId}>#{r.approvalId} — {r.error}: {r.message}</div>
+            <div key={r.approvalId}>{r.requestNumber || `#${r.approvalId}`} — {ar ? (r.message && /[\u0600-\u06FF]/.test(r.message) ? r.message : 'تعذّر تنفيذ القرار على هذا الطلب — راجع الصلاحيات وفصل الواجبات.') : (r.message || r.error || 'Failed')}</div>
           ))}
         </div>
       )}
@@ -1267,9 +1285,9 @@ function BulkApprovalView({ lang }: { lang: Lang }) {
             {items.map((it) => (
               <label key={it.id} className={`flex items-center gap-2 px-3 py-2 rounded-xl border cursor-pointer ${selected.has(it.id) ? 'bg-amber-50 dark:bg-amber-900/20 border-amber-300' : 'bg-white dark:bg-slate-900'}`}>
                 <input type="checkbox" checked={selected.has(it.id)} onChange={() => toggle(it.id)} />
-                <span className="text-xs font-extrabold shrink-0">{opAr[it.operationType] || it.operationType}</span>
+                <span className="text-xs font-extrabold shrink-0">{opAr[it.operationType] || (ar ? 'طلب آخر' : it.operationType)}</span>
                 <span className="text-xs flex-1 min-w-0 truncate">{it.summaryAr}</span>
-                <span className="text-xs font-black shrink-0">{moneyOrHidden(it.amount, it.currency)}</span>
+                <span className="text-xs font-black shrink-0">{moneyOrHidden(it.amount, it.currency, ar)}</span>
                 <span className="text-[11px] text-slate-500 shrink-0">{it.requesterName}</span>
                 <span className="text-[11px] font-mono text-slate-500 shrink-0">{it.requestNumber}</span>
               </label>
@@ -1395,7 +1413,7 @@ function DevicesView({ lang, employees, onMapped }: {
             <div className="text-[11px] text-slate-500 truncate" dir="ltr">{[d.model, d.serial].filter(Boolean).join(' • ') || '—'}</div>
           </div>
           <div className="text-center shrink-0">
-            <div className="text-[11px] font-bold" dir="ltr">{d.lastSeenAt ? String(d.lastSeenAt).slice(0, 16).replace('T', ' ') : '—'}</div>
+            <div className="text-[11px] font-bold" dir="ltr">{d.lastSeenAt ? `${String(d.lastSeenAt).slice(0, 10)} ${fmtTime(d.lastSeenAt)}` : '—'}</div>
             <div className="text-[10px] text-slate-500">{ar ? 'آخر اتصال' : 'Last seen'}</div>
           </div>
           <Chip cls={d.lastSeenAt ? 'bg-emerald-100 text-emerald-800 border-emerald-200' : 'bg-amber-100 text-amber-800 border-amber-200'}>
@@ -1423,7 +1441,7 @@ function DevicesView({ lang, employees, onMapped }: {
           <div className="min-w-0 flex-1">
             <div className="text-sm font-extrabold">{ar ? 'رقم الشخص على الجهاز' : 'Device person'} <span className="font-mono" dir="ltr">{u.personId}</span></div>
             <div className="text-[11px] text-slate-500">
-              {u.count} {ar ? 'بصمة' : 'punches'} • {ar ? 'آخرها' : 'last'} <span dir="ltr">{String(u.lastAt).slice(0, 16).replace('T', ' ')}</span>
+              {u.count} {ar ? 'بصمة' : 'punches'} • {ar ? 'آخرها' : 'last'} <span dir="ltr">{String(u.lastAt).slice(0, 10)} {fmtTime(u.lastAt)}</span>
             </div>
           </div>
           <select

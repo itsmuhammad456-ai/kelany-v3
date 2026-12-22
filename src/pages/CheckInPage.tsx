@@ -120,7 +120,7 @@ export const CheckInPage: React.FC<{
             <div className="w-11 h-11 rounded-xl bg-amber-500 text-slate-950 font-black text-xl flex items-center justify-center">K</div>
             <div>
               <h1 className="font-bold text-base">{ar ? 'تسجيل الحضور والانصراف' : 'Attendance check-in / check-out'}</h1>
-              <p className="text-xs text-slate-400">Kelany Hotel Management System</p>
+              <p className="text-xs text-slate-400">{ar ? 'نظام كيلاني لإدارة الفنادق' : 'Kelany Hotel Management System'}</p>
             </div>
           </div>
           <button

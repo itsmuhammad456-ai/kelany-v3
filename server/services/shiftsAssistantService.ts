@@ -6,6 +6,7 @@ import { getEmployeeForUser } from './myBoardService.ts';
 import { formatDateAr } from './availabilityAssistantService.ts';
 import { formatDateISO } from '../utils/crypto.ts';
 import { getSetting } from './fxService.ts';
+import { cairoMinutesOfDay, cairoTimeString } from './hrService.ts';
 
 /**
  * Shifts & staff for the Kelany assistant (read-only).
@@ -252,9 +253,7 @@ async function staffDayState(
   const checkInAt = log.check_in_at ? String(log.check_in_at) : null;
   let minutesLate: number | null = null;
   if (checkInAt) {
-    const timePart = checkInAt.slice(11, 16);
-    const [ch, cm] = timePart.split(':').map((x) => Number(x) || 0);
-    let checkMin = ch * 60 + cm;
+    let checkMin = cairoMinutesOfDay(checkInAt);
     if (shift === 'NIGHT' && checkMin < startMin - grace) checkMin += 24 * 60;
     minutesLate = Math.max(0, checkMin - startMin);
   }
@@ -400,7 +399,7 @@ async function getShiftsData(db: Db, pid: number, user: AuthUser): Promise<Shift
 
 function staffPhrase(s: ShiftStaffRow): string {
   const latePart = s.state === 'LATE' && s.minutesLate !== null && s.minutesLate > 0 ? ` (متأخر ${s.minutesLate} دقيقة)` : '';
-  const inPart = s.checkInAt ? ` — دخل ${s.checkInAt.slice(11, 16)}` : '';
+  const inPart = s.checkInAt ? ` — دخل ${cairoTimeString(s.checkInAt)}` : '';
   return `${s.name} (${s.jobTitle || s.department} — ${s.stateAr}${latePart}${inPart})`;
 }
 

@@ -1,4 +1,3 @@
-import { fmtMoney } from '../i18n';
 
 /**
  * HR + Roles & Users — shared types, labels and permission helpers.
@@ -50,9 +49,20 @@ export function canCorrectAttendance(user?: { roleCode?: string; permissions?: s
 
 // ---- Money: salaries are REDACTED by the API for hr.view-only callers.
 // Never render a redacted salary as 0.00 — show the hidden state. ----
-export function moneyOrHidden(value: number | null | undefined, currency: string): string {
-  if (value === null || value === undefined) return 'مخفي';
-  return fmtMoney(value, currency);
+/**
+ * HR money display: EGP reads «ج.م» in Arabic mode (the shared
+ * fmtMoney prints the raw code, which is fine elsewhere but reads as
+ * English in the HR screens). Other currencies keep their code —
+ * base currency comes from settings, never assumed.
+ */
+export function fmtHrMoney(amount: number | undefined | null, currency = 'EGP', ar = true): string {
+  const num = Number(amount || 0);
+  const label = ar && currency === 'EGP' ? 'ج.م' : currency;
+  return `${num.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${label}`;
+}
+export function moneyOrHidden(value: number | null | undefined, currency: string, ar = true): string {
+  if (value === null || value === undefined) return ar ? 'مخفي' : 'Hidden';
+  return fmtHrMoney(value, currency, ar);
 }
 export function salaryHidden(value: number | null | undefined): boolean {
   return value === null || value === undefined;
@@ -123,15 +133,24 @@ export interface AttendanceRow {
   scheduled_start?: string;
   in_at?: string | null;
   out_at?: string | null;
-  status: string; // PRESENT | LATE | ABSENT | LEAVE | NOT_CHECKED_OUT
+  status: string; // PRESENT | LATE | ABSENT | LEAVE | REST | NOT_STARTED
   late_minutes?: number;
   method?: string;
+  /** «نسي الخروج» — only after shift end + buffer (server-decided). */
+  missing_checkout?: boolean;
+  /** «داخل الآن» — punched in, not out, still inside the shift. */
+  inside_now?: boolean;
+  /** Day the row belongs to (month view -> correction prefill). */
+  date?: string;
 }
 export interface AttendanceCounts {
   present: number;
   late: number;
   absent: number;
   onLeave: number;
+  rest: number;
+  notStarted: number;
+  insideNow: number;
   notCheckedOut: number;
   total: number;
 }
@@ -140,13 +159,24 @@ export const ATT_STATUS_AR: Record<string, string> = {
   LATE: 'متأخر',
   ABSENT: 'غائب',
   LEAVE: 'إجازة',
-  NOT_CHECKED_OUT: 'لم يسجل خروجًا'
+  REST: 'راحة أسبوعية',
+  NOT_STARTED: 'لسه ما بدأش',
+  NOT_CHECKED_OUT: 'نسي الخروج'
 };
+export const ATT_STATUS_EN: Record<string, string> = {
+  PRESENT: 'Present', LATE: 'Late', ABSENT: 'Absent', LEAVE: 'On leave',
+  REST: 'Weekly rest', NOT_STARTED: 'Not started yet', NOT_CHECKED_OUT: 'Forgot check-out'
+};
+/** Status label with an Arabic generic fallback — never a raw enum. */
+export const attStatusLabel = (status: string, ar = true): string =>
+  (ar ? ATT_STATUS_AR[status] : ATT_STATUS_EN[status]) || (ar ? 'حالة أخرى' : 'Other status');
 export const ATT_STATUS_CLS: Record<string, string> = {
   PRESENT: 'bg-emerald-100 text-emerald-800 border-emerald-200',
   LATE: 'bg-amber-100 text-amber-800 border-amber-200',
   ABSENT: 'bg-rose-100 text-rose-800 border-rose-200',
   LEAVE: 'bg-sky-100 text-sky-800 border-sky-200',
+  REST: 'bg-teal-100 text-teal-800 border-teal-200',
+  NOT_STARTED: 'bg-slate-100 text-slate-600 border-slate-200',
   NOT_CHECKED_OUT: 'bg-violet-100 text-violet-800 border-violet-200'
 };
 export interface MonthDay {
@@ -158,6 +188,8 @@ export interface MonthDay {
   worked_hours?: number;
   method?: string;
   is_correction?: boolean;
+  missing_checkout?: boolean;
+  inside_now?: boolean;
   note?: string;
   /** Guardrail warnings: LONG_DAY | SHORT_REST | NO_WEEKLY_REST. */
   flags?: string[];
@@ -167,12 +199,31 @@ export const SHIFT_LABEL_AR: Record<string, string> = {
   MORNING: 'صباحي', DAY: 'نهاري', EVENING: 'مسائي', NIGHT: 'ليلي',
   SAHAR: 'سهر', SPLIT: 'بيني (مقسوم)', FLEXIBLE: 'غير محدد'
 };
+export const SHIFT_LABEL_EN: Record<string, string> = {
+  MORNING: 'Morning', DAY: 'Day', EVENING: 'Evening', NIGHT: 'Night',
+  SAHAR: 'Sahar', SPLIT: 'Split', FLEXIBLE: 'Flexible'
+};
+/** Shift label with an Arabic generic fallback — never the raw code. */
+export const shiftLabel = (code?: string | null, ar = true): string =>
+  !code ? '' : (ar ? SHIFT_LABEL_AR[code] : SHIFT_LABEL_EN[code]) || (ar ? 'وردية أخرى' : 'Other shift');
+
+export const METHOD_AR: Record<string, string> = {
+  FINGERPRINT: 'جهاز البصمة', QR: 'مسح الرمز', MANUAL: 'يدوي', KIOSK_PIN: 'لوحة أرقام'
+};
+export const METHOD_EN: Record<string, string> = {
+  FINGERPRINT: 'Fingerprint device', QR: 'QR scan', MANUAL: 'Manual', KIOSK_PIN: 'Kiosk PIN'
+};
+/** Punch-method label with an Arabic generic fallback. */
+export const methodLabel = (method?: string | null, ar = true): string =>
+  !method ? '—' : (ar ? METHOD_AR[method] : METHOD_EN[method]) || (ar ? 'طريقة تسجيل أخرى' : 'Other method');
 
 export const GUARDRAIL_FLAG_AR: Record<string, string> = {
   LONG_DAY: 'يوم عمل طويل جداً',
   SHORT_REST: 'راحة أقل من 8 ساعات بين الورديات',
   NO_WEEKLY_REST: 'بدون راحة أسبوعية (7 أيام متتالية)'
 };
+export const guardrailLabel = (flag: string, ar = true): string =>
+  ar ? (GUARDRAIL_FLAG_AR[flag] || 'تنبيه آخر') : flag;
 
 export interface ExtraShift {
   id: number;
@@ -205,11 +256,16 @@ export function normalizeTodayRow(r: Record<string, unknown>): AttendanceRow {
     full_name: String(r.fullName ?? r.full_name ?? ''),
     department: String(r.department ?? ''),
     shift_name: String(r.shiftName ?? r.shift_name ?? ''),
+    scheduled_start: String(r.scheduledStart ?? r.scheduled_start ?? '') || undefined,
     in_at: (r.checkInAt ?? r.in_at ?? null) as string | null,
     out_at: (r.checkOutAt ?? r.out_at ?? null) as string | null,
-    status: r.missingCheckout && status === 'PRESENT' ? 'NOT_CHECKED_OUT' : status,
+    // Status stays PRESENT/LATE; «نسي الخروج»/«داخل الآن» ride as
+    // separate flags so a late + no-exit employee shows both.
+    status,
     late_minutes: Number(r.lateMinutes ?? r.late_minutes ?? 0),
-    method: String(r.method ?? '')
+    method: String(r.method ?? ''),
+    missing_checkout: Boolean(r.missingCheckout ?? r.missing_checkout),
+    inside_now: Boolean(r.insideNow ?? r.inside_now)
   };
 }
 export function normalizeMonthDay(d: Record<string, unknown>): MonthDay {
@@ -221,7 +277,9 @@ export function normalizeMonthDay(d: Record<string, unknown>): MonthDay {
     late_minutes: Number(d.lateMinutes ?? d.late_minutes ?? 0),
     worked_hours: Number(d.workedHours ?? d.worked_hours ?? 0),
     method: String(d.method ?? ''),
-    is_correction: d.is_correction ? true : undefined,
+    is_correction: (d.is_correction || d.isCorrection) ? true : undefined,
+    missing_checkout: Boolean(d.missingCheckout ?? d.missing_checkout),
+    inside_now: Boolean(d.insideNow ?? d.inside_now),
     flags: Array.isArray(d.flags) ? (d.flags as string[]) : []
   };
 }
@@ -263,6 +321,8 @@ export const LEAVE_TYPE_AR: Record<string, string> = {
   UNPAID: 'بدون أجر',
   EMERGENCY: 'طارئة'
 };
+export const leaveTypeLabel = (type: string, ar = true): string =>
+  ar ? (LEAVE_TYPE_AR[type] || 'إجازة أخرى') : type;
 
 // ---- Advances ----
 export interface Advance {
@@ -375,6 +435,11 @@ export const RUN_STATUS_AR: Record<string, string> = {
   REJECTED: 'مرفوضة',
   REVERSED: 'معكوسة'
 };
+export const advStatusLabel = (status: string, ar = true): string =>
+  ar ? (ADV_STATUS_AR[status] || 'حالة أخرى') : status;
+export const empStatusLabel = (status: string | undefined, ar = true): string =>
+  ar ? (EMP_STATUS_AR[status || 'ACTIVE'] || 'حالة أخرى') : (status || 'ACTIVE');
+
 export const RUN_STATUS_CLS: Record<string, string> = {
   DRAFT: 'bg-slate-100 text-slate-700 border-slate-200',
   PENDING_APPROVAL: 'bg-amber-100 text-amber-800 border-amber-200',
@@ -383,6 +448,9 @@ export const RUN_STATUS_CLS: Record<string, string> = {
   REJECTED: 'bg-rose-100 text-rose-800 border-rose-200',
   REVERSED: 'bg-violet-100 text-violet-800 border-violet-200'
 };
+
+export const runStatusLabel = (status: string, ar = true): string =>
+  ar ? (RUN_STATUS_AR[status] || 'حالة أخرى') : status;
 
 // ---- Users & Roles ----
 export interface AppUser {
@@ -470,7 +538,7 @@ export interface EmployeeDetail extends Employee {
 export interface HrOverview {
   today?: {
     date?: string;
-    counts?: { present?: number; late?: number; absent?: number; onLeave?: number; missingCheckout?: number };
+    counts?: { present?: number; late?: number; absent?: number; onLeave?: number; rest?: number; notStarted?: number; insideNow?: number; missingCheckout?: number };
     rows?: Array<Record<string, unknown>>;
   };
   payDay?: number;
@@ -491,9 +559,9 @@ export const MONTH_AR = (m: string): string => {
 
 // ---- Team matrix / risks / bulk approvals / month close (GAP item 2) ----
 // Codes: P حاضر / L متأخر / A غائب / V إجازة مدفوعة / U إجازة بدون
-// أجر / F يوم مستقبلي (ليس غيابًا). No "rest day" code: v3 has no
-// weekly-off calendar yet, and the matrix must not invent one.
-export type MatrixCellCode = 'P' | 'L' | 'A' | 'V' | 'U' | 'F';
+// أجر / R راحة أسبوعية / N لسه ما بدأش (وردية اليوم لسه ما بدأتش) /
+// F يوم مستقبلي (ليس غيابًا). Cells render Arabic letters in ar mode.
+export type MatrixCellCode = 'P' | 'L' | 'A' | 'V' | 'U' | 'F' | 'R' | 'N';
 export interface MatrixCell {
   date: string;
   code: MatrixCellCode;
@@ -514,6 +582,7 @@ export interface MatrixRow {
   absentDays: number;
   paidLeaveDays: number;
   unpaidLeaveDays: number;
+  restDays?: number;
   lateMinutesTotal: number;
   overtimeHoursTotal: number;
 }
@@ -522,7 +591,7 @@ export interface TeamMatrix {
   daysInMonth: number;
   today: string;
   employees: MatrixRow[];
-  dayTotals: Array<{ date: string; present: number; late: number; absent: number; leave: number }>;
+  dayTotals: Array<{ date: string; present: number; late: number; absent: number; leave: number; rest?: number; notStarted?: number }>;
 }
 export const MATRIX_CELL_AR: Record<MatrixCellCode, string> = {
   P: 'حاضر',
@@ -530,7 +599,13 @@ export const MATRIX_CELL_AR: Record<MatrixCellCode, string> = {
   A: 'غائب',
   V: 'إجازة مدفوعة',
   U: 'إجازة بدون أجر',
+  R: 'راحة أسبوعية',
+  N: 'لسه ما بدأش',
   F: 'يوم قادم'
+};
+/** Arabic letter shown inside a matrix cell (ar mode). */
+export const MATRIX_CELL_LETTER_AR: Record<MatrixCellCode, string> = {
+  P: 'ح', L: 'م', A: 'غ', V: 'إ', U: 'ب', R: 'ر', N: 'ل', F: '·'
 };
 export const MATRIX_CELL_CLS: Record<MatrixCellCode, string> = {
   P: 'bg-emerald-100 text-emerald-800',
@@ -538,6 +613,8 @@ export const MATRIX_CELL_CLS: Record<MatrixCellCode, string> = {
   A: 'bg-rose-100 text-rose-800',
   V: 'bg-sky-100 text-sky-800',
   U: 'bg-orange-100 text-orange-800',
+  R: 'bg-teal-100 text-teal-800',
+  N: 'bg-slate-100 text-slate-500',
   F: 'bg-slate-50 text-slate-300'
 };
 export interface RiskItem {
@@ -560,6 +637,8 @@ export const RISK_KIND_AR: Record<string, string> = {
   PENDING_LEAVES: 'إجازات معلقة',
   UNPAID_LEAVE: 'إجازة بدون أجر'
 };
+export const riskKindLabel = (kind: string, ar = true): string =>
+  ar ? (RISK_KIND_AR[kind] || 'تنبيه آخر') : kind;
 export const RISK_SEVERITY_CLS: Record<string, string> = {
   high: 'bg-rose-100 text-rose-800 border-rose-200',
   warning: 'bg-amber-100 text-amber-800 border-amber-200',
@@ -613,10 +692,51 @@ export interface MonthReview {
   } | null;
 }
 
+/**
+ * Punch time in Africa/Cairo, Western digits. Server timestamps are
+ * UTC ISO; slicing the raw string showed them two hours behind Cairo
+ * (three in summer DST). A naive 'YYYY-MM-DD HH:MM:SS' with no zone
+ * is a legacy Cairo wall time and passes through, as does 'HH:MM'.
+ */
 export const fmtTime = (iso?: string | null): string => {
   if (!iso) return '—';
-  const s = String(iso);
-  // 'YYYY-MM-DD HH:MM:SS' or ISO — take HH:MM
-  const m = s.match(/(\d{2}):(\d{2})/);
-  return m ? `${m[1]}:${m[2]}` : s.slice(0, 10);
+  const s = String(iso).trim();
+  if (/^\d{2}:\d{2}(:\d{2})?$/.test(s)) return s.slice(0, 5);
+  const naive = s.match(/^\d{4}-\d{2}-\d{2}[T ](\d{2}:\d{2})/);
+  if (naive && !/(Z|[+-]\d{2}:?\d{2})$/.test(s)) return naive[1];
+  const d = new Date(s);
+  if (!Number.isFinite(d.getTime())) {
+    const m = s.match(/(\d{2}):(\d{2})/);
+    return m ? `${m[1]}:${m[2]}` : s.slice(0, 10);
+  }
+  return new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Africa/Cairo', hour: '2-digit', minute: '2-digit', hour12: false
+  }).format(d);
 };
+
+/** Today in Africa/Cairo as YYYY-MM-DD (never the UTC/browser date). */
+export const cairoTodayStr = (): string =>
+  new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit'
+  }).format(new Date());
+
+/** Current Cairo wall time as HH:MM. */
+export const cairoNowTime = (): string => fmtTime(new Date().toISOString());
+
+/**
+ * Correction form date+time are Cairo wall time: attach the offset
+ * Cairo actually has on that date (+02:00 winter, +03:00 summer DST)
+ * so the server never re-interprets them as UTC.
+ */
+export function cairoWallTimeToIso(date: string, time: string): string {
+  const [y, mo, d] = date.split('-').map(Number);
+  const [hh, mm] = time.split(':').map(Number);
+  const guess = Date.UTC(y, mo - 1, d, hh, mm, 0);
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hour12: false
+  }).formatToParts(new Date(guess));
+  const get = (k: string) => Number(parts.find((x) => x.type === k)?.value || 0);
+  const readAsUtc = Date.UTC(get('year'), get('month') - 1, get('day'), get('hour') % 24, get('minute'), 0);
+  return new Date(guess - (readAsUtc - guess)).toISOString();
+}

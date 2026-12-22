@@ -65,8 +65,14 @@ export const LoadError: React.FC<{ lang: Lang; message: string; onRetry: () => v
 );
 
 export function errMessage(e: unknown): string {
-  if (e instanceof ApiError) return e.message;
-  return (e as Error)?.message || 'Request failed';
+  const raw = e instanceof ApiError ? e.message : ((e as Error)?.message || '');
+  const ar = (() => { try { return localStorage.getItem('kelany_lang') !== 'en'; } catch { return true; } })();
+  if (!ar) return raw || 'Request failed';
+  // Arabic mode: server messages are Arabic; anything without Arabic
+  // letters is a raw network/English error — show an Arabic line
+  // instead of leaking it (e.g. "fetch failed", "HTTP 500").
+  if (raw && /[\u0600-\u06FF]/.test(raw) && !raw.includes('<')) return raw;
+  return 'حصل خطأ أثناء تنفيذ الطلب — حاول تاني، ولو فضل كده راجع الإدارة.';
 }
 
 /**

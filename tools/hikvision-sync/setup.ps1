@@ -26,7 +26,7 @@ if (-not $Here) { $Here = (Get-Location).Path }
 Set-Location $Here
 $EnvPath = Join-Path $Here '.env'
 $KelanyUrl = 'https://kelany-v3.vercel.app'
-$TaskName = 'Kelany Hikvision Sync'
+$TaskName = 'مزامنة بصمة كيلاني'
 
 function Say-Ok([string]$Text)   { Write-Host $Text -ForegroundColor Green }
 function Say-Warn([string]$Text) { Write-Host $Text -ForegroundColor Yellow }
@@ -142,7 +142,7 @@ if (-not $keepExisting) {
     # Values are double-quoted: sync.mjs strips one leading/trailing
     # quote, so passwords with spaces or symbols survive exactly.
     $lines = @(
-        '# Kelany Hikvision sync - written by setup.bat. Contains secrets: do not share, do not commit.',
+        '# مزامنة بصمة كيلاني - كتبه setup.bat. فيه أسرار: ما تبعتوش لحد وما ترفعوش على أي مكان.',
         "DEVICE_IP=$deviceIp",
         "DEVICE_USER=`"$deviceUser`"",
         "DEVICE_PASS=`"$devicePass`"",
@@ -161,6 +161,13 @@ if (-not $keepExisting) {
 }
 
 # ---------- 5) Stop a running copy, then test once ----------
+foreach ($oldName in 'Kelany Hikvision Sync') {
+    $oldTask = Get-ScheduledTask -TaskName $oldName -ErrorAction SilentlyContinue
+    if ($oldTask) {
+        try { Stop-ScheduledTask -TaskName $oldName } catch { }
+        try { Unregister-ScheduledTask -TaskName $oldName -Confirm:$false } catch { }
+    }
+}
 $existingTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
 if ($existingTask -and $existingTask.State -eq 'Running') {
     try {
@@ -178,7 +185,6 @@ Say-Step 'بجرّب الاتصال دلوقتي... (ممكن تاخد لحد د
 $ErrorActionPreference = 'Continue'
 # Via cmd so stderr arrives as plain text lines, not PowerShell error records.
 $testOutput = [string](& cmd /c 'node sync.mjs --once 2>&1' | Out-String)
-param([switch]$Reconfigure)
 
 $ErrorActionPreference = 'Stop'
 Write-Host $testOutput.Trim()
@@ -207,10 +213,10 @@ if ($testOk) {
     if ($testOutput -match 'كيلاني رفض رمز الجهاز|رمز الجهاز \(401\)') {
         Write-Host 'رمز الجهاز غلط أو اتجدد بعد ما نسخته.'
         Write-Host 'من كيلاني: أجهزة الحضور، تجديد الرمز، انسخ الجديد، وشغّل setup.bat reconfigure وادخل البيانات من جديد.'
-    } elseif ($testOutput -match 'الجهاز رفض الدخول|الجهاز رد بخطأ HTTP 40[13]') {
+    } elseif ($testOutput -match 'الجهاز رفض الدخول|الجهاز رد بخطأ') {
         Write-Host 'اسم مستخدم الجهاز أو كلمة سره غلط.'
         Write-Host 'اتأكد منهم (نفس اللي بتدخل بيهم على الجهاز)، وشغّل setup.bat reconfigure وادخل البيانات من جديد.'
-    } elseif ($testOutput -match 'fetch failed|timed out|TimeoutError|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|ENOTFOUND') {
+    } elseif ($testOutput -match 'fetch failed|timed out|TimeoutError|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|فشل الاتصال|انتهت مهلة الاتصال|الاتصال اترفض|مش قادر أوصل|الشبكة قطعت') {
         Write-Host 'مش قادر أوصل للجهاز أو لكيلاني.'
         Write-Host 'اتأكد إن الجهاز شغال، وإن عنوان IP صح، وإن الكمبيوتر والجهاز على نفس الشبكة، وإن النت شغال.'
         Write-Host 'وبعدين شغّل setup.bat تاني.'
@@ -232,20 +238,20 @@ function New-SyncShortcut([string]$Folder) {
     $link.WorkingDirectory = $Here
     $link.WindowStyle = 7
     $link.IconLocation = $nodePath + ',0'
-    $link.Description = 'Kelany fingerprint sync'
+    $link.Description = 'مزامنة بصمة كيلاني'
     $link.Save()
 }
 try {
     New-SyncShortcut ([Environment]::GetFolderPath('Desktop'))
     Say-Ok 'اتعملت أيقونة «مزامنة بصمة كيلاني» على سطح المكتب.'
 } catch {
-    Say-Warn ('ما قدرتش أعمل أيقونة سطح المكتب: ' + $_.Exception.Message)
+    Say-Warn 'ما قدرتش أعمل أيقونة سطح المكتب — المزامنة نفسها شغالة، وتقدر تشغلها من المجلد ده.'
 }
 try {
     New-SyncShortcut ([Environment]::GetFolderPath('Startup'))
     Say-Ok 'وهتفتح لوحدها مصغرة مع تشغيل الويندوز.'
 } catch {
-    Say-Warn ('ما قدرتش أعمل اختصار بدء التشغيل: ' + $_.Exception.Message)
+    Say-Warn 'ما قدرتش أعمل اختصار بدء التشغيل — مهمة التشغيل التلقائي هتشغل المزامنة مع تسجيل الدخول.'
 }
 
 # ---------- 7) Scheduled task: run at logon, start now ----------
@@ -262,7 +268,7 @@ try {
         -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
     $principal = New-ScheduledTaskPrincipal -UserId ($env:USERDOMAIN + '\' + $env:USERNAME) `
         -LogonType Interactive -RunLevel Limited
-    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger `
+    Register-ScheduledTask -TaskName $TaskName -Description 'مزامنة بصمات جهاز الحضور مع كيلاني عند تسجيل دخول الويندوز' -Action $action -Trigger $trigger `
         -Settings $settings -Principal $principal -Force | Out-Null
     Start-ScheduledTask -TaskName $TaskName
     Start-Sleep -Seconds 3
@@ -281,7 +287,7 @@ try {
     }
 } catch {
     Say-Warn 'ما قدرتش أسجل مهمة التشغيل التلقائي على المستخدم ده.'
-    Write-Host ('السبب: ' + $_.Exception.Message)
+    Write-Host 'السبب غالبًا صلاحيات المستخدم على الجهاز ده.'
     Write-Host 'المزامنة نفسها تقدر تشغلها يدوي من المجلد ده وتسيب النافذة مفتوحة:'
     Write-Host '  node sync.mjs'
     Write-Host 'أو جرّب تشغّل setup.bat كمسؤول (كليك يمين، Run as administrator).'

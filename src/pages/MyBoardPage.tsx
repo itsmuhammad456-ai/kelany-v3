@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { LogIn, LogOut, CalendarDays, Plane, PlaneTakeoff, HandCoins, Wallet, MapPin, RefreshCw, EyeOff, Clock3, UserRound } from 'lucide-react';
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
-import { fmtMoney } from '../i18n';
+import { fmtHrMoney as fmtMoney, runStatusLabel } from '../lib/hr';
 import {
   fetchBoardMe, fetchBoardPayslip, postBoardCheck, getCurrentPosition, geoErrorMessage,
   readBoardRejection, boardRejectionMessage, fmtClock, itemBooking, itemGuest, itemRoom, itemAmount,
@@ -132,7 +132,11 @@ export const MyBoardPage: React.FC<{
   const checkedIn = Boolean(inAt && !outAt);
   const checkedOut = Boolean(outAt);
   const onLeave = today?.status === 'LEAVE';
-  const statusLabel = onLeave
+  const statusLabel = today?.status === 'REST'
+    ? (ar ? 'النهاردة راحتك الأسبوعية' : 'Today is your weekly rest day')
+    : today?.status === 'NOT_STARTED'
+      ? (ar ? 'ورديتك لسه ما بدأتش — سجّل دخولك لما توصل' : 'Your shift has not started yet')
+      : onLeave
     ? (ar ? 'أنت في إجازة معتمدة اليوم' : 'You are on approved leave today')
     : !today || today.status === 'ABSENT'
       ? (ar ? 'لم تسجّل حضورك بعد اليوم' : 'Not checked in yet today')
@@ -279,7 +283,7 @@ export const MyBoardPage: React.FC<{
               <div className="shrink-0">
                 <div className="text-[11px] font-bold text-slate-500">{ar ? 'الصافي' : 'Net'}</div>
                 <div className="text-xl font-black text-emerald-600" dir="ltr">{fmtMoney(net, pay.baseCurrency || cur)}</div>
-                <div className="text-[11px] text-slate-500">{ar ? 'الإجمالي' : 'Gross'} {fmtMoney(gross, pay.baseCurrency || cur)}{pay.run?.status ? ` • ${pay.run.status}` : ''}</div>
+                <div className="text-[11px] text-slate-500">{ar ? 'الإجمالي' : 'Gross'} {fmtMoney(gross, pay.baseCurrency || cur)}{pay.run?.status ? ` • ${runStatusLabel(pay.run.status, ar)}` : ''}</div>
               </div>
               <div className="flex-1 min-w-0 space-y-1">
                 {payLines.slice(0, 4).map((l, i) => (

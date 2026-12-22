@@ -2,10 +2,10 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { HandCoins, Plus, Eye, Banknote } from 'lucide-react';
 import type { HotelProperty, Lang, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
-import { fmtMoney } from '../i18n';
+import { fmtHrMoney as fmtMoney } from '../lib/hr';
 import { usePagination, paginate, useViewportPerPage, Pagination } from '../components/Pagination';
 import {
-  canAdvancesRequest, canAdvancesDisburse, canHrView, isManagerRole, ADV_STATUS_AR, ADV_STATUS_CLS,
+  canAdvancesRequest, canAdvancesDisburse, canHrView, isManagerRole, ADV_STATUS_AR, ADV_STATUS_CLS, advStatusLabel,
   type Advance, type AdvanceRecovery, type Employee
 } from '../lib/hr';
 import {
@@ -123,7 +123,7 @@ export const HrAdvancesPage: React.FC<{
       <div className="flex flex-wrap items-center gap-2 shrink-0">
         <select value={statusF} onChange={(e) => setStatusF(e.target.value)} className="px-2 py-1.5 rounded-lg border bg-white dark:bg-slate-800 text-xs">
           <option value="">{ar ? 'كل الحالات' : 'All statuses'}</option>
-          {Object.keys(ADV_STATUS_AR).map((s) => <option key={s} value={s}>{ADV_STATUS_AR[s]}</option>)}
+          {Object.keys(ADV_STATUS_AR).map((s) => <option key={s} value={s}>{advStatusLabel(s, ar)}</option>)}
         </select>
         <select value={empF} onChange={(e) => setEmpF(e.target.value)} className="px-2 py-1.5 rounded-lg border bg-white dark:bg-slate-800 text-xs">
           <option value="">{ar ? 'كل الموظفين' : 'All employees'}</option>
@@ -154,7 +154,7 @@ export const HrAdvancesPage: React.FC<{
               <div className="font-black text-sm">{fmtMoney(a.remaining, cur)}</div>
               <div className="text-[10px] text-slate-500">{ar ? 'متبقٍ' : 'Remaining'}</div>
             </div>
-            <Chip cls={ADV_STATUS_CLS[a.status] || 'bg-slate-100 text-slate-600 border-slate-200'}>{ADV_STATUS_AR[a.status] || a.status}</Chip>
+            <Chip cls={ADV_STATUS_CLS[a.status] || 'bg-slate-100 text-slate-600 border-slate-200'}>{advStatusLabel(a.status, ar)}</Chip>
             <div className="flex items-center gap-1 shrink-0">
               <button onClick={() => setDetail(a)} className={btnGhost + ' flex items-center gap-1'}><Eye className="w-3.5 h-3.5" />{ar ? 'التفاصيل' : 'Details'}</button>
               {canDisburse && a.status === 'APPROVED' && (

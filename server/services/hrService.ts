@@ -248,6 +248,12 @@ export function cairoDateString(when: Date | string): string {
   return cairoFmt.format(d);
 }
 
+export function cairoTimeString(iso: string): string {
+  return new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Africa/Cairo', hour: '2-digit', minute: '2-digit', hour12: false
+  }).format(new Date(iso));
+}
+
 export function cairoToday(): string {
   return cairoDateString(new Date());
 }
@@ -273,6 +279,11 @@ export function timeToMinutes(hhmm: string): number {
 
 /** Minutes since midnight (Africa/Cairo) for an ISO timestamp. */
 export function cairoMinutesOfDay(iso: string): number {
+  // Naive timestamp = legacy Cairo wall time; zoned = UTC instant.
+  const naive = String(iso).match(/^\d{4}-\d{2}-\d{2}[T ](\d{2}):(\d{2})/);
+  if (naive && !/(Z|[+-]\d{2}:?\d{2})$/.test(String(iso).trim())) {
+    return Number(naive[1]) * 60 + Number(naive[2]);
+  }
   const d = new Date(iso);
   const parts = new Intl.DateTimeFormat('en-GB', {
     timeZone: 'Africa/Cairo',
@@ -282,6 +293,39 @@ export function cairoMinutesOfDay(iso: string): number {
   }).format(d);
   const [h, m] = parts.split(':').map(Number);
   return h * 60 + m;
+}
+
+/**
+ * Cairo wall-clock time on a given date -> the UTC instant it means.
+ * Egypt observes DST (UTC+3 in summer, UTC+2 in winter), so a fixed
+ * +02:00 offset is wrong half the year: derive the offset for that
+ * exact date from Intl instead. Used for auto-checkout at shift end
+ * and for interpreting naive manual-correction timestamps.
+ */
+export function cairoWallTimeToUtc(dateStr: string, hhmm: string): Date {
+  const [y, mo, d] = dateStr.split('-').map(Number);
+  const mins = timeToMinutes(hhmm);
+  const guess = Date.UTC(y, mo - 1, d, Math.floor(mins / 60), mins % 60, 0);
+  // What wall time does the guess read as in Cairo? Shift by the gap.
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hour12: false
+  }).formatToParts(new Date(guess));
+  const get = (k: string) => Number(parts.find((x) => x.type === k)?.value || 0);
+  const readAsUtc = Date.UTC(get('year'), get('month') - 1, get('day'), get('hour') % 24, get('minute'), 0);
+  return new Date(guess - (readAsUtc - guess));
+}
+
+/** Parse a timestamp; a naive 'YYYY-MM-DDTHH:MM' means Cairo wall time. */
+export function parseCairoTimestamp(value: string): Date {
+  const s = String(value || '').trim();
+  const naive = s.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})(?::(\d{2}))?$/);
+  if (naive) {
+    const d = cairoWallTimeToUtc(naive[1], naive[2]);
+    if (naive[3]) d.setUTCSeconds(Number(naive[3]));
+    return d;
+  }
+  return new Date(s);
 }
 
 export function isValidPeriodMonth(v: string): boolean {

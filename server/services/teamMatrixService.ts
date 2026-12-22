@@ -1,5 +1,6 @@
 import type { Db } from '../db/database.ts';
 import {
+  cairoMinutesOfDay,
   cairoToday,
   daysInMonth,
   getHrSettings,
@@ -7,18 +8,18 @@ import {
   monthEnd,
   monthStart
 } from './hrService.ts';
-import { computeMonthAttendance, getApprovedLeaveDays, type DayAttendance } from './attendanceService.ts';
+import { computeMonthAttendance, getApprovedLeaveDays, isNotStartedYet, type DayAttendance } from './attendanceService.ts';
 
 // ---------- team month matrix (GAP item 2) ----------
 // Operational view OVER the existing QR/attendance data (migration
 // 037) — the matrix reads the same event log computeMonthAttendance
 // reads, so the numbers here and on the per-employee month view can
 // never disagree. No weekly-off calendar exists in v3 yet, so there
-// is no "rest day" cell: a day is present / late / absent / leave
-// (paid V / unpaid U) / future. Rest days arrive with a schedule
-// track; the matrix must not invent them.
+// Rest days (REST from the leave policy) get their own R cell and
+// never count as absence; today's not-yet-started shift gets N
+// («لسه ما بدأش») instead of a false absence.
 
-export type MatrixCellCode = 'P' | 'L' | 'A' | 'V' | 'U' | 'F';
+export type MatrixCellCode = 'P' | 'L' | 'A' | 'V' | 'U' | 'F' | 'R' | 'N';
 
 export interface MatrixCell {
   date: string;
@@ -41,6 +42,7 @@ export interface MatrixRow {
   absentDays: number;
   paidLeaveDays: number;
   unpaidLeaveDays: number;
+  restDays: number;
   lateMinutesTotal: number;
   overtimeHoursTotal: number;
 }
@@ -50,7 +52,7 @@ export interface TeamMonthMatrix {
   daysInMonth: number;
   today: string;
   employees: MatrixRow[];
-  dayTotals: Array<{ date: string; present: number; late: number; absent: number; leave: number }>;
+  dayTotals: Array<{ date: string; present: number; late: number; absent: number; leave: number; rest: number; notStarted: number }>;
 }
 
 export async function teamMonthMatrix(
@@ -59,7 +61,7 @@ export async function teamMonthMatrix(
   periodMonth: string
 ): Promise<TeamMonthMatrix> {
   if (!isValidPeriodMonth(periodMonth)) {
-    throw new Error('periodMonth must be YYYY-MM');
+    throw new Error('الشهر لازم يكون بصيغة سنة-شهر');
   }
   const settings = await getHrSettings(db, propertyId);
   const today = cairoToday();
@@ -73,22 +75,29 @@ export async function teamMonthMatrix(
     )
     .all(propertyId) as Array<{ id: number; full_name: string; employee_code: string; department: string; shift_name: string }>;
 
+  const nowMinutes = cairoMinutesOfDay(new Date().toISOString());
   const rows: MatrixRow[] = await Promise.all(employees.map(async (emp) => {
     const att = await computeMonthAttendance(db, propertyId, emp.id, periodMonth, settings);
+    const tpl = settings.shiftTemplates?.[emp.shift_name];
     const { unpaid } = await getApprovedLeaveDays(db, propertyId, emp.id, start, end);
     const days: MatrixCell[] = att.days.map((d: DayAttendance) => {
       if (d.date > today) {
         return { date: d.date, code: 'F' as const, status: 'FUTURE', lateMinutes: 0, missingCheckout: false, autoCheckout: false };
       }
       let code: MatrixCellCode;
+      let status: string = d.status;
       if (d.status === 'LATE') code = 'L';
       else if (d.status === 'PRESENT') code = 'P';
+      else if (d.status === 'REST') code = 'R';
       else if (d.status === 'LEAVE') code = unpaid.has(d.date) ? 'U' : 'V';
-      else code = 'A';
+      else if (d.date === today && isNotStartedYet(tpl, nowMinutes, settings.lateGraceMinutes)) {
+        code = 'N';
+        status = 'NOT_STARTED';
+      } else code = 'A';
       return {
         date: d.date,
         code,
-        status: d.status,
+        status,
         lateMinutes: d.lateMinutes,
         missingCheckout: d.missingCheckout,
         autoCheckout: d.autoCheckout
@@ -108,6 +117,7 @@ export async function teamMonthMatrix(
       absentDays: past.filter((d) => d.code === 'A').length,
       paidLeaveDays: past.filter((d) => d.code === 'V').length,
       unpaidLeaveDays: past.filter((d) => d.code === 'U').length,
+      restDays: past.filter((d) => d.code === 'R').length,
       lateMinutesTotal: past.reduce((s, d) => s + d.lateMinutes, 0),
       overtimeHoursTotal: att.overtimeHoursTotal
     };
@@ -122,7 +132,9 @@ export async function teamMonthMatrix(
       present: cells.filter((c) => c.code === 'P').length,
       late: cells.filter((c) => c.code === 'L').length,
       absent: cells.filter((c) => c.code === 'A').length,
-      leave: cells.filter((c) => c.code === 'V' || c.code === 'U').length
+      leave: cells.filter((c) => c.code === 'V' || c.code === 'U').length,
+      rest: cells.filter((c) => c.code === 'R').length,
+      notStarted: cells.filter((c) => c.code === 'N').length
     });
   }
   return { periodMonth, daysInMonth: totalDays, today, employees: rows, dayTotals };

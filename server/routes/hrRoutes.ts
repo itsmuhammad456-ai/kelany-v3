@@ -296,7 +296,7 @@ hrRouter.get('/hr/attendance/month', requireAuth, requirePermission('hr.attendan
   const employeeId = Number(req.query.employeeId);
   const month = String(req.query.month || '');
   if (!employeeId || !/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) {
-    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'employeeId and month (YYYY-MM) are required' });
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'الموظف والشهر مطلوبان (الشهر بصيغة سنة-شهر)' });
     return;
   }
   const emp = await getEmployeeOrThrow(db, req.user!.propertyId, employeeId);
@@ -318,7 +318,7 @@ hrRouter.get('/hr/attendance/matrix', requireAuth, requirePermission('hr.attenda
   const db = getDb();
   const month = String(req.query.month || '');
   if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) {
-    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'month (YYYY-MM) is required' });
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'الشهر مطلوب بصيغة سنة-شهر' });
     return;
   }
   res.json(await teamMonthMatrix(db, req.user!.propertyId, month));
@@ -328,7 +328,7 @@ hrRouter.get('/hr/attendance/risks', requireAuth, requirePermission('hr.attendan
   const db = getDb();
   const month = String(req.query.month || '');
   if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) {
-    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'month (YYYY-MM) is required' });
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'الشهر مطلوب بصيغة سنة-شهر' });
     return;
   }
   res.json(await attendanceRisks(db, req.user!.propertyId, month));
@@ -442,7 +442,7 @@ hrRouter.post('/hr/leaves', requireAuth, requirePermission('hr.attendance.manage
       entityId: leave.id,
       amount: 0,
       currency: 'EGP',
-      reason: `إجازة ${leave.leave_type} للموظف ${emp.full_name} (${leave.start_date} — ${leave.end_date}) — ${leave.reason || ''}`,
+      reason: `إجازة ${({ ANNUAL: 'سنوية', SICK: 'مرضية', UNPAID: 'بدون أجر', EMERGENCY: 'طارئة' } as Record<string, string>)[leave.leave_type] || 'أخرى'} للموظف ${emp.full_name} (${leave.start_date} — ${leave.end_date}) — ${leave.reason || ''}`,
       payload: { leaveId: leave.id, employeeId: leave.employee_id, leaveType: leave.leave_type, startDate: leave.start_date, endDate: leave.end_date },
       requestedBy: req.user!.id
     });
@@ -463,7 +463,7 @@ hrRouter.post('/hr/leaves/:id/decide', requireAuth, requirePermission('approvals
     }
     const { decision, reason } = req.body || {};
     if (!['APPROVED', 'REJECTED'].includes(decision)) {
-      throw new AccountingError('INVALID_DECISION', 'decision must be APPROVED or REJECTED');
+      throw new AccountingError('INVALID_DECISION', 'القرار لازم يكون اعتماد أو رفض');
     }
     const out = await decideApprovalRequest(db, {
       propertyId: req.user!.propertyId,
@@ -517,7 +517,7 @@ hrRouter.post('/hr/extra-shifts/:id/decide', requireAuth, requirePermission('app
   const db = getDb();
   const { decision, reason } = req.body || {};
   if (!['APPROVED', 'REJECTED'].includes(decision)) {
-    throw new AccountingError('INVALID_DECISION', 'decision must be APPROVED or REJECTED');
+    throw new AccountingError('INVALID_DECISION', 'القرار لازم يكون اعتماد أو رفض');
   }
   const row = await decideExtraShift(
     db, req.user!.propertyId, req.user!, Number(req.params.id),
@@ -638,7 +638,7 @@ hrRouter.get('/hr/payroll/month-review', requireAuth, requirePermission('hr.view
   const db = getDb();
   const month = String(req.query.month || '');
   if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) {
-    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'month (YYYY-MM) is required' });
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'الشهر مطلوب بصيغة سنة-شهر' });
     return;
   }
   const review = await monthReview(db, req.user!.propertyId, month);
@@ -779,7 +779,7 @@ hrRouter.get('/hr/points/leaderboard', requireAuth, requirePermission('hr.view')
   const db = getDb();
   const period = String(req.query.period || 'month');
   if (!['day', 'week', 'month', 'all'].includes(period)) {
-    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'period must be day|week|month|all' });
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'الفترة لازم تكون يوم أو أسبوع أو شهر أو الكل' });
     return;
   }
   const board = await pointsLeaderboard(db, req.user!.propertyId, period as 'day' | 'week' | 'month' | 'all');
@@ -843,7 +843,7 @@ hrRouter.post('/devices/attendance/events', async (req, res) => {
   }
   const events = Array.isArray(req.body?.events) ? req.body.events : null;
   if (!events) {
-    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'body must be { events: [...] }' });
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'صيغة الطلب غير صحيحة — لازم تحتوي على قائمة البصمات' });
     return;
   }
   const counts = await withTransaction(async () => {
@@ -864,7 +864,7 @@ hrRouter.get('/hr/attendance/month-report/export', requireAuth, requirePermissio
   const pid = req.user!.propertyId;
   const month = String(req.query.month || '');
   if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) {
-    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'month (YYYY-MM) is required' });
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'الشهر مطلوب بصيغة سنة-شهر' });
     return;
   }
   const employeeId = req.query.employeeId ? Number(req.query.employeeId) : null;
@@ -881,7 +881,7 @@ hrRouter.get('/hr/attendance/month-report/export', requireAuth, requirePermissio
   const policyAr: Record<string, string> = { WEEKLY: 'إجازة أسبوعية', MONTHLY_DAYS: 'عدد أيام في الشهر', NONE: 'بدون إجازة' };
   const shiftAr: Record<string, string> = { MORNING: 'صباحي', DAY: 'نهاري', EVENING: 'مسائي', NIGHT: 'ليلي', SAHAR: 'سهر', SPLIT: 'بيني', FLEXIBLE: 'غير محدد' };
   const methodAr: Record<string, string> = {
-    FINGERPRINT: 'جهاز البصمة', QR: 'QR', MANUAL: 'يدوي', KIOSK_PIN: 'لوحة أرقام'
+    FINGERPRINT: 'جهاز البصمة', QR: 'مسح الرمز', MANUAL: 'يدوي', KIOSK_PIN: 'لوحة أرقام'
   };
   const summary: Array<Record<string, string | number>> = [];
   const daily: Array<Record<string, string | number>> = [];
@@ -891,8 +891,8 @@ hrRouter.get('/hr/attendance/month-report/export', requireAuth, requirePermissio
       'الموظف': emp.full_name,
       'الكود': emp.employee_code,
       'القسم': emp.department || '',
-      'الوردية': shiftAr[att.shiftName] || att.shiftName,
-      'نظام الإجازة': policyAr[att.leavePolicy] || att.leavePolicy,
+      'الوردية': shiftAr[att.shiftName] || 'وردية أخرى',
+      'نظام الإجازة': policyAr[att.leavePolicy] || 'نظام آخر',
       'أيام الراحة': att.restDays,
       'رصيد الإجازة (متبقي)': att.leavePolicy === 'MONTHLY_DAYS' ? att.leaveRemaining : '',
       'ساعات الشغل': att.workedHoursTotal,
@@ -910,12 +910,12 @@ hrRouter.get('/hr/attendance/month-report/export', requireAuth, requirePermissio
         'الموظف': emp.full_name,
         'الكود': emp.employee_code,
         'التاريخ': d.date,
-        'الحالة': statusAr[d.status] || d.status,
+        'الحالة': statusAr[d.status] || 'حالة أخرى',
         'الدخول': d.checkInAt ? timeFmt.format(new Date(d.checkInAt)) : '',
         'الخروج': d.checkOutAt ? timeFmt.format(new Date(d.checkOutAt)) : '',
         'تأخير (دقيقة بعد السماح)': d.lateMinutes || 0,
         'ساعات إضافية': d.overtimeHours || 0,
-        'طريقة التسجيل': methodAr[d.method] || d.method || '',
+        'طريقة التسجيل': d.method ? (methodAr[d.method] || 'طريقة تسجيل أخرى') : '',
         'ملاحظة': d.missingCheckout ? 'لم يسجل خروجًا' : d.autoCheckout ? 'خروج تلقائي' : ''
       });
     }
@@ -925,6 +925,6 @@ hrRouter.get('/hr/attendance/month-report/export', requireAuth, requirePermissio
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(daily), 'تفصيل يومي');
   const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
   res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-  res.setHeader('Content-Disposition', `attachment; filename="attendance-${month}.xlsx"`);
+  res.setHeader('Content-Disposition', `attachment; filename="attendance-${month}.xlsx"; filename*=UTF-8''${encodeURIComponent(`حضور-${month}.xlsx`)}`);
   res.send(buf);
 });

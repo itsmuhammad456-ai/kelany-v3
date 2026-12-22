@@ -108,7 +108,7 @@ export async function monthReview(
   periodMonth: string
 ): Promise<MonthReview> {
   if (!isValidPeriodMonth(periodMonth)) {
-    throw hrError('VALIDATION_ERROR', 'periodMonth must be YYYY-MM', 400);
+    throw hrError('VALIDATION_ERROR', 'الشهر لازم يكون بصيغة سنة-شهر', 400);
   }
   const run = await db
     .prepare(
@@ -303,7 +303,7 @@ export async function reopenMonth(
   reason: string
 ): Promise<MonthCloseRow> {
   if (!isValidPeriodMonth(periodMonth)) {
-    throw hrError('VALIDATION_ERROR', 'periodMonth must be YYYY-MM', 400);
+    throw hrError('VALIDATION_ERROR', 'الشهر لازم يكون بصيغة سنة-شهر', 400);
   }
   if (!reason || !String(reason).trim()) {
     throw hrError('VALIDATION_ERROR', 'سبب إعادة الفتح مطلوب — يُسجَّل في التدقيق', 400);

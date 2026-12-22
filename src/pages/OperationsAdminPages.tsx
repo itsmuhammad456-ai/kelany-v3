@@ -2,8 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { UserCog, Shield, Database, ArrowLeft, CalendarDays, HandCoins, Trophy } from 'lucide-react';
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
-import { fmtMoney } from '../i18n';
-import { canHrView, canPayrollPrepare, canUsersView, canRolesView, normalizePointsRow, RUN_STATUS_AR, type HrOverview, type PointsRow } from '../lib/hr';
+import { canHrView, canPayrollPrepare, canUsersView, canRolesView, normalizePointsRow, runStatusLabel, fmtHrMoney as fmtMoney, type HrOverview, type PointsRow } from '../lib/hr';
 import { BlockedState, LoadError, errMessage } from '../components/HrShared';
 import { Pagination } from '../components/Pagination';
 
@@ -100,13 +99,16 @@ export const HrPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
       </div>
 
       {/* Today strip */}
-      <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-center">
+      <div className="grid grid-cols-4 sm:grid-cols-8 gap-2 text-center">
         {([
           [lang === 'ar' ? 'حاضر' : 'Present', today.present ?? 0, 'text-emerald-600'],
+          [lang === 'ar' ? 'داخل الآن' : 'Inside now', today.insideNow ?? 0, 'text-emerald-700'],
           [lang === 'ar' ? 'متأخر' : 'Late', today.late ?? 0, 'text-amber-600'],
           [lang === 'ar' ? 'غائب' : 'Absent', today.absent ?? 0, 'text-rose-600'],
+          [lang === 'ar' ? 'لسه ما بدأش' : 'Not started', today.notStarted ?? 0, 'text-slate-500'],
+          [lang === 'ar' ? 'راحة أسبوعية' : 'Weekly rest', today.rest ?? 0, 'text-teal-600'],
           [lang === 'ar' ? 'إجازة' : 'On leave', today.onLeave ?? 0, 'text-sky-600'],
-          [lang === 'ar' ? 'لم يسجلوا خروجًا' : 'No check-out', today.missingCheckout ?? 0, 'text-violet-600']
+          [lang === 'ar' ? 'نسي الخروج' : 'Forgot check-out', today.missingCheckout ?? 0, 'text-violet-600']
         ] as Array<[string, number, string]>).map(([label, v, cls]) => (
           <div key={label} className="rounded-xl border bg-white dark:bg-slate-900 px-2 py-2">
             <div className="text-[11px] font-bold text-slate-500">{label}</div>
@@ -128,7 +130,7 @@ export const HrPage: React.FC<{ lang: Lang; property: HotelProperty | null; refr
           </div>
           <div className="flex items-center justify-between">
             <span className="text-slate-500">{lang === 'ar' ? 'حالة مسير الشهر' : 'This month run'}</span>
-            <span className="font-bold">{runStatus ? (RUN_STATUS_AR[runStatus] || runStatus) : (lang === 'ar' ? 'لا يوجد مسير بعد' : 'No run yet')}</span>
+            <span className="font-bold">{runStatus ? runStatusLabel(runStatus, lang === 'ar') : (lang === 'ar' ? 'لا يوجد مسير بعد' : 'No run yet')}</span>
           </div>
           <p className="text-[11px] text-slate-500">
             {lang === 'ar' ? 'يوم الصرف من إعدادات الموارد البشرية (الإعدادات ← الموارد البشرية).' : 'Pay day comes from HR settings (Settings → Human Resources).'}

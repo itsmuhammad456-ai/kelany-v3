@@ -3,6 +3,7 @@ import { Settings as SettingsIcon, Building2, Calculator, CalendarClock, Coins, 
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
 import { NotificationRoutingPanel } from '../components/NotificationRoutingPanel';
+import { errMessage } from '../components/HrShared';
 
 /**
  * Settings Center — the page that makes Kelany fit ANY hotel.
@@ -137,7 +138,7 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
       const d = await apiFetch<EffectiveSettings>('/api/settings');
       setData(d);
     } catch (e) {
-      setError((e as Error).message);
+      setError(errMessage(e));
     } finally {
       setLoading(false);
     }
@@ -208,7 +209,7 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
       setWizard(false);
       setTimeout(() => setSavedMsg(''), 6000);
     } catch (e) {
-      setError((e as Error).message);
+      setError(errMessage(e));
     } finally {
       setSaving(false);
     }
@@ -565,7 +566,7 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
               ? 'معادلة الراتب (للقراءة فقط — لا تُعدَّل من هنا، بل من الحقول أدناه): الصافي = (أساسي + بدلات + إضافي − خصم غياب − خصم تأخير) − قسط السلفة − خصم البوفيه. يوم الغياب = الأساسي ÷ عدد أيام العمل في الشهر. تغيير أي قاعدة لا يعيد كتابة مسير معتمد أبداً — المسيرات تحفظ نسخة من الإعدادات وقت إنشائها.'
               : 'Salary formula (read-only — change it via the fields below): net = (base + allowances + overtime − absence − late) − advance installment − buffet deduction. One absent day = base ÷ workdays per month. Changing a rule never rewrites an approved run — runs freeze the settings snapshot from draft time.'}
           </p>
-          {!canHrSettings && <p className="text-[11px] text-amber-700 mb-2">{ar ? 'التعديل بصلاحية إدارة إعدادات الموارد البشرية (hr.settings.manage) فقط.' : 'Editing needs the hr.settings.manage permission.'}</p>}
+          {!canHrSettings && <p className="text-[11px] text-amber-700 mb-2">{ar ? 'التعديل بصلاحية إدارة إعدادات الموارد البشرية فقط.' : 'Editing needs the HR settings permission.'}</p>}
           {row(ar ? 'يوم صرف الراتب من الشهر' : 'Pay day of month', `${Number(s.hr_pay_day ?? 28)}`)}
           {row(ar ? 'أيام العمل في الشهر (مقسوم الراتب اليومي)' : 'Workdays per month (daily-rate divisor)', `${Number(s.hr_workdays_per_month ?? 30)}`)}
           {row(ar ? 'فترة السماح للتأخير (دقيقة)' : 'Late grace (minutes)', `${Number(s.hr_late_grace_minutes ?? 15)}`)}
@@ -819,8 +820,8 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
                 <h4 className="font-extrabold text-sm pt-2">{ar ? 'موقع الفندق ونطاق الحضور' : 'Hotel location & attendance geofence'}</h4>
                 <p className="text-[11px] text-slate-500 -mt-1">{ar ? 'يُفحص موقع الموظف لحظة التسجيل فقط — لا تتبع مستمر. اضغط «التقط موقعي» وأنت داخل الفندق لملء الإحداثيات تلقائياً.' : 'Checked only at the check-in/out moment — no continuous tracking. Tap “Capture my location” while inside the hotel to fill the coordinates automatically.'}</p>
                 <div className="grid grid-cols-2 gap-3">
-                  {field(ar ? 'خط العرض (Latitude)' : 'Latitude', <input type="number" step="0.000001" className={inputCls} value={String(form.hotel_latitude ?? '')} onChange={(e) => set('hotel_latitude', e.target.value)} placeholder="30.0444" dir="ltr" />)}
-                  {field(ar ? 'خط الطول (Longitude)' : 'Longitude', <input type="number" step="0.000001" className={inputCls} value={String(form.hotel_longitude ?? '')} onChange={(e) => set('hotel_longitude', e.target.value)} placeholder="31.2357" dir="ltr" />)}
+                  {field(ar ? 'خط العرض' : 'Latitude', <input type="number" step="0.000001" className={inputCls} value={String(form.hotel_latitude ?? '')} onChange={(e) => set('hotel_latitude', e.target.value)} placeholder="30.0444" dir="ltr" />)}
+                  {field(ar ? 'خط الطول' : 'Longitude', <input type="number" step="0.000001" className={inputCls} value={String(form.hotel_longitude ?? '')} onChange={(e) => set('hotel_longitude', e.target.value)} placeholder="31.2357" dir="ltr" />)}
                 </div>
                 {field(ar ? 'نصف قطر نطاق الحضور (متر)' : 'Attendance radius (m)', <input type="number" min={10} max={5000} className={inputCls} value={Number(form.hotel_geofence_radius_m ?? 150)} onChange={(e) => set('hotel_geofence_radius_m', Number(e.target.value))} />)}
                 <div className="flex items-center gap-2">
@@ -883,7 +884,7 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
                     else await apiFetch('/api/profit-distributions/partners', { method: 'POST', body: JSON.stringify(body) });
                     setModal(null);
                     loadPartners();
-                  } catch (e) { setError((e as Error).message); } finally { setSaving(false); }
+                  } catch (e) { setError(errMessage(e)); } finally { setSaving(false); }
                 }}
                 disabled={saving || !String(form.name_ar || '').trim()}
                 className="btn-primary"

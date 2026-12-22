@@ -6,13 +6,16 @@ import {
   cairoDateString,
   cairoMinutesOfDay,
   cairoToday,
+  cairoWallTimeToUtc,
+  parseCairoTimestamp,
   daysInMonth,
   getEmployeeOrThrow,
   getHrSettings,
   monthEnd,
   monthStart,
   timeToMinutes,
-  type HrSettings
+  type HrSettings,
+  type ShiftTemplate
 } from './hrService.ts';
 import { markTokenUsed, verifyQrToken } from './qrService.ts';
 import { assertMonthOpen } from './monthCloseService.ts';
@@ -20,6 +23,79 @@ import { emitNotification } from './notificationService.ts';
 
 function attError(code: string, message: string, statusCode = 400): AccountingError {
   return new AccountingError(code, message, statusCode);
+}
+
+// ---------- today display status (pure, unit-tested) ----------
+// The month computation answers "what does payroll count"; the today
+// board must not call an evening/night/flexible employee «غائب»
+// before his shift even starts, nor flag «نسي الخروج» while he is
+// still inside his shift. These helpers are the single place that
+// decides that, shared by todayBoard and the team matrix.
+
+/** Buffer after shift end before an open session is «نسي الخروج». */
+export const MISSING_CHECKOUT_BUFFER_MINUTES = 60;
+
+export type TodayDisplayStatus =
+  | 'PRESENT' | 'LATE' | 'ABSENT' | 'LEAVE' | 'REST' | 'NOT_STARTED';
+
+/** True while the shift has not started yet (start + grace). */
+export function isNotStartedYet(
+  tpl: Pick<ShiftTemplate, 'start' | 'flexible' | 'graceMinutes'> | undefined,
+  nowMinutes: number,
+  fallbackGrace = 15
+): boolean {
+  // Flexible (غير محدد) has no start to be absent from: until he
+  // punches he is «لسه ما بدأش», never «غائب».
+  if (!tpl || tpl.flexible || !tpl.start) return true;
+  return nowMinutes < timeToMinutes(tpl.start) + (tpl.graceMinutes ?? fallbackGrace);
+}
+
+/**
+ * Open session (in, no out): insideNow while within the shift plus
+ * the buffer; missingCheckout only once the buffer has passed.
+ * Shifts crossing midnight (EVENING 16:00-00:00, NIGHT 22:00-06:00)
+ * end on the next calendar day.
+ */
+export function openSessionState(
+  tpl: Pick<ShiftTemplate, 'start' | 'end' | 'secondEnd' | 'flexible'> | undefined,
+  nowMinutes: number
+): { insideNow: boolean; missingCheckout: boolean } {
+  if (!tpl || tpl.flexible || !tpl.end) return { insideNow: true, missingCheckout: false };
+  const startMin = tpl.start ? timeToMinutes(tpl.start) : 0;
+  let endMin = timeToMinutes(tpl.secondEnd || tpl.end);
+  if (endMin <= startMin) endMin += 24 * 60;
+  // After midnight on a wrapping shift, "now" is on the next day.
+  const nowEff = endMin > 24 * 60 && nowMinutes < startMin ? nowMinutes + 24 * 60 : nowMinutes;
+  const missing = nowEff > endMin + MISSING_CHECKOUT_BUFFER_MINUTES;
+  return { insideNow: !missing, missingCheckout: missing };
+}
+
+export function resolveTodayStatus(input: {
+  dayStatus: string;
+  checkInAt: string | null;
+  checkOutAt: string | null;
+  tpl?: ShiftTemplate;
+  nowMinutes: number;
+  fallbackGrace?: number;
+}): { status: TodayDisplayStatus; missingCheckout: boolean; insideNow: boolean } {
+  const { dayStatus, checkInAt, checkOutAt, tpl, nowMinutes } = input;
+  if (dayStatus === 'REST') return { status: 'REST', missingCheckout: false, insideNow: false };
+  if (dayStatus === 'LEAVE' && !checkInAt) return { status: 'LEAVE', missingCheckout: false, insideNow: false };
+  if (checkInAt && !checkOutAt) {
+    const s = openSessionState(tpl, nowMinutes);
+    // Keep PRESENT/LATE visible alongside «نسي الخروج»/«داخل الآن»:
+    // a late employee who forgot to check out is both.
+    return {
+      status: dayStatus === 'LATE' ? 'LATE' : 'PRESENT',
+      missingCheckout: s.missingCheckout,
+      insideNow: s.insideNow
+    };
+  }
+  if (checkInAt) return { status: dayStatus === 'LATE' ? 'LATE' : 'PRESENT', missingCheckout: false, insideNow: false };
+  if (isNotStartedYet(tpl, nowMinutes, input.fallbackGrace)) {
+    return { status: 'NOT_STARTED', missingCheckout: false, insideNow: false };
+  }
+  return { status: 'ABSENT', missingCheckout: false, insideNow: false };
 }
 
 export interface AttendanceEventRow {
@@ -86,6 +162,8 @@ export interface DayAttendance {
   lateMinutes: number;
   overtimeHours: number;
   missingCheckout: boolean;
+  /** Punched in, not out yet, and still inside the shift (+1h buffer). */
+  insideNow: boolean;
   autoCheckout: boolean;
   method: string;
   /** Guardrail warnings (warn, never block): LONG_DAY | SHORT_REST | NO_WEEKLY_REST. */
@@ -319,6 +397,7 @@ export async function computeMonthAttendance(
         workedHours,
         shiftName: tpl.code,
         missingCheckout: !sess.outEvent,
+        insideNow: false,
         autoCheckout,
         method: sess.inEvent.method,
         flags: [],
@@ -356,7 +435,7 @@ export async function computeMonthAttendance(
     const date = `${periodMonth}-${String(d).padStart(2, '0')}`;
     const sch = schedOn(date);
     const sess = byDay.get(date);
-    const blank = { checkInAt: null, checkOutAt: null, lateMinutes: 0, overtimeHours: 0, workedHours: 0, shiftName: sch.shiftName, missingCheckout: false, autoCheckout: false, method: '', flags: [] as string[] };
+    const blank = { checkInAt: null, checkOutAt: null, lateMinutes: 0, overtimeHours: 0, workedHours: 0, shiftName: sch.shiftName, missingCheckout: false, insideNow: false, autoCheckout: false, method: '', flags: [] as string[] };
     if (sess && (s.minWorkedHoursPresent ?? 0) > 0 && sess.workedHours < s.minWorkedHoursPresent && !sess.missingCheckout) {
       days.push({ date, status: 'ABSENT', ...blank, checkInAt: sess.checkInAt, checkOutAt: sess.checkOutAt, workedHours: sess.workedHours });
       absentDays++;
@@ -390,6 +469,18 @@ export async function computeMonthAttendance(
     } else {
       days.push({ date, status: 'ABSENT', ...blank });
       absentDays++;
+    }
+  }
+  // Today, still inside the shift: an open session is «داخل الآن»,
+  // not «نسي الخروج» — that flag only starts after shift end + buffer.
+  // (Past days keep missingCheckout as computed; payroll is unaffected
+  // either way, this only stops the live views crying wolf.)
+  const todayStr = cairoToday();
+  for (const day of days) {
+    if (day.date === todayStr && day.checkInAt && !day.checkOutAt) {
+      const s = openSessionState(templateOn(day.date), cairoMinutesOfDay(new Date().toISOString()));
+      day.missingCheckout = s.missingCheckout;
+      day.insideNow = s.insideNow;
     }
   }
   // Guardrail flags (warn, never block — Egypt Labor Law 14/2025:
@@ -617,11 +708,11 @@ export async function manualCheckIn(
 ): Promise<ScanResult> {
   if (!actor) throw attError('UNAUTHENTICATED', 'التسجيل اليدوي يتطلب مستخدمًا مسجلًا دخوله', 401);
   const employeeId = Number(input.employeeId);
-  if (!employeeId) throw attError('VALIDATION_ERROR', 'employeeId مطلوب', 400);
+  if (!employeeId) throw attError('VALIDATION_ERROR', 'الموظف مطلوب', 400);
   let forcedEventType: 'IN' | 'OUT' | undefined;
   if (input.eventType !== undefined && input.eventType !== null && input.eventType !== '') {
     const t = String(input.eventType).toUpperCase();
-    if (t !== 'IN' && t !== 'OUT') throw attError('VALIDATION_ERROR', 'eventType must be IN or OUT', 400);
+    if (t !== 'IN' && t !== 'OUT') throw attError('VALIDATION_ERROR', 'نوع التسجيل لازم يكون دخول أو خروج', 400);
     forcedEventType = t;
   }
   const reason = String(input.reason || '').trim();
@@ -673,12 +764,12 @@ export async function scanAttendance(
     if (!actor) throw attError('UNAUTHENTICATED', 'تسجيل الحضور من جهاز يتطلب مستخدمًا مسجلًا دخوله', 401);
     const m = String(input.method || '').toUpperCase();
     if (m !== 'FINGERPRINT' && m !== 'KIOSK_PIN') {
-      throw attError('VALIDATION_ERROR', 'method must be FINGERPRINT or KIOSK_PIN for device scans', 400);
+      throw attError('VALIDATION_ERROR', 'طريقة تسجيل الجهاز لازم تكون بصمة أو لوحة أرقام', 400);
     }
     employeeId = Number(input.employeeId);
     method = m;
   } else {
-    throw attError('VALIDATION_ERROR', 'token أو employeeId مطلوب', 400);
+    throw attError('VALIDATION_ERROR', 'رمز التسجيل أو الموظف مطلوب', 400);
   }
 
   const emp = await getEmployeeOrThrow(db, propertyId, employeeId);
@@ -723,11 +814,24 @@ export async function todayBoard(db: Db, propertyId: number) {
     )
     .all(propertyId) as Array<{ id: number; full_name: string; employee_code: string; department: string; job_title: string; shift_name: string }>;
   const settings = await getHrSettings(db, propertyId);
+  const nowMinutes = cairoMinutesOfDay(new Date().toISOString());
   const rows = await Promise.all(employees.map(async (emp) => {
     const month = await computeMonthAttendance(db, propertyId, emp.id, periodMonth, settings);
     const day = month.days.find((d) => d.date === today)!;
     const { paid } = await getApprovedLeaveDays(db, propertyId, emp.id, today, today);
     const onLeave = paid.size > 0 || day.status === 'LEAVE';
+    const tpl = settings.shiftTemplates?.[emp.shift_name];
+    // «لسه ما بدأش» before shift start, «راحة أسبوعية» on a rest day,
+    // «داخل الآن» while inside the shift, «نسي الخروج» only after
+    // shift end + buffer — never «غائب» for a shift that has not begun.
+    const resolved = resolveTodayStatus({
+      dayStatus: onLeave && !day.checkInAt ? 'LEAVE' : day.status,
+      checkInAt: day.checkInAt,
+      checkOutAt: day.checkOutAt,
+      tpl,
+      nowMinutes,
+      fallbackGrace: settings.lateGraceMinutes
+    });
     return {
       employeeId: emp.id,
       fullName: emp.full_name,
@@ -735,11 +839,13 @@ export async function todayBoard(db: Db, propertyId: number) {
       department: emp.department,
       jobTitle: emp.job_title,
       shiftName: emp.shift_name,
-      status: onLeave ? 'LEAVE' : day.status,
+      scheduledStart: tpl && !tpl.flexible ? tpl.start : '',
+      status: resolved.status,
       checkInAt: day.checkInAt,
       checkOutAt: day.checkOutAt,
       lateMinutes: day.lateMinutes,
-      missingCheckout: day.missingCheckout,
+      missingCheckout: resolved.missingCheckout,
+      insideNow: resolved.insideNow,
       method: day.method
     };
   }));
@@ -748,6 +854,9 @@ export async function todayBoard(db: Db, propertyId: number) {
     late: rows.filter((r) => r.status === 'LATE').length,
     absent: rows.filter((r) => r.status === 'ABSENT').length,
     onLeave: rows.filter((r) => r.status === 'LEAVE').length,
+    rest: rows.filter((r) => r.status === 'REST').length,
+    notStarted: rows.filter((r) => r.status === 'NOT_STARTED').length,
+    insideNow: rows.filter((r) => r.insideNow).length,
     missingCheckout: rows.filter((r) => r.missingCheckout).length
   };
   return { date: today, counts, rows };
@@ -765,13 +874,21 @@ export async function correctAttendance(
   if (!input.reason || !String(input.reason).trim()) {
     throw attError('VALIDATION_ERROR', 'سبب التصحيح مطلوب', 400);
   }
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(input.eventDate)) throw attError('VALIDATION_ERROR', 'eventDate must be YYYY-MM-DD', 400);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(input.eventDate)) throw attError('VALIDATION_ERROR', 'تاريخ التصحيح لازم يكون بصيغة سنة-شهر-يوم', 400);
   // A closed month (migration 044) never takes corrections: reopen
   // it first (manager, reason required, audited).
   await assertMonthOpen(db, propertyId, input.eventDate.slice(0, 7));
-  if (input.eventType !== 'IN' && input.eventType !== 'OUT') throw attError('VALIDATION_ERROR', 'eventType must be IN or OUT', 400);
-  const at = new Date(input.eventAt);
-  if (!Number.isFinite(at.getTime())) throw attError('VALIDATION_ERROR', 'eventAt is not a valid timestamp', 400);
+  if (input.eventType !== 'IN' && input.eventType !== 'OUT') throw attError('VALIDATION_ERROR', 'نوع التسجيل لازم يكون دخول أو خروج', 400);
+  // A naive timestamp from the correction form means Cairo wall time,
+  // never the server's timezone (UTC on Vercel shifted it two hours).
+  const at = parseCairoTimestamp(input.eventAt);
+  if (!Number.isFinite(at.getTime())) throw attError('VALIDATION_ERROR', 'وقت التصحيح غير صحيح', 400);
+  if (at.getTime() > Date.now() + 5 * 60_000) {
+    throw attError('VALIDATION_ERROR', 'وقت التصحيح في المستقبل — اختر وقتًا فات فعلًا', 400);
+  }
+  if (input.eventDate > cairoToday()) {
+    throw attError('VALIDATION_ERROR', 'تاريخ التصحيح في المستقبل — اختر يومًا فات فعلًا', 400);
+  }
   const res = await db
     .prepare(
       `INSERT INTO attendance_events (property_id, employee_id, event_at, event_date, event_type, method, recorded_by, verified_by, verification_note, is_correction, corrects_event_id, notes)
@@ -827,10 +944,11 @@ export async function autoCheckoutOpenSessions(
     // Auto OUT uses the scheduled shift end, never midnight-plus-overtime.
     // A shift ending at/before its start (e.g. NIGHT 22:00–06:00, EVENING
     // 16:00–00:00) ends the NEXT calendar day.
-    const [hh, mm] = shiftEnd.split(':').map(Number);
     const endDate = new Date(`${row.in_date}T00:00:00Z`);
     if (timeToMinutes(shiftEnd) <= timeToMinutes(shiftStart)) endDate.setUTCDate(endDate.getUTCDate() + 1);
-    const outAt = new Date(Date.UTC(endDate.getUTCFullYear(), endDate.getUTCMonth(), endDate.getUTCDate(), hh, mm, 0));
+    // Shift end is a Cairo wall time, not UTC: 16:00 Cairo = 14:00Z
+    // (13:00Z in summer DST). Date.UTC here closed sessions 2-3h late.
+    const outAt = cairoWallTimeToUtc(endDate.toISOString().slice(0, 10), shiftEnd);
     await db.prepare(
       `INSERT INTO attendance_events (property_id, employee_id, event_at, event_date, event_type, method, recorded_by, verification_note, is_correction, notes)
        VALUES (?, ?, ?, ?, 'OUT', 'MANUAL', ?, ?, true, 'AUTO_CHECKOUT')`

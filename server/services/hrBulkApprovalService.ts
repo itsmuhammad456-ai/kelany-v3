@@ -61,7 +61,7 @@ export async function listPendingHrApprovals(
       summaryAr = `سلفة ${String(payload.voucherNumber || '')} — ${emp?.full_name || ''} — ${Number(payload.installments || 0)} قسط`;
     } else if (r.operation_type === 'LEAVE_REQUEST') {
       const emp = await db.prepare('SELECT full_name FROM employees WHERE id = ? AND property_id = ?').get(Number(payload.employeeId || 0), propertyId) as { full_name: string } | undefined;
-      summaryAr = `إجازة ${String(payload.leaveType || '')} — ${emp?.full_name || ''} (${String(payload.startDate || '')} — ${String(payload.endDate || '')})`;
+      summaryAr = `إجازة ${({ ANNUAL: 'سنوية', SICK: 'مرضية', UNPAID: 'بدون أجر', EMERGENCY: 'طارئة' } as Record<string,string>)[String(payload.leaveType || '')] || 'أخرى'} — ${emp?.full_name || ''} (${String(payload.startDate || '')} — ${String(payload.endDate || '')})`;
     }
     return {
       id: Number(r.id),
@@ -106,7 +106,7 @@ export async function bulkDecideHrApprovals(
     ? [...new Set((input.approvalIds as unknown[]).map((v) => Number(v)).filter((n) => Number.isFinite(n) && n > 0))]
     : [];
   if (ids.length === 0) throw new AccountingError('VALIDATION_ERROR', 'approvalIds must be a non-empty array', 400);
-  if (ids.length > 50) throw new AccountingError('VALIDATION_ERROR', 'At most 50 approvals per bulk decision', 400);
+  if (ids.length > 50) throw new AccountingError('VALIDATION_ERROR', 'الاعتماد الجماعي بحد أقصى 50 طلبًا في المرة الواحدة', 400);
   const results: BulkDecideResult[] = [];
   for (const approvalId of ids) {
     try {
@@ -117,7 +117,7 @@ export async function bulkDecideHrApprovals(
           .get(approvalId, propertyId) as
           | { id: number; request_number: string; operation_type: string; status: string }
           | undefined;
-        if (!row) throw Object.assign(new Error('Approval request not found'), { code: 'NOT_FOUND', statusCode: 404 });
+        if (!row) throw Object.assign(new Error('طلب الاعتماد غير موجود'), { code: 'NOT_FOUND', statusCode: 404 });
         if (!(HR_APPROVAL_TYPES as readonly string[]).includes(row.operation_type)) {
           throw Object.assign(new Error(`Approval ${row.request_number} is a ${row.operation_type} request, not an HR request — decide it from the Approvals Center`), { code: 'NOT_HR_APPROVAL', statusCode: 400 });
         }
