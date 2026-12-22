@@ -48,6 +48,29 @@ test('setup prompts secrets masked and targets kelany-v3 only', () => {
   assert.ok(!/Write-Host[^\r\n]*\$(devicePass|deviceToken)/.test(ps1));
 });
 
+test('setup creates desktop + startup shortcuts, minimized, Arabic name', () => {
+  assert.ok(ps1.includes('مزامنة بصمة كيلاني.lnk'));
+  assert.match(ps1, /GetFolderPath\('Desktop'\)/);
+  assert.match(ps1, /GetFolderPath\('Startup'\)/);
+  assert.match(ps1, /WindowStyle = 7/);
+  assert.match(ps1, /-WindowStyle Minimized/);
+  assert.match(ps1, /WScript\.Shell/);
+});
+
+test('re-running setup keeps existing .env without asking again', () => {
+  assert.match(ps1, /param\(\[switch\]\$Reconfigure\)/);
+  assert.match(ps1, /\$hasUsableEnv -and -not \$Reconfigure/);
+  assert.match(bat, /setup\.bat reconfigure|reconfigure/);
+  assert.match(bat, /-Reconfigure/);
+});
+
+test('sync.mjs refuses a second running copy (single-instance lock)', () => {
+  const sync = fs.readFileSync(path.join(syncDir, 'sync.mjs'), 'utf8');
+  assert.match(sync, /acquireSingleInstanceLock/);
+  assert.match(sync, /sync\.lock/);
+  assert.match(sync, /process\.kill\(pid, 0\)/);
+});
+
 test('setup registers the logon task with restart-on-failure and tests once', () => {
   assert.ok(ps1.includes("'Kelany Hikvision Sync'"));
   assert.match(ps1, /New-ScheduledTaskTrigger -AtLogOn/);

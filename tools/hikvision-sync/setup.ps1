@@ -5,12 +5,17 @@
 #      (password and token are typed masked and never printed)
 #   3) writes .env next to sync.mjs
 #   4) tests once with: node sync.mjs --once
-#   5) registers the scheduled task "Kelany Hikvision Sync" to run at
-#      logon (restart on failure every 1 minute, up to 999 times) and
-#      starts it now. Current user only - no admin rights needed.
-# Safe to re-run: existing .env values can be kept, the task is replaced.
+#   5) creates a Desktop icon + a Windows Startup shortcut (both
+#      minimized) and registers the scheduled task "Kelany Hikvision
+#      Sync" at logon (restart on failure), then starts it now.
+#      Current user only - no admin rights needed.
+# Safe to re-run: a usable existing .env is kept WITHOUT asking again
+# (run setup.bat reconfigure to enter data again); shortcuts and the
+# task are replaced in place. sync.mjs itself refuses a second copy.
 # NOTE: keep this file saved as UTF-8 WITH BOM, otherwise Windows
 # PowerShell 5.1 garbles the Arabic messages below.
+
+param([switch]$Reconfigure)
 
 $ErrorActionPreference = 'Stop'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
@@ -98,16 +103,12 @@ $hasUsableEnv = (Test-IPv4 ([string]$oldEnv['DEVICE_IP'])) -and
     ([string]$oldEnv['DEVICE_TOKEN']) -notmatch 'اكتب|الصق'
 
 $keepExisting = $false
-if ($hasUsableEnv) {
-    Say-Step ('لقيت إعدادات موجودة أصلًا للجهاز: ' + [string]$oldEnv['DEVICE_IP'])
-    while ($true) {
-        Write-Host '  [1] أكمل بيها زي ما هي'
-        Write-Host '  [2] أدخل البيانات من جديد'
-        $choice = (Read-Host 'اختيارك (Enter = 1)').Trim()
-        if ($choice -eq '' -or $choice -eq '1') { $keepExisting = $true; break }
-        if ($choice -eq '2') { break }
-        Say-Warn 'اكتب 1 أو 2'
-    }
+if ($hasUsableEnv -and -not $Reconfigure) {
+    # Already configured (e.g. Muhammad re-running for the icon):
+    # keep .env exactly as-is, ask nothing, just install shortcuts.
+    $keepExisting = $true
+    Say-Step ('لقيت إعدادات موجودة للجهاز: ' + [string]$oldEnv['DEVICE_IP'] + ' — هكمل بيها زي ما هي من غير ما أسألك تاني.')
+    Write-Host 'لو عايز تغير البيانات شغّل: setup.bat reconfigure'
 }
 
 if (-not $keepExisting) {
@@ -177,6 +178,8 @@ Say-Step 'بجرّب الاتصال دلوقتي... (ممكن تاخد لحد د
 $ErrorActionPreference = 'Continue'
 # Via cmd so stderr arrives as plain text lines, not PowerShell error records.
 $testOutput = [string](& cmd /c 'node sync.mjs --once 2>&1' | Out-String)
+param([switch]$Reconfigure)
+
 $ErrorActionPreference = 'Stop'
 Write-Host $testOutput.Trim()
 
@@ -203,10 +206,10 @@ if ($testOk) {
     Say-Err 'التجربة ما نجحتش. السبب غالبًا واحد من دول:'
     if ($testOutput -match 'كيلاني رفض رمز الجهاز|رمز الجهاز \(401\)') {
         Write-Host 'رمز الجهاز غلط أو اتجدد بعد ما نسخته.'
-        Write-Host 'من كيلاني: أجهزة الحضور، تجديد الرمز، انسخ الجديد، وشغّل setup.bat تاني واختار إدخال البيانات من جديد.'
+        Write-Host 'من كيلاني: أجهزة الحضور، تجديد الرمز، انسخ الجديد، وشغّل setup.bat reconfigure وادخل البيانات من جديد.'
     } elseif ($testOutput -match 'الجهاز رفض الدخول|الجهاز رد بخطأ HTTP 40[13]') {
         Write-Host 'اسم مستخدم الجهاز أو كلمة سره غلط.'
-        Write-Host 'اتأكد منهم (نفس اللي بتدخل بيهم على الجهاز)، وشغّل setup.bat تاني واختار إدخال البيانات من جديد.'
+        Write-Host 'اتأكد منهم (نفس اللي بتدخل بيهم على الجهاز)، وشغّل setup.bat reconfigure وادخل البيانات من جديد.'
     } elseif ($testOutput -match 'fetch failed|timed out|TimeoutError|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|ENOTFOUND') {
         Write-Host 'مش قادر أوصل للجهاز أو لكيلاني.'
         Write-Host 'اتأكد إن الجهاز شغال، وإن عنوان IP صح، وإن الكمبيوتر والجهاز على نفس الشبكة، وإن النت شغال.'
@@ -216,11 +219,41 @@ if ($testOk) {
     }
 }
 
-# ---------- 6) Scheduled task: run at logon, start now ----------
+# ---------- 6) Desktop icon + Startup shortcut (minimized) ----------
+# Both shortcuts run the same minimized command; sync.mjs refuses a
+# second copy, so icon + Startup + task can never double-run.
+$ShortcutName = 'مزامنة بصمة كيلاني.lnk'
+$syncCommand = "& '" + $nodePath + "' 'sync.mjs'"
+function New-SyncShortcut([string]$Folder) {
+    $shell = New-Object -ComObject WScript.Shell
+    $link = $shell.CreateShortcut((Join-Path $Folder $ShortcutName))
+    $link.TargetPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $link.Arguments = '-NoProfile -WindowStyle Minimized -Command "' + $syncCommand + '"'
+    $link.WorkingDirectory = $Here
+    $link.WindowStyle = 7
+    $link.IconLocation = $nodePath + ',0'
+    $link.Description = 'Kelany fingerprint sync'
+    $link.Save()
+}
+try {
+    New-SyncShortcut ([Environment]::GetFolderPath('Desktop'))
+    Say-Ok 'اتعملت أيقونة «مزامنة بصمة كيلاني» على سطح المكتب.'
+} catch {
+    Say-Warn ('ما قدرتش أعمل أيقونة سطح المكتب: ' + $_.Exception.Message)
+}
+try {
+    New-SyncShortcut ([Environment]::GetFolderPath('Startup'))
+    Say-Ok 'وهتفتح لوحدها مصغرة مع تشغيل الويندوز.'
+} catch {
+    Say-Warn ('ما قدرتش أعمل اختصار بدء التشغيل: ' + $_.Exception.Message)
+}
+
+# ---------- 7) Scheduled task: run at logon, start now ----------
 Say-Step 'بظبط التشغيل التلقائي مع تسجيل دخول الويندوز...'
 $taskOk = $false
 try {
-    $action = New-ScheduledTaskAction -Execute $nodePath -Argument 'sync.mjs' -WorkingDirectory $Here
+    $psPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $action = New-ScheduledTaskAction -Execute $psPath -Argument ('-NoProfile -WindowStyle Minimized -Command "' + $syncCommand + '"') -WorkingDirectory $Here
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
     $settings = New-ScheduledTaskSettingsSet -RestartCount 999 `
         -RestartInterval (New-TimeSpan -Minutes 1) `
@@ -237,7 +270,7 @@ try {
     if ($state -eq 'Running') {
         $taskOk = $true
         Say-Ok 'المزامنة شغالة دلوقتي، وهتشتغل لوحدها كل مرة تسجل دخول الويندوز.'
-        Write-Host 'هتلاقي نافذة سودا مفتوحة فيها سطر كل 30 ثانية — سيبها مفتوحة، لو قفلتها المزامنة تقف لحد تسجيل الدخول الجاي.'
+        Write-Host 'النافذة هتبقى مصغرة في شريط المهام — سيبها شغالة، ولو قفلتها افتحها من أيقونة «مزامنة بصمة كيلاني» على سطح المكتب.'
         Write-Host 'لو كنت مشغّل sync.mjs يدوي في نافذة تانية من قبل، اقفل النافذة القديمة.'
         if (-not $testOk) {
             Say-Warn 'هي هتفضل تحاول كل 30 ثانية — بعد ما تصلح السبب اللي فوق، شغّل setup.bat تاني عشان تطبق الإعدادات الجديدة فورًا.'

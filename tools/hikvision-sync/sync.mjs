@@ -269,6 +269,42 @@ async function syncOnce(cfg, statePath) {
   );
 }
 
+/**
+ * Single-instance guard: Desktop icon + Startup shortcut + scheduled
+ * task may all fire at logon, but only one copy may poll the device.
+ * The lock file holds the running pid; a stale lock (crashed copy)
+ * is taken over. Exits 0 when another copy is alive so the scheduled
+ * task restart-on-failure does not loop. --once bypasses the lock.
+ */
+export function acquireSingleInstanceLock(lockPath) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx');
+      fs.writeSync(fd, String(process.pid));
+      fs.closeSync(fd);
+      const release = () => { try { fs.unlinkSync(lockPath); } catch { /* gone */ } };
+      process.on('exit', release);
+      process.on('SIGINT', () => process.exit(0));
+      process.on('SIGTERM', () => process.exit(0));
+      return true;
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+      let pid = 0;
+      try { pid = Number(fs.readFileSync(lockPath, 'utf8').trim()); } catch { /* unreadable */ }
+      let alive = false;
+      if (pid > 0 && pid !== process.pid) {
+        try { process.kill(pid, 0); alive = true; } catch { alive = false; }
+      }
+      if (alive) {
+        console.log('المزامنة شغالة أصلًا في نافذة تانية — النسخة دي هتقفل عشان ما يحصلش تكرار.');
+        process.exit(0);
+      }
+      try { fs.unlinkSync(lockPath); } catch { /* raced */ }
+    }
+  }
+  return false;
+}
+
 async function main() {
   const here = path.dirname(fileURLToPath(import.meta.url));
   const env = { ...loadEnv(path.join(here, '.env')), ...process.env };
@@ -293,6 +329,7 @@ async function main() {
   }
   const statePath = path.join(here, 'state.json');
   const once = process.argv.includes('--once');
+  if (!once) acquireSingleInstanceLock(path.join(here, 'sync.lock'));
   console.log(`وكيل مزامنة جهاز البصمة بدأ — كل ${cfg.pollSeconds} ثانية. للإيقاف: Ctrl+C`);
   for (;;) {
     try {
