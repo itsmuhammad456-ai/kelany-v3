@@ -248,14 +248,32 @@ export function translatePlaceholders(sql: string): string {
 
 const INSERT_RE = /^\s*INSERT\b/i;
 const RETURNING_RE = /\bRETURNING\b/i;
-const ON_CONFLICT_DO_NOTHING_RE = /\bON\s+CONFLICT\b[^;]*\bDO\s+NOTHING\b/i;
+const ON_CONFLICT_RE = /\bON\s+CONFLICT\b/i;
+
+/**
+ * SQL actually sent for `.run()`: plain INSERTs get `RETURNING id`
+ * so lastInsertRowid works like SQLite. Upserts (any ON CONFLICT)
+ * never do — several upsert targets have no `id` column at all
+ * (live_version, hotel_settings, collection_reminder_state,
+ * cron_runs…), so appending RETURNING id made the statement fail;
+ * inside a transaction that poisoned every following statement
+ * with 25P02 (employee creation broke live 2026-12-22: the
+ * fire-and-forget live_version bump failed quietly inside the
+ * create transaction, then the read-back threw 25P02). No upsert
+ * call site reads lastInsertRowid; one that ever needs the row
+ * writes its own explicit RETURNING.
+ */
+export function pgRunSql(sql: string): string {
+  const pgSql = translatePlaceholders(sql);
+  const needsReturningId =
+    INSERT_RE.test(sql) && !RETURNING_RE.test(sql) && !ON_CONFLICT_RE.test(sql);
+  return needsReturningId ? `${pgSql} RETURNING id` : pgSql;
+}
 
 function prepareStatement(sql: string): PreparedStatement {
   const pgSql = translatePlaceholders(sql);
   const isInsert = INSERT_RE.test(sql);
-  const needsReturningId =
-    isInsert && !RETURNING_RE.test(sql) && !ON_CONFLICT_DO_NOTHING_RE.test(sql);
-  const runSql = needsReturningId ? `${pgSql} RETURNING id` : pgSql;
+  const runSql = pgRunSql(sql);
 
   return {
     async get(...params: unknown[]): Promise<any | undefined> {
@@ -332,6 +350,18 @@ export async function withTransaction<T>(
   } finally {
     client.release();
   }
+}
+
+/**
+ * Run `fn` OUTSIDE any ambient transaction: its statements use a
+ * pool connection, never the transaction's client. For
+ * fire-and-forget side writes (live_version bump) whose failure
+ * must not poison the caller's transaction — a failed statement
+ * inside a Postgres transaction aborts it, and every following
+ * statement then throws 25P02, masking the real error.
+ */
+export function runOutsideTransaction<T>(fn: () => Promise<T>): Promise<T> {
+  return txStore.exit(fn);
 }
 
 export async function closePool(): Promise<void> {

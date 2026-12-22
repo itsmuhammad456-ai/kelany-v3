@@ -1,4 +1,4 @@
-import { getDb, type Db } from '../db/database.ts';
+import { getDb, runOutsideTransaction, type Db } from '../db/database.ts';
 
 /**
  * DB-backed live-update change marker (Vercel batch 5).
@@ -27,16 +27,26 @@ import { getDb, type Db } from '../db/database.ts';
  */
 
 export async function bumpLiveVersion(propertyId: number): Promise<void> {
-  const db = getDb();
-  await db
-    .prepare(
-      `INSERT INTO live_version (property_id, version, updated_at)
-       VALUES (?, 1, ?)
-       ON CONFLICT(property_id) DO UPDATE
-         SET version = live_version.version + 1,
-             updated_at = excluded.updated_at`
-    )
-    .run(propertyId, new Date().toISOString());
+  // Outside the caller's transaction, always: broadcasts fire
+  // mid-transaction (e.g. employee creation broadcasts, then reads
+  // the row back), and a failed bump on the transaction client
+  // would abort the whole transaction — every later statement
+  // throwing 25P02. The marker is a side channel; it must never
+  // share fate with the mutation. Explicit RETURNING property_id:
+  // live_version has no id column.
+  await runOutsideTransaction(async () => {
+    const db = getDb();
+    await db
+      .prepare(
+        `INSERT INTO live_version (property_id, version, updated_at)
+         VALUES (?, 1, ?)
+         ON CONFLICT(property_id) DO UPDATE
+           SET version = live_version.version + 1,
+               updated_at = excluded.updated_at
+         RETURNING property_id`
+      )
+      .run(propertyId, new Date().toISOString());
+  });
 }
 
 /**

@@ -24,7 +24,12 @@
 //   case-insensitive search; no `==` in SQL.
 // - `withTransaction(fn)` takes ONLY the callback (no db argument);
 //   nested calls use savepoints on both backends.
-import { getDb as getPgDb, withTransaction as withPgTransaction, closePool } from './pg.ts';
+import {
+  getDb as getPgDb,
+  withTransaction as withPgTransaction,
+  runOutsideTransaction as runOutsidePgTransaction,
+  closePool,
+} from './pg.ts';
 import {
   getDb as getSqliteDb,
   closeDatabase as closeSqliteDb,
@@ -163,6 +168,18 @@ async function withSqliteTransaction<T>(fn: () => Promise<T>): Promise<T> {
 export async function withTransaction<T>(fn: () => Promise<T>): Promise<T> {
   if (isPostgres()) return await withPgTransaction(null, fn);
   return await withSqliteTransaction(fn);
+}
+
+/**
+ * Run `fn` outside any ambient transaction (Postgres: pool
+ * connection instead of the transaction client; SQLite: the one
+ * shared connection, where a failed statement does not abort the
+ * surrounding transaction). For fire-and-forget side writes whose
+ * failure must never poison the caller's transaction (25P02).
+ */
+export async function runOutsideTransaction<T>(fn: () => Promise<T>): Promise<T> {
+  if (isPostgres()) return await runOutsidePgTransaction(fn);
+  return await fn();
 }
 
 /** Close whichever backend is active (pool end for Postgres, close for SQLite). */
