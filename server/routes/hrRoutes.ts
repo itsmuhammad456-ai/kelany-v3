@@ -61,6 +61,7 @@ import {
   waiveLateLine
 } from '../services/payrollRunService.ts';
 import { getHrSettings, monthStart, nextMonthStart } from '../services/hrService.ts';
+import { getBaseCurrency } from '../services/fxService.ts';
 import {
   authenticateDevice,
   createDevice,
@@ -149,6 +150,8 @@ hrRouter.get('/hr/employees/manager-summary', requireAuth, requirePermission('hr
       checkInAt: r.checkInAt,
       checkOutAt: r.checkOutAt,
       presentDays: att.presentDays,
+      workedDays: att.workedDays,
+      paidLeaveDays: att.paidLeaveDays,
       absentDays: att.absentDays,
       lateDaysCount: att.lateDays.length,
       lateMinutesMonth: att.lateMinutesTotal,
@@ -389,7 +392,7 @@ hrRouter.get('/hr/employees/:id/leave-balance', requireAuth, requirePermission('
   res.json({
     month, leavePolicy: att.leavePolicy, shiftName: att.shiftName,
     allowance: att.leaveAllowance, used: att.leaveUsed, remaining: att.leaveRemaining,
-    restDays: att.restDays, presentDays: att.presentDays, absentDays: att.absentDays,
+    restDays: att.restDays, presentDays: att.presentDays, workedDays: att.workedDays, paidLeaveDays: att.paidLeaveDays, absentDays: att.absentDays,
     workedHours: att.workedHoursTotal
   });
 });
@@ -435,7 +438,7 @@ hrRouter.post('/hr/leaves', requireAuth, requirePermission('hr.attendance.manual
       entityType: 'LEAVE_REQUEST',
       entityId: leave.id,
       amount: 0,
-      currency: 'EGP',
+      currency: await getBaseCurrency(db, req.user!.propertyId),
       reason: `إجازة ${({ ANNUAL: 'سنوية', SICK: 'مرضية', UNPAID: 'بدون أجر', EMERGENCY: 'طارئة' } as Record<string, string>)[leave.leave_type] || 'أخرى'} للموظف ${emp.full_name} (${leave.start_date} — ${leave.end_date}) — ${leave.reason || ''}`,
       payload: { leaveId: leave.id, employeeId: leave.employee_id, leaveType: leave.leave_type, startDate: leave.start_date, endDate: leave.end_date },
       requestedBy: req.user!.id
@@ -569,7 +572,7 @@ hrRouter.post('/hr/advances', requireAuth, requirePermission('hr.advances.reques
       entityType: 'EMPLOYEE_ADVANCE',
       entityId: adv.id,
       amount: adv.amount,
-      currency: 'EGP',
+      currency: await getBaseCurrency(db, req.user!.propertyId),
       reason: `سلفة ${adv.voucher_number} للموظف ${emp.full_name} — ${adv.amount} على ${adv.installments} قسط (${adv.installment_amount}/قسط) — المستحق عن ${adv.earned_days_at_request ?? 0} يوم حضور ${adv.earned_cap_amount ?? 0} والمسحوب قبلها ${adv.taken_before_amount ?? 0}${adv.cap_override ? ` — تجاوز للحد بصلاحية، السبب: ${adv.cap_override_reason || ''}` : ''} — ${adv.reason || ''}`,
       payload: { advanceId: adv.id, employeeId: adv.employee_id, installments: adv.installments, installmentAmount: adv.installment_amount, voucherNumber: adv.voucher_number },
       requestedBy: req.user!.id
@@ -728,7 +731,7 @@ hrRouter.post('/hr/payroll/runs/:id/submit', requireAuth, requirePermission('hr.
       entityType: 'PAYROLL_RUN',
       entityId: run.id,
       amount: netTotal,
-      currency: 'EGP',
+      currency: await getBaseCurrency(db, req.user!.propertyId),
       reason: `مسير رواتب شهر ${run.period_month} (${run.voucher_number}) — ${run.employee_count} موظف — صافي مستحق ${netTotal}`,
       payload: { runId: run.id, voucherNumber: run.voucher_number, periodMonth: run.period_month, employeeCount: run.employee_count, grossTotal: run.gross_total, netTotal },
       requestedBy: req.user!.id
@@ -912,7 +915,7 @@ hrRouter.get('/hr/attendance/month-report/export', requireAuth, requirePermissio
         .all(pid)) as Array<{ id: number; full_name: string; employee_code: string; department: string; shift_name: string }>;
   const settings = await getHrSettings(db, pid);
   const timeFmt = new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'Africa/Cairo', hour: '2-digit', minute: '2-digit', hour12: false
+    timeZone: settings.timezone, hour: '2-digit', minute: '2-digit', hour12: false
   });
   const statusAr: Record<string, string> = { PRESENT: 'حاضر', LATE: 'متأخر', ABSENT: 'غائب', LEAVE: 'إجازة', REST: 'راحة أسبوعية' };
   const policyAr: Record<string, string> = { WEEKLY: 'إجازة أسبوعية', MONTHLY_DAYS: 'عدد أيام في الشهر', NONE: 'بدون إجازة' };
@@ -933,7 +936,8 @@ hrRouter.get('/hr/attendance/month-report/export', requireAuth, requirePermissio
       'أيام الراحة': att.restDays,
       'رصيد الإجازة (متبقي)': att.leavePolicy === 'MONTHLY_DAYS' ? att.leaveRemaining : '',
       'ساعات الشغل': att.workedHoursTotal,
-      'أيام الحضور': att.presentDays,
+      'أيام مدفوعة (حضور+راحة+إجازة مدفوعة)': att.presentDays,
+      'أيام حضور فعلي': att.workedDays,
       'أيام الغياب': att.absentDays,
       'إجازة مدفوعة': att.paidLeaveDays,
       'إجازة بدون أجر': att.unpaidLeaveDays,

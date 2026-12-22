@@ -100,7 +100,8 @@ async function todayStays(db: Db, propertyId: number, today: string): Promise<{ 
 
 export async function getMyBoard(db: Db, propertyId: number, employee: EmployeeRow) {
   const today = formatDateISO();
-  const cairo = cairoToday();
+  const hrSettings0 = await getHrSettings(db, propertyId);
+  const cairo = cairoToday(hrSettings0.timezone);
   const { arrivals, departures } = await todayStays(db, propertyId, today);
   // Collections for the shift: the same computeCollections() the
   // receptionist reminder window uses (due-today + overdue, never
@@ -119,14 +120,15 @@ export async function getMyBoard(db: Db, propertyId: number, employee: EmployeeR
       `SELECT * FROM attendance_events WHERE property_id = ? AND employee_id = ? AND event_date = ? ORDER BY event_at DESC, id DESC LIMIT 1`
     )
     .get(propertyId, employee.id, cairo) as AttendanceEventRow | undefined;
-  const hrSettings = await getHrSettings(db, propertyId);
+  const hrSettings = hrSettings0;
   const resolvedToday = resolveTodayStatus({
     dayStatus: todayDay?.status || 'ABSENT',
     checkInAt: todayDay?.checkInAt || null,
     checkOutAt: todayDay?.checkOutAt || null,
     tpl: hrSettings.shiftTemplates?.[employee.shift_name],
-    nowMinutes: cairoMinutesOfDay(new Date().toISOString()),
-    fallbackGrace: hrSettings.lateGraceMinutes
+    nowMinutes: cairoMinutesOfDay(new Date().toISOString(), hrSettings.timezone),
+    fallbackGrace: hrSettings.lateGraceMinutes,
+    restDayWorked: todayDay?.restDayWorked
   });
   // Today before the shift starts (or on weekly rest) is not an absence.
   const absentDates = month.days
@@ -181,6 +183,8 @@ export async function getMyBoard(db: Db, propertyId: number, employee: EmployeeR
       absentDays: absentDates.length,
       absentDates,
       presentDays: month.presentDays,
+      workedDays: month.workedDays,
+      restDays: month.restDays,
       paidLeaveDays: month.paidLeaveDays,
       unpaidLeaveDays: month.unpaidLeaveDays,
       lateDays: month.lateDays,

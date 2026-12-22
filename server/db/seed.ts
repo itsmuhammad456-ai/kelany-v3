@@ -945,7 +945,7 @@ export function seedDatabase(db: DatabaseSync): void {
       ['hr_late_deduction_per_hour', '25'], ['hr_late_flat_amount', '50'], ['hr_late_max_per_day', '200'],
       ['hr_absence_deduction_per_day', ''], ['hr_overtime_enabled', '0'], ['hr_overtime_rate_per_hour', '30'],
       ['hr_advance_max_months', '1'], ['hr_advance_max_installments', '3'], ['hr_advance_allow_multiple', '0'],
-      ['hr_scan_duplicate_window_minutes', '5'],
+      ['hr_scan_duplicate_window_minutes', '15'],
       ['hr_auto_checkout_time', '23:59'], ['hr_buffet_settle_default', 'payroll'],
       ['hr_shift_start_MORNING', '08:00'], ['hr_shift_end_MORNING', '16:00'],
       ['hr_shift_start_DAY', '09:00'], ['hr_shift_end_DAY', '17:00'],

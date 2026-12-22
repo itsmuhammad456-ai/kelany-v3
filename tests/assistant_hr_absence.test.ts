@@ -164,8 +164,8 @@ function plantScenario(): {
   monthName: string;
   mustafa: { present: number; late: number; lateMinutes: number; absent: number; points: number; rooms: number; absentDays: number[] };
   omar: { present: number; late: number; lateMinutes: number; absent: number };
-  fatma: { present: number; late: number; lateMinutes: number; points: number; rooms: number };
-  mona: { present: number; leave: number };
+  fatma: { present: number; late: number; lateMinutes: number; absent: number; points: number; rooms: number };
+  mona: { present: number; leave: number; absent: number };
   ahmed: { present: number; absent: number };
 } {
   const db = getDb();
@@ -208,7 +208,6 @@ function plantScenario(): {
 
   const mustafaPresent = inMonth([1, 2, 9]);
   const mustafaLate = inMonth([6]);
-  const mustafaAbsent = inMonth([3, 4, 5, 7, 8]);
   for (const n of mustafaPresent) insertIn(mustafaId, day(n), '09:00');
   for (const n of mustafaLate) insertIn(mustafaId, day(n), '09:30');
   const mustafaPointsDays = inMonth([1]);
@@ -216,7 +215,6 @@ function plantScenario(): {
 
   const omarPresent = inMonth([1, 3, 4, 7, 8, 9]);
   const omarLate = inMonth([2]);
-  const omarAbsent = inMonth([5, 6]);
   for (const n of omarPresent) insertIn(omarId, day(n), '08:00');
   for (const n of omarLate) insertIn(omarId, day(n), '08:25');
 
@@ -240,6 +238,21 @@ function plantScenario(): {
   const ahmedPresent = inMonth(Array.from({ length: dayNum }, (_, i) => i + 1));
   for (const n of ahmedPresent) insertIn(ahmedId, day(n), '09:00');
 
+  // Date-aware expectations (Batch D): the scenario plants days 1-9,
+  // but the assistant counts the WHOLE elapsed month. Weekly-rest
+  // policy would also turn Fridays into REST (not absent), which
+  // depends on the calendar — pin everyone to NONE and compute
+  // absence as elapsed days minus attended/leave, so the test holds
+  // on any run date (it broke on 2026-12-22: 13 absent, not 2).
+  db.prepare("UPDATE employees SET leave_policy = 'NONE' WHERE property_id = ?").run(pid);
+  const elapsed = Array.from({ length: dayNum }, (_, i) => i + 1);
+  const absentOf = (attended: number[], leave: number[] = []) =>
+    elapsed.filter((n) => !attended.includes(n) && !leave.includes(n));
+  const mustafaAbsentAll = absentOf([...mustafaPresent, ...mustafaLate]);
+  const omarAbsentAll = absentOf([...omarPresent, ...omarLate]);
+  const fatmaAbsentAll = absentOf([...fatmaPresent, ...fatmaLate]);
+  const monaAbsentAll = absentOf(monaPresent, monaLeave);
+
   return {
     today,
     dayNum,
@@ -248,25 +261,26 @@ function plantScenario(): {
       present: mustafaPresent.length,
       late: mustafaLate.length,
       lateMinutes: mustafaLate.length > 0 ? 15 : 0,
-      absent: mustafaAbsent.length,
+      absent: mustafaAbsentAll.length,
       points: mustafaPointsDays.length * 10,
       rooms: mustafaPointsDays.length,
-      absentDays: mustafaAbsent
+      absentDays: mustafaAbsentAll
     },
     omar: {
       present: omarPresent.length,
       late: omarLate.length,
       lateMinutes: omarLate.length > 0 ? 10 : 0,
-      absent: omarAbsent.length
+      absent: omarAbsentAll.length
     },
     fatma: {
       present: fatmaPresent.length,
       late: fatmaLate.length,
       lateMinutes: fatmaLate.length > 0 ? 5 : 0,
+      absent: fatmaAbsentAll.length,
       points: fatmaPointsDays.length * 10,
       rooms: fatmaPointsDays.length
     },
-    mona: { present: monaPresent.length, leave: monaLeave.length },
+    mona: { present: monaPresent.length, leave: monaLeave.length, absent: monaAbsentAll.length },
     ahmed: { present: ahmedPresent.length, absent: 0 }
   };
 }
@@ -344,6 +358,9 @@ test('live: seed only — no attendance events, ranking is all-absent with a pla
   try {
     const api = makeApi(baseUrl);
     const manager = await loginAs(api, 'manager');
+    // No weekly rest in this scenario: absence must equal elapsed days
+    // on any calendar date (Fridays would otherwise be REST).
+    getDb().prepare("UPDATE employees SET leave_policy = 'NONE'").run();
     const today = cairoToday();
     const dayNum = Number(today.slice(8, 10));
     const r = await ask(api, manager, 'مين غاب أكتر الشهر ده؟');
@@ -379,8 +396,12 @@ test('live: planted absence ranking — مصطفى بدر first, late sort, depa
     assert.equal(r.rich.section, 'absence_month');
     assert.equal(r.rich.noRecords, false);
     assert.equal(r.rich.rows.length, 5);
-    // Expected order: absent desc, then late desc.
-    const expectedOrder = ['مصطفى بدر', 'عمر خالد', 'فاطمة السيد', 'مصطفى أحمد', 'منى علي'];
+    // Expected order: absent desc, then late desc. After day 9 منى
+    // (absent since day 10) passes مصطفى أحمد (never absent); on
+    // day 9 itself both are 0-absent and name order decides.
+    const expectedOrder = exp.dayNum > 9
+      ? ['مصطفى بدر', 'عمر خالد', 'فاطمة السيد', 'منى علي', 'مصطفى أحمد']
+      : ['مصطفى بدر', 'عمر خالد', 'فاطمة السيد', 'مصطفى أحمد', 'منى علي'];
     assert.deepEqual(r.rich.rows.map((x: any) => x.fullName), expectedOrder);
     const [m, o, f] = r.rich.rows;
     assert.equal(m.absentDays, exp.mustafa.absent);
@@ -397,7 +418,8 @@ test('live: planted absence ranking — مصطفى بدر first, late sort, depa
     assertNoPiiOrSalary(r.answer);
     assertNoPiiOrSalary(JSON.stringify(r.rich));
 
-    // Late ranking: same people, sorted by late minutes desc.
+    // Late ranking: late minutes desc, then absent desc as tie-break
+    // (same resulting order as the absence ranking in this scenario).
     const late = await ask(api, manager, 'مين متأخر الشهر ده؟');
     assert.equal(late.intent, 'hr_absence_month');
     assert.equal(late.rich.sortBy, 'late');
@@ -448,7 +470,7 @@ test('live: planted performance — مصطفى بدر, فاطمة السيد, م
     assert.equal(f.rich.employee.presentDays, exp.fatma.present);
     assert.equal(f.rich.employee.lateDays, exp.fatma.late);
     assert.equal(f.rich.employee.lateMinutesTotal, exp.fatma.lateMinutes);
-    assert.equal(f.rich.employee.absentDays, 0);
+    assert.equal(f.rich.employee.absentDays, exp.fatma.absent);
     assert.equal(f.rich.employee.points, exp.fatma.points);
     assert.equal(f.rich.employee.roomsCompleted, exp.fatma.rooms);
     assert.match(f.answer, new RegExp(`${exp.fatma.points} نقطة`));
@@ -459,7 +481,7 @@ test('live: planted performance — مصطفى بدر, فاطمة السيد, م
     assert.equal(mona.rich.employee.presentDays, exp.mona.present);
     assert.equal(mona.rich.employee.leaveDays, exp.mona.leave);
     assert.equal(mona.rich.employee.paidLeaveDays, exp.mona.leave);
-    assert.equal(mona.rich.employee.absentDays, 0);
+    assert.equal(mona.rich.employee.absentDays, exp.mona.absent);
     assert.match(mona.answer, /إجازة 1 يوم/);
 
     // Ambiguous first name: «مصطفى» alone matches two employees.

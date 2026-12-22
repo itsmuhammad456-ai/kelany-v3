@@ -69,7 +69,10 @@ export interface BoardMeResponse {
     periodMonth?: string;
     absentDays?: number;
     absentDates?: string[];
+    /** Paid days (worked + rest + paid leave), whole month. */
     presentDays?: number;
+    workedDays?: number;
+    restDays?: number;
     paidLeaveDays?: number;
     unpaidLeaveDays?: number;
     /** NOTE: lateDays is a LIST [{date, minutes}], not a count — rendering it raw crashes React (#31). */

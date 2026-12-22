@@ -190,7 +190,8 @@ async function insertDevicePunch(
   punchAt: Date,
   authType: string,
   duplicateWindowMinutes: number,
-  openSessionMaxHours = 18
+  openSessionMaxHours = 18,
+  timeZone = 'Africa/Cairo'
 ): Promise<{ eventId: number; eventType: 'IN' | 'OUT'; isDuplicate: boolean }> {
   const punchIso = punchAt.toISOString();
   const prev = await db
@@ -206,7 +207,7 @@ async function insertDevicePunch(
   }
   const eventType: 'IN' | 'OUT' =
     prev && prev.event_type === 'IN' && gapMs <= openSessionMaxHours * 3600000 ? 'OUT' : 'IN';
-  const eventDate = cairoDateString(punchAt);
+  const eventDate = cairoDateString(punchAt, timeZone);
   const authLabel = AUTH_LABEL_AR[authType.trim().toLowerCase()] || authType.trim();
   const res = await db
     .prepare(
@@ -299,7 +300,7 @@ export async function ingestDevicePunches(
     }
 
     const out = await insertDevicePunch(
-      db, device.property_id, emp.id, device, p.at, p.authType, settings.duplicateWindowMinutes, settings.deviceOpenSessionMaxHours
+      db, device.property_id, emp.id, device, p.at, p.authType, settings.duplicateWindowMinutes, settings.deviceOpenSessionMaxHours, settings.timezone
     );
     await db
       .prepare(
@@ -389,7 +390,7 @@ export async function mapDevicePerson(
     }
     const out = await insertDevicePunch(
       db, propertyId, employeeId, device, new Date(row.event_at), row.auth_type || '',
-      settings.duplicateWindowMinutes, settings.deviceOpenSessionMaxHours
+      settings.duplicateWindowMinutes, settings.deviceOpenSessionMaxHours, settings.timezone
     );
     await db
       .prepare(

@@ -36,6 +36,11 @@ export type TaxPolicy = {
   cityTaxEnabled: boolean;
   cityTaxRate: number;
   posTaxEnabled: boolean;
+  /** KV `tax_default_on` (default OFF): new booking wizard/edit start
+   * with the tax/service box ticked. Only a starting default — the
+   * receptionist can untick per booking, and master tax/service
+   * switches above still gate whether anything is charged. */
+  taxDefaultOn: boolean;
 };
 
 export type BookingPolicy = {
@@ -92,6 +97,7 @@ export async function getPropertyRow(db: Db, propertyId: number): Promise<Proper
 
 export async function getTaxPolicy(db: Db, propertyId: number): Promise<TaxPolicy> {
   const p = await getPropertyRow(db, propertyId);
+  const taxDefaultOn = await getSetting(db, propertyId, 'tax_default_on', '0') === '1';
   return {
     taxEnabled: bool(p.tax_enabled, false),
     taxRate: num(p.tax_rate, 0),
@@ -99,7 +105,8 @@ export async function getTaxPolicy(db: Db, propertyId: number): Promise<TaxPolic
     serviceRate: num(p.service_charge_rate, 0),
     cityTaxEnabled: bool(p.city_tax_enabled, false),
     cityTaxRate: num(p.city_tax_rate, 0),
-    posTaxEnabled: bool(p.pos_tax_enabled, false)
+    posTaxEnabled: bool(p.pos_tax_enabled, false),
+    taxDefaultOn
   };
 }
 
@@ -313,6 +320,7 @@ export async function getEffectiveSettings(db: Db, propertyId: number) {
       onboarding_completed: settings.onboarding_completed ?? '1',
       expense_receipt_threshold: settings.expense_receipt_threshold ?? '0',
       expense_receptionist_cap: settings.expense_receptionist_cap ?? '0',
+      tax_default_on: settings.tax_default_on ?? '0',
       collection_reminder_frequency: settings.collection_reminder_frequency ?? 'day2',
       // Pending-aging escalation (program item 17, GAP §17) — two
       // tiers on undecided approvals: tier 1 (default 2 days) reminds
@@ -361,7 +369,7 @@ export async function getEffectiveSettings(db: Db, propertyId: number) {
       hr_advance_allow_multiple: settings.hr_advance_allow_multiple ?? '0',
       hr_advance_earned_cap_enabled: settings.hr_advance_earned_cap_enabled ?? '1',
       hr_advance_earned_day_divisor: settings.hr_advance_earned_day_divisor ?? '30',
-      hr_scan_duplicate_window_minutes: settings.hr_scan_duplicate_window_minutes ?? '5',
+      hr_scan_duplicate_window_minutes: settings.hr_scan_duplicate_window_minutes ?? '15',
       hr_auto_checkout_time: settings.hr_auto_checkout_time ?? '23:59',
       hr_buffet_settle_default: settings.hr_buffet_settle_default ?? 'payroll',
       hr_shift_start_MORNING: settings.hr_shift_start_MORNING ?? '08:00',
@@ -445,7 +453,7 @@ const PROPERTY_FIELDS = [
   'fx_source_primary', 'fx_source_fallback'
 ] as const;
 
-const KV_FIELDS = ['half_day_percent', 'extra_bed_price', 'tentative_hold_hours', 'tentative_warning_hours_before', 'fx_stale_hours', 'active_currencies', 'payment_methods_enabled', 'fx_auto_refresh_hours', 'onboarding_completed', 'expense_receipt_threshold', 'expense_receptionist_cap', 'collection_reminder_frequency',
+const KV_FIELDS = ['tax_default_on', 'half_day_percent', 'extra_bed_price', 'tentative_hold_hours', 'tentative_warning_hours_before', 'fx_stale_hours', 'active_currencies', 'payment_methods_enabled', 'fx_auto_refresh_hours', 'onboarding_completed', 'expense_receipt_threshold', 'expense_receptionist_cap', 'collection_reminder_frequency',
   // Pending-aging escalation (program item 17, GAP §17) — without
   // these, PUT /api/settings silently drops the keys and the Settings
   // page controls are no-ops.
@@ -550,6 +558,12 @@ export async function updateEffectiveSettings(
     const v = kvBody[k] !== undefined ? kvBody[k] : body[k];
     if (v === undefined || v === null) continue;
     kv[k] = String(v);
+  }
+  if (kv.tax_default_on !== undefined) {
+    const v = String(kv.tax_default_on).trim().toLowerCase();
+    if (['1', 'true'].includes(v)) kv.tax_default_on = '1';
+    else if (['0', 'false'].includes(v)) kv.tax_default_on = '0';
+    else throw new Error('INVALID_SETTING_tax_default_on');
   }
   if (kv.half_day_percent !== undefined) kv.half_day_percent = String(clamp(Number(kv.half_day_percent), 0, 100, 'half_day_percent'));
   if (kv.extra_bed_price !== undefined) kv.extra_bed_price = String(clamp(Number(kv.extra_bed_price), 0, 1000000000, 'extra_bed_price'));

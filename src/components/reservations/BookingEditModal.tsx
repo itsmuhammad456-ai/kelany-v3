@@ -207,8 +207,10 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
   const [reminderIntervalDays, setReminderIntervalDays] = useState(1);
   const [payLater, setPayLater] = useState(false);
   const [payLaterNote, setPayLaterNote] = useState('');
-  // Tax / service charge are OPT-IN: off by default. Initial value comes
-  // from the booking itself (a booking that had tax keeps it).
+  // Tax / service charge are OPT-IN per booking. Initial value comes
+  // from the booking itself; if the hotel enabled tax_default_on the
+  // box starts ticked instead (visible in totals + dirty-check against
+  // the stored snapshot, never a silent save).
   const [applyTax, setApplyTax] = useState(false);
   const [bookingSourceId, setBookingSourceId] = useState<number | null>(null);
   const [corporateAccountId, setCorporateAccountId] = useState<number | null>(null);
@@ -255,6 +257,9 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
         setPayLater(Number(b.pay_later || 0) === 1);
         setPayLaterNote(b.pay_later_note || '');
         setApplyTax(!Boolean(b.tax_exempt));
+        apiFetch<{ taxPolicy?: { taxEnabled: boolean; serviceEnabled: boolean; taxDefaultOn?: boolean } }>('/api/settings')
+          .then(s => { if (s.taxPolicy?.taxDefaultOn && (s.taxPolicy.taxEnabled || s.taxPolicy.serviceEnabled)) setApplyTax(true); })
+          .catch(() => {});
         setBookingSourceId(b.booking_source_id ?? null);
         setCorporateAccountId(b.corporate_account_id ?? null);
         setBookingGroupId(b.booking_group_id ?? null);

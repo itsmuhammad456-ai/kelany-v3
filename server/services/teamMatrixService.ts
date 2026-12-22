@@ -64,7 +64,7 @@ export async function teamMonthMatrix(
     throw new Error('الشهر لازم يكون بصيغة سنة-شهر');
   }
   const settings = await getHrSettings(db, propertyId);
-  const today = cairoToday();
+  const today = cairoToday(settings.timezone);
   const totalDays = daysInMonth(periodMonth);
   const start = monthStart(periodMonth);
   const end = monthEnd(periodMonth);
@@ -75,7 +75,7 @@ export async function teamMonthMatrix(
     )
     .all(propertyId) as Array<{ id: number; full_name: string; employee_code: string; department: string; shift_name: string }>;
 
-  const nowMinutes = cairoMinutesOfDay(new Date().toISOString());
+  const nowMinutes = cairoMinutesOfDay(new Date().toISOString(), settings.timezone);
   const rows: MatrixRow[] = await Promise.all(employees.map(async (emp) => {
     const att = await computeMonthAttendance(db, propertyId, emp.id, periodMonth, settings);
     const tpl = settings.shiftTemplates?.[emp.shift_name];

@@ -394,7 +394,7 @@ export async function detectExtraShifts(
         if (!sess.outAt) continue;
         const hours = (Date.parse(sess.outAt) - Date.parse(sess.inAt)) / 3600000;
         if (hours < (settings.extraShiftDetectMinHours ?? 2)) continue;
-        const inMin = cairoMinutesOfDay(sess.inAt);
+        const inMin = cairoMinutesOfDay(sess.inAt, settings.timezone);
         const clockDiff = (fromMin: number) => {
           let diff = inMin - fromMin;
           if (diff > 12 * 60) diff -= 24 * 60;

@@ -227,7 +227,7 @@ test('source: GuestsPage has the doc column + drafts counter/modal, OcrPage hand
   const appSrc = fs.readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
   assert.ok(appSrc.includes('onNavigate={navigate}'), 'App must pass onNavigate to GuestsPage');
   assert.ok(
-    appSrc.includes("<OcrPage lang={lang} user={user} refreshSignal={refreshSignal} initialAction={pageAction?.route === 'ocr'"),
+    appSrc.includes("<OcrPage lang={lang} user={user} refreshSignal={signal} initialAction={isActive && pageAction?.route === 'ocr'"),
     'App must pass the page action through to OcrPage'
   );
 });

@@ -659,7 +659,7 @@ export const ReportsPage: React.FC<{ lang: Lang; property: HotelProperty | null;
         </div>
       )}
 
-      <PrintModal open={printOpen} onClose={() => setPrintOpen(false)} title={ar ? `تقرير ${activeTab.ar} — فندق كيلاني` : `Kelany ${activeTab.en} Report`} lang={lang} property={property}>
+      <PrintModal open={printOpen} onClose={() => setPrintOpen(false)} title={ar ? `تقرير ${activeTab.ar} — ${property?.name_ar || 'الفندق'}` : `${property?.name_en || property?.name_ar || 'Hotel'} ${activeTab.en} Report`} lang={lang} property={property}>
         <div className="space-y-2 text-xs">
           <div>{ar ? 'الفترة:' : 'Period:'} {rep.period.startDate} ← {rep.period.endDate}</div>
           <div>ADR: {money(rep.hotelKpis.adr)} | RevPAR: {money(rep.hotelKpis.revPar)} | {ar ? 'إشغال' : 'Occupancy'}: {rep.hotelKpis.occupancyPct}%</div>

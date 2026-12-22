@@ -214,8 +214,9 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
   const [currency, setCurrency] = useState(baseCurrency);
   const [discountType, setDiscountType] = useState<'NONE' | 'PERCENT' | 'FIXED'>('NONE');
   const [discountValue, setDiscountValue] = useState(0);
-  // Tax / service charge are OPT-IN: off by default, the hotel charges no
-  // tax unless this box is ticked for the booking.
+  // Tax / service charge are OPT-IN per booking: off by default unless
+  // the hotel enabled tax_default_on in Settings (then the box starts
+  // ticked; reception can still untick). Master switches still gate it.
   const [applyTax, setApplyTax] = useState(false);
   // Configured hotel rates (from /api/settings) — shown in the toggle hint.
   // taxEnabled/serviceEnabled are the hotel-level master switches: when a
@@ -380,6 +381,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
       setCompanionQuickName('');
       setCompanionQuickPhone('');
       setConvertingStatus(false);
+      setApplyTax(false);
       setCheckInNowOpen(false);
       setCheckedInNow(false);
       setConfirmPrintOpen(false);
@@ -401,9 +403,13 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
           })
           .catch(() => {});
       }
-      apiFetch<{ property?: { tax_rate?: number; service_charge_rate?: number }; taxPolicy?: { taxEnabled: boolean; serviceEnabled: boolean }; bookingPolicy?: { depositPercent: number; tentativeHoldHours?: number } }>('/api/settings')
+      apiFetch<{ property?: { tax_rate?: number; service_charge_rate?: number }; taxPolicy?: { taxEnabled: boolean; serviceEnabled: boolean; taxDefaultOn?: boolean }; bookingPolicy?: { depositPercent: number; tentativeHoldHours?: number } }>('/api/settings')
         .then(d => {
           setTaxRates({ tax: d.property?.tax_rate ?? 0, service: d.property?.service_charge_rate ?? 0, taxEnabled: d.taxPolicy?.taxEnabled ?? false, serviceEnabled: d.taxPolicy?.serviceEnabled ?? false });
+          // tax_default_on: start ticked only when the hotel opted in
+          // AND tax/service themselves are enabled. A resumed draft
+          // (setApplyTax(d.applyTax)) still wins over this default.
+          if (d.taxPolicy?.taxDefaultOn && (d.taxPolicy.taxEnabled || d.taxPolicy.serviceEnabled)) setApplyTax(true);
           setDepositPercent(d.bookingPolicy?.depositPercent ?? 0);
           if (d.bookingPolicy?.tentativeHoldHours) setTentativeHoldHours(d.bookingPolicy.tentativeHoldHours);
         })

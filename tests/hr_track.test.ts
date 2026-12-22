@@ -482,8 +482,9 @@ test('manual check-in: manager/granted only, receptionist denied (2026-12-22)', 
     assert.equal(in2.status, 200);
     assert.equal((in2.json as { isDuplicate: boolean }).isDuplicate, true);
     assert.equal((in2.json as { event: { id: number } }).event.id, (in1.json as { event: { id: number } }).event.id);
-    // Backdate the IN 10 minutes, then an explicit OUT with a reason.
-    ctx.db.prepare(`UPDATE attendance_events SET event_at = datetime('now', '-10 minutes') WHERE employee_id = ? AND event_type = 'IN'`).run(empId);
+    // Backdate the IN beyond the duplicate-punch window (seed default
+    // 15 min since Batch D), then an explicit OUT with a reason.
+    ctx.db.prepare(`UPDATE attendance_events SET event_at = datetime('now', '-20 minutes') WHERE employee_id = ? AND event_type = 'IN'`).run(empId);
     const out1 = await ctx.api('/api/hr/attendance/manual', { method: 'POST', token: ctx.mgr, body: { employeeId: empId, eventType: 'OUT', reason: 'كاميرا معطلة' } });
     assert.equal(out1.status, 200, `Manual OUT failed: ${JSON.stringify(out1.json)}`);
     assert.equal((out1.json as { eventType: string }).eventType, 'OUT');

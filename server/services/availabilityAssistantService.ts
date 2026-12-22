@@ -712,10 +712,11 @@ export function groupMessageDraft(
   placed: PlacedUnit[],
   unplaced: number,
   totalPrice: number,
-  currency: string
+  currency: string,
+  hotelNameAr?: string
 ): string {
   const lines: string[] = [];
-  lines.push('أهلاً بيكم في فندق كيلاني!');
+  lines.push(`أهلاً بيكم في ${hotelNameAr || 'فندقنا'}!`);
   lines.push(`يسعدنا استقبال مجموعتكم (${guests} فردًا) من ${formatDateAr(checkIn)} إلى ${formatDateAr(checkOut)} (${nights === 1 ? 'ليلة واحدة' : `${nights} ليالٍ`}).`);
   lines.push('التوزيع المقترح:');
   for (const p of placed) {

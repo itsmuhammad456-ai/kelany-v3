@@ -434,7 +434,8 @@ function LineBreakdown({ lang, currency, line }: { lang: Lang; currency: string;
         <span className="font-black text-emerald-700">{moneyOrHidden(line.net_salary, currency)}</span>
       </div>
       <div className="text-[11px] text-slate-500">
-        {ar ? 'أيام الحضور:' : 'Present days:'} {line.present_days ?? '—'}
+        {ar ? 'أيام مدفوعة (حضور + راحة + إجازة مدفوعة):' : 'Paid days (worked + rest + paid leave):'} {line.present_days ?? '—'}
+        {(line.rest_days != null || line.paid_leave_days != null) && (ar ? ` (منها راحة ${line.rest_days ?? 0} + إجازة مدفوعة ${line.paid_leave_days ?? 0})` : ` (incl. rest ${line.rest_days ?? 0} + paid leave ${line.paid_leave_days ?? 0})`)}
         {line.payslip_number ? ` • ${line.payslip_number}` : ''}
       </div>
     </div>
@@ -628,7 +629,7 @@ function PayslipModal({ lang, property, currency, line, run, onClose }: {
           <span className="font-black text-base">{moneyOrHidden(l.net_salary, currency)}</span>
         </div>
         <div className="text-[11px] text-slate-500">
-          {ar ? 'أيام الحضور:' : 'Present days:'} {l.present_days ?? '—'}
+          {ar ? 'أيام مدفوعة (حضور + راحة + إجازة مدفوعة):' : 'Paid days (worked + rest + paid leave):'} {l.present_days ?? '—'}
           {ar ? ' — حُسب حسب إعدادات الموارد البشرية السارية وقت إنشاء المسير.' : ' — computed under the HR settings in effect when the run was created.'}
         </div>
       </div>

@@ -19,7 +19,7 @@ import {
 interface ManagerSummaryRow {
   employeeId: number; todayStatus: string; insideNow: boolean; missingCheckout: boolean;
   lateMinutes: number; checkInAt?: string | null; checkOutAt?: string | null;
-  presentDays: number; absentDays: number; lateDaysCount: number; lateMinutesMonth: number;
+  presentDays: number; workedDays?: number; paidLeaveDays?: number; absentDays: number; lateDaysCount: number; lateMinutesMonth: number;
   leavePolicy: string; leaveAllowance: number; leaveUsed: number; leaveRemaining: number; restDays: number;
   advancesThisMonth: number | null; advanceCapRemaining: number | null; advanceEarned: number | null;
 }
@@ -236,8 +236,8 @@ export const HrEmployeesPage: React.FC<{
               </div>
               <div className="grid grid-cols-3 gap-1.5 mt-2.5 text-center">
                 <div className="rounded-lg bg-slate-50 dark:bg-slate-800 py-1.5">
-                  <div className="text-[10px] text-slate-500">حضور الشهر</div>
-                  <div className="text-xs font-black">{r ? `${r.presentDays} يوم` : '—'}</div>
+                  <div className="text-[10px] text-slate-500">حضور فعلي / مدفوع</div>
+                  <div className="text-xs font-black">{r ? `${r.workedDays ?? r.presentDays} / ${r.presentDays} يوم` : '—'}</div>
                 </div>
                 <div className="rounded-lg bg-slate-50 dark:bg-slate-800 py-1.5">
                   <div className="text-[10px] text-slate-500">رصيد الإجازة</div>
@@ -616,7 +616,7 @@ function EmployeeDetailModal({ lang, currency, employee, user, employees, summar
                 ['رقم جهاز البصمة', employee.device_person_id || 'غير مربوط'],
                 ['الهاتف', employee.phone || '—'],
                 ['تاريخ التعيين', employee.hire_date ? String(employee.hire_date).slice(0, 10) : '—'],
-                ['حضور الشهر', summaryRow ? `${summaryRow.presentDays} يوم` : '—'],
+                ['حضور فعلي / أيام مدفوعة (شاملة الراحة والإجازة المدفوعة)', summaryRow ? `${summaryRow.workedDays ?? summaryRow.presentDays} / ${summaryRow.presentDays} يوم` : '—'],
                 ['غياب الشهر', summaryRow ? `${summaryRow.absentDays} يوم` : '—'],
                 ['تأخير الشهر', summaryRow ? `${summaryRow.lateDaysCount} مرة (${summaryRow.lateMinutesMonth} دقيقة)` : '—'],
                 ['رصيد الإجازة', summaryRow ? (summaryRow.leavePolicy === 'MONTHLY_DAYS' ? `متبقي ${summaryRow.leaveRemaining} من ${summaryRow.leaveAllowance}` : summaryRow.leavePolicy === 'WEEKLY' ? 'إجازة أسبوعية' : 'بدون إجازة') : '—'],

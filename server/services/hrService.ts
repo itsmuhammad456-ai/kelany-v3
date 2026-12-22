@@ -50,6 +50,10 @@ export function stripSalaryFields<T extends Record<string, unknown>>(row: T, use
 // ---------- HR settings (design §3.1; defaults = design defaults) ----------
 
 export interface HrSettings {
+  /** Hotel timezone (properties.timezone, Settings → Hotel). HR
+   * attendance business day / shift wall times are read in this zone;
+   * default Africa/Cairo = previous behaviour exactly. */
+  timezone: string;
   payDay: number;
   workdaysPerMonth: number;
   lateGraceMinutes: number;
@@ -178,7 +182,9 @@ export async function getHrSettings(db: Db, propertyId: number): Promise<HrSetti
     };
   }
   const defaultPolicyRaw = await getSetting(db, propertyId, 'hr_default_leave_policy', 'WEEKLY');
+  const tzRow = await db.prepare('SELECT timezone FROM properties WHERE id = ?').get(propertyId) as { timezone?: string } | undefined;
   return {
+    timezone: validTimezone(tzRow?.timezone),
     payDay: Math.min(28, Math.max(1, await num('hr_pay_day', 28))),
     workdaysPerMonth: await num('hr_workdays_per_month', 30) || 30,
     lateGraceMinutes: await num('hr_late_grace_minutes', 15),
@@ -196,7 +202,7 @@ export async function getHrSettings(db: Db, propertyId: number): Promise<HrSetti
     advanceAllowMultiple: await getSetting(db, propertyId, 'hr_advance_allow_multiple', '0') === '1',
     advanceEarnedCapEnabled: await getSetting(db, propertyId, 'hr_advance_earned_cap_enabled', '1') === '1',
     advanceEarnedDayDivisor: Math.max(1, await num('hr_advance_earned_day_divisor', 30) || 30),
-    duplicateWindowMinutes: await num('hr_scan_duplicate_window_minutes', 5),
+    duplicateWindowMinutes: await num('hr_scan_duplicate_window_minutes', 15),
     autoCheckoutTime: await getSetting(db, propertyId, 'hr_auto_checkout_time', '23:59'),
     buffetSettleDefault: await getSetting(db, propertyId, 'hr_buffet_settle_default', 'payroll') === 'cash' ? 'cash' : 'payroll',
     shiftStarts,
@@ -238,28 +244,42 @@ export async function hrSettingsSnapshot(db: Db, propertyId: number): Promise<st
   return JSON.stringify(await getHrSettings(db, propertyId));
 }
 
-// ---------- date / time helpers (business day = Africa/Cairo) ----------
+// ---------- date / time helpers (business day = hotel timezone) ----------
+// Names keep the historical `cairo*` prefix (many callers); every helper
+// takes the hotel timezone from settings (HrSettings.timezone /
+// properties.timezone) and defaults to Africa/Cairo, so a hotel that
+// never changed it behaves byte-identically to before.
 
-const cairoFmt = new Intl.DateTimeFormat('en-CA', {
-  timeZone: 'Africa/Cairo',
-  year: 'numeric',
-  month: '2-digit',
-  day: '2-digit'
-});
+export const DEFAULT_TIMEZONE = 'Africa/Cairo';
 
-export function cairoDateString(when: Date | string): string {
-  const d = typeof when === 'string' ? new Date(when) : when;
-  return cairoFmt.format(d);
+/** Valid IANA zone or the Cairo default (a typo in settings must never
+ * crash attendance — Intl throws RangeError on unknown zones). */
+export function validTimezone(tz: unknown): string {
+  const v = String(tz || '').trim();
+  if (!v) return DEFAULT_TIMEZONE;
+  try {
+    new Intl.DateTimeFormat('en-CA', { timeZone: v });
+    return v;
+  } catch {
+    return DEFAULT_TIMEZONE;
+  }
 }
 
-export function cairoTimeString(iso: string): string {
+export function cairoDateString(when: Date | string, timeZone: string = DEFAULT_TIMEZONE): string {
+  const d = typeof when === 'string' ? new Date(when) : when;
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: validTimezone(timeZone), year: 'numeric', month: '2-digit', day: '2-digit'
+  }).format(d);
+}
+
+export function cairoTimeString(iso: string, timeZone: string = DEFAULT_TIMEZONE): string {
   return new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'Africa/Cairo', hour: '2-digit', minute: '2-digit', hour12: false
+    timeZone: validTimezone(timeZone), hour: '2-digit', minute: '2-digit', hour12: false
   }).format(new Date(iso));
 }
 
-export function cairoToday(): string {
-  return cairoDateString(new Date());
+export function cairoToday(timeZone: string = DEFAULT_TIMEZONE): string {
+  return cairoDateString(new Date(), timeZone);
 }
 
 export function daysInMonth(periodMonth: string): number {
@@ -281,16 +301,16 @@ export function timeToMinutes(hhmm: string): number {
   return (Number.isFinite(h) ? h : 0) * 60 + (Number.isFinite(m) ? m : 0);
 }
 
-/** Minutes since midnight (Africa/Cairo) for an ISO timestamp. */
-export function cairoMinutesOfDay(iso: string): number {
-  // Naive timestamp = legacy Cairo wall time; zoned = UTC instant.
+/** Minutes since midnight in the hotel timezone for an ISO timestamp. */
+export function cairoMinutesOfDay(iso: string, timeZone: string = DEFAULT_TIMEZONE): number {
+  // Naive timestamp = legacy hotel wall time; zoned = UTC instant.
   const naive = String(iso).match(/^\d{4}-\d{2}-\d{2}[T ](\d{2}):(\d{2})/);
   if (naive && !/(Z|[+-]\d{2}:?\d{2})$/.test(String(iso).trim())) {
     return Number(naive[1]) * 60 + Number(naive[2]);
   }
   const d = new Date(iso);
   const parts = new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'Africa/Cairo',
+    timeZone: validTimezone(timeZone),
     hour: '2-digit',
     minute: '2-digit',
     hour12: false
@@ -306,13 +326,13 @@ export function cairoMinutesOfDay(iso: string): number {
  * exact date from Intl instead. Used for auto-checkout at shift end
  * and for interpreting naive manual-correction timestamps.
  */
-export function cairoWallTimeToUtc(dateStr: string, hhmm: string): Date {
+export function cairoWallTimeToUtc(dateStr: string, hhmm: string, timeZone: string = DEFAULT_TIMEZONE): Date {
   const [y, mo, d] = dateStr.split('-').map(Number);
   const mins = timeToMinutes(hhmm);
   const guess = Date.UTC(y, mo - 1, d, Math.floor(mins / 60), mins % 60, 0);
   // What wall time does the guess read as in Cairo? Shift by the gap.
   const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit',
+    timeZone: validTimezone(timeZone), year: 'numeric', month: '2-digit', day: '2-digit',
     hour: '2-digit', minute: '2-digit', hour12: false
   }).formatToParts(new Date(guess));
   const get = (k: string) => Number(parts.find((x) => x.type === k)?.value || 0);
@@ -321,11 +341,11 @@ export function cairoWallTimeToUtc(dateStr: string, hhmm: string): Date {
 }
 
 /** Parse a timestamp; a naive 'YYYY-MM-DDTHH:MM' means Cairo wall time. */
-export function parseCairoTimestamp(value: string): Date {
+export function parseCairoTimestamp(value: string, timeZone: string = DEFAULT_TIMEZONE): Date {
   const s = String(value || '').trim();
   const naive = s.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})(?::(\d{2}))?$/);
   if (naive) {
-    const d = cairoWallTimeToUtc(naive[1], naive[2]);
+    const d = cairoWallTimeToUtc(naive[1], naive[2], timeZone);
     if (naive[3]) d.setUTCSeconds(Number(naive[3]));
     return d;
   }

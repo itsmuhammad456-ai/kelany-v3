@@ -138,7 +138,7 @@ export async function advanceEligibility(
 ): Promise<AdvanceEligibility> {
   const emp = await getEmployeeOrThrow(db, propertyId, employeeId);
   const settings = await getHrSettings(db, propertyId);
-  const today = asOfDate && /^\d{4}-\d{2}-\d{2}$/.test(asOfDate) ? asOfDate : cairoToday();
+  const today = asOfDate && /^\d{4}-\d{2}-\d{2}$/.test(asOfDate) ? asOfDate : cairoToday(settings.timezone);
   const periodMonth = today.slice(0, 7);
   const salary = await salaryOnDate(db, propertyId, employeeId, today);
   const baseSalary = roundMoney(salary.baseSalary || Number(emp.base_salary || 0));

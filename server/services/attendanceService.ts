@@ -76,8 +76,15 @@ export function resolveTodayStatus(input: {
   tpl?: ShiftTemplate;
   nowMinutes: number;
   fallbackGrace?: number;
+  /** Punched in on his weekly rest day (covering / extra shift): he IS
+   * inside now even outside his normal shift window — never hidden
+   * behind «راحة أسبوعية» and never «نسي الخروج» by the shift clock. */
+  restDayWorked?: boolean;
 }): { status: TodayDisplayStatus; missingCheckout: boolean; insideNow: boolean } {
   const { dayStatus, checkInAt, checkOutAt, tpl, nowMinutes } = input;
+  if (checkInAt && !checkOutAt && (input.restDayWorked || dayStatus === 'REST')) {
+    return { status: dayStatus === 'REST' ? 'REST' : 'PRESENT', missingCheckout: false, insideNow: true };
+  }
   if (dayStatus === 'REST') return { status: 'REST', missingCheckout: false, insideNow: false };
   if (dayStatus === 'LEAVE' && !checkInAt) return { status: 'LEAVE', missingCheckout: false, insideNow: false };
   if (checkInAt && !checkOutAt) {
@@ -164,6 +171,8 @@ export interface DayAttendance {
   /** Punched in, not out yet, and still inside the shift (+1h buffer). */
   insideNow: boolean;
   autoCheckout: boolean;
+  /** Worked on his weekly rest day: present, never late, «داخل الآن» while open. */
+  restDayWorked?: boolean;
   method: string;
   /** Guardrail warnings (warn, never block): LONG_DAY | SHORT_REST | NO_WEEKLY_REST. */
   flags: string[];
@@ -173,7 +182,12 @@ export interface MonthAttendance {
   employeeId: number;
   periodMonth: string;
   days: DayAttendance[];
+  /** PAID days: actually-worked + weekly rest + paid leave. The name is
+   * historical (payroll present_days); UI labels must say so, and
+   * workedDays below is the actually-attended split. */
   presentDays: number;
+  /** Days actually attended (PRESENT/LATE sessions, incl. rest-day work). */
+  workedDays: number;
   absentDays: number;
   paidLeaveDays: number;
   unpaidLeaveDays: number;
@@ -284,6 +298,21 @@ export async function computeMonthAttendance(
     };
   };
 
+  const isRestDay = (date: string): boolean => {
+    const sch = schedOn(date);
+    if (sch.leavePolicy !== 'WEEKLY' || sch.weeklyRestDays <= 0) return false;
+    const dow = new Date(`${date}T00:00:00Z`).getUTCDay();
+    let base = sch.restWeekday;
+    if (sch.restRotating) {
+      const weekIndex = Math.floor(Date.parse(`${date}T00:00:00Z`) / (7 * 86400000));
+      base = ((sch.restWeekday + weekIndex) % 7 + 7) % 7;
+    }
+    for (let i = 0; i < sch.weeklyRestDays; i++) {
+      if (dow === (base + i) % 7) return true;
+    }
+    return false;
+  };
+
   const events = await eventsInRange(db, propertyId, employeeId, addDays(start, -1), addDays(end, 1));
   interface Session { inEvent: AttendanceEventRow; outEvent: AttendanceEventRow | null }
   const sessions: Session[] = [];
@@ -309,7 +338,7 @@ export async function computeMonthAttendance(
       const startMin = timeToMinutes(tpl.start);
       let endMin = timeToMinutes(tpl.end);
       if (endMin <= startMin) endMin += 24 * 60;
-      const inMin = cairoMinutesOfDay(sess.inEvent.event_at);
+      const inMin = cairoMinutesOfDay(sess.inEvent.event_at, s.timezone);
       if (endMin > 24 * 60 && inMin < endMin - 24 * 60 && startMin >= 12 * 60) return addDays(date, -1);
     }
     return date;
@@ -324,14 +353,16 @@ export async function computeMonthAttendance(
     const day = sessionDay(sess);
     if (day < start || day > end) continue;
     const tpl = templateOn(day);
-    const inMinRaw = cairoMinutesOfDay(sess.inEvent.event_at);
+    const inMinRaw = cairoMinutesOfDay(sess.inEvent.event_at, s.timezone);
     const dayOffset = sess.inEvent.event_date > day ? 24 * 60 : 0;
     const inMin = inMinRaw + dayOffset;
     const existing = byDay.get(day);
     // Late: first session vs first period start; a split shift's
     // second session vs the second period start. Flexible: never.
+    const restDayWorked = isRestDay(day);
     let lateMinutes = 0;
-    if (!tpl.flexible && tpl.start) {
+    // Working your rest day is never "late" against your normal shift.
+    if (!restDayWorked && !tpl.flexible && tpl.start) {
       const grace = tpl.graceMinutes ?? s.lateGraceMinutes;
       if (!existing) {
         lateMinutes = Math.max(0, inMin - (timeToMinutes(tpl.start) + grace));
@@ -348,12 +379,12 @@ export async function computeMonthAttendance(
       checkOutAt = sess.outEvent.event_at;
       autoCheckout = sess.outEvent.notes === 'AUTO_CHECKOUT';
       workedHours = roundMoney(Math.max(0, (Date.parse(sess.outEvent.event_at) - Date.parse(sess.inEvent.event_at)) / 3600000));
-      if (s.earlyDepartureEnabled && !autoCheckout && !tpl.flexible && tpl.end) {
+      if (!restDayWorked && s.earlyDepartureEnabled && !autoCheckout && !tpl.flexible && tpl.end) {
         const endTpl2 = tpl.secondEnd || tpl.end;
         let endMin2 = timeToMinutes(endTpl2);
         if (endMin2 <= timeToMinutes(tpl.start)) endMin2 += 24 * 60;
         const outDayDiff2 = Math.round((Date.parse(`${sess.outEvent.event_date}T00:00:00Z`) - Date.parse(`${day}T00:00:00Z`)) / 86400000);
-        const outMin2 = cairoMinutesOfDay(sess.outEvent.event_at) + outDayDiff2 * 24 * 60;
+        const outMin2 = cairoMinutesOfDay(sess.outEvent.event_at, s.timezone) + outDayDiff2 * 24 * 60;
         earlyMinutes = Math.max(0, endMin2 - (s.earlyDepartureGraceMinutes ?? 15) - outMin2);
       }
       if (s.overtimeEnabled && !autoCheckout && !tpl.flexible && tpl.end) {
@@ -361,7 +392,7 @@ export async function computeMonthAttendance(
         let endMin = timeToMinutes(endTpl);
         if (endMin <= timeToMinutes(tpl.start)) endMin += 24 * 60;
         const outDayDiff = Math.round((Date.parse(`${sess.outEvent.event_date}T00:00:00Z`) - Date.parse(`${day}T00:00:00Z`)) / 86400000);
-        const outMin = cairoMinutesOfDay(sess.outEvent.event_at) + outDayDiff * 24 * 60;
+        const outMin = cairoMinutesOfDay(sess.outEvent.event_at, s.timezone) + outDayDiff * 24 * 60;
         const otMinutes = Math.max(0, outMin - endMin - (s.overtimeThresholdMinutes ?? 0));
         const otRounded = (s.overtimeRoundingMinutes ?? 0) > 0
           ? Math.floor(otMinutes / s.overtimeRoundingMinutes) * s.overtimeRoundingMinutes : otMinutes;
@@ -383,6 +414,7 @@ export async function computeMonthAttendance(
       existing.workedHours = roundMoney(existing.workedHours + workedHours);
       existing.missingCheckout = !sess.outEvent;
       existing.autoCheckout = autoCheckout;
+      existing.restDayWorked = existing.restDayWorked || restDayWorked;
       existing.sessionCount++;
       if (existing.lateMinutes > 0) existing.status = 'LATE';
     } else {
@@ -397,6 +429,7 @@ export async function computeMonthAttendance(
         shiftName: tpl.code,
         missingCheckout: !sess.outEvent,
         insideNow: false,
+        restDayWorked,
         autoCheckout,
         method: sess.inEvent.method,
         flags: [],
@@ -405,23 +438,9 @@ export async function computeMonthAttendance(
     }
   }
 
-  const isRestDay = (date: string): boolean => {
-    const sch = schedOn(date);
-    if (sch.leavePolicy !== 'WEEKLY' || sch.weeklyRestDays <= 0) return false;
-    const dow = new Date(`${date}T00:00:00Z`).getUTCDay();
-    let base = sch.restWeekday;
-    if (sch.restRotating) {
-      const weekIndex = Math.floor(Date.parse(`${date}T00:00:00Z`) / (7 * 86400000));
-      base = ((sch.restWeekday + weekIndex) % 7 + 7) % 7;
-    }
-    for (let i = 0; i < sch.weeklyRestDays; i++) {
-      if (dow === (base + i) % 7) return true;
-    }
-    return false;
-  };
-
   const days: DayAttendance[] = [];
   let presentDays = 0;
+  let workedDays = 0;
   let restDays = 0;
   let absentDays = 0;
   let paidLeaveUsed = 0;
@@ -442,6 +461,7 @@ export async function computeMonthAttendance(
       const { sessionCount: _sc, ...day } = sess;
       days.push(day);
       presentDays++;
+      workedDays++;
       workedHoursTotal = roundMoney(workedHoursTotal + day.workedHours);
     } else if (unpaidLeave.has(date)) {
       days.push({ date, status: 'LEAVE', ...blank });
@@ -474,12 +494,17 @@ export async function computeMonthAttendance(
   // not «نسي الخروج» — that flag only starts after shift end + buffer.
   // (Past days keep missingCheckout as computed; payroll is unaffected
   // either way, this only stops the live views crying wolf.)
-  const todayStr = cairoToday();
+  const todayStr = cairoToday(s.timezone);
   for (const day of days) {
     if (day.date === todayStr && day.checkInAt && !day.checkOutAt) {
-      const s = openSessionState(templateOn(day.date), cairoMinutesOfDay(new Date().toISOString()));
-      day.missingCheckout = s.missingCheckout;
-      day.insideNow = s.insideNow;
+      if (day.restDayWorked) {
+        day.missingCheckout = false;
+        day.insideNow = true;
+      } else {
+        const st = openSessionState(templateOn(day.date), cairoMinutesOfDay(new Date().toISOString(), s.timezone));
+        day.missingCheckout = st.missingCheckout;
+        day.insideNow = st.insideNow;
+      }
     }
   }
   // Guardrail flags (warn, never block — Egypt Labor Law 14/2025:
@@ -508,6 +533,7 @@ export async function computeMonthAttendance(
     periodMonth,
     days,
     presentDays,
+    workedDays,
     absentDays,
     paidLeaveDays: paidLeaveUsed,
     unpaidLeaveDays: [...unpaidLeave].filter((d) => d >= start && d <= end).length,
@@ -617,7 +643,7 @@ export async function recordAttendanceEvent(
     throw attError('EMPLOYEE_INACTIVE', 'الموظف غير نشط', 409);
   }
   const eventAt = opts.eventAt ?? new Date();
-  const eventDate = cairoDateString(eventAt);
+  const eventDate = cairoDateString(eventAt, settings.timezone);
   const eventAtIso = eventAt.toISOString();
 
   // IN/OUT auto-detect: an open IN (latest event is IN) closes with OUT.
@@ -660,10 +686,10 @@ export async function recordAttendanceEvent(
   if (eventType === 'IN') {
     const tpl = settings.shiftTemplates?.[emp.shift_name];
     if (tpl && !tpl.flexible && tpl.start) {
-      lateMinutes = Math.max(0, cairoMinutesOfDay(eventAtIso) - (timeToMinutes(tpl.start) + (tpl.graceMinutes ?? settings.lateGraceMinutes)));
+      lateMinutes = Math.max(0, cairoMinutesOfDay(eventAtIso, settings.timezone) - (timeToMinutes(tpl.start) + (tpl.graceMinutes ?? settings.lateGraceMinutes)));
     } else if (!tpl) {
       const shiftStart = settings.shiftStarts[emp.shift_name] || settings.shiftStarts.MORNING || '08:00';
-      lateMinutes = Math.max(0, cairoMinutesOfDay(eventAtIso) - (timeToMinutes(shiftStart) + settings.lateGraceMinutes));
+      lateMinutes = Math.max(0, cairoMinutesOfDay(eventAtIso, settings.timezone) - (timeToMinutes(shiftStart) + settings.lateGraceMinutes));
     }
   }
   // Sync the event's month — and, for an OUT closing yesterday's IN,
@@ -728,15 +754,16 @@ export async function manualCheckIn(
 // ---------- today board ----------
 
 export async function todayBoard(db: Db, propertyId: number) {
-  const today = cairoToday();
+  const settings0 = await getHrSettings(db, propertyId);
+  const today = cairoToday(settings0.timezone);
   const periodMonth = today.slice(0, 7);
   const employees = await db
     .prepare(
       `SELECT * FROM employees WHERE property_id = ? AND is_active = true AND employment_status = 'ACTIVE' ORDER BY full_name`
     )
     .all(propertyId) as Array<{ id: number; full_name: string; employee_code: string; department: string; job_title: string; shift_name: string }>;
-  const settings = await getHrSettings(db, propertyId);
-  const nowMinutes = cairoMinutesOfDay(new Date().toISOString());
+  const settings = settings0;
+  const nowMinutes = cairoMinutesOfDay(new Date().toISOString(), settings.timezone);
   const rows = await Promise.all(employees.map(async (emp) => {
     const month = await computeMonthAttendance(db, propertyId, emp.id, periodMonth, settings);
     const day = month.days.find((d) => d.date === today)!;
@@ -752,7 +779,8 @@ export async function todayBoard(db: Db, propertyId: number) {
       checkOutAt: day.checkOutAt,
       tpl,
       nowMinutes,
-      fallbackGrace: settings.lateGraceMinutes
+      fallbackGrace: settings.lateGraceMinutes,
+      restDayWorked: day.restDayWorked
     });
     return {
       employeeId: emp.id,
@@ -768,6 +796,7 @@ export async function todayBoard(db: Db, propertyId: number) {
       lateMinutes: day.lateMinutes,
       missingCheckout: resolved.missingCheckout,
       insideNow: resolved.insideNow,
+      restDayWorked: Boolean(day.restDayWorked),
       method: day.method
     };
   }));
@@ -807,12 +836,13 @@ export async function correctAttendance(
   if (input.eventType !== 'IN' && input.eventType !== 'OUT') throw attError('VALIDATION_ERROR', 'نوع التسجيل لازم يكون دخول أو خروج', 400);
   // A naive timestamp from the correction form means Cairo wall time,
   // never the server's timezone (UTC on Vercel shifted it two hours).
-  const at = parseCairoTimestamp(input.eventAt);
+  const hrSettings = await getHrSettings(db, propertyId);
+  const at = parseCairoTimestamp(input.eventAt, hrSettings.timezone);
   if (!Number.isFinite(at.getTime())) throw attError('VALIDATION_ERROR', 'وقت التصحيح غير صحيح', 400);
   if (at.getTime() > Date.now() + 5 * 60_000) {
     throw attError('VALIDATION_ERROR', 'وقت التصحيح في المستقبل — اختر وقتًا فات فعلًا', 400);
   }
-  if (input.eventDate > cairoToday()) {
+  if (input.eventDate > cairoToday(hrSettings.timezone)) {
     throw attError('VALIDATION_ERROR', 'تاريخ التصحيح في المستقبل — اختر يومًا فات فعلًا', 400);
   }
   const res = await db
@@ -849,7 +879,7 @@ export async function autoCheckoutOpenSessions(
   now: Date = new Date()
 ): Promise<{ closed: number; employeeIds: number[] }> {
   const settings = await getHrSettings(db, propertyId);
-  const today = cairoDateString(now);
+  const today = cairoDateString(now, settings.timezone);
   // Employees whose latest event is an open IN from a previous day.
   const rows = await db
     .prepare(
@@ -874,7 +904,7 @@ export async function autoCheckoutOpenSessions(
     if (timeToMinutes(shiftEnd) <= timeToMinutes(shiftStart)) endDate.setUTCDate(endDate.getUTCDate() + 1);
     // Shift end is a Cairo wall time, not UTC: 16:00 Cairo = 14:00Z
     // (13:00Z in summer DST). Date.UTC here closed sessions 2-3h late.
-    const outAt = cairoWallTimeToUtc(endDate.toISOString().slice(0, 10), shiftEnd);
+    const outAt = cairoWallTimeToUtc(endDate.toISOString().slice(0, 10), shiftEnd, settings.timezone);
     await db.prepare(
       `INSERT INTO attendance_events (property_id, employee_id, event_at, event_date, event_type, method, recorded_by, verification_note, is_correction, notes)
        VALUES (?, ?, ?, ?, 'OUT', 'MANUAL', ?, ?, true, 'AUTO_CHECKOUT')`

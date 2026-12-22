@@ -18,7 +18,7 @@ import { errMessage } from '../components/HrShared';
 type EffectiveSettings = {
   property: HotelProperty & Record<string, unknown>;
   settings: Record<string, string>;
-  taxPolicy: { taxEnabled: boolean; taxRate: number; serviceEnabled: boolean; serviceRate: number; cityTaxEnabled: boolean; cityTaxRate: number; posTaxEnabled: boolean };
+  taxPolicy: { taxEnabled: boolean; taxRate: number; serviceEnabled: boolean; serviceRate: number; cityTaxEnabled: boolean; cityTaxRate: number; posTaxEnabled: boolean; taxDefaultOn?: boolean };
   bookingPolicy: { depositPercent: number; cancelFreeDays: number; cancelFeeNights: number; noShowFeeNights: number; halfDayPercent: number; extraBedPrice: number; halfDayCheckinTime: string; halfDayCheckoutTime: string; defaultAdults: number; defaultChildren: number; checkInTime: string; checkOutTime: string };
   fxPolicy: { primary: string; fallback: string; staleHours: number; activeCurrencies: string[]; baseCurrency: string };
   paymentMethods: string[];
@@ -125,7 +125,7 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
     if (!data) return;
     const base: Record<string, unknown> = {
       hotel: { name_ar: p.name_ar, name_en: p.name_en, currency: p.currency, timezone: p.timezone, default_language: p.default_language || 'ar', address: p.address, phone: p.phone, email: p.email, tax_number: p.tax_number, check_in_time: p.check_in_time, check_out_time: p.check_out_time },
-      finance: { tax_enabled: data.taxPolicy.taxEnabled, tax_rate: data.taxPolicy.taxRate, service_charge_enabled: data.taxPolicy.serviceEnabled, service_charge_rate: data.taxPolicy.serviceRate, city_tax_enabled: data.taxPolicy.cityTaxEnabled, city_tax_rate: data.taxPolicy.cityTaxRate, pos_tax_enabled: data.taxPolicy.posTaxEnabled, expense_receipt_threshold: Number(s.expense_receipt_threshold ?? 0), expense_receptionist_cap: Number(s.expense_receptionist_cap ?? 0) },
+      finance: { tax_enabled: data.taxPolicy.taxEnabled, tax_rate: data.taxPolicy.taxRate, service_charge_enabled: data.taxPolicy.serviceEnabled, service_charge_rate: data.taxPolicy.serviceRate, city_tax_enabled: data.taxPolicy.cityTaxEnabled, city_tax_rate: data.taxPolicy.cityTaxRate, pos_tax_enabled: data.taxPolicy.posTaxEnabled, tax_default_on: data.taxPolicy.taxDefaultOn ?? s.tax_default_on === '1', expense_receipt_threshold: Number(s.expense_receipt_threshold ?? 0), expense_receptionist_cap: Number(s.expense_receptionist_cap ?? 0) },
       booking: { deposit_percent: data.bookingPolicy.depositPercent, cancel_free_days: data.bookingPolicy.cancelFreeDays, cancel_fee_nights: data.bookingPolicy.cancelFeeNights, no_show_fee_nights: data.bookingPolicy.noShowFeeNights, half_day_percent: data.bookingPolicy.halfDayPercent, extra_bed_price: data.bookingPolicy.extraBedPrice ?? 0, half_day_checkin_time: data.bookingPolicy.halfDayCheckinTime, half_day_checkout_time: data.bookingPolicy.halfDayCheckoutTime, default_adults: data.bookingPolicy.defaultAdults, default_children: data.bookingPolicy.defaultChildren, collection_reminder_frequency: s.collection_reminder_frequency ?? 'day2',
         // Pending-aging escalation (program item 17, GAP §17): master
         // switch + two tier thresholds (defaults on / 2 / 5 days).
@@ -247,7 +247,7 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
       settings.hr_advance_allow_multiple = form.hr_advance_allow_multiple ? '1' : '0';
       settings.hr_advance_earned_cap_enabled = form.hr_advance_earned_cap_enabled ? '1' : '0';
       settings.hr_advance_earned_day_divisor = String(Number(form.hr_advance_earned_day_divisor ?? 30));
-      settings.hr_scan_duplicate_window_minutes = String(Number(form.hr_scan_duplicate_window_minutes ?? 5));
+      settings.hr_scan_duplicate_window_minutes = String(Number(form.hr_scan_duplicate_window_minutes ?? 15));
       settings.hr_auto_checkout_time = String(form.hr_auto_checkout_time || '23:59');
       settings.hr_buffet_settle_default = String(form.hr_buffet_settle_default || 'payroll');
       settings.hr_employee_sees_own_salary = form.hr_employee_sees_own_salary ? '1' : '0';
@@ -288,6 +288,7 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
       for (const [k, v] of Object.entries(form)) body[k] = v;
     }
     if (modal === 'finance') {
+      settings.tax_default_on = form.tax_default_on ? '1' : '0';
       settings.expense_receipt_threshold = String(Number(form.expense_receipt_threshold ?? 0));
       settings.expense_receptionist_cap = String(Number(form.expense_receptionist_cap ?? 0));
     }
@@ -405,6 +406,7 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
           {row(ar ? 'رسم الخدمة' : 'Service charge', <span className="flex items-center gap-2">{boolBadge(data.taxPolicy.serviceEnabled)} {data.taxPolicy.serviceRate}%</span>)}
           {row(ar ? 'ضريبة المدينة' : 'City tax', <span className="flex items-center gap-2">{boolBadge(data.taxPolicy.cityTaxEnabled)} {data.taxPolicy.cityTaxRate}%</span>)}
           {row(ar ? 'ضريبة المطعم / نقاط البيع' : 'Restaurant / POS tax', boolBadge(data.taxPolicy.posTaxEnabled))}
+          {row(ar ? 'الضريبة والخدمة مفعّلة افتراضيًا في الحجز' : 'Tax & service on by default in bookings', boolBadge(data.taxPolicy.taxDefaultOn ?? s.tax_default_on === '1'))}
           <h3 className="font-extrabold text-sm mt-4 mb-1">{ar ? 'المصروفات' : 'Expenses'}</h3>
           <p className="text-[11px] text-slate-500 mb-1">{ar ? 'المصروفات بالعملة الأساسية فقط، وتُعتمد كسند صرف في مركز الموافقات. الحدان اختياريان — 0 تعني بدون حد. والسبب المكتوب لعدم وجود إيصال مطلوب دائمًا عند عدم إرفاق إيصال.' : 'Expenses are in base currency only and are confirmed as payment vouchers in the Approvals Center. Both limits are optional — 0 means no limit. The written no-receipt reason is always required when no receipt is attached.'}</p>
           {row(ar ? 'حد الإيصال الإجباري' : 'Receipt threshold', Number(s.expense_receipt_threshold ?? 0) > 0 ? `${Number(s.expense_receipt_threshold).toLocaleString('en-US')} ${data.fxPolicy.baseCurrency}` : (ar ? 'بدون حد' : 'No limit'))}
@@ -547,10 +549,10 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
           {row(ar ? 'أقصى سلفة (× الراتب الأساسي)' : 'Max advance (× base salary)', `${Number(s.hr_advance_max_months ?? 1)}`)}
           {row(ar ? 'أقصى أقساط للسلفة' : 'Max advance installments', `${Number(s.hr_advance_max_installments ?? 3)}`)}
           {row(ar ? 'سلف مفتوحة متعددة للموظف' : 'Multiple open advances per employee', boolBadge(s.hr_advance_allow_multiple === '1'))}
-          {row(ar ? 'نافذة تكرار البصمة (دقيقة)' : 'Duplicate punch window (minutes)', `${Number(s.hr_scan_duplicate_window_minutes ?? 5)}`)}
+          {row(ar ? 'نافذة تكرار البصمة (دقيقة)' : 'Duplicate punch window (minutes)', `${Number(s.hr_scan_duplicate_window_minutes ?? 15)}`)}
           {row(ar ? 'حد السلفة بأيام الحضور المستحقة' : 'Earned-days advance cap', boolBadge(s.hr_advance_earned_cap_enabled !== '0'))}
           {row(ar ? 'مقسوم أجر اليوم للسلفة' : 'Advance daily-rate divisor', `${Number(s.hr_advance_earned_day_divisor ?? 30)}`)}
-          {row(ar ? 'نافذة تكرار المسح (دقيقة)' : 'Scan duplicate window (minutes)', `${Number(s.hr_scan_duplicate_window_minutes ?? 5)}`)}
+          {row(ar ? 'نافذة تكرار المسح (دقيقة)' : 'Scan duplicate window (minutes)', `${Number(s.hr_scan_duplicate_window_minutes ?? 15)}`)}
           {row(ar ? 'وقت الخروج التلقائي' : 'Auto check-out time', s.hr_auto_checkout_time || '23:59')}
           {row(ar ? 'تسوية بوفيه الموظفين الافتراضية' : 'Default staff buffet settlement', (s.hr_buffet_settle_default || 'payroll') === 'payroll' ? (ar ? 'تُخصم من الراتب' : 'Deduct from salary') : (ar ? 'تبقى — يدفع نقداً' : 'Left — paid in cash'))}
           {row(ar ? 'الموظف يرى مرتبه الخاص' : 'Employee sees own salary', boolBadge(s.hr_employee_sees_own_salary !== '0'))}
@@ -599,6 +601,7 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
                 {field(ar ? 'نسبة رسم الخدمة %' : 'Service charge %', <input type="number" step="0.01" min={0} max={100} className={inputCls} value={Number(form.service_charge_rate ?? 0)} onChange={(e) => set('service_charge_rate', Number(e.target.value))} />)}
                 {checkField(ar ? 'تفعيل ضريبة المدينة' : 'Enable city tax', '', 'city_tax_enabled')}
                 {field(ar ? 'نسبة ضريبة المدينة %' : 'City tax %', <input type="number" step="0.01" min={0} max={100} className={inputCls} value={Number(form.city_tax_rate ?? 0)} onChange={(e) => set('city_tax_rate', Number(e.target.value))} />)}
+                {checkField(ar ? 'الضريبة والخدمة مفعّلة افتراضيًا عند إنشاء/تعديل حجز' : 'Tax & service on by default in booking wizard/edit', ar ? 'متوقف افتراضيًا: الحجز يبدأ بدون ضريبة والريسبشن يفعّلها يدويًا. عند التفعيل يبدأ مربع الضريبة والخدمة مفعّلًا (ويقدر يوقفه في أي حجز) — ولا تُحسب إلا إذا كانت الضريبة أو الخدمة مفعّلة أصلًا أعلاه.' : 'Off by default: bookings start tax-free and reception ticks it manually. When on, the tax & service box starts ticked (still untickable per booking) — charged only if tax/service themselves are enabled above.', 'tax_default_on')}
                 {checkField(ar ? 'تفعيل ضريبة المطعم / نقاط البيع' : 'Enable restaurant / POS tax', ar ? 'أوامر البوفيه والمطعم تُحسب ضريبتها فقط عند التفعيل.' : 'F&B orders are taxed only when enabled.', 'pos_tax_enabled')}
                 {field(ar ? `حد الإيصال الإجباري (${data.fxPolicy.baseCurrency})` : `Receipt threshold (${data.fxPolicy.baseCurrency})`, <input type="number" min={0} className={inputCls} value={Number(form.expense_receipt_threshold ?? 0)} onChange={(e) => set('expense_receipt_threshold', Number(e.target.value))} />)}
                 <p className="text-[11px] text-slate-500 -mt-2">{ar ? 'المصروف بهذا المبلغ أو أكثر يحتاج صورة إيصال إجبارية؛ أقل من ذلك يكفي سبب مكتوب لعدم وجود إيصال. 0 تعني بدون حد.' : 'An expense at or above this amount requires a receipt photo; below it a written no-receipt reason is enough. 0 means no limit.'}</p>
@@ -690,9 +693,9 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
                   {field(ar ? `أجر الساعة الإضافية (${data.fxPolicy.baseCurrency})` : `Overtime rate/hour (${data.fxPolicy.baseCurrency})`, <input type="number" min={0} step="0.01" className={inputCls} value={Number(form.hr_overtime_rate_per_hour ?? 30)} onChange={(e) => set('hr_overtime_rate_per_hour', Number(e.target.value))} />)}
                   {field(ar ? 'أقصى سلفة (× الراتب)' : 'Max advance (× salary)', <input type="number" min={0} max={12} step="0.5" className={inputCls} value={Number(form.hr_advance_max_months ?? 1)} onChange={(e) => set('hr_advance_max_months', Number(e.target.value))} />)}
                   {field(ar ? 'أقصى أقساط للسلفة' : 'Max advance installments', <input type="number" min={1} max={12} className={inputCls} value={Number(form.hr_advance_max_installments ?? 3)} onChange={(e) => set('hr_advance_max_installments', Number(e.target.value))} />)}
-                  {field(ar ? 'نافذة تكرار البصمة (دقيقة)' : 'Duplicate punch window (min)', <input type="number" min={1} max={60} className={inputCls} value={Number(form.hr_scan_duplicate_window_minutes ?? 5)} onChange={(e) => set('hr_scan_duplicate_window_minutes', Number(e.target.value))} />)}
+                  {field(ar ? 'نافذة تكرار البصمة (دقيقة)' : 'Duplicate punch window (min)', <input type="number" min={1} max={60} className={inputCls} value={Number(form.hr_scan_duplicate_window_minutes ?? 15)} onChange={(e) => set('hr_scan_duplicate_window_minutes', Number(e.target.value))} />)}
                   {field(ar ? 'مقسوم أجر اليوم للسلفة' : 'Advance daily-rate divisor', <input type="number" min={1} max={31} className={inputCls} value={Number(form.hr_advance_earned_day_divisor ?? 30)} onChange={(e) => set('hr_advance_earned_day_divisor', Number(e.target.value))} />)}
-                  {field(ar ? 'نافذة تكرار المسح (دقيقة)' : 'Scan duplicate window (min)', <input type="number" min={1} max={60} className={inputCls} value={Number(form.hr_scan_duplicate_window_minutes ?? 5)} onChange={(e) => set('hr_scan_duplicate_window_minutes', Number(e.target.value))} />)}
+                  {field(ar ? 'نافذة تكرار المسح (دقيقة)' : 'Scan duplicate window (min)', <input type="number" min={1} max={60} className={inputCls} value={Number(form.hr_scan_duplicate_window_minutes ?? 15)} onChange={(e) => set('hr_scan_duplicate_window_minutes', Number(e.target.value))} />)}
                   {field(ar ? 'وقت الخروج التلقائي' : 'Auto check-out time', <input type="time" className={inputCls} value={String(form.hr_auto_checkout_time || '23:59')} onChange={(e) => set('hr_auto_checkout_time', e.target.value)} />)}
                   {field(ar ? 'تسوية بوفيه الموظفين الافتراضية' : 'Default staff buffet settlement', (
                     <select className={inputCls} value={String(form.hr_buffet_settle_default || 'payroll')} onChange={(e) => set('hr_buffet_settle_default', e.target.value)}>

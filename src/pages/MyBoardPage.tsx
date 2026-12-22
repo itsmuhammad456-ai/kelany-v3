@@ -198,7 +198,8 @@ export const MyBoardPage: React.FC<{
             <span className="ms-auto text-xs font-bold text-rose-600">{ar ? 'أيام الغياب' : 'Absence days'}: {absenceDays}</span>
           </div>
           <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs">
-            <span>{ar ? 'أيام الحضور' : 'Present'}: <b>{absence?.presentDays ?? 0}</b></span>
+            <span>{ar ? 'حضور فعلي' : 'Worked'}: <b>{absence?.workedDays ?? absence?.presentDays ?? 0}</b></span>
+            <span>{ar ? 'أيام مدفوعة (شاملة الراحة والإجازة المدفوعة)' : 'Paid days (incl. rest & paid leave)'}: <b>{absence?.presentDays ?? 0}</b></span>
             <span>{ar ? 'أيام التأخير' : 'Late days'}: <b>{absence?.lateDays?.length ?? 0}</b>{(absence?.lateMinutesTotal ?? 0) > 0 ? ` (${absence?.lateMinutesTotal} ${ar ? 'دقيقة' : 'min'})` : ''}</span>
             <span>{ar ? 'إجازات مدفوعة' : 'Paid leave'}: <b>{absence?.paidLeaveDays ?? 0}</b></span>
             <span>{ar ? 'إجازات غير مدفوعة' : 'Unpaid leave'}: <b>{absence?.unpaidLeaveDays ?? 0}</b></span>

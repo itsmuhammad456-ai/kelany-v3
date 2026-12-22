@@ -308,7 +308,7 @@ export const migration037: Migration = {
       ['hr_advance_allow_multiple', '0'],
       ['hr_qr_token_days', '90'],
       ['hr_self_scan_enabled', '0'],
-      ['hr_scan_duplicate_window_minutes', '5'],
+      ['hr_scan_duplicate_window_minutes', '15'],
       ['hr_auto_checkout_time', '23:59'],
       ['hr_buffet_settle_default', 'payroll'],
       ['hr_shift_start_MORNING', '08:00'],

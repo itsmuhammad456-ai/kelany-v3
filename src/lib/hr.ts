@@ -405,7 +405,10 @@ export interface PayrollLine {
   advance_voucher?: string | null;
   gross_salary?: number | null;
   net_salary?: number | null;
+  /** Paid days: worked + weekly rest + paid leave (split below). */
   present_days?: number;
+  rest_days?: number | null;
+  paid_leave_days?: number | null;
   payslip_number?: string;
   excluded?: number;
   status?: string;
