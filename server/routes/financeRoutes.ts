@@ -354,11 +354,43 @@ export async function createPaymentRecord(db: Db, input: CreatePaymentInput) {
 
   const bookingId = b.bookingId ? Number(b.bookingId) : null;
   const bookingRow = bookingId
-    ? (await db.prepare('SELECT booking_number FROM bookings WHERE id = ? AND property_id = ?').get(bookingId, pid) as
-        | { booking_number: string }
+    ? (await db.prepare('SELECT booking_number, channel_id, collection_mode FROM bookings WHERE id = ? AND property_id = ?').get(bookingId, pid) as
+        | { booking_number: string; channel_id: number | null; collection_mode: string }
         | undefined)
     : undefined;
   if (bookingId && !bookingRow) throw new AccountingError('BOOKING_NOT_FOUND', 'الحجز غير موجود', 404);
+
+  // Channel double-collect guard (Batch A critical guards): on a
+  // CHANNEL_COLLECTED booking the channel is the payer for the room —
+  // the guest owes 0 for those nights, so a guest payment may only
+  // cover what the guest actually owes on top (direct extension nights
+  // + posted services), i.e. guestDue. Anything above that would
+  // collect the room twice (once from the channel, once from the
+  // guest) and is refused in Arabic before any row is written.
+  // Per-order buffet payments (posOrderId) are capped by their own
+  // order remaining in operationsRoutes and are not room collection.
+  if (direction === 'INBOUND' && bookingId && bookingRow?.channel_id && !b.posOrderId) {
+    const channelStay = await db
+      .prepare(
+        `SELECT id FROM stays
+         WHERE booking_id = ? AND property_id = ? AND collection_mode = 'CHANNEL_COLLECTED'
+           AND extension_of_stay_id IS NULL AND status NOT IN ('CANCELLED','NO_SHOW')
+         LIMIT 1`
+      )
+      .get(bookingId, pid);
+    if (channelStay) {
+      const fin = await getBookingFinancialSummary(db, bookingId);
+      if (fx.bookingAmount > fin.guestDue + 0.01) {
+        throw new AccountingError(
+          'CHANNEL_COLLECTED_DOUBLE_COLLECT',
+          fin.guestDue > 0.01
+            ? `هذا الحجز مدفوع من القناة (التحصيل من القناة) — لا تُحصّل قيمة الغرفة من النزيل مرة أخرى. المبلغ المستحق على النزيل فقط ${fin.guestDue} ${fin.currency} (ليالي التمديد المباشر والخدمات) — سجّل دفعة لا تتجاوزه`
+            : 'هذا الحجز مدفوع من القناة (التحصيل من القناة) — النزيل لا يدين بشيء عن الغرفة، ولا يمكن تسجيل دفعة منه حتى لا تُحصّل القيمة مرتين. ليالي التمديد المباشر وحدها تُحصّل من النزيل',
+          409
+        );
+      }
+    }
+  }
 
   const paymentNumber = await nextSequenceNumber(db, 'payments', 'payment_number', 'PAY', pid);
   const opType =
@@ -572,10 +604,14 @@ financeRouter.post('/payments/split', requireAuth, requirePermission('payments.r
     resolved.push({ part, fx });
   }
   await runIdempotent(req, res, async (txDb) => {
-    const payments = await Promise.all(resolved.map(async ({ part, fx }) => {
+    // Sequential, never parallel: each part must see the previous
+    // part's pending amount reducing the guest due (channel
+    // double-collect guard reads guestDue per part).
+    const payments: Array<Awaited<ReturnType<typeof createPaymentRecord>>> = [];
+    for (const { part, fx } of resolved) {
       const notes = [String(part.notes || '')];
       if (part.paymentDate) notes.push(`تاريخ الدفع: ${String(part.paymentDate)}`);
-      return await createPaymentRecord(txDb, {
+      payments.push(await createPaymentRecord(txDb, {
         propertyId: pid,
         user: req.user!,
         body: {
@@ -591,8 +627,8 @@ financeRouter.post('/payments/split', requireAuth, requirePermission('payments.r
           notes: notes.filter(Boolean).join(' — ')
         },
         fx
-      });
-    }));
+      }));
+    }
     const totalAccounting = roundMoney(payments.reduce((s, p) => s + p.accountingAmount, 0));
     const financials = await getBookingFinancialSummary(db, Number(b.bookingId));
     return {

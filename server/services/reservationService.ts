@@ -504,6 +504,72 @@ export function effectiveCapacity(maxAdults: number, maxChildren: number, extraB
   return Math.max(0, Number(maxAdults || 0)) + Math.max(0, Number(maxChildren || 0)) + normalizeExtraBeds(extraBeds);
 }
 
+/** Today in Africa/Cairo (hotel local date), YYYY-MM-DD. */
+export function cairoTodayISO(now: Date = new Date()): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit'
+  }).format(now);
+}
+
+/**
+ * Occupancy guard (Batch A critical guards): adults is a whole number
+ * >= 1 and children a whole number >= 0 — 0/negative/fractional counts
+ * from a direct API call are refused in Arabic, never silently stored
+ * as 1. Absent adults keeps the historical default of 1.
+ */
+export function normalizeOccupancy(adults?: number | null, children?: number | null): { adults: number; children: number } {
+  const a = adults === undefined || adults === null ? 1 : Number(adults);
+  const c = children === undefined || children === null ? 0 : Number(children);
+  if (!Number.isInteger(a) || a < 1) {
+    throw new ReservationError('INVALID_ADULTS', 'عدد البالغين يجب أن يكون 1 على الأقل', 400);
+  }
+  if (!Number.isInteger(c) || c < 0) {
+    throw new ReservationError('INVALID_CHILDREN', 'عدد الأطفال لا يمكن أن يكون سالبًا', 400);
+  }
+  return { adults: a, children: c };
+}
+
+/** Unknown guest = clean Arabic 404, never an FK-violation 500. */
+export async function assertGuestExists(db: Db, propertyId: number, guestId: number): Promise<void> {
+  const gid = Number(guestId);
+  const row = Number.isInteger(gid) && gid > 0
+    ? await db.prepare('SELECT id FROM guests WHERE id = ? AND property_id = ? AND merged_into_guest_id IS NULL').get(gid, propertyId)
+    : undefined;
+  if (!row) throw new ReservationError('GUEST_NOT_FOUND', 'النزيل غير موجود — اختر نزيلًا مسجلًا أو أنشئ ملف نزيل جديدًا أولًا', 404);
+}
+
+/**
+ * Capacity guard: adults + children must fit the room type capacity
+ * (max_adults + max_children, the wizard's fit rule) plus one place
+ * per extra bed. Over-capacity is refused in Arabic naming the room
+ * and its capacity — add extra beds or pick a larger room.
+ */
+export async function assertRoomCapacity(
+  db: Db,
+  propertyId: number,
+  roomId: number,
+  adults: number,
+  children: number,
+  extraBeds?: number | null
+): Promise<void> {
+  const room = await db
+    .prepare(
+      `SELECT r.room_number, rt.max_adults, rt.max_children
+       FROM rooms r JOIN room_types rt ON rt.id = r.room_type_id
+       WHERE r.id = ? AND r.property_id = ?`
+    )
+    .get(roomId, propertyId) as { room_number: string; max_adults: number; max_children: number } | undefined;
+  if (!room) throw new ReservationError('ROOM_NOT_FOUND', 'الغرفة غير موجودة', 404);
+  const capacity = effectiveCapacity(room.max_adults, room.max_children, extraBeds ?? 0);
+  if (adults + children > capacity) {
+    throw new ReservationError(
+      'ROOM_CAPACITY_EXCEEDED',
+      `عدد النزلاء (${adults + children}) أكبر من سعة غرفة ${room.room_number} (${capacity}) — اختر غرفة أكبر أو أضف سريرًا إضافيًا`,
+      409
+    );
+  }
+}
+
 /**
  * Payment schedule (migration 034 — daily collection reminders).
  * FULL = pay everything (the old behaviour); DEPOSIT_BALANCE = deposit
@@ -1224,6 +1290,45 @@ export async function createBooking(
   }
   const bookingStatus = normalizeBookingStatusInput(params.status);
 
+  // Critical guards, BEFORE anything is written: the primary guest and
+  // every companion must exist in this property (unknown guest = Arabic
+  // 404, never an FK 500), adults >= 1 per stay, and occupancy must fit
+  // the room capacity (+1 per extra bed). A whole-suite booking is
+  // judged on the suite total, not per child room.
+  await assertGuestExists(db, params.propertyId, params.primaryGuestId);
+  for (const st of params.stays) {
+    for (const gid of st.guestIds || []) await assertGuestExists(db, params.propertyId, gid);
+  }
+  if ((params.suiteMode || 'NONE') === 'WHOLE' && params.suiteId) {
+    let occTotal = 0;
+    let capTotal = 0;
+    for (const st of params.stays) {
+      const occ = normalizeOccupancy(st.adults, st.children);
+      occTotal += occ.adults + occ.children;
+      const room = await db
+        .prepare(
+          `SELECT rt.max_adults, rt.max_children FROM rooms r
+           JOIN room_types rt ON rt.id = r.room_type_id
+           WHERE r.id = ? AND r.property_id = ?`
+        )
+        .get(st.roomId, params.propertyId) as { max_adults: number; max_children: number } | undefined;
+      if (!room) throw new ReservationError('ROOM_NOT_FOUND', 'الغرفة غير موجودة', 404);
+      capTotal += effectiveCapacity(room.max_adults, room.max_children, st.extraBeds ?? 0);
+    }
+    if (occTotal > capTotal) {
+      throw new ReservationError(
+        'ROOM_CAPACITY_EXCEEDED',
+        `عدد النزلاء (${occTotal}) أكبر من سعة السويت (${capTotal}) — أضف سريرًا إضافيًا أو اختر سويتًا أكبر`,
+        409
+      );
+    }
+  } else {
+    for (const st of params.stays) {
+      const occ = normalizeOccupancy(st.adults, st.children);
+      await assertRoomCapacity(db, params.propertyId, st.roomId, occ.adults, occ.children, st.extraBeds ?? 0);
+    }
+  }
+
   // Deposit must be a non-negative amount. The upper bound (<= total) is
   // checked after pricing, once the total planned room amount is known.
   if (params.depositExpected !== undefined && params.depositExpected !== null && Number(params.depositExpected) < 0) {
@@ -1540,8 +1645,8 @@ export async function createBooking(
         pricing.mealPlan,
         st.checkInDate,
         st.checkOutDate,
-        st.adults || 1,
-        st.children || 0,
+        normalizeOccupancy(st.adults, st.children).adults,
+        normalizeOccupancy(st.adults, st.children).children,
         pricing.nightlyRate,
         baseNightlyRate,
         pricing.subtotalRoom,
@@ -2274,8 +2379,19 @@ async function updateStayCore(db: Db, params: StayUpdateInput) {
   const targetRoomId = params.newRoomId ?? stay.room_id;
   const targetIn = params.newCheckInDate ?? stay.check_in_date;
   const targetOut = params.newCheckOutDate ?? stay.check_out_date;
-  const targetAdults = params.newAdults ?? stay.adults;
-  const targetChildren = params.newChildren ?? stay.children;
+  const targetOcc = normalizeOccupancy(params.newAdults ?? stay.adults, params.newChildren ?? stay.children);
+  const targetAdults = targetOcc.adults;
+  const targetChildren = targetOcc.children;
+  // Capacity guard on every stay edit (room change included): the
+  // target room must fit the target occupancy (+1 per extra bed).
+  await assertRoomCapacity(
+    db,
+    params.propertyId,
+    params.newRoomId ?? stay.room_id,
+    targetAdults,
+    targetChildren,
+    params.extraBeds !== undefined ? params.extraBeds : ((stay as unknown as { extra_beds?: number }).extra_beds ?? 0)
+  );
   const targetRatePlanId = params.newRatePlanId !== undefined ? params.newRatePlanId : stay.rate_plan_id;
   const targetHdBefore = params.halfDayBefore ?? Boolean(stay.half_day_before);
   const targetHdAfter = params.halfDayAfter ?? Boolean(stay.half_day_after);
@@ -3232,7 +3348,13 @@ async function checkInOneStay(db: Db, propertyId: number, stay: CheckInStayRow, 
   });
 }
 
-export async function checkInStay(db: Db, propertyId: number, stayId: number, user: AuthUser, opts?: { forceClean?: boolean }) {
+export async function checkInStay(
+  db: Db,
+  propertyId: number,
+  stayId: number,
+  user: AuthUser,
+  opts?: { forceClean?: boolean; earlyOverrideReason?: string; overrideReason?: string; today?: string }
+) {
   const stay = await db
     .prepare(
       `SELECT s.*, r.room_number, r.status AS room_status, r.hk_status AS room_hk_status, b.primary_guest_id, b.booking_number, b.currency, b.suite_id, b.suite_mode, b.channel_id
@@ -3253,6 +3375,35 @@ export async function checkInStay(db: Db, propertyId: number, stayId: number, us
   }
   if (stay.status !== 'CONFIRMED') {
     throw new ReservationError('INVALID_CHECKIN', `Cannot check in stay with status ${stay.status}`, 409);
+  }
+  // Early check-in guard: arriving on the arrival DATE (even early in
+  // the morning) is normal; checking in days BEFORE the arrival date
+  // would occupy the room and post the room charge early, so it is
+  // blocked in Arabic. A manager may override with a written reason —
+  // the override is audit-logged (same pattern as the dirty-room and
+  // checkout-balance overrides).
+  const todayCairo = opts?.today || cairoTodayISO();
+  let earlyOverrideReason = '';
+  if (stay.check_in_date > todayCairo) {
+    const managerRoles = new Set(['SYSTEM_ADMIN', 'HOTEL_MANAGER', 'FRONT_DESK_MANAGER']);
+    const earlyReason = String(opts?.earlyOverrideReason || opts?.overrideReason || '').trim();
+    if (!managerRoles.has(user.roleCode)) {
+      throw new ReservationError(
+        'CHECKIN_BEFORE_ARRIVAL',
+        `لا يمكن تسجيل الدخول قبل تاريخ الوصول (${stay.check_in_date}) — اليوم ${todayCairo}. الدخول المبكر في نفس يوم الوصول مسموح، وقبل ذلك يحتاج مديرًا وسببًا مكتوبًا`,
+        409
+      );
+    }
+    if (!earlyReason) {
+      throw new ReservationError(
+        'CHECKIN_EARLY_REASON_REQUIRED',
+        `تاريخ الوصول ${stay.check_in_date} لم يأتِ بعد (اليوم ${todayCairo}) — تسجيل الدخول المبكر يحتاج سببًا مكتوبًا من المدير`,
+        409
+      );
+    }
+    // Audit is written below, after every other gate passes, so a
+    // blocked check-in never leaves a misleading override row.
+    earlyOverrideReason = earlyReason;
   }
   if (stay.room_status === 'MAINTENANCE' || stay.room_status === 'OUT_OF_SERVICE' || stay.room_status === 'OCCUPIED') {
     throw new ReservationError('ROOM_NOT_READY', `Room ${stay.room_number} is currently ${stay.room_status}`, 409);
@@ -3327,6 +3478,20 @@ export async function checkInStay(db: Db, propertyId: number, stayId: number, us
     await assertClean(sib.room_number, sib.room_hk_status);
   }
 
+  if (earlyOverrideReason) {
+    await writeArabicAuditLog(db, {
+      propertyId,
+      userId: user.id,
+      username: user.username,
+      action: 'CHECKIN_EARLY_OVERRIDE',
+      entityType: 'STAY',
+      entityId: stay.id,
+      entityLabel: stay.stay_number,
+      messageAr: `تم تسجيل دخول مبكر بموافقة مدير قبل تاريخ الوصول ${stay.check_in_date} (اليوم ${todayCairo}) — غرفة ${stay.room_number} — السبب: ${earlyOverrideReason}`,
+      reason: earlyOverrideReason,
+      after: { roomNumber: stay.room_number, checkInDate: stay.check_in_date, today: todayCairo }
+    });
+  }
   const staysToCheckIn = [stay, ...suiteSiblings];
   for (const s of staysToCheckIn) {
     await checkInOneStay(db, propertyId, s, user);
@@ -5986,6 +6151,9 @@ export async function updateBooking(
         const hdBefore = entry.halfDayBefore ?? modeFlags?.before ?? false;
         const hdAfter = entry.halfDayAfter ?? modeFlags?.after ?? false;
         validateDateRange(entry.checkInDate, entry.checkOutDate);
+        const newOcc = normalizeOccupancy(entry.adults, entry.children);
+        await assertRoomCapacity(db, pid, entry.roomId, newOcc.adults, newOcc.children, entry.extraBeds ?? 0);
+        for (const gid of entry.guestIds || []) await assertGuestExists(db, pid, gid);
         await checkRoomOverlap(db, pid, entry.roomId, entry.checkInDate, entry.checkOutDate, undefined, hdBefore, hdAfter);
         const room = await db
           .prepare('SELECT id, room_type_id, room_number, status FROM rooms WHERE id = ?')
@@ -6064,8 +6232,8 @@ export async function updateBooking(
             pricing.mealPlan,
             entry.checkInDate,
             entry.checkOutDate,
-            entry.adults || 1,
-            entry.children || 0,
+            normalizeOccupancy(entry.adults, entry.children).adults,
+            normalizeOccupancy(entry.adults, entry.children).children,
             pricing.nightlyRate,
             newStayBaseRate,
             pricing.subtotalRoom,

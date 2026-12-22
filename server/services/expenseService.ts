@@ -77,15 +77,19 @@ export function canPostDirectly(user: AuthUser): boolean {
 }
 
 /** Per-expense cap for non-manager recorders (base currency). */
-export async function getReceptionistCap(db: Db, propertyId: number): Promise<number> {
-  const raw = Number(await getSetting(db, propertyId, 'expense_receptionist_cap', '500'));
-  return Number.isFinite(raw) && raw > 0 ? raw : 500;
+export async function getReceptionistCap(db: Db, propertyId: number): Promise<number | null> {
+  // 0 or absent = «بدون حد» (no limit), exactly as the Settings UI
+  // promises — never a hidden default cap.
+  const raw = Number(await getSetting(db, propertyId, 'expense_receptionist_cap', '0'));
+  return Number.isFinite(raw) && raw > 0 ? raw : null;
 }
 
 /** At/above this amount a receipt photo is a hard block. */
-export async function getReceiptThreshold(db: Db, propertyId: number): Promise<number> {
-  const raw = Number(await getSetting(db, propertyId, 'expense_receipt_threshold', '1000'));
-  return Number.isFinite(raw) && raw > 0 ? raw : 1000;
+export async function getReceiptThreshold(db: Db, propertyId: number): Promise<number | null> {
+  // 0 or absent = «بدون حد» (no limit), exactly as the Settings UI
+  // promises — never a hidden default threshold.
+  const raw = Number(await getSetting(db, propertyId, 'expense_receipt_threshold', '0'));
+  return Number.isFinite(raw) && raw > 0 ? raw : null;
 }
 
 /**

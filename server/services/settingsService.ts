@@ -213,14 +213,16 @@ export async function getOnboardingCompleted(db: Db, propertyId: number): Promis
  * above the threshold; the receptionist cap is the largest single expense
  * a receptionist may record (above it needs a manager).
  */
-export async function getExpenseReceiptThreshold(db: Db, propertyId: number): Promise<number> {
-  const raw = Number(await getSetting(db, propertyId, 'expense_receipt_threshold', '1000'));
-  return Number.isFinite(raw) && raw >= 0 ? raw : 1000;
+export async function getExpenseReceiptThreshold(db: Db, propertyId: number): Promise<number | null> {
+  // 0 or absent = «بدون حد» (no limit) — see expenseService.
+  const raw = Number(await getSetting(db, propertyId, 'expense_receipt_threshold', '0'));
+  return Number.isFinite(raw) && raw > 0 ? raw : null;
 }
 
-export async function getExpenseReceptionistCap(db: Db, propertyId: number): Promise<number> {
-  const raw = Number(await getSetting(db, propertyId, 'expense_receptionist_cap', '500'));
-  return Number.isFinite(raw) && raw >= 0 ? raw : 500;
+export async function getExpenseReceptionistCap(db: Db, propertyId: number): Promise<number | null> {
+  // 0 or absent = «بدون حد» (no limit) — see expenseService.
+  const raw = Number(await getSetting(db, propertyId, 'expense_receptionist_cap', '0'));
+  return Number.isFinite(raw) && raw > 0 ? raw : null;
 }
 
 /**
@@ -309,8 +311,8 @@ export async function getEffectiveSettings(db: Db, propertyId: number) {
       payment_methods_enabled: settings.payment_methods_enabled ?? '',
       fx_auto_refresh_hours: settings.fx_auto_refresh_hours ?? '24',
       onboarding_completed: settings.onboarding_completed ?? '1',
-      expense_receipt_threshold: settings.expense_receipt_threshold ?? '1000',
-      expense_receptionist_cap: settings.expense_receptionist_cap ?? '500',
+      expense_receipt_threshold: settings.expense_receipt_threshold ?? '0',
+      expense_receptionist_cap: settings.expense_receptionist_cap ?? '0',
       collection_reminder_frequency: settings.collection_reminder_frequency ?? 'day2',
       // Pending-aging escalation (program item 17, GAP §17) — two
       // tiers on undecided approvals: tier 1 (default 2 days) reminds

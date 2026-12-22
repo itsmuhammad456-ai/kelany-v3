@@ -102,6 +102,7 @@ import {
 } from '../../src/lib/guestDirectory.ts';
 import type { GuestDocStatusFilter } from '../../src/lib/guestDocStatus.ts';
 import { egyptianIdError, normalizeIdNumber, parseGuestDate } from '../../src/lib/ocrReview.ts';
+import { parseEgyptianNationalId } from '../services/egyptianId.ts';
 
 /** SQLite 'YYYY-MM-DD HH:MM:SS' (UTC, same as datetime('now')). */
 function nowSql(): string {
@@ -1665,15 +1666,37 @@ pmsRouter.post('/guests', requireAuth, requirePermission('guests.manage'), async
   const db = getDb();
   const pid = req.user!.propertyId;
   const b = req.body || {};
-  if (!b.fullName && !b.fullNameAr) {
-    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Guest name is required' });
+  // Trimmed names: a spaces-only name is no name (Arabic refusal).
+  const fullName = String(b.fullName || '').trim().replace(/\s+/g, ' ');
+  const fullNameAr = String(b.fullNameAr || '').trim().replace(/\s+/g, ' ');
+  if (!fullName && !fullNameAr) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'اسم النزيل مطلوب' });
     return;
   }
+  // Normalized ID stored (Eastern digits -> Western, spaces/dashes
+  // stripped) so duplicate checks and search always match the stored
+  // value. When the document is a national ID and a number was typed,
+  // it must be a structurally valid Egyptian national ID (14 digits,
+  // century, real birth date, governorate) — empty stays allowed
+  // (never block reception on the non-essential).
+  const documentType = String(b.documentType || 'NATIONAL_ID').trim().toUpperCase() || 'NATIONAL_ID';
+  const idNumber = normalizeIdNumber(String(b.idNumber || ''));
+  const isNationalDoc = ['NATIONAL_ID', 'NATIONAL', 'EGY_ID', 'EGY_ID_FRONT', 'EGY_ID_BACK'].includes(documentType);
+  if (idNumber && isNationalDoc) {
+    const parsed = parseEgyptianNationalId(idNumber);
+    if (!parsed || !parsed.structureOk) {
+      res.status(400).json({
+        error: 'INVALID_NATIONAL_ID',
+        message: egyptianIdError(idNumber) || 'الرقم القومي غير صحيح — راجع الرقم على البطاقة (14 رقمًا بتاريخ ميلاد ومحافظة صحيحين)'
+      });
+      return;
+    }
+  }
   // Duplicate prevention check by ID number or phone
-  if (b.idNumber) {
+  if (idNumber) {
     const dup = await db
       .prepare('SELECT id, guest_code, full_name, full_name_ar, id_number FROM guests WHERE property_id = ? AND id_number = ? AND merged_into_guest_id IS NULL LIMIT 1')
-      .get(pid, normalizeIdNumber(String(b.idNumber)));
+      .get(pid, idNumber);
     if (dup && !b.forceCreate) {
       res.status(409).json({ error: 'DUPLICATE_GUEST', message: 'يوجد ملف نزيل بنفس الرقم القومي بالفعل — افتح الملف الموجود بدل إنشاء ملف مكرر.', existingGuest: maskGuestRow(dup as Record<string, unknown>, req.user!.permissions) });
       return;
@@ -1698,10 +1721,10 @@ pmsRouter.post('/guests', requireAuth, requirePermission('guests.manage'), async
     .run(
       pid,
       code,
-      b.fullName || b.fullNameAr,
-      b.fullNameAr || b.fullName,
-      b.documentType || 'NATIONAL_ID',
-      b.idNumber || '',
+      fullName || fullNameAr,
+      fullNameAr || fullName,
+      documentType,
+      idNumber,
       b.nationality || '',
       guestDateOrThrow(b.dateOfBirth, 'تاريخ الميلاد'),
       guestDateOrThrow(b.idIssueDate, 'تاريخ إصدار البطاقة'),
@@ -4604,8 +4627,8 @@ pmsRouter.patch('/reservations/stays/:id', requireAuth, requirePermission('reser
 
 pmsRouter.post('/reservations/stays/swap', requireAuth, requirePermission('reservations.edit'), async (req: AuthedRequest, res) => {
   const { stayIdA, stayIdB, reason } = req.body || {};
-  if (!stayIdA || !stayIdB || stayIdA === stayIdB) {
-    res.status(400).json({ error: 'INVALID_SWAP', message: 'Two distinct stay IDs required' });
+  if (!stayIdA || !stayIdB || Number(stayIdA) === Number(stayIdB)) {
+    res.status(400).json({ error: 'INVALID_SWAP', message: 'اختر إقامتين مختلفتين للتبديل' });
     return;
   }
   const db = getDb();
@@ -4618,7 +4641,20 @@ pmsRouter.post('/reservations/stays/swap', requireAuth, requirePermission('reser
     const b = await db.prepare('SELECT * FROM stays WHERE id = ? AND property_id = ?').get(Number(stayIdB), pid) as
       | { id: number; room_id: number; check_in_date: string; check_out_date: string; status: string }
       | undefined;
-    if (!a || !b) throw new ReservationError('NOT_FOUND', 'Stay not found', 404);
+    if (!a || !b) throw new ReservationError('NOT_FOUND', 'الإقامة غير موجودة', 404);
+    // Room swap is only between two ACTIVE (checked-in) stays: swapping
+    // a future/cancelled/checked-out stay would rewrite history and
+    // corrupt room occupancy. Both must be in-house right now.
+    if (a.status !== 'CHECKED_IN' || b.status !== 'CHECKED_IN') {
+      throw new ReservationError(
+        'SWAP_REQUIRES_ACTIVE_STAYS',
+        'تبديل الغرف مسموح فقط بين إقامتين مقيمتين حاليًا (تم تسجيل دخولهما) — إحدى الإقامتين ليست مقيمة الآن',
+        409
+      );
+    }
+    if (a.room_id === b.room_id) {
+      throw new ReservationError('INVALID_SWAP', 'الإقامتان في نفس الغرفة — لا يوجد تبديل', 409);
+    }
 
     // A swap is atomic — both rooms are vacated at once — so BOTH stays
     // must be excluded from the overlap checks. (The old code only
@@ -4656,8 +4692,9 @@ pmsRouter.post('/reservations/stays/swap', requireAuth, requirePermission('reser
     const infoA = swapInfo.find((r) => r.id === a.id);
     const infoB = swapInfo.find((r) => r.id === b.id);
 
-    await db.prepare('UPDATE stays SET room_id = ? WHERE id = ?').run(b.room_id, a.id);
-    await db.prepare('UPDATE stays SET room_id = ? WHERE id = ?').run(a.room_id, b.id);
+    // room_type_id follows the room, never left stale after a swap.
+    await db.prepare('UPDATE stays SET room_id = ?, room_type_id = (SELECT room_type_id FROM rooms WHERE id = ?) WHERE id = ?').run(b.room_id, b.room_id, a.id);
+    await db.prepare('UPDATE stays SET room_id = ?, room_type_id = (SELECT room_type_id FROM rooms WHERE id = ?) WHERE id = ?').run(a.room_id, a.room_id, b.id);
     await db.prepare('INSERT INTO stay_history (property_id, booking_id, stay_id, action, details, performed_by) SELECT property_id, booking_id, id, ?, ?, ? FROM stays WHERE id IN (?, ?)').run(
       'ROOM_SWAPPED',
       reason || 'Room swap between two stays',
@@ -4764,7 +4801,9 @@ pmsRouter.post('/reservations/bookings/:id/tentative-extend', requireAuth, requi
 pmsRouter.post('/reservations/stays/:id/check-in', requireAuth, requirePermission('frontdesk.operate'), async (req: AuthedRequest, res) => {
   await runIdempotent(req, res, async (db) => ({
     body: await checkInStay(db, req.user!.propertyId, Number(req.params.id), req.user!, {
-      forceClean: Boolean((req.body || {}).forceClean)
+      forceClean: Boolean((req.body || {}).forceClean),
+      earlyOverrideReason: (req.body || {}).earlyOverrideReason,
+      overrideReason: (req.body || {}).overrideReason
     })
   }));
 });

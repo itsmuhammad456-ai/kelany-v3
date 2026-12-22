@@ -5415,110 +5415,14 @@ opsRouter.post('/hr/attendance', requireAuth, requirePermission('hr.manage'), as
   res.status(201).json({ ok: true });
 });
 
-opsRouter.post('/hr/payroll', requireAuth, requirePermission('hr.manage'), async (req: AuthedRequest, res) => {
-  await runIdempotent(req, res, async (db: Db) => {
-    const pid = req.user!.propertyId;
-    const { employeeId, periodMonth, bonuses, advances, deductions, cashBoxId, containerId } = req.body || {};
-    const emp = await db.prepare('SELECT * FROM employees WHERE id = ? AND property_id = ?').get(Number(employeeId), pid) as
-      | { id: number; full_name: string; base_salary: number }
-      | undefined;
-    if (!emp) throw new Error('Employee not found');
-
-    const b = roundMoney(Number(bonuses || 0));
-    const a = roundMoney(Number(advances || 0));
-    const d = roundMoney(Number(deductions || 0));
-    const net = roundMoney(emp.base_salary + b - a - d);
-    if (net <= 0) throw new ReservationError('INVALID_SALARY', 'Net salary must be positive', 400);
-
-    // 1. Accrue the salary: Dr payroll expense / Cr Salaries Payable
-    // (party = the employee, so each employee's payable is tracked
-    // separately). The old code credited GL cash directly and moved
-    // NO box balance, so GL cash fell while every drawer stayed put —
-    // and Salaries Payable was never credited at all, so a month-end
-    // buffet deduction (PAYROLL settlement, Dr Salaries Payable)
-    // drove that liability negative.
-    const salaryPayableId = await getAccountIdByRole(db, pid, 'SALARY_PAYABLE');
-    const accrualJe = await postJournalEntry(db, {
-      propertyId: pid,
-      entryDate: formatDateISO(),
-      sourceModule: 'HR_PAYROLL',
-      referenceNumber: periodMonth,
-      description: `استحقاق راتب ${emp.full_name} (${periodMonth})`,
-      createdBy: req.user!.id,
-      lines: [
-        { accountId: await getAccountIdByRole(db, pid, 'EXP_PAYROLL'), debit: net, credit: 0, partyType: 'EMPLOYEE', partyId: emp.id, costCenterId: await getCostCenterIdByCode(db, pid, 'CC-ADMIN') },
-        { accountId: salaryPayableId, debit: 0, credit: net, partyType: 'EMPLOYEE', partyId: emp.id }
-      ]
-    });
-
-    // 2. Pay this employee's payable balance in cash — this employee
-    // only (other employees' accruals are untouched), net of any
-    // buffet amounts already settled against the salary via the
-    // month-end PAYROLL settlement. Run the settlement BEFORE payroll
-    // so the deduction actually reduces the cash paid.
-    const payableRow = await db
-      .prepare(
-        `SELECT COALESCE(SUM(jl.credit - jl.debit), 0) AS bal
-         FROM journal_lines jl JOIN journal_entries je ON je.id = jl.journal_entry_id
-         WHERE je.property_id = ? AND je.status = 'POSTED' AND jl.account_id = ? AND jl.party_type = 'EMPLOYEE' AND jl.party_id = ?`
-      )
-      .get(pid, salaryPayableId, emp.id) as { bal: number };
-    const cashToPay = roundMoney(Math.max(0, Number(payableRow.bal || 0)));
-    let paymentJe: { id: number } | null = null;
-    if (cashToPay > 0) {
-      // Default paying container: the container behind the CASH_MAIN
-      // GL account (CB-MAIN), or the caller-picked container. Must be
-      // base currency.
-      const payTarget = await resolveCashTarget(db, pid, { containerId, cashBoxId, defaultRole: 'CASH_MAIN' });
-      if (!payTarget) throw new Error('A cash box is required to pay the salary');
-      const payBox = payTarget.box;
-      const payContainer = payTarget.container;
-      const payName = payContainer ? payContainer.name_ar : payBox.name_ar;
-      if (payContainer) await assertContainerCurrency(db, pid, payContainer, await getBaseCurrency(db, pid));
-      else await assertCashBoxBaseCurrency(db, pid, payBox);
-      const payLiveBalance = payContainer ? await containerLiveBalance(db, pid, payContainer) : payBox.current_balance;
-      if (payLiveBalance < cashToPay) {
-        throw new ReservationError('INSUFFICIENT_CASH', `الرصيد في ${payName} غير كافٍ لدفع الراتب (${payLiveBalance})`, 409);
-      }
-      paymentJe = await postJournalEntry(db, {
-        propertyId: pid,
-        entryDate: formatDateISO(),
-        sourceModule: 'HR_PAYROLL',
-        referenceNumber: periodMonth,
-        description: `صرف راتب ${emp.full_name} (${periodMonth})`,
-        createdBy: req.user!.id,
-        lines: [
-          { accountId: salaryPayableId, debit: cashToPay, credit: 0, partyType: 'EMPLOYEE', partyId: emp.id },
-          { accountId: payTarget.cashAccountId, debit: 0, credit: cashToPay, partyType: 'EMPLOYEE', partyId: emp.id }
-        ]
-      });
-      if (payContainer) {
-        // Payroll pays out of the RESOLVED box's portion (the acting
-        // box — CB-MAIN by default, or the caller-picked box), never
-        // the container's primary portion (migration 023).
-        await applyContainerDelta(db, pid, payContainer, -cashToPay, {
-          txType: 'WITHDRAWAL', boxTxType: 'PAYMENT',
-          description: `صرف راتب ${emp.full_name} (${periodMonth})`,
-          journalEntryId: paymentJe.id, boxId: payBox.id, userId: req.user!.id,
-          referenceType: 'PAYROLL', referenceId: `${emp.id}-${periodMonth}`
-        });
-      } else {
-        const newBal = roundMoney(payBox.current_balance - cashToPay);
-        await db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, payBox.id);
-        await db.prepare(
-          `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, journal_entry_id, created_by)
-           VALUES (?, ?, 'PAYMENT', ?, ?, ?, 'PAYROLL', ?, ?, ?, ?)`
-        ).run(pid, payBox.id, cashToPay, -cashToPay, newBal, `${emp.id}-${periodMonth}`, `صرف راتب ${emp.full_name} (${periodMonth})`, paymentJe.id, req.user!.id);
-      }
-    }
-
-    const ins = await db
-      .prepare(
-        `INSERT INTO payroll_entries (property_id, employee_id, period_month, base_salary, bonuses, advances, deductions, net_salary, status, journal_entry_id, created_by)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(pid, emp.id, periodMonth, emp.base_salary, b, a, d, net, cashToPay > 0 ? 'PAID' : 'APPROVED', paymentJe ? paymentJe.id : accrualJe.id, req.user!.id);
-    return { statusCode: 201, body: { id: Number(ins.lastInsertRowid), netSalary: net, cashPaid: cashToPay, journalEntryId: paymentJe ? paymentJe.id : accrualJe.id } };
+// Legacy payroll endpoint DISABLED (Batch A critical guards): it
+// posted salary money directly with no approval. Payroll now runs
+// ONLY through the approved payroll run (POST /api/hr/payroll/runs
+// -> submit -> approve -> pay). 410 Gone, Arabic, nothing written.
+opsRouter.post('/hr/payroll', requireAuth, requirePermission('hr.manage'), async (_req: AuthedRequest, res) => {
+  res.status(410).json({
+    error: 'LEGACY_PAYROLL_DISABLED',
+    message: 'صرف الرواتب من هذا المسار القديم موقوف نهائيًا — الرواتب تُصرف فقط من مسيّر رواتب معتمد (الموارد البشرية ← الرواتب ← إنشاء مسيّر ثم اعتماده ثم الصرف)'
   });
 });
 
