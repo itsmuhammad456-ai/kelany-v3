@@ -13,6 +13,8 @@ import { bookingWizardDraftStorage, clearBookingWizardDraft, draftHasContent, lo
 import { checkInNowState, tentativeDeadlineLabel, whatsAppConfirmationLink, type ConfirmationData } from '../../lib/bookingConfirmation';
 import { BookingConfirmationModal } from './BookingConfirmationModal';
 import { CheckInNowModal } from './CheckInNowModal';
+import { errMessage } from '../../lib/errors';
+import { cairoToday, cairoDatePlus } from '../../lib/dates';
 
 interface RoomOption {
   id: number;
@@ -168,8 +170,8 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
    * everyone else sends a pending approval request. Unknown user =
    * non-admin (safe default; the server is the real gate). */
   const isSystemAdmin = effectiveUser?.roleCode === 'SYSTEM_ADMIN';
-  const todayStr = new Date().toISOString().slice(0, 10);
-  const tomorrowStr = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
+  const todayStr = cairoToday();
+  const tomorrowStr = cairoDatePlus(1);
 
   const [step, setStep] = useState(1);
   // Track 4 OCR (WP-6): scan an ID/passport from the guest step; the
@@ -200,6 +202,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
   const [stays, setStays] = useState<StayDraft[]>([]);
   const [guests, setGuests] = useState<GuestOption[]>([]);
   const [guestSearch, setGuestSearch] = useState('');
+  const [guestSearchError, setGuestSearchError] = useState('');
   const [primaryGuestId, setPrimaryGuestId] = useState<number | null>(null);
   /** Blacklist two-step (same pattern as check-in): first «التالي» tap
    * with a blacklisted guest only arms + warns; the second proceeds.
@@ -289,6 +292,10 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
   // (see /reservations/calculate with suiteMode=WHOLE) — the single
   // source of truth for a whole-suite booking's totals.
   const [suitePreview, setSuitePreview] = useState<PricingPreview | null>(null);
+  // A failed price quote must never leave Confirm disabled forever
+  // behind «الأسعار بتتحسب...»: Arabic error + retry (bump re-runs).
+  const [priceError, setPriceError] = useState('');
+  const [priceRetry, setPriceRetry] = useState(0);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   /** Post-booking success screen: the booking EXISTS; payment is an
@@ -357,6 +364,8 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
       setCollectionMode('CHANNEL_COLLECTED');
       setPreviews({});
       setSuitePreview(null);
+      setPriceError('');
+      setGuestSearchError('');
       setError('');
       setCreatedBooking(null);
       setPaymentOpen(false);
@@ -390,7 +399,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
       // loadBookingWizardDraft drops them.
       const storage = bookingWizardDraftStorage();
       setPendingDraft(storage ? loadBookingWizardDraft(storage) : null);
-      apiFetch<{ guests: GuestOption[] }>('/api/guests?limit=40').then(d => setGuests(d.guests || [])).catch(() => {});
+      apiFetch<{ guests: GuestOption[] }>('/api/guests?limit=40').then(d => setGuests(d.guests || [])).catch((e) => setGuestSearchError(errMessage(e)));
       // Batch C preselect: fetch the one guest (he may not be in the
       // first 40) and start him as primary; blacklist warning still
       // applies at the guest step exactly as a manual pick.
@@ -439,15 +448,16 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
         })
       })
         .then(p => {
+          setPriceError('');
           setPreviews(prev => ({ ...prev, [s.roomId]: p }));
           // No override typed: this preview IS the standard rate.
           if (s.nightlyRateOverride === undefined) {
             setStandardNightly(prev => (prev[s.roomId] === p.nightlyRate ? prev : { ...prev, [s.roomId]: p.nightlyRate }));
           }
         })
-        .catch(() => {});
+        .catch((e) => setPriceError(errMessage(e)));
     });
-  }, [open, stays, ratePlanId, applyTax, halfDayMode, suiteMode, suiteId, currency]);
+  }, [open, stays, ratePlanId, applyTax, halfDayMode, suiteMode, suiteId, currency, priceRetry]);
 
   useEffect(() => {
     if (!open || suiteMode !== 'WHOLE' || !suiteId || stays.length === 0) { setSuitePreview(null); return; }
@@ -466,9 +476,9 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
         currency
       })
     })
-      .then(p => setSuitePreview(p))
-      .catch(() => setSuitePreview(null));
-  }, [open, suiteMode, suiteId, stays, applyTax, halfDayMode, currency]);
+      .then(p => { setPriceError(''); setSuitePreview(p); })
+      .catch((e) => { setSuitePreview(null); setPriceError(errMessage(e)); });
+  }, [open, suiteMode, suiteId, stays, applyTax, halfDayMode, currency, priceRetry]);
 
   // (The early return lives just before the JSX below, NOT here: a hook
   // (the initialRoomId effect) sits after this point, and returning early
@@ -483,8 +493,8 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
     setGuestSearch(q);
     const seq = ++guestSearchSeq.current;
     apiFetch<{ guests: GuestOption[] }>(`/api/guests${q ? `?q=${encodeURIComponent(q)}` : '?limit=40'}`)
-      .then(d => { if (guestSearchSeq.current === seq) setGuests(d.guests || []); })
-      .catch(() => {});
+      .then(d => { if (guestSearchSeq.current === seq) { setGuests(d.guests || []); setGuestSearchError(''); } })
+      .catch((e) => { if (guestSearchSeq.current === seq) setGuestSearchError(errMessage(e)); });
   };
 
   /** Track 4 OCR (WP-6): an approved scan lands the guest back in the wizard as primary. */
@@ -522,7 +532,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
       setQuickGuestName('');
       setQuickGuestPhone('');
     } catch (e: unknown) {
-      setError((e as Error).message);
+      setError(errMessage(e));
     } finally {
       setQuickGuestSaving(false);
     }
@@ -597,7 +607,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
       // D-3: step 1 IS dates + rooms — the room list appears on this
       // same step, the wizard does not advance.
     } catch (e: unknown) {
-      setError((e as Error).message);
+      setError(errMessage(e));
     } finally {
       setAvailLoading(false);
     }
@@ -848,7 +858,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
       setCompanionQuickName('');
       setCompanionQuickPhone('');
     } catch (e: unknown) {
-      setError((e as Error).message);
+      setError(errMessage(e));
     } finally {
       setCompanionQuickSaving(false);
     }
@@ -1083,7 +1093,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
       setBookingStatus('CONFIRMED');
       onCreated(createdBooking.bookingId, 'refresh');
     } catch (e: unknown) {
-      setError((e as Error).message);
+      setError(errMessage(e));
     } finally {
       setConvertingStatus(false);
     }
@@ -1105,7 +1115,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
     }
     if (stays.length === 0) { setError(ar ? 'اختر غرفة واحدة على الأقل' : 'Select at least one room'); return; }
     if (discountIssue) { setError(discountIssueText); return; }
-    if (!previewsReady) { setError(ar ? 'الأسعار لسه بتتحسب — استنى لحظة ثم أكّد' : 'Prices are still calculating — wait a moment, then confirm'); return; }
+    if (!previewsReady) { setError(priceError ? (ar ? `تعذّر حساب الأسعار — ${priceError} اضغط «إعادة حساب الأسعار».` : `Price calculation failed — ${priceError}`) : (ar ? 'الأسعار لسه بتتحسب — استنى لحظة ثم أكّد' : 'Prices are still calculating — wait a moment, then confirm')); return; }
     if (extraBedDisabled) {
       setError(ar ? 'السرير الإضافي غير مفعّل حالياً (سعره 0 في الإعدادات) — شيل الأسرّة الإضافية أو حدّد سعرها من الإعدادات ← الحجز' : 'Extra beds are currently disabled (price 0 in settings) — remove the extra beds or set their price in Settings → Booking');
       return;
@@ -1204,7 +1214,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
       });
       onCreated(res.bookingId, 'refresh');
     } catch (e: unknown) {
-      setError((e as Error).message);
+      setError(errMessage(e));
     } finally {
       setSaving(false);
     }
@@ -1579,6 +1589,12 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                   <Search className="w-4 h-4 text-slate-400 absolute top-2.5 start-3" />
                   <input type="text" value={guestSearch} onChange={e => searchGuests(e.target.value)} placeholder={ar ? 'ابحث بالاسم أو الهاتف أو الهوية...' : 'Search guest...'} className="input ps-9" />
                 </div>
+                {guestSearchError && (
+                  <div className="mb-2 p-2.5 rounded-xl bg-rose-50 dark:bg-rose-900/30 text-rose-700 dark:text-rose-300 font-semibold flex items-center justify-between gap-2">
+                    <span>{ar ? 'تعذّر البحث عن النزلاء — ' : 'Guest search failed — '}{guestSearchError}</span>
+                    <button type="button" onClick={() => searchGuests(guestSearch)} className="shrink-0 px-2 py-1 rounded-lg bg-rose-600 text-white font-bold cursor-pointer">{ar ? 'إعادة المحاولة' : 'Retry'}</button>
+                  </div>
+                )}
                 {selectedGuest && (
                   <div className="mb-2 px-3 py-2 rounded-xl bg-emerald-50 dark:bg-emerald-900/30 border border-emerald-200 dark:border-emerald-800 flex items-center justify-between gap-2">
                     <span className="font-bold text-emerald-800 dark:text-emerald-200">{ar ? 'النزيل المختار:' : 'Selected guest:'} {selectedGuest.full_name_ar || selectedGuest.full_name}{selectedGuest.phone ? ` • ${selectedGuest.phone}` : ''}</span>
@@ -2350,6 +2366,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                 : step === 1 && datesStale && stays.length > 0 ? (ar ? 'التواريخ تغيّرت — أعد فحص التوافر' : 'Dates changed — re-check availability')
                 : step === 1 && stays.length === 0 ? (availLoading ? (ar ? 'جاري عرض الغرف المتاحة...' : 'Loading available rooms...') : (ar ? 'اختر غرفة للمتابعة' : 'Pick a room to continue'))
                 : step === 2 && !primaryGuestId ? (ar ? 'اختر النزيل الرئيسي للمتابعة' : 'Pick the primary guest to continue')
+                : step >= 2 && !previewsReady && priceError ? (ar ? `تعذّر حساب الأسعار — ${priceError}` : `Price calculation failed — ${priceError}`)
                 : step >= 2 && !previewsReady ? (ar ? 'الأسعار بتتحسب...' : 'Prices calculating...')
                 : ''}
             </span>
@@ -2392,6 +2409,11 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                 className="btn-primary text-xs flex items-center gap-1"
               >
                 {ar ? 'التالي' : 'Next'} {ar ? <ChevronLeft className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
+              </button>
+            )}
+            {step === 3 && priceError && !previewsReady && (
+              <button onClick={() => { setPriceError(''); setPriceRetry(n => n + 1); }} className="btn-primary text-xs flex items-center gap-1.5">
+                {ar ? 'إعادة حساب الأسعار' : 'Retry prices'}
               </button>
             )}
             {step === 3 && (

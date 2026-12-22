@@ -280,7 +280,7 @@ export const AdminPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
       setMsg(`${lang === 'ar' ? 'تم حفظ صلاحيات الدور — عدد الصلاحيات:' : 'Role permissions saved — count:'} ${r.permissionCount}`);
       await load();
     } catch (err) {
-      setMsg((err as Error).message);
+      setMsg(errMessage(err));
     } finally {
       setSavingRole(null);
     }

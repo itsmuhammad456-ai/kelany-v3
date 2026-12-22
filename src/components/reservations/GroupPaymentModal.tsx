@@ -6,6 +6,7 @@ import { fmtMoney } from '../../i18n';
 import type { ContainerOption } from '../../lib/containers';
 import { needsProof } from '../payments/MethodButtons';
 import { ProofCapture } from '../payments/ProofCapture';
+import { errMessage } from '../../lib/errors';
 
 export interface GroupPaymentAllocation {
   bookingNumber: string;
@@ -102,7 +103,7 @@ export const GroupPaymentModal: React.FC<GroupPaymentModalProps> = ({
       setResult(r);
       onPaid();
     } catch (e: unknown) {
-      setErr((e as Error).message);
+      setErr(errMessage(e));
     } finally {
       setBusy(false);
     }

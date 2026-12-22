@@ -647,12 +647,12 @@ export async function checkRoomOverlap(
     .get(roomId, propertyId) as { id: number; room_number: string; status: string; is_active: number } | undefined;
 
   if (!room || !room.is_active) {
-    throw new ReservationError('ROOM_NOT_FOUND', 'Room not found or inactive', 404);
+    throw new ReservationError('ROOM_NOT_FOUND', 'الغرفة غير موجودة أو غير مفعّلة — حدّث القائمة واختر غرفة تانية.', 404);
   }
   if (room.status === 'MAINTENANCE' || room.status === 'OUT_OF_SERVICE') {
     throw new ReservationError(
       'ROOM_UNAVAILABLE',
-      `Room ${room.room_number} is currently in ${room.status} and cannot be booked`,
+      `غرفة ${room.room_number} غير متاحة حاليًا ولا يمكن حجزها — اختر غرفة تانية.`,
       409
     );
   }
@@ -703,7 +703,7 @@ export async function checkRoomOverlap(
   if (conflict) {
     throw new ReservationError(
       'OVERLAPPING_BOOKING',
-      `Room ${room.room_number} is already booked (${conflict.booking_number}: ${conflict.check_in_date} -> ${conflict.check_out_date})`,
+      `غرفة ${room.room_number} محجوزة بالفعل (${conflict.booking_number}: من ${conflict.check_in_date} إلى ${conflict.check_out_date}) — اختر غرفة أو تواريخ تانية.`,
       409
     );
   }
@@ -717,7 +717,7 @@ export async function checkRoomOverlap(
   if (channelBlock) {
     throw new ReservationError(
       'CHANNEL_BLOCKED',
-      `Room ${room.room_number} is blocked by ${channelBlock.channelName} (${channelBlock.startDate} → ${channelBlock.endDate})`,
+      `غرفة ${room.room_number} محجوزة من قناة ${channelBlock.channelName} (من ${channelBlock.startDate} إلى ${channelBlock.endDate}) — اختر غرفة أو تواريخ تانية.`,
       409
     );
   }
@@ -1136,7 +1136,7 @@ export async function calculateStayPricing(
     )
     .get(roomId, propertyId) as { base_rate_override: number | null; base_rate: number } | undefined;
 
-  if (!roomRow) throw new ReservationError('ROOM_NOT_FOUND', 'Room not found', 404);
+  if (!roomRow) throw new ReservationError('ROOM_NOT_FOUND', 'الغرفة غير موجودة — حدّث القائمة واختر غرفة تانية.', 404);
 
   let baseNightly = roomRow.base_rate_override ?? roomRow.base_rate;
   let mealPlan = 'RO';
@@ -7038,7 +7038,7 @@ export async function previewBookingEdit(
     const room = await db.prepare('SELECT room_number FROM rooms WHERE id = ?').get(roomId) as
       | { room_number: string }
       | undefined;
-    if (!room) throw new ReservationError('ROOM_NOT_FOUND', 'Room not found', 404);
+    if (!room) throw new ReservationError('ROOM_NOT_FOUND', 'الغرفة غير موجودة — حدّث القائمة واختر غرفة تانية.', 404);
     // Whole-suite stays take their amounts from the suite-level pricing
     // (computed once above); every other stay is priced per room.
     const suitePerRoom = previewSuitePricing?.perRoom.find((p) => p.roomId === roomId);

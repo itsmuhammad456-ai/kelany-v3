@@ -6,7 +6,7 @@ import multer from 'multer';
 import { getDb, withTransaction } from '../db/database.ts';
 import { STORAGE_BUCKETS, StorageError, getObject, putObject } from '../db/storage.ts';
 import { type AuthedRequest, requireAuth, requirePermission, runIdempotent } from '../middleware/auth.ts';
-import { AccountingError } from '../services/accountingService.ts';
+import { sniffUpload } from '../utils/uploadMagic.ts';
 import {
   closeShift,
   correctPaymentMethod,
@@ -41,10 +41,9 @@ export const shiftRouter = Router();
 const proofUpload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 10 * 1024 * 1024 },
-  fileFilter: (_req, file, cb) => {
-    if (file.mimetype.startsWith('image/')) cb(null, true);
-    else cb(new AccountingError('INVALID_FILE_TYPE', 'صورة إثبات التحويل يجب أن تكون صورة', 400));
-  }
+  // No mimetype filter: the declared type is untrusted either way —
+  // sniffUpload (magic bytes) in the handler is the real gate.
+  fileFilter: (_req, _file, cb) => cb(null, true)
 });
 
 shiftRouter.post(
@@ -57,13 +56,20 @@ shiftRouter.post(
       res.status(400).json({ error: 'VALIDATION_ERROR', message: 'ملف الصورة مطلوب (حقل file)' });
       return;
     }
-    const name = `pay-${Date.now()}-${crypto.randomBytes(6).toString('hex')}.jpg`;
+    // Magic bytes decide, not the declared mimetype/filename: an
+    // SVG/HTML disguised as a photo is rejected here.
+    const sniffed = sniffUpload(req.file.buffer);
+    if (!sniffed) {
+      res.status(400).json({ error: 'INVALID_FILE_TYPE', message: 'صورة إثبات التحويل يجب أن تكون صورة حقيقية بصيغة JPG أو PNG أو WebP' });
+      return;
+    }
+    const name = `pay-${Date.now()}-${crypto.randomBytes(6).toString('hex')}${sniffed.ext}`;
     try {
       const key = await putObject(
         STORAGE_BUCKETS.paymentProofs,
         name,
         req.file.buffer,
-        req.file.mimetype || 'image/jpeg'
+        sniffed.contentType
       );
       res.status(201).json({ path: key });
     } catch (err) {
@@ -105,6 +111,7 @@ function serveUploadFile(bucket: string, allowedExts: string[]) {
       return;
     }
     res.set('Content-Type', obj.contentType);
+    res.set('X-Content-Type-Options', 'nosniff');
     res.set('Content-Disposition', `inline; filename="${name}"`);
     res.send(obj.buffer);
   };

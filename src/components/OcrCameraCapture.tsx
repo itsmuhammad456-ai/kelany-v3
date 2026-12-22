@@ -15,6 +15,7 @@ import {
   type LiveHint,
   type OcrCameraTemplate,
 } from '../lib/ocrCameraCheck';
+import { errMessage } from '../lib/errors';
 
 /**
  * OcrCameraCapture — live in-site camera capture (auto-capture track,
@@ -275,7 +276,7 @@ export function OcrCameraCapture({ lang, templateId, onAccept, onBack }: OcrCame
       if (err instanceof ApiError && err.status === 503) {
         setPhase('busy');
       } else {
-        setMsg((err as Error).message || (ar ? 'تعذّر فحص الصورة — حاول مرة أخرى' : 'Could not check the photo — try again'));
+        setMsg(errMessage(err) || (ar ? 'تعذّر فحص الصورة — حاول مرة أخرى' : 'Could not check the photo — try again'));
         setPhase('live');
         stableTicksRef.current = 0;
       }

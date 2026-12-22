@@ -7,6 +7,7 @@ import { apiFetch, apiUrl, getStoredToken } from '../lib/api';
 import { Pagination, paginate, usePagination, useViewportPerPage } from '../components/Pagination';
 import { OcrScanModal, type OcrConfirmedGuest, type OcrExistingDoc } from '../components/OcrScanModal';
 import { OcrImageLightbox } from '../components/OcrImageLightbox';
+import { errMessage } from '../lib/errors';
 
 /**
  * OcrPage — Track 4 (OCR) WP-6 + WP-7.
@@ -152,7 +153,7 @@ export const OcrPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal: n
       const url = URL.createObjectURL(blob);
       setLightbox({ url, label: ar ? `مستند #${id}` : `Document #${id}` });
     } catch (err) {
-      setMsg((err as Error).message);
+      setMsg(errMessage(err));
     }
   };
 
@@ -166,7 +167,7 @@ export const OcrPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal: n
       loadDocs();
     } catch (err) {
       setMsg(
-        (err as Error).message ||
+        errMessage(err) ||
           (ar ? 'تعذّر حذف المستند — تحقق من أن خادم الحذف متاح' : 'Could not delete the document — check the server delete endpoint')
       );
     } finally {

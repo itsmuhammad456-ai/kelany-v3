@@ -7,6 +7,9 @@ import { apiFetch } from '../lib/api';
 import { policyFromSettings, SENSITIVE_BUTTONS_OFF, type SensitiveButtonPolicy } from '../lib/sensitiveButtons';
 import { fmtMoney } from '../i18n';
 import { downloadCsv } from '../lib/csv';
+import { errMessage } from '../lib/errors';
+import { statusLabel } from '../lib/statusAr';
+import { cairoToday } from '../lib/dates';
 
 type CoaAccount = {
   id: number;
@@ -86,7 +89,6 @@ const TX_ACTIVITY_EN: Record<string, string> = {
   INVENTORY: 'Inventory & maintenance',
   OTHER: 'Other'
 };
-const TX_STATUS_AR: Record<string, string> = { POSTED: 'مؤكد', DRAFT: 'معلق', REVERSED: 'معكوس' };
 
 type TbAccount = {
   id: number;
@@ -534,7 +536,7 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
       setCoaModal(null);
       loadBase();
     } catch (err) {
-      flash((err as Error).message, 'err');
+      flash(errMessage(err), 'err');
     }
   };
 
@@ -546,7 +548,7 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
       setCoaDelete(null);
       loadBase();
     } catch (err) {
-      flash((err as Error).message, 'err');
+      flash(errMessage(err), 'err');
       setCoaDelete(null);
     }
   };
@@ -556,7 +558,7 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
       const res = await apiFetch<ClosePreview>(`/api/accounting/close-preview/${id}`);
       setClosePreview(res);
     } catch (err) {
-      flash((err as Error).message, 'err');
+      flash(errMessage(err), 'err');
     }
   };
 
@@ -568,7 +570,7 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
       setClosePreview(null);
       loadBase();
     } catch (err) {
-      flash((err as Error).message, 'err');
+      flash(errMessage(err), 'err');
     }
   };
 
@@ -578,7 +580,7 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
       flash(ar ? 'تمت إعادة فتح الفترة — قيد الإقفال يبقى كما هو في السجلات' : 'Period reopened — the closing journal stays in the books');
       loadBase();
     } catch (err) {
-      flash((err as Error).message, 'err');
+      flash(errMessage(err), 'err');
     }
   };
 
@@ -640,7 +642,7 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
       loadJournals();
       loadBase();
     } catch (err) {
-      flash((err as Error).message, 'err');
+      flash(errMessage(err), 'err');
     }
   };
 
@@ -660,7 +662,7 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
       loadJournals();
       loadBase();
     } catch (err) {
-      flash((err as Error).message, 'err');
+      flash(errMessage(err), 'err');
     }
   };
 
@@ -707,7 +709,7 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
       setSettleModal(null);
       loadBase();
     } catch (err) {
-      flash((err as Error).message, 'err');
+      flash(errMessage(err), 'err');
     }
   };
 
@@ -987,7 +989,7 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
               <button onClick={exportJournalsCsv} className="px-3 py-1.5 rounded border font-bold flex items-center gap-1"><Download className="w-3.5 h-3.5" /> CSV</button>
               <button onClick={() => window.print()} className="px-3 py-1.5 rounded border font-bold flex items-center gap-1"><Printer className="w-3.5 h-3.5" /> {ar ? 'طباعة' : 'Print'}</button>
               <button
-                onClick={() => setJeNew({ entryDate: new Date().toISOString().slice(0, 10), description: '', referenceNumber: '', lines: [{ accountId: '', debit: '', credit: '', description: '', costCenterId: '' }, { accountId: '', debit: '', credit: '', description: '', costCenterId: '' }] })}
+                onClick={() => setJeNew({ entryDate: cairoToday(), description: '', referenceNumber: '', lines: [{ accountId: '', debit: '', credit: '', description: '', costCenterId: '' }, { accountId: '', debit: '', credit: '', description: '', costCenterId: '' }] })}
                 className="px-3 py-1.5 rounded bg-amber-500 text-slate-950 font-bold flex items-center gap-1"
               >
                 <Plus className="w-3.5 h-3.5" /> {ar ? 'قيد يدوي جديد' : 'New Manual Journal'}
@@ -1018,7 +1020,7 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
                   <div className="flex items-center gap-2">
                     <span className="font-bold">{fmtMoney(je.total_debit, cur)}</span>
                     <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${je.status === 'REVERSED' ? 'bg-rose-100 text-rose-700' : je.status === 'DRAFT' ? 'bg-amber-100 text-amber-800' : 'bg-emerald-100 text-emerald-700'}`}>
-                      {je.status}
+                      {statusLabel(je.status, ar)}
                     </span>
                     <Eye className="w-4 h-4 text-slate-400" />
                   </div>
@@ -1131,7 +1133,7 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
                     <td className="p-2 font-semibold whitespace-nowrap">{t.entry_date}</td>
                     <td className="p-2 whitespace-nowrap">
                       <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${t.status === 'REVERSED' ? 'bg-rose-100 text-rose-700' : t.status === 'DRAFT' ? 'bg-amber-100 text-amber-800' : 'bg-emerald-100 text-emerald-700'}`}>
-                        {ar ? TX_STATUS_AR[t.status] || t.status : t.status}
+                        {statusLabel(t.status, ar)}
                       </span>
                       {t.status === 'DRAFT' && t.pending_age_days !== null && (
                         <span className="ms-1 text-[10px] font-bold text-amber-700 dark:text-amber-300">{ar ? `منذ ${t.pending_age_days} يوم` : `${t.pending_age_days}d ago`}</span>
@@ -1184,7 +1186,7 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
             <div className="col-span-2"><span className="text-slate-500">{ar ? 'البيان: ' : 'Description: '}</span><strong>{txDetail.description}</strong></div>
             <div>
               <span className="text-slate-500">{ar ? 'الحالة: ' : 'Status: '}</span>
-              <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${txDetail.status === 'REVERSED' ? 'bg-rose-100 text-rose-700' : txDetail.status === 'DRAFT' ? 'bg-amber-100 text-amber-800' : 'bg-emerald-100 text-emerald-700'}`}>{ar ? TX_STATUS_AR[txDetail.status] || txDetail.status : txDetail.status}</span>
+              <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${txDetail.status === 'REVERSED' ? 'bg-rose-100 text-rose-700' : txDetail.status === 'DRAFT' ? 'bg-amber-100 text-amber-800' : 'bg-emerald-100 text-emerald-700'}`}>{statusLabel(txDetail.status, ar)}</span>
             </div>
             {txDetail.reversal_of_entry_id && <div><span className="text-slate-500">{ar ? 'عكس للقيد رقم: ' : 'Reverses entry: '}</span><strong>#{txDetail.reversal_of_entry_id}</strong></div>}
           </div>
@@ -1795,7 +1797,7 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
                   <td className="p-2.5">{inv.issue_date}</td>
                   <td className="p-2.5 text-end font-bold">{fmtMoney(inv.total_amount, cur)}</td>
                   <td className="p-2.5 text-end text-emerald-600">{fmtMoney(inv.paid_amount, cur)}</td>
-                  <td className="p-2.5 font-bold">{inv.status}</td>
+                  <td className="p-2.5 font-bold">{statusLabel(inv.status, ar)}</td>
                 </tr>
               ))}
             </tbody>
@@ -1885,11 +1887,11 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
             <div><span className="text-slate-500">{ar ? 'أنشئ بواسطة: ' : 'Created by: '}</span><strong>{jeDetail.created_by_name || '—'}</strong></div>
             {jeDetail.created_at && <div><span className="text-slate-500">{ar ? 'أُنشئ: ' : 'Created: '}</span><strong>{jeDetail.created_at}</strong></div>}
             {jeDetail.approved_by_name && <div><span className="text-slate-500">{ar ? 'اعتمد بواسطة: ' : 'Approved by: '}</span><strong>{jeDetail.approved_by_name}</strong></div>}
-            {jeDetail.approval_request_number && <div><span className="text-slate-500">{ar ? 'طلب الاعتماد: ' : 'Approval request: '}</span><strong>{jeDetail.approval_request_number}{jeDetail.approval_status ? ` (${jeDetail.approval_status})` : ''}</strong></div>}
+            {jeDetail.approval_request_number && <div><span className="text-slate-500">{ar ? 'طلب الاعتماد: ' : 'Approval request: '}</span><strong>{jeDetail.approval_request_number}{jeDetail.approval_status ? ` (${statusLabel(jeDetail.approval_status, ar)})` : ''}</strong></div>}
             <div className="col-span-2"><span className="text-slate-500">{ar ? 'البيان: ' : 'Description: '}</span><strong>{jeDetail.description}</strong></div>
             <div>
               <span className="text-slate-500">{ar ? 'الحالة: ' : 'Status: '}</span>
-              <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${jeDetail.status === 'REVERSED' ? 'bg-rose-100 text-rose-700' : 'bg-emerald-100 text-emerald-700'}`}>{jeDetail.status}</span>
+              <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${jeDetail.status === 'REVERSED' ? 'bg-rose-100 text-rose-700' : 'bg-emerald-100 text-emerald-700'}`}>{statusLabel(jeDetail.status, ar)}</span>
             </div>
             {jeDetail.reversal_of_entry_id && <div><span className="text-slate-500">{ar ? 'عكس للقيد رقم: ' : 'Reverses entry: '}</span><strong>#{jeDetail.reversal_of_entry_id}</strong></div>}
           </div>

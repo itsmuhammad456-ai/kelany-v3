@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { AlertTriangle, CheckCircle2, LogIn, X } from 'lucide-react';
 import type { Lang } from '../../types';
 import { apiFetch } from '../../lib/api';
+import { errMessage } from '../../lib/errors';
 
 /**
  * «تسجيل وصول الآن» (batch C item 1) — opens the EXISTING check-in
@@ -83,7 +84,7 @@ export const CheckInNowModal: React.FC<{
       onDone();
       onClose();
     } catch (e: unknown) {
-      const msg = (e as Error).message || '';
+      const msg = errMessage(e) || '';
       setError(
         doneLabels.length > 0
           ? (ar

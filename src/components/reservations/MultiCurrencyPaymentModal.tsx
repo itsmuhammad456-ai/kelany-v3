@@ -8,6 +8,8 @@ import { resolveCashContainer, methodAvailableForCurrency, CASH_CONTEXTS, type C
 import { fmtMoney } from '../../i18n';
 import { MethodButtons, needsProof, METHOD_OPTIONS, type MethodChoice } from '../payments/MethodButtons';
 import { ProofCapture } from '../payments/ProofCapture';
+import { errMessage } from '../../lib/errors';
+import { cairoToday } from '../../lib/dates';
 
 interface PaymentPart {
   key: number;
@@ -131,7 +133,7 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
   open, lang, baseCurrency, bookingId, bookingNumber, guestId, stayId, balanceDue, containers, defaultAmount, canOverrideFx = false, context = 'BOOKING', onClose, onSuccess
 }) => {
   const ar = lang === 'ar';
-  const todayStr = new Date().toISOString().slice(0, 10);
+  const todayStr = cairoToday();
   /** The context box code + Arabic label for the read-only cash
    *  destination line («يُسجَّل في: النقدية المشتركة — الإقامة»). */
   const contextBoxCode = CASH_CONTEXTS[context].boxCode;
@@ -547,7 +549,7 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
       onClose();
     } catch (e: unknown) {
       // Surface the server's Arabic message verbatim.
-      setError((e as Error).message);
+      setError(errMessage(e));
     } finally {
       setSubmitting(false);
     }

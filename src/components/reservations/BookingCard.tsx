@@ -7,6 +7,7 @@ import { fmtMoney } from '../../i18n';
 import { confirmedCollectedOf, guestDueOf, isGuestSettled } from '../../lib/guestDue';
 import { apiFetch } from '../../lib/api';
 import { tentativeDeadlineLabel } from '../../lib/bookingConfirmation';
+import { errMessage } from '../../lib/errors';
 
 export interface PendingRateRequest {
   stayId?: number;
@@ -831,7 +832,7 @@ export const BookingCard: React.FC<BookingCardProps> = ({
       });
       onStatusChanged?.(booking);
     } catch (e: unknown) {
-      setTentativeError((e as Error).message);
+      setTentativeError(errMessage(e));
     } finally {
       setConfirmingTentative(false);
     }
@@ -844,7 +845,7 @@ export const BookingCard: React.FC<BookingCardProps> = ({
   // an EGP hotel used to show USD amounts with no "USD" label at all.
   const cur = booking.currency || currency;
 
-  const statusMeta = BOOKING_STATUS_META[booking.status] || BOOKING_STATUS_META.CONFIRMED;
+  const statusMeta = BOOKING_STATUS_META[booking.status] || { ar: 'حالة غير معروفة', en: 'Unknown status', cls: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300' };
   const activeStays = booking.stays.filter(s => s.status !== 'CANCELLED');
   const displayStays = activeStays.length > 0 ? activeStays : booking.stays;
   const firstStay = displayStays[0];

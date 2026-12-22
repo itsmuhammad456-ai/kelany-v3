@@ -6,6 +6,8 @@ import type { HotelProperty, Lang } from '../types';
 import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
 import { Pagination, paginate, usePagination, useViewportPerPage } from '../components/Pagination';
+import { errMessage } from '../lib/errors';
+import { statusLabel } from '../lib/statusAr';
 
 export const InventoryPage: React.FC<{ lang: Lang; property: HotelProperty | null; refreshSignal: number }> = ({
   lang,
@@ -35,8 +37,11 @@ export const InventoryPage: React.FC<{ lang: Lang; property: HotelProperty | nul
   const [poQty, setPoQty] = useState('10');
   const [poCost, setPoCost] = useState('100');
   const [msg, setMsg] = useState('');
+  const [loadError, setLoadError] = useState('');
 
   const load = async () => {
+    setLoadError('');
+    try {
     const res = await apiFetch<NonNullable<typeof data>>('/api/inventory/overview');
     setData(res);
     if (res.warehouses[0]) {
@@ -48,6 +53,10 @@ export const InventoryPage: React.FC<{ lang: Lang; property: HotelProperty | nul
       setPoItemId(res.items[0].id);
     }
     if (res.suppliers[0]) setPoSupId(res.suppliers[0].id);
+    } catch (e) {
+      // Never a stuck «Loading...»: Arabic error + retry.
+      setLoadError(errMessage(e));
+    }
   };
 
   useEffect(() => {
@@ -73,7 +82,7 @@ export const InventoryPage: React.FC<{ lang: Lang; property: HotelProperty | nul
       setMsg(lang === 'ar' ? 'تم تسجيل الحركة المخزنية وتحديث التكلفة' : 'Movement recorded');
       load();
     } catch (err) {
-      setMsg((err as Error).message);
+      setMsg(errMessage(err));
     }
   };
 
@@ -92,7 +101,7 @@ export const InventoryPage: React.FC<{ lang: Lang; property: HotelProperty | nul
       setMsg(`${lang === 'ar' ? 'تم إنشاء أمر الشراء' : 'Created PO'}: ${r.poNumber}`);
       load();
     } catch (err) {
-      setMsg((err as Error).message);
+      setMsg(errMessage(err));
     }
   };
 
@@ -107,7 +116,7 @@ export const InventoryPage: React.FC<{ lang: Lang; property: HotelProperty | nul
       setMsg(`${lang === 'ar' ? 'تم الاستلام وإصدار فاتورة مشتريات' : 'Received & Invoiced'}: ${r.invoiceNumber}`);
       load();
     } catch (err) {
-      setMsg((err as Error).message);
+      setMsg(errMessage(err));
     }
   };
 
@@ -116,7 +125,13 @@ export const InventoryPage: React.FC<{ lang: Lang; property: HotelProperty | nul
   const balPager = usePagination(data?.balances.length || 0, invPerPage, data?.balances.length || 0);
   const poPager = usePagination(data?.purchaseOrders.length || 0, invPerPage, data?.purchaseOrders.length || 0);
 
-  if (!data) return <div className="p-4 text-xs text-slate-500">Loading...</div>;
+  if (!data && loadError) return (
+    <div className="p-4 text-xs space-y-2">
+      <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-200 font-bold">{lang === 'ar' ? 'تعذّر تحميل المخازن — ' : 'Could not load inventory — '}{loadError}</div>
+      <button onClick={() => void load()} className="px-3 py-1.5 rounded-lg bg-slate-900 text-white font-bold">{lang === 'ar' ? 'إعادة المحاولة' : 'Retry'}</button>
+    </div>
+  );
+  if (!data) return <div className="p-4 text-xs text-slate-500">{lang === 'ar' ? 'جارٍ تحميل المخازن…' : 'Loading inventory…'}</div>;
 
   return (
     <div className="h-full flex flex-col gap-3 overflow-x-hidden overflow-y-auto lg:overflow-hidden">
@@ -138,11 +153,11 @@ export const InventoryPage: React.FC<{ lang: Lang; property: HotelProperty | nul
               {data.items.map((it) => <option key={it.id} value={it.id}>{it.name_ar}</option>)}
             </select>
             <select value={movType} onChange={(e) => setMovType(e.target.value)} className="px-2 py-1.5 rounded border bg-white dark:bg-slate-800">
-              <option value="RECEIPT">RECEIPT</option>
-              <option value="ISSUE">ISSUE</option>
-              <option value="WASTE">WASTE</option>
-              <option value="ADJUSTMENT">ADJUSTMENT</option>
-              <option value="RETURN_SUPPLIER">RETURN_SUPPLIER</option>
+              <option value="RECEIPT">{statusLabel('RECEIPT', lang === 'ar')}</option>
+              <option value="ISSUE">{statusLabel('ISSUE', lang === 'ar')}</option>
+              <option value="WASTE">{statusLabel('WASTE', lang === 'ar')}</option>
+              <option value="ADJUSTMENT">{statusLabel('ADJUSTMENT', lang === 'ar')}</option>
+              <option value="RETURN_SUPPLIER">{statusLabel('RETURN_SUPPLIER', lang === 'ar')}</option>
             </select>
             {(movType === 'RECEIPT' || movType === 'RETURN_SUPPLIER') && (
               <select value={movSupId} onChange={(e) => setMovSupId(e.target.value === '' ? '' : Number(e.target.value))} className="px-2 py-1.5 rounded border bg-white dark:bg-slate-800">
@@ -150,7 +165,7 @@ export const InventoryPage: React.FC<{ lang: Lang; property: HotelProperty | nul
                 {data.suppliers.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
               </select>
             )}
-            <input type="number" step="0.01" value={qty} onChange={(e) => setQty(e.target.value)} placeholder="Qty" className="px-2 py-1.5 rounded border bg-white dark:bg-slate-800" required />
+            <input type="number" step="0.01" value={qty} onChange={(e) => setQty(e.target.value)} placeholder={lang === 'ar' ? 'الكمية' : 'Qty'} className="px-2 py-1.5 rounded border bg-white dark:bg-slate-800" required />
             <input type="number" step="0.01" value={cost} onChange={(e) => setCost(e.target.value)} placeholder={lang === 'ar' ? 'التكلفة' : 'Cost'} className="px-2 py-1.5 rounded border bg-white dark:bg-slate-800" />
           </div>
           <button className="px-3.5 py-1.5 rounded bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 font-bold flex items-center gap-1">
@@ -170,8 +185,8 @@ export const InventoryPage: React.FC<{ lang: Lang; property: HotelProperty | nul
             <select value={poItemId} onChange={(e) => setPoItemId(Number(e.target.value))} className="px-2 py-1.5 rounded border bg-white dark:bg-slate-800">
               {data.items.map((it) => <option key={it.id} value={it.id}>{it.name_ar}</option>)}
             </select>
-            <input type="number" step="0.01" value={poQty} onChange={(e) => setPoQty(e.target.value)} placeholder="Qty" className="px-2 py-1.5 rounded border bg-white dark:bg-slate-800" required />
-            <input type="number" step="0.01" value={poCost} onChange={(e) => setPoCost(e.target.value)} placeholder="Unit Cost" className="px-2 py-1.5 rounded border bg-white dark:bg-slate-800" required />
+            <input type="number" step="0.01" value={poQty} onChange={(e) => setPoQty(e.target.value)} placeholder={lang === 'ar' ? 'الكمية' : 'Qty'} className="px-2 py-1.5 rounded border bg-white dark:bg-slate-800" required />
+            <input type="number" step="0.01" value={poCost} onChange={(e) => setPoCost(e.target.value)} placeholder={lang === 'ar' ? 'تكلفة الوحدة' : 'Unit Cost'} className="px-2 py-1.5 rounded border bg-white dark:bg-slate-800" required />
           </div>
           <button className="px-3.5 py-1.5 rounded bg-amber-500 text-slate-950 font-bold">{lang === 'ar' ? 'إنشاء أمر الشراء' : 'Create PO'}</button>
         </form>
@@ -210,7 +225,7 @@ export const InventoryPage: React.FC<{ lang: Lang; property: HotelProperty | nul
           <table className="w-full text-xs">
             <thead className="bg-slate-50 dark:bg-slate-800">
               <tr>
-                <th className="p-2 text-start">PO #</th>
+                <th className="p-2 text-start">{lang === 'ar' ? 'رقم أمر الشراء' : 'PO #'}</th>
                 <th className="p-2 text-start">{lang === 'ar' ? 'المورد' : 'Supplier'}</th>
                 <th className="p-2 text-end">{lang === 'ar' ? 'الإجمالي' : 'Total'}</th>
                 <th className="p-2 text-start">{lang === 'ar' ? 'الإجراء' : 'Action'}</th>
@@ -228,7 +243,7 @@ export const InventoryPage: React.FC<{ lang: Lang; property: HotelProperty | nul
                         {lang === 'ar' ? 'استلام وفوترة' : 'Receive'}
                       </button>
                     ) : (
-                      <span className="text-emerald-600 font-bold">RECEIVED</span>
+                      <span className="text-emerald-600 font-bold">{statusLabel(po.status, lang === 'ar')}</span>
                     )}
                   </td>
                 </tr>

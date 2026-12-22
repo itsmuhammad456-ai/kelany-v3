@@ -34,9 +34,35 @@ export function canViewSalaries(user: AuthUser): boolean {
   );
 }
 
+export function isHrManager(user: AuthUser): boolean {
+  return user.roleCode === 'HOTEL_MANAGER' || user.roleCode === 'SYSTEM_ADMIN';
+}
+
+function maskTail(value: unknown): string {
+  const s = String(value ?? '').trim();
+  if (!s) return s;
+  return `••••${s.slice(-4)}`;
+}
+
+/**
+ * Employee national ID + phone are manager-only. An hr.view caller
+ * (non-manager) sees only the last 4 digits — enough to recognise a
+ * file, never enough to copy the number. Applied on every employee
+ * read path (list, detail, legacy overview).
+ */
+export function maskEmployeePii<T extends Record<string, unknown>>(row: T, user: AuthUser): T {
+  if (isHrManager(user)) return row;
+  const copy: Record<string, unknown> = { ...row };
+  if ('national_id' in copy) copy.national_id = maskTail(copy.national_id);
+  if ('phone' in copy) copy.phone = maskTail(copy.phone);
+  copy.pii_masked = true;
+  return copy as T;
+}
+
 export function stripSalaryFields<T extends Record<string, unknown>>(row: T, user: AuthUser): T {
-  if (canViewSalaries(user)) return row;
-  const copy = { ...row };
+  const masked = maskEmployeePii(row, user);
+  if (canViewSalaries(user)) return masked;
+  const copy = { ...masked };
   delete copy.base_salary;
   delete copy.allowances_json;
   delete copy.gross_salary;
@@ -625,11 +651,11 @@ export async function updateEmployee(
     input.fullName !== undefined ? String(input.fullName) : before.full_name,
     input.department !== undefined ? String(input.department) : before.department,
     input.jobTitle !== undefined ? String(input.jobTitle) : before.job_title,
-    input.phone !== undefined ? String(input.phone) : before.phone,
+    input.phone !== undefined && !String(input.phone).includes('•') ? String(input.phone) : before.phone,
     input.hireDate !== undefined ? String(input.hireDate) : before.hire_date,
     nextBase,
     sched.shiftName,
-    input.nationalId !== undefined ? String(input.nationalId) : before.national_id,
+    input.nationalId !== undefined && !String(input.nationalId).includes('•') ? String(input.nationalId) : before.national_id,
     nextAllowancesJson,
     salaryChanged ? effectiveFrom : before.salary_effective_from,
     input.userId !== undefined ? (input.userId === null ? null : Number(input.userId)) : before.user_id,
@@ -892,7 +918,7 @@ export async function getEmployeeDetail(db: Db, propertyId: number, employeeId: 
         | undefined)
     : null;
   const out: Record<string, unknown> = {
-    ...emp,
+    ...maskEmployeePii(emp as unknown as Record<string, unknown>, viewer),
     user,
     buffetBalance: await staffBuffetBalance(db, propertyId, employeeId),
     pointsTotal: await pointsTotal(db, propertyId, employeeId),

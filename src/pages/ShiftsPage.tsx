@@ -8,6 +8,8 @@ import { fmtMoney } from '../i18n';
 import { Pagination } from '../components/Pagination';
 import { EnvelopeModal, type EnvelopeData } from './frontdesk/EnvelopeModal';
 import { CustodyHandoverModal } from './frontdesk/CustodyHandoverModal';
+import { errMessage } from '../lib/errors';
+import { cairoToday } from '../lib/dates';
 
 // Custody ledger row (migration 045).
 interface HandoverRow {
@@ -113,7 +115,7 @@ export const ShiftsPage: React.FC<ShiftsPageProps> = ({ lang, user, property, re
   const perms = new Set(user.permissions);
   const canOpen = perms.has('shifts.open');
   const canReceive = perms.has('shifts.receive');
-  const todayStr = new Date().toISOString().slice(0, 10);
+  const todayStr = cairoToday();
 
   const [current, setCurrent] = useState<ShiftListRow | null>(null);
   const [currentEnv, setCurrentEnv] = useState<EnvelopeData | null>(null);
@@ -179,7 +181,7 @@ export const ShiftsPage: React.FC<ShiftsPageProps> = ({ lang, user, property, re
         setCurrentEnv(null);
       }
     } catch (e: unknown) {
-      setError((e as Error).message);
+      setError(errMessage(e));
     } finally {
       setLoading(false);
     }
@@ -211,7 +213,7 @@ export const ShiftsPage: React.FC<ShiftsPageProps> = ({ lang, user, property, re
       setMsg(ar ? 'تم قبول تسليم العهدة — العهدة الآن باسم المستلم' : 'Custody handover accepted — the custody is now in the recipient’s name');
       await loadHandovers();
     } catch (e: unknown) {
-      setMsg((e as Error).message);
+      setMsg(errMessage(e));
     } finally {
       setBusy(false);
     }
@@ -237,7 +239,7 @@ export const ShiftsPage: React.FC<ShiftsPageProps> = ({ lang, user, property, re
       setMsg(ar ? 'تم فتح الوردية — كل عملية تُسجَّل الآن تبقى معلّقة حتى يستلمها المدير' : 'Shift opened — every operation recorded now stays pending until the manager receives it');
       await load();
     } catch (e: unknown) {
-      setMsg((e as Error).message);
+      setMsg(errMessage(e));
     } finally {
       setBusy(false);
     }
@@ -262,7 +264,7 @@ export const ShiftsPage: React.FC<ShiftsPageProps> = ({ lang, user, property, re
       setMsg(ar ? 'أُغلقت الوردية — افتح الظرف لمراجعة العمليات واستلامها' : 'Shift closed — open the envelope to review and receive the operations');
       await load();
     } catch (e: unknown) {
-      setMsg((e as Error).message);
+      setMsg(errMessage(e));
     } finally {
       setBusy(false);
     }
@@ -299,7 +301,7 @@ export const ShiftsPage: React.FC<ShiftsPageProps> = ({ lang, user, property, re
       setMsg(ar ? `أُغلقت ${res.closed.length} وردية قديمة — ${summary}` : `Closed ${res.closed.length} old shift(s) — ${summary}`);
       await load();
     } catch (e: unknown) {
-      setMsg((e as Error).message);
+      setMsg(errMessage(e));
     } finally {
       setBusy(false);
     }

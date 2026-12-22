@@ -6,6 +6,8 @@ import { fmtMoney } from '../i18n';
 import { policyFromSettings, SENSITIVE_BUTTONS_OFF, showSensitiveButton, type SensitiveButtonPolicy } from '../lib/sensitiveButtons';
 import { containerLabel, containersForCurrency, fetchContainers, type ContainerOption } from '../lib/containers';
 import { Pagination, paginate, usePagination, useViewportPerPage } from '../components/Pagination';
+import { errMessage } from '../lib/errors';
+import { cairoToday } from '../lib/dates';
 
 // Popup modal (the house style: management screens use popups, not inline forms).
 const PopupModal: React.FC<{ title: string; onClose: () => void; children: React.ReactNode }> = ({ title, onClose, children }) => (
@@ -136,7 +138,7 @@ export const LaundryPage: React.FC<{ lang: Lang; property: HotelProperty | null;
    *  folio — the server reserves the balance at creation (409 when
    *  the credit does not cover it). */
   const [newBillingMode, setNewBillingMode] = useState<'ROOM_CHARGE' | 'GUEST_CREDIT'>('ROOM_CHARGE');
-  const [newExpected, setNewExpected] = useState(() => new Date().toISOString().slice(0, 10));
+  const [newExpected, setNewExpected] = useState(() => cairoToday());
   const [newRows, setNewRows] = useState<Array<{ serviceId: number; qty: string }>>([{ serviceId: 0, qty: '1' }]);
   const [stepModal, setStepModal] = useState<null | { order: LaundryOrder; next: string }>(null);
   const [cancelModal, setCancelModal] = useState<null | { order: LaundryOrder }>(null);
@@ -192,7 +194,7 @@ export const LaundryPage: React.FC<{ lang: Lang; property: HotelProperty | null;
       );
       load();
     } catch (err) {
-      setMsg((err as Error).message);
+      setMsg(errMessage(err));
     }
   };
 
@@ -205,7 +207,7 @@ export const LaundryPage: React.FC<{ lang: Lang; property: HotelProperty | null;
       setMsg(`${order.order_number}: ${LAUNDRY_STATUS_AR[status] || status}`);
       load();
     } catch (err) {
-      setMsg((err as Error).message);
+      setMsg(errMessage(err));
     }
   };
 
@@ -233,7 +235,7 @@ export const LaundryPage: React.FC<{ lang: Lang; property: HotelProperty | null;
       setPriceModal(null);
       load();
     } catch (err) {
-      setMsg((err as Error).message);
+      setMsg(errMessage(err));
     }
   };
 
@@ -245,7 +247,7 @@ export const LaundryPage: React.FC<{ lang: Lang; property: HotelProperty | null;
       setPriceDelete(null);
       load();
     } catch (err) {
-      setMsg((err as Error).message);
+      setMsg(errMessage(err));
     }
   };
 
@@ -905,7 +907,7 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
   const [containers, setContainers] = useState<ContainerOption[]>([]);
   const [containerId, setContainerId] = useState('');
   const [customerName, setCustomerName] = useState('');
-  const [tourDate, setTourDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [tourDate, setTourDate] = useState(() => cairoToday());
   const [adults, setAdults] = useState('2');
   const [children, setChildren] = useState('0');
   const [msg, setMsg] = useState('');
@@ -922,14 +924,14 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
     const d = new Date();
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-01`;
   });
-  const [reportTo, setReportTo] = useState(() => new Date().toISOString().slice(0, 10));
+  const [reportTo, setReportTo] = useState(() => cairoToday());
   const [reportSupplier, setReportSupplier] = useState('');
   const [reportTour, setReportTour] = useState('');
   const [settlements, setSettlements] = useState<TourSettlementData[]>([]);
   const [settleRow, setSettleRow] = useState<TourControlRow | null>(null);
   const [settleAmount, setSettleAmount] = useState('');
   const [settleContainer, setSettleContainer] = useState('');
-  const [settleDate, setSettleDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [settleDate, setSettleDate] = useState(() => cairoToday());
   const [settleNote, setSettleNote] = useState('');
   const [settleMsg, setSettleMsg] = useState('');
 
@@ -996,7 +998,7 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
       setSettleRow(null);
       loadControl().catch(() => undefined);
     } catch (err) {
-      setSettleMsg((err as Error).message);
+      setSettleMsg(errMessage(err));
     }
   };
 
@@ -1052,7 +1054,7 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
       );
       load();
     } catch (err) {
-      setMsg((err as Error).message);
+      setMsg(errMessage(err));
     }
   };
 

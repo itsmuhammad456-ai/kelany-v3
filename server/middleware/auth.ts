@@ -89,14 +89,14 @@ export async function requireAuth(req: AuthedRequest, res: Response, next: NextF
   }
 
   if (!token) {
-    res.status(401).json({ error: 'UNAUTHENTICATED', message: 'Authentication token required' });
+    res.status(401).json({ error: 'UNAUTHENTICATED', message: 'انتهت الجلسة — سجّل الدخول من جديد.' });
     return;
   }
 
   const db = getDb();
   const user = await getAuthUserByToken(db, token);
   if (!user) {
-    res.status(401).json({ error: 'SESSION_EXPIRED', message: 'Invalid or expired session' });
+    res.status(401).json({ error: 'SESSION_EXPIRED', message: 'انتهت الجلسة — سجّل الدخول من جديد.' });
     return;
   }
 
@@ -108,7 +108,7 @@ export async function requireAuth(req: AuthedRequest, res: Response, next: NextF
 export function requirePermission(...requiredPerms: string[]) {
   return (req: AuthedRequest, res: Response, next: NextFunction): void => {
     if (!req.user) {
-      res.status(401).json({ error: 'UNAUTHENTICATED', message: 'Authentication required' });
+      res.status(401).json({ error: 'UNAUTHENTICATED', message: 'انتهت الجلسة — سجّل الدخول من جديد.' });
       return;
     }
     const hasAny = requiredPerms.some((p) => req.user!.permissions.includes(p));

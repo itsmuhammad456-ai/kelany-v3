@@ -7,6 +7,7 @@ import { containerLabel, containersForCurrency, fetchContainers, type ContainerO
 import { Pagination, paginate, usePagination, useViewportPerPage } from '../components/Pagination';
 import { SofPaymentModal, type SofPayMethod, type SofPayResult } from '../components/SofPaymentModal';
 import { PrintModal } from '../components/PrintModal';
+import { errMessage } from '../lib/errors';
 
 // ===== HOTEL BUFFET / RESTAURANT CASHIER =====
 // Layout copied from the "سيوف POS" cashier screenshot Muhammad sent,
@@ -344,7 +345,7 @@ export const FbPage: React.FC<{
         lines: d.order.lines.map((l) => ({ name: ar ? l.name_ar : l.name_en, qty: Number(l.quantity), total: Number(l.line_total) }))
       });
     } catch (err) {
-      setMsg((err as Error).message);
+      setMsg(errMessage(err));
     }
   };
   const startKotPrep = async () => {
@@ -355,7 +356,7 @@ export const FbPage: React.FC<{
       setKotModal(null);
       await load();
     } catch (err) {
-      setMsg((err as Error).message);
+      setMsg(errMessage(err));
     }
   };
   // Partial refund (P2-10): return part of what was collected for an
@@ -388,7 +389,7 @@ export const FbPage: React.FC<{
       setRefundModal(null);
       await load();
     } catch (err) {
-      setMsg((err as Error).message);
+      setMsg(errMessage(err));
     }
   };  const [editOrderModal, setEditOrderModal] = useState<null | { order: PosOrder }>(null);
   const [editLines, setEditLines] = useState<Record<number, number>>({});
@@ -410,7 +411,7 @@ export const FbPage: React.FC<{
       setEditOrderModal(null);
       await load();
     } catch (err) {
-      setMsg((err as Error).message);
+      setMsg(errMessage(err));
     }
   };
   const [creditFilter, setCreditFilter] = useState<'ALL' | 'OPEN' | 'CLOSED'>('ALL');
@@ -586,7 +587,7 @@ export const FbPage: React.FC<{
       setActiveKey(`credit:${r.id}`);
       setTab('order-guest');
     } catch (err) {
-      setMsg((err as Error).message);
+      setMsg(errMessage(err));
     }
   };
   // Sof-style pay window result: method already mapped to a Kelany
@@ -636,7 +637,7 @@ export const FbPage: React.FC<{
         total, paidShown, 0, Math.max(0, Number((total - paidShown).toFixed(2)))
       );
     } catch (err) {
-      setMsg((err as Error).message);
+      setMsg(errMessage(err));
     }
   };
   const submitCreditPay = async (r: SofPayResult) => {
@@ -676,7 +677,7 @@ export const FbPage: React.FC<{
       await loadCredit();
     } catch (err) {
       beep('warn');
-      setMsg((err as Error).message);
+      setMsg(errMessage(err));
     }
   };
   // Per-order pay (migration 017): the guest pays ONE order now and
@@ -763,7 +764,7 @@ export const FbPage: React.FC<{
       await load();
     } catch (err) {
       beep('warn');
-      setMsg((err as Error).message);
+      setMsg(errMessage(err));
     }
   };
   // Pay the whole card's BUFFET remaining: the server splits it FIFO
@@ -827,7 +828,7 @@ export const FbPage: React.FC<{
       await load();
     } catch (err) {
       beep('warn');
-      setMsg((err as Error).message);
+      setMsg(errMessage(err));
     }
   };
   const closeCreditCard = async (card: CreditCard) => {
@@ -836,7 +837,7 @@ export const FbPage: React.FC<{
       setMsg(ar ? `تم إغلاق كارت العميل ${card.nameAr} ونقله إلى الأرشيف` : `Credit card for ${card.nameAr} closed and archived`);
       await loadCredit();
     } catch (err) {
-      setMsg((err as Error).message);
+      setMsg(errMessage(err));
     }
   };
   const openOrderForCredit = (card: CreditCard) => {
@@ -877,13 +878,13 @@ export const FbPage: React.FC<{
     setStockCounts(r.counts);
   };
   useEffect(() => {
-    if (tab === 'menu' || tab === 'stock') loadManage().catch((e) => setMsg((e as Error).message));
+    if (tab === 'menu' || tab === 'stock') loadManage().catch((e) => setMsg(errMessage(e)));
     if ((tab === 'order-guest' || tab === 'order-staff') && employees.length === 0) loadManage().catch(() => undefined);
     if (tab === 'order-guest' || tab === 'order-staff') loadQuickPicks();
     if (tab === 'staff' || tab === 'cards') loadStaff().catch(() => undefined);
-    if (tab === 'treasury') loadTreasury().catch((e) => setMsg((e as Error).message));
-    if (tab === 'log') loadLog().catch((e) => setMsg((e as Error).message));
-    if (tab === 'manager') { loadManager(mgrFrom || undefined, mgrTo || undefined).catch((e) => setMsg((e as Error).message)); loadExceptions(mgrFrom || undefined, mgrTo || undefined).catch(() => undefined); loadShifts().catch(() => undefined); loadCheckedOutDue(mgrFrom || undefined, mgrTo || undefined).catch(() => undefined); }
+    if (tab === 'treasury') loadTreasury().catch((e) => setMsg(errMessage(e)));
+    if (tab === 'log') loadLog().catch((e) => setMsg(errMessage(e)));
+    if (tab === 'manager') { loadManager(mgrFrom || undefined, mgrTo || undefined).catch((e) => setMsg(errMessage(e))); loadExceptions(mgrFrom || undefined, mgrTo || undefined).catch(() => undefined); loadShifts().catch(() => undefined); loadCheckedOutDue(mgrFrom || undefined, mgrTo || undefined).catch(() => undefined); }
     if (tab === 'stock') loadCounts().catch(() => undefined);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab]);
@@ -968,7 +969,7 @@ export const FbPage: React.FC<{
       await load();
     } catch (err) {
       beep('warn');
-      setMsg((err as Error).message);
+      setMsg(errMessage(err));
     }
   };
   // Split order entries: guest orders (room cards) and staff/manager
@@ -1191,7 +1192,7 @@ export const FbPage: React.FC<{
       setTab(isStaff ? 'staff' : isWalkIn ? 'archive' : 'cards');
     } catch (err) {
       beep('warn');
-      setMsg((err as Error).message);
+      setMsg(errMessage(err));
     }
   };
 
@@ -1233,7 +1234,7 @@ export const FbPage: React.FC<{
       if (kind === 'close') setTab('archive');
       load();
     } catch (err) {
-      setMsg((err as Error).message);
+      setMsg(errMessage(err));
     }
   };
 
@@ -1293,7 +1294,7 @@ export const FbPage: React.FC<{
       setMenuModal(null);
       setMsg(ar ? 'تم حفظ الصنف' : 'Menu item saved');
       await loadManage();
-    } catch (err) { setMsg((err as Error).message); }
+    } catch (err) { setMsg(errMessage(err)); }
   };
   const openRecipeModal = (item: ManageMenuItem) => {
     setRecipeRows(item.ingredients.map((g) => ({ inventoryItemId: String(g.inventory_item_id), quantity: String(g.quantity) })));
@@ -1308,7 +1309,7 @@ export const FbPage: React.FC<{
       setRecipeModal(null);
       setMsg(`${ar ? 'تم حفظ الوصفة — التكلفة الجديدة:' : 'Recipe saved — new cost:'} ${fmtMoney(r.cost, cur)}`);
       await loadManage();
-    } catch (err) { setMsg((err as Error).message); }
+    } catch (err) { setMsg(errMessage(err)); }
   };
   const saveStockMovement = async (kind: 'RECEIPT' | 'ISSUE' | 'ADJUSTMENT' | 'WASTE') => {
     if (!stockModal) return;
@@ -1331,7 +1332,7 @@ export const FbPage: React.FC<{
       setStockModal(null);
       setMsg(ar ? 'تم تسجيل الحركة المخزنية' : 'Stock movement recorded');
       await loadManage();
-    } catch (err) { setMsg((err as Error).message); }
+    } catch (err) { setMsg(errMessage(err)); }
   };
   const saveStaffPay = async (r: SofPayResult) => {
     if (!staffPayModal) return;
@@ -1363,7 +1364,7 @@ export const FbPage: React.FC<{
       }
       setStaffPayModal(null);
       await loadStaff();
-    } catch (err) { setMsg((err as Error).message); }
+    } catch (err) { setMsg(errMessage(err)); }
   };
   const settleStaff = async (employeeId?: number) => {
     try {
@@ -1381,7 +1382,7 @@ export const FbPage: React.FC<{
       );
       await loadStaff();
       if (tab === 'treasury') await loadTreasury();
-    } catch (err) { setMsg((err as Error).message); }
+    } catch (err) { setMsg(errMessage(err)); }
   };
   const saveFbSettlement = async () => {
     const amt = Number(fbSettleForm.amount || 0);
@@ -1394,7 +1395,7 @@ export const FbPage: React.FC<{
       setFbSettleForm({ amount: '', notes: '' });
       setMsg(`${ar ? 'تمت تسوية البوفيه' : 'Buffet settled'} ${r.settlementNumber} — ${ar ? 'رصيد خزينة البوفيه:' : 'Buffet wallet:'} ${fmtMoney(r.fromBalance, cur)} • ${ar ? 'رصيد الخزينة الرئيسية:' : 'Main treasury:'} ${fmtMoney(r.toBalance, cur)}`);
       await loadTreasury();
-    } catch (err) { setMsg((err as Error).message); }
+    } catch (err) { setMsg(errMessage(err)); }
   };
 
   // ===== Stock transfer between locations (fridge <-> storage) =====
@@ -1429,7 +1430,7 @@ export const FbPage: React.FC<{
       setTransferModal(null);
       setMsg(ar ? 'تم النقل بين المخزنين' : 'Transfer recorded');
       await loadManage();
-    } catch (err) { setMsg((err as Error).message); }
+    } catch (err) { setMsg(errMessage(err)); }
   };
   // ===== Quick stock count =====
   const saveStockCount = async () => {
@@ -1449,7 +1450,7 @@ export const FbPage: React.FC<{
       );
       await loadCounts();
       await loadManage();
-    } catch (err) { setMsg((err as Error).message); }
+    } catch (err) { setMsg(errMessage(err)); }
   };
   const decideCount = async (id: number, kind: 'apply' | 'reject') => {
     try {
@@ -1457,7 +1458,7 @@ export const FbPage: React.FC<{
       setMsg(kind === 'apply' ? (ar ? 'تم اعتماد الجرد وتطبيق الفرق' : 'Count approved and applied') : (ar ? 'تم رفض الجرد' : 'Count rejected'));
       await loadCounts();
       await loadManage();
-    } catch (err) { setMsg((err as Error).message); }
+    } catch (err) { setMsg(errMessage(err)); }
   };
   // ===== External purchase (lunch from an outside restaurant) =====
   // The cashier pays the restaurant from the cash he has on hand; the
@@ -1480,7 +1481,7 @@ export const FbPage: React.FC<{
       setExtPurchaseModal(null);
       setMsg(`${ar ? 'تم تسجيل الشراء الخارجي — المدفوع:' : 'External purchase recorded — paid:'} ${fmtMoney(r.total, cur)} • ${ar ? 'رصيد الخزينة الآن:' : 'Box balance now:'} ${fmtMoney(r.newBalance, cur)}`);
       await loadManage();
-    } catch (err) { setMsg((err as Error).message); }
+    } catch (err) { setMsg(errMessage(err)); }
   };
   // ===== Buffet shifts =====
   const saveShift = async () => {
@@ -1504,7 +1505,7 @@ export const FbPage: React.FC<{
       }
       setShiftModal(null);
       await loadManager();
-    } catch (err) { setMsg((err as Error).message); }
+    } catch (err) { setMsg(errMessage(err)); }
   };
   // ===== Void an order (manager + reason) =====
   const saveVoid = async () => {
@@ -1516,7 +1517,7 @@ export const FbPage: React.FC<{
       setVoidReason('');
       setMsg(`${ar ? 'تم إلغاء الطلب وإرجاع المخزون وعكس القيد:' : 'Order voided, stock restored and journal reversed:'} ${voidModal.order.order_number}`);
       await load();
-    } catch (err) { setMsg((err as Error).message); }
+    } catch (err) { setMsg(errMessage(err)); }
   };
 
   const orderLines = (o: PosOrder) => (

@@ -9,6 +9,7 @@ import { apiFetch } from '../lib/api';
 import { openStoredFile } from '../lib/storedFile';
 import { fmtMoney } from '../i18n';
 import { SENSITIVE_BUTTONS_OFF, type SensitiveButtonPolicy } from '../lib/sensitiveButtons';
+import { errMessage } from '../lib/errors';
 
 /* ------------------------------------------------------------------ */
 /* Types — §3 contract (live in this file; src/types.ts untouched)     */
@@ -352,6 +353,7 @@ export const ApprovalDetailModal: React.FC<ApprovalDetailModalProps> = ({
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
+  const [receiptErr, setReceiptErr] = useState('');
 
   // Sub-modals (§7.1 correct method / §7.2 reversal)
   const [correctOpen, setCorrectOpen] = useState(false);
@@ -384,7 +386,7 @@ export const ApprovalDetailModal: React.FC<ApprovalDetailModalProps> = ({
       } else if (status === 404) {
         setLoadErr(ar ? 'هذا الطلب غير موجود.' : 'This request was not found.');
       } else {
-        setLoadErr((e as Error).message);
+        setLoadErr(errMessage(e));
       }
     } finally {
       setLoading(false);
@@ -429,7 +431,7 @@ export const ApprovalDetailModal: React.FC<ApprovalDetailModalProps> = ({
           ? ar ? 'فصل المهام: لا يمكنك اعتماد أو رفض طلبك الشخصي — يجب أن يقرره موظف آخر مخوّل.' : 'Separation of duties: you cannot decide your own request.'
           : code === 'ALREADY_DECIDED'
             ? ar ? 'تم البت في هذا الطلب مسبقاً ولا يمكن تعديله.' : 'This request was already decided.'
-            : (e as Error).message
+            : errMessage(e)
       );
     } finally {
       setBusy(false);
@@ -453,7 +455,7 @@ export const ApprovalDetailModal: React.FC<ApprovalDetailModalProps> = ({
       onChanged();
       loadDetail();
     } catch (e) {
-      setCorrectErr((e as Error).message);
+      setCorrectErr(errMessage(e));
     } finally {
       setCorrectBusy(false);
     }
@@ -482,7 +484,7 @@ export const ApprovalDetailModal: React.FC<ApprovalDetailModalProps> = ({
       setReverseErr(
         code === 'ALREADY_REVERSED'
           ? ar ? 'هذا الطلب معكوس أصلاً — لا يمكن عكسه مرة أخرى.' : 'This request is already reversed.'
-          : (e as Error).message
+          : errMessage(e)
       );
     } finally {
       setReverseBusy(false);
@@ -664,9 +666,10 @@ export const ApprovalDetailModal: React.FC<ApprovalDetailModalProps> = ({
                       {det.expense.recorded_by && <KV label={ar ? 'سجّلها' : 'Recorded by'} value={det.expense.recorded_by} />}
                       {det.expense.receipt_url ? (
                         <div className="pt-1">
-                          <button type="button" onClick={() => { void openStoredFile(det.expense!.receipt_url!).catch(() => {}); }} className="px-3 py-1.5 rounded-lg bg-sky-600 text-white font-bold inline-flex items-center gap-1">
+                          <button type="button" onClick={() => { setReceiptErr(''); void openStoredFile(det.expense!.receipt_url!).catch((e) => setReceiptErr(ar ? `تعذّر فتح الإيصال — ${errMessage(e)}` : `Could not open the receipt — ${errMessage(e)}`)); }} className="px-3 py-1.5 rounded-lg bg-sky-600 text-white font-bold inline-flex items-center gap-1">
                             <Receipt className="w-3.5 h-3.5" /> {ar ? 'عرض الإيصال' : 'View receipt'}
                           </button>
+                          {receiptErr && <div className="mt-1.5 p-2 rounded-lg bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 font-semibold">{receiptErr}</div>}
                         </div>
                       ) : (
                         <div className="p-2 rounded-lg bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 font-semibold">

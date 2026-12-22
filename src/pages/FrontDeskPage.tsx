@@ -16,6 +16,7 @@ import { HandoverTodayModal } from './frontdesk/HandoverTodayModal';
 import { CollectionsMonitor } from '../components/reservations/CollectionsMonitor';
 import type { CollectionsToday } from '../lib/collections';
 import { buildNeedsAttention } from '../lib/needsAttention';
+import { errMessage } from '../lib/errors';
 
 // Professional Reception Dashboard — no-scroll layout (content budget
 // ~641px at 1366x768, same as CashPage):
@@ -29,6 +30,7 @@ import { buildNeedsAttention } from '../lib/needsAttention';
 export const FrontDeskPage: React.FC<{ lang: Lang; user: UserSession; property: HotelProperty | null; refreshSignal: number; onNavigate?: (route: RouteKey) => void }> = ({ lang, user, property, refreshSignal, onNavigate }) => {
   const ar = lang === 'ar';
   const [board, setBoard] = useState<BoardData | null>(null);
+  const [loadError, setLoadError] = useState('');
   const [msg, setMsg] = useState('');
   const [search, setSearch] = useState('');
   const [activeTab, setActiveTab] = useState<SectionKind | 'collections'>('arrival');
@@ -49,7 +51,15 @@ export const FrontDeskPage: React.FC<{ lang: Lang; user: UserSession; property: 
   const [fdShift, setFdShift] = useState<{ number: string; name: string; status: string; pendingCount: number; pendingTotal: number } | null>(null);
 
   const load = async () => {
-    const b = await apiFetch<BoardData>('/api/frontdesk/board');
+    setLoadError('');
+    let b: BoardData;
+    try {
+      b = await apiFetch<BoardData>('/api/frontdesk/board');
+    } catch (e) {
+      // Never a stuck «Loading...»: Arabic error + retry.
+      setLoadError(errMessage(e));
+      return;
+    }
     setBoard(b);
     // Daily collections (best-effort: the user may not have frontdesk.operate).
     try {
@@ -87,10 +97,10 @@ export const FrontDeskPage: React.FC<{ lang: Lang; user: UserSession; property: 
     setMsg('');
     try {
       await apiFetch(`/api/reservations/stays/${stayId}/${action}`, { method: 'POST', idempotent: true, body: '{}' });
-      setMsg(`${action} OK`);
+      setMsg(ar ? (action === 'check-in' ? 'تم تسجيل وصول النزيل بنجاح' : 'تم تسجيل مغادرة النزيل بنجاح') : `${action} OK`);
       load();
     } catch (e) {
-      setMsg((e as Error).message);
+      setMsg(errMessage(e));
     }
   };
 
@@ -115,7 +125,13 @@ export const FrontDeskPage: React.FC<{ lang: Lang; user: UserSession; property: 
     }));
   }, [board]);
 
-  if (!board) return <div className="h-full p-4 text-xs text-slate-500">Loading...</div>;
+  if (!board && loadError) return (
+    <div className="h-full p-4 text-xs space-y-2">
+      <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-200 font-bold">{ar ? 'تعذّر تحميل لوحة الاستقبال — ' : 'Could not load the front desk — '}{loadError}</div>
+      <button onClick={() => void load()} className="px-3 py-1.5 rounded-lg bg-slate-900 text-white font-bold">{ar ? 'إعادة المحاولة' : 'Retry'}</button>
+    </div>
+  );
+  if (!board) return <div className="h-full p-4 text-xs text-slate-500">{ar ? 'جارٍ تحميل لوحة الاستقبال…' : 'Loading front desk…'}</div>;
 
   const q = search.trim().toLowerCase();
   const filterStays = (list: FrontDeskStay[]) =>

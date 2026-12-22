@@ -5,6 +5,9 @@ import { Sparkles, Wrench, Trophy, Users, Package, ClipboardList, Plus, UserChec
 import type { Lang, RouteKey, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
 import { usePagination, paginate, useViewportPerPage } from '../components/Pagination';
+import { errMessage } from '../lib/errors';
+import { statusLabel } from '../lib/statusAr';
+import { cairoToday } from '../lib/dates';
 
 // ===== HOUSEKEEPING OPERATIONS CENTER (migration 029) =====
 // One route /housekeeping, tabbed — one calm screen per job (no-crowd
@@ -155,7 +158,7 @@ export const HousekeepingPage: React.FC<{ lang: Lang; refreshSignal: number; onN
   const [tickets, setTickets] = useState<Ticket[]>([]);
   const [rooms, setRooms] = useState<RoomOpt[]>([]);
   const [msg, setMsg] = useState('');
-  const [workDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [workDate] = useState(() => cairoToday());
 
   // Today-board filters
   const [filter, setFilter] = useState<'all' | 'due' | 'high' | 'checkout' | 'dirty' | 'inspect' | 'unassigned' | 'blocking'>('all');
@@ -261,7 +264,7 @@ export const HousekeepingPage: React.FC<{ lang: Lang; refreshSignal: number; onN
       await load();
       await loadLeader(leaderPeriod);
     } catch (e) {
-      setMsg((e as Error).message);
+      setMsg(errMessage(e));
     }
   };
 
@@ -317,8 +320,8 @@ export const HousekeepingPage: React.FC<{ lang: Lang; refreshSignal: number; onN
           {t.early_requested === 1 && <span className="px-1.5 py-0.5 rounded-full bg-violet-100 text-violet-800 text-[10px] font-bold">{ar ? 'وصول مبكر' : 'EARLY'}</span>}
           {t.coverage_of !== null && <span className="px-1.5 py-0.5 rounded-full bg-sky-100 text-sky-800 text-[10px] font-bold">{ar ? 'تغطية' : 'COVER'}</span>}
         </div>
-        <span className={`shrink-0 px-2 py-0.5 rounded-full text-[10px] font-bold border ${HK_CLS[t.hk_status] || ''}`}>{ar ? (HK_AR[t.hk_status] || t.hk_status) : t.hk_status}</span>
-        <span className={`shrink-0 px-2 py-0.5 rounded-full text-[10px] font-bold border ${STATUS_CLS[t.status] || ''}`}>{ar ? (TASK_STATUS_AR[t.status] || t.status) : t.status}</span>
+        <span className={`shrink-0 px-2 py-0.5 rounded-full text-[10px] font-bold border ${HK_CLS[t.hk_status] || ''}`}>{ar ? (HK_AR[t.hk_status] || 'حالة غير معروفة') : t.hk_status}</span>
+        <span className={`shrink-0 px-2 py-0.5 rounded-full text-[10px] font-bold border ${STATUS_CLS[t.status] || ''}`}>{ar ? (TASK_STATUS_AR[t.status] || 'حالة غير معروفة') : t.status}</span>
         <div className="min-w-0 flex-1">
           <div className="text-xs font-bold truncate">{ar ? TASK_TYPE_AR[t.task_type] : t.task_type}{t.arrival_guest ? ` — ${t.arrival_guest}` : ''}</div>
           <div className="text-[11px] text-slate-500 truncate">
@@ -638,7 +641,7 @@ export const HousekeepingPage: React.FC<{ lang: Lang; refreshSignal: number; onN
                   <div className="text-xs font-bold truncate">{it.item_name}{it.room_number ? ` — #${it.room_number}` : ''}</div>
                   <div className="text-[11px] text-slate-500 truncate">{it.description}{it.found_by_name ? ` • ${ar ? 'وجدها' : 'Found by'} ${it.found_by_name}` : ''} • {it.found_at.slice(0, 10)}</div>
                 </div>
-                <span className={`shrink-0 px-2 py-0.5 rounded-full text-[10px] font-bold border ${it.status === 'HELD' ? 'bg-amber-100 text-amber-800 border-amber-200' : it.status === 'DISPOSED' ? 'bg-slate-100 text-slate-500' : 'bg-emerald-100 text-emerald-800 border-emerald-200'}`}>{it.status}</span>
+                <span className={`shrink-0 px-2 py-0.5 rounded-full text-[10px] font-bold border ${it.status === 'HELD' ? 'bg-amber-100 text-amber-800 border-amber-200' : it.status === 'DISPOSED' ? 'bg-slate-100 text-slate-500' : 'bg-emerald-100 text-emerald-800 border-emerald-200'}`}>{statusLabel(it.status, ar)}</span>
                 {it.status === 'HELD' && (
                   <>
                     <button onClick={() => setClaimItem(it)} className={btnNavy + ' shrink-0'}>{ar ? 'تسليم / استلام' : 'Hand Over'}</button>
@@ -748,7 +751,7 @@ function CreateTaskModal({ lang, rooms, team, workDate, onClose, onDone }: { lan
     try {
       await apiFetch('/api/housekeeping/tasks', { method: 'POST', body: JSON.stringify({ roomId: Number(roomId), taskType, assignedTo: assignedTo ? Number(assignedTo) : null, workDate, notes }) });
       onDone();
-    } catch (e2) { setErr((e2 as Error).message); }
+    } catch (e2) { setErr(errMessage(e2)); }
   };
   return (
     <ModalShell title={ar ? 'مهمة نظافة جديدة' : 'New Housekeeping Task'} onClose={onClose}>
@@ -792,7 +795,7 @@ function AssignModal({ lang, tasks, team, workDate, onClose, onDone }: { lang: L
       if (r.unassigned.length > 0) setErr(r.unassigned.map((u) => `#${u.roomNumber}: ${u.reason}`).join(' — '));
       setMsg(`${ar ? 'تم توزيع' : 'Assigned'} ${r.applied.length} ${ar ? 'غرفة (نفس الدور أولاً، ثم الأقل عبئاً)' : 'rooms (same floor first, then least loaded)'}`);
       await onDone();
-    } catch (e2) { setErr((e2 as Error).message); }
+    } catch (e2) { setErr(errMessage(e2)); }
   };
   const confirm = async () => {
     setErr('');
@@ -801,7 +804,7 @@ function AssignModal({ lang, tasks, team, workDate, onClose, onDone }: { lang: L
     try {
       await apiFetch('/api/housekeeping/tasks/assign', { method: 'POST', body: JSON.stringify({ assignments, workDate }) });
       onDone();
-    } catch (e2) { setErr((e2 as Error).message); }
+    } catch (e2) { setErr(errMessage(e2)); }
   };
   return (
     <ModalShell title={ar ? 'توزيع اليوم — تعيين الغرف' : 'Assign Day — Room Distribution'} onClose={onClose} wide>
@@ -841,14 +844,14 @@ function CoverageModal({ lang, team, workDate, onClose, onDone }: { lang: Lang; 
     try {
       const r = await apiFetch<typeof suggestion>('/api/housekeeping/tasks/coverage-suggest', { method: 'POST', body: JSON.stringify({ absentUserId: Number(absentId), workDate }) });
       setSuggestion(r);
-    } catch (e2) { setErr((e2 as Error).message); }
+    } catch (e2) { setErr(errMessage(e2)); }
   };
   const confirm = async () => {
     if (!suggestion) return;
     try {
       await apiFetch('/api/housekeeping/tasks/assign', { method: 'POST', body: JSON.stringify({ assignments: suggestion.suggestions.map((s) => ({ taskId: s.taskId, userId: s.userId })), workDate }) });
       onDone();
-    } catch (e2) { setErr((e2 as Error).message); }
+    } catch (e2) { setErr(errMessage(e2)); }
   };
   return (
     <ModalShell title={ar ? 'تغطية غياب — من يغطي غرف الغائب؟' : 'Cover Absence — Who Covers the Rooms?'} onClose={onClose} wide>
@@ -900,8 +903,8 @@ function TaskDetailModal({ lang, task, canInspect, onClose, onTick, onTransition
   return (
     <ModalShell title={`${ar ? 'غرفة' : 'Room'} #${task.room_number} — ${ar ? TASK_TYPE_AR[task.task_type] : task.task_type}`} onClose={onClose}>
       <div className="flex flex-wrap gap-1.5 text-xs">
-        <span className={`px-2 py-0.5 rounded-full font-bold border ${HK_CLS[task.hk_status] || ''}`}>{ar ? (HK_AR[task.hk_status] || task.hk_status) : task.hk_status}</span>
-        <span className={`px-2 py-0.5 rounded-full font-bold border ${STATUS_CLS[task.status] || ''}`}>{ar ? (TASK_STATUS_AR[task.status] || task.status) : task.status}</span>
+        <span className={`px-2 py-0.5 rounded-full font-bold border ${HK_CLS[task.hk_status] || ''}`}>{ar ? (HK_AR[task.hk_status] || 'حالة غير معروفة') : task.hk_status}</span>
+        <span className={`px-2 py-0.5 rounded-full font-bold border ${STATUS_CLS[task.status] || ''}`}>{ar ? (TASK_STATUS_AR[task.status] || 'حالة غير معروفة') : task.status}</span>
         <span className="px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 font-bold">{ar ? 'الأولوية' : 'Priority'}: {ar ? PRIORITY_AR[task.priority] : task.priority}</span>
         {task.due_at && <span className="px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 font-bold">{ar ? 'الموعد' : 'Due'} {task.due_at}</span>}
         {task.blocking && <span className="px-2 py-0.5 rounded-full bg-rose-600 text-white font-bold">{ar ? 'تعيق وصولاً اليوم' : 'Blocking an arrival today'}</span>}
@@ -956,7 +959,7 @@ function InspectModal({ lang, task, onClose, onDone }: { lang: Lang; task: HkTas
       const fullNote = [note, failedItems.length > 0 ? `${ar ? 'بنود فاشلة: ' : 'Failed items: '}${failedItems.join('، ')}` : ''].filter(Boolean).join(' — ');
       await apiFetch(`/api/housekeeping/tasks/${task.id}/inspect`, { method: 'POST', body: JSON.stringify({ score: Number(score), note: fullNote, pass }) });
       onDone();
-    } catch (e2) { setErr((e2 as Error).message); }
+    } catch (e2) { setErr(errMessage(e2)); }
   };
   return (
     <ModalShell title={`${ar ? 'فحص غرفة' : 'Inspect Room'} #${task.room_number}`} onClose={onClose}>
@@ -998,7 +1001,7 @@ function LostNewModal({ lang, rooms, tasks, onClose, onDone }: { lang: Lang; roo
     try {
       await apiFetch('/api/housekeeping/lost-found', { method: 'POST', body: JSON.stringify({ roomId: roomId ? Number(roomId) : null, taskId: taskId ? Number(taskId) : null, itemName, description }) });
       onDone();
-    } catch (e2) { setErr((e2 as Error).message); }
+    } catch (e2) { setErr(errMessage(e2)); }
   };
   return (
     <ModalShell title={ar ? 'تسجيل شيء مفقود وُجد في غرفة' : 'Record a Found Item'} onClose={onClose}>
@@ -1034,7 +1037,7 @@ function ClaimModal({ lang, item, onClose, onDone }: { lang: Lang; item: LostIte
     try {
       await apiFetch(`/api/housekeeping/lost-found/${item.id}`, { method: 'PATCH', body: JSON.stringify({ status, claimedByName: claimedBy, handedTo }) });
       onDone();
-    } catch (e2) { setErr((e2 as Error).message); }
+    } catch (e2) { setErr(errMessage(e2)); }
   };
   return (
     <ModalShell title={`${ar ? 'تسليم' : 'Hand Over'}: ${item.item_name}`} onClose={onClose}>
@@ -1093,7 +1096,7 @@ function PointsSettingsModal({ lang, onClose, onDone }: { lang: Lang; onClose: (
     try {
       await apiFetch('/api/settings', { method: 'PUT', body: JSON.stringify({ settings: { ...vals, hk_points_enabled: enabled ? '1' : '0', hk_inspection_required: inspectionRequired ? '1' : '0', hk_require_clean_for_checkin: requireClean ? '1' : '0', hk_default_deadline_time: deadline } }) });
       onDone();
-    } catch (e2) { setErr((e2 as Error).message); }
+    } catch (e2) { setErr(errMessage(e2)); }
   };
   return (
     <ModalShell title={ar ? 'إعدادات النقاط والنظافة' : 'Points & Housekeeping Settings'} onClose={onClose} wide>

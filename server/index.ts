@@ -43,6 +43,16 @@ import { describeLangPath } from './services/ocrLanguages.ts';
  */
 export function buildApp() {
   const app = express();
+  app.disable('x-powered-by');
+  // Security headers on every response (API + static): no MIME
+  // sniffing (uploaded files must stay their declared type), no
+  // framing (clickjacking), and no referrer leakage to third parties.
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    next();
+  });
 
   // CORS for the deployed frontend (Vercel static hosting): the frontend
   // calls the backend cross-origin when VITE_API_URL is set. Without

@@ -13,6 +13,7 @@ import {
   GUEST_CREDIT_TYPE_AR,
   type GuestCreditData
 } from '../lib/guestCredit';
+import { errMessage } from '../lib/errors';
 
 // ===== Guest credit ledger (migration 041) =====
 // Popup modal, never a drawer. Shows the guest's credit balance with
@@ -56,7 +57,7 @@ export const GuestCreditLedgerModal: React.FC<{
       setData(d);
       setContainers(c);
     } catch (e) {
-      setErr((e as Error).message);
+      setErr(errMessage(e));
     } finally {
       setLoading(false);
     }
@@ -94,7 +95,7 @@ export const GuestCreditLedgerModal: React.FC<{
       await load();
       onChanged();
     } catch (e) {
-      setMsg((e as Error).message);
+      setMsg(errMessage(e));
     } finally {
       setBusy(false);
     }

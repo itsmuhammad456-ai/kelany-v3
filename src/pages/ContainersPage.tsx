@@ -4,6 +4,7 @@ import type { HotelProperty, Lang } from '../types';
 import { apiFetch, ApiError } from '../lib/api';
 import { fmtMoney } from '../i18n';
 import { Pagination, paginate, usePagination, useViewportPerPage } from '../components/Pagination';
+import { errMessage } from '../lib/errors';
 
 // ===== Containers Management — إدارة الحاويات =====
 // One row per container (ALL containers, active + stopped), showing
@@ -132,7 +133,7 @@ export const ContainersPage: React.FC<{ lang: Lang; property: HotelProperty | nu
       setTotals(contRes.totals);
       setBoxes(boxRes.boxes);
     } catch (e) {
-      setMsg(e instanceof ApiError ? e.message : String(e));
+      setMsg(errMessage(e));
       setMsgKind('err');
     } finally {
       setLoading(false);
@@ -181,7 +182,7 @@ export const ContainersPage: React.FC<{ lang: Lang; property: HotelProperty | nu
       say(ar ? `تم إنشاء حاوية ${createForm.nameAr}` : `Container ${createForm.nameAr} created`, 'ok');
       await load();
     } catch (err) {
-      setModalErr(err instanceof ApiError ? err.message : String(err));
+      setModalErr(errMessage(err));
     } finally {
       setBusy(false);
     }
@@ -201,7 +202,7 @@ export const ContainersPage: React.FC<{ lang: Lang; property: HotelProperty | nu
       say(ar ? `تم تعديل حاوية ${editForm.nameAr}` : `Container ${editForm.nameAr} updated`, 'ok');
       await load();
     } catch (err) {
-      setModalErr(err instanceof ApiError ? err.message : String(err));
+      setModalErr(errMessage(err));
     } finally {
       setBusy(false);
     }
@@ -222,7 +223,7 @@ export const ContainersPage: React.FC<{ lang: Lang; property: HotelProperty | nu
       say(ar ? `تم ربط حاوية ${linkTarget.container.name_ar} بخزنة ${boxName} — الحصة الجديدة تبدأ من صفر` : `Linked ${linkTarget.container.name_ar} to ${boxName} — new portion starts at 0`, 'ok');
       await load();
     } catch (err) {
-      setModalErr(err instanceof ApiError ? err.message : String(err));
+      setModalErr(errMessage(err));
     } finally {
       setBusy(false);
     }
@@ -243,7 +244,7 @@ export const ContainersPage: React.FC<{ lang: Lang; property: HotelProperty | nu
     } catch (err) {
       // 409: nonzero portion / primary box / last link — the server
       // message already says to move the portion out first.
-      setModalErr(err instanceof ApiError ? err.message : String(err));
+      setModalErr(errMessage(err));
     } finally {
       setBusy(false);
     }
@@ -259,7 +260,7 @@ export const ContainersPage: React.FC<{ lang: Lang; property: HotelProperty | nu
       say(ar ? `تم حذف حاوية ${deleteTarget.name_ar} (${deleteTarget.code})` : `Container ${deleteTarget.name_ar} (${deleteTarget.code}) deleted`, 'ok');
       await load();
     } catch (err) {
-      setModalErr(err instanceof ApiError ? err.message : String(err));
+      setModalErr(errMessage(err));
     } finally {
       setBusy(false);
     }
@@ -282,7 +283,7 @@ export const ContainersPage: React.FC<{ lang: Lang; property: HotelProperty | nu
       );
       await load();
     } catch (err) {
-      setModalErr(err instanceof ApiError ? err.message : String(err));
+      setModalErr(errMessage(err));
     } finally {
       setBusy(false);
     }

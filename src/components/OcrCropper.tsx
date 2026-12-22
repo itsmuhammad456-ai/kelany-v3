@@ -9,6 +9,7 @@ import {
 import {
   quadOutputSize, relativeToAbsolute, defaultPerspectiveCorners, type WarpPoint
 } from '../lib/perspectiveWarp';
+import { errMessage } from '../lib/errors';
 
 /**
  * OcrCropper — manual crop of the card photo BEFORE the OCR scan.
@@ -174,7 +175,7 @@ export const OcrCropper: React.FC<OcrCropperProps> = ({ file, imageUrl, lang, on
       const { blob } = await cropImageBlob(file, rect);
       onApply(blob);
     } catch (e) {
-      setErr((e as Error).message || (ar ? 'تعذّر قصّ الصورة — جرّب تخطي القصّ' : 'Could not crop the image — try skipping the crop'));
+      setErr(errMessage(e) || (ar ? 'تعذّر قصّ الصورة — جرّب تخطي القصّ' : 'Could not crop the image — try skipping the crop'));
     } finally {
       setCropping(false);
     }

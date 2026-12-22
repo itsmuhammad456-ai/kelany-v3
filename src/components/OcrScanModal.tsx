@@ -15,6 +15,7 @@ import { StayDocumentsModal } from './StayDocumentsModal';
 import type { WarpPoint } from '../lib/perspectiveWarp';
 import { ImageUploadError, OCR_PROFILE, prepareImageForUpload } from '../lib/imageCompress';
 import { IMAGE_UPLOAD_ERRORS } from '../lib/imageUploadPlan';
+import { errMessage } from '../lib/errors';
 
 /**
  * OcrScanModal — Track 4 (OCR) WP-6 + WP-7.
@@ -733,7 +734,7 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
       if (err instanceof ImageUploadError) {
         setMsg(ar ? IMAGE_UPLOAD_ERRORS[err.code].ar : IMAGE_UPLOAD_ERRORS[err.code].en);
       } else {
-        setMsg((err as Error).message || (ar ? 'تعذّرت قراءة المستند — حاول مرة أخرى' : 'Could not read the document — try again'));
+        setMsg(errMessage(err) || (ar ? 'تعذّرت قراءة المستند — حاول مرة أخرى' : 'Could not read the document — try again'));
       }
     } finally {
       setScanning(false);
@@ -1006,7 +1007,7 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
         setFocusMsg(ar ? '🎯 ما زال فارغًا بعد إعادة القراءة المركزة — اكتبه يدوياً.' : '🎯 Still empty after the focused re-read — type it manually.');
       }
     } catch (err) {
-      setFocusMsg((err as Error).message || (ar ? 'تعذّرت إعادة القراءة المركزة — حاول مرة أخرى' : 'Focused re-read failed — try again'));
+      setFocusMsg(errMessage(err) || (ar ? 'تعذّرت إعادة القراءة المركزة — حاول مرة أخرى' : 'Focused re-read failed — try again'));
     } finally {
       setFocusingField(null);
     }

@@ -19,3 +19,22 @@ export function diffDaysISO(startStr: string, endStr: string): number {
   const e = new Date(`${endStr}T12:00:00Z`).getTime();
   return Math.round((e - s) / 86400000);
 }
+
+/**
+ * Today in Africa/Cairo as YYYY-MM-DD — the hotel's business date.
+ * `new Date().toISOString().slice(0, 10)` is the UTC date: between
+ * midnight and 02:00/03:00 Cairo it still says yesterday, which put
+ * bookings, shifts and expenses on the wrong day at the night desk.
+ */
+export function cairoToday(now: Date = new Date()): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit'
+  }).formatToParts(now);
+  const get = (t: string) => parts.find((p) => p.type === t)?.value || '';
+  return `${get('year')}-${get('month')}-${get('day')}`;
+}
+
+/** Cairo today shifted by `n` days (tomorrow = cairoDatePlus(1)). */
+export function cairoDatePlus(n: number, now: Date = new Date()): string {
+  return addDaysISO(cairoToday(now), n);
+}

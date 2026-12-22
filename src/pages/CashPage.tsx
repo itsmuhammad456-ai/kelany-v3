@@ -7,6 +7,7 @@ import { apiFetch, ApiError } from '../lib/api';
 import { fmtMoney } from '../i18n';
 import { Pagination, paginate, usePagination, useViewportPerPage } from '../components/Pagination';
 import { downloadCsv } from '../lib/csv';
+import { errMessage } from '../lib/errors';
 
 // ===== Cash & Banks — containers (الحاويات) =====
 // A cash box is a GROUP of containers. Each container has its own
@@ -495,7 +496,7 @@ function TransferModal({ initial, containers, boxes, totals, fxRates, baseCurren
         if (lp) setPreview(lp);
         // 404 = the preview endpoint is not deployed yet: the local
         // preview is expected. Any other failure is shown as a note.
-        setPreviewError((err as ApiError).status === 404 ? null : (err as Error).message);
+        setPreviewError((err as ApiError).status === 404 ? null : errMessage(err));
         setPreviewLoading(false);
       });
     }, 400);
@@ -552,7 +553,7 @@ function TransferModal({ initial, containers, boxes, totals, fxRates, baseCurren
       flash(ar ? `تم التحويل — قيد رقم ${journalNumber}` : `Transfer posted (journal ${journalNumber})`);
       onDone();
     } catch (err) {
-      const m = (err as Error).message;
+      const m = errMessage(err);
       setExecError(m);
       flash(m, 'err');
     } finally {
@@ -1092,7 +1093,7 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
       setContainerForm(null);
       load();
     } catch (err) {
-      flash((err as Error).message, 'err');
+      flash(errMessage(err), 'err');
     }
   };
 
@@ -1116,7 +1117,7 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
       setProfitModal(null);
       load();
     } catch (err) {
-      flash((err as Error).message, 'err');
+      flash(errMessage(err), 'err');
     }
   };
 
@@ -1150,7 +1151,7 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
       setMoveModal(null);
       load();
     } catch (err) {
-      flash((err as Error).message, 'err');
+      flash(errMessage(err), 'err');
     }
   };
 
@@ -1166,7 +1167,7 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
       setLinkModal(null);
       load();
     } catch (err) {
-      flash((err as Error).message, 'err');
+      flash(errMessage(err), 'err');
     }
   };
 
@@ -1179,7 +1180,7 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
       flash(ar ? 'تم فك الربط' : 'Unlinked');
       load();
     } catch (err) {
-      flash((err as Error).message, 'err');
+      flash(errMessage(err), 'err');
     }
   };
 
@@ -1209,7 +1210,7 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
       setRecModal(null);
       load();
     } catch (err) {
-      flash((err as Error).message, 'err');
+      flash(errMessage(err), 'err');
     }
   };
 
@@ -1245,7 +1246,7 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
       setBoxForm(null);
       load();
     } catch (err) {
-      flash((err as Error).message, 'err');
+      flash(errMessage(err), 'err');
     }
   };
 
@@ -1265,7 +1266,7 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
         ? (ar ? 'تعذر الوصول لمصدر الأسعار المباشر — تُعرض آخر الأسعار المخزّنة' : 'Live FX source unreachable — showing last stored rates')
         : (ar ? 'تم تحديث أسعار الصرف من المصدر المباشر' : 'FX rates refreshed from the live source'), out.offline ? 'err' : 'ok');
     } catch (err) {
-      flash((err as Error).message, 'err');
+      flash(errMessage(err), 'err');
     } finally {
       setFxRefreshing(false);
     }
@@ -1289,7 +1290,7 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
       setFxEdit(null);
       await reloadFxRates();
     } catch (err) {
-      flash((err as Error).message, 'err');
+      flash(errMessage(err), 'err');
     }
   };
 
@@ -1302,7 +1303,7 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
       const data = await apiFetch<SnapshotData>(`/api/finance/cash/snapshot?at=${encodeURIComponent(atIso)}`);
       setSnapshot(data);
     } catch (err) {
-      flash((err as Error).message, 'err');
+      flash(errMessage(err), 'err');
     } finally {
       setSnapshotLoading(false);
     }

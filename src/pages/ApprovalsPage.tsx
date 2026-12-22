@@ -13,6 +13,8 @@ import { ApprovalDetailModal } from '../components/ApprovalDetailModal';
 import { policyFromSettings, SENSITIVE_BUTTONS_OFF, type SensitiveButtonPolicy } from '../lib/sensitiveButtons';
 import { EmployeePickerModal } from '../components/EmployeePickerModal';
 import type { Requester } from '../components/EmployeePickerModal';
+import { errMessage } from '../lib/errors';
+import { cairoToday as cairoTodayStr } from '../lib/dates';
 
 /* ------------------------------------------------------------------ */
 /* Types — same payload the server already returns (GET /api/approvals) */
@@ -389,7 +391,7 @@ export const ApprovalsPage: React.FC<{
       setApprovals(aRes.approvals);
       setPayments(pRes.payments);
     } catch (err) {
-      setMsg({ type: 'err', text: (err as Error).message });
+      setMsg({ type: 'err', text: errMessage(err) });
     } finally {
       setLoading(false);
     }
@@ -421,7 +423,7 @@ export const ApprovalsPage: React.FC<{
     [pending]
   );
   const decidedToday = useMemo(() => {
-    const today = new Date().toISOString().slice(0, 10);
+    const today = cairoTodayStr();
     return decided.filter((a) => (a.final_decision_at || '').slice(0, 10) === today).length;
   }, [decided]);
 
@@ -474,7 +476,7 @@ export const ApprovalsPage: React.FC<{
         const res = await apiFetch<{ requesters: Requester[] } | Requester[]>('/api/approvals/requesters');
         setRequesters(Array.isArray(res) ? res : res.requesters || []);
       } catch (err) {
-        setRequestersErr((err as Error).message);
+        setRequestersErr(errMessage(err));
       } finally {
         setRequestersLoading(false);
       }
@@ -507,7 +509,7 @@ export const ApprovalsPage: React.FC<{
         });
         ok += 1;
       } catch (err) {
-        failed.push(`${a.request_number}: ${(err as Error).message}`);
+        failed.push(`${a.request_number}: ${errMessage(err)}`);
       }
     }
     setSelected(new Set());
@@ -547,7 +549,7 @@ export const ApprovalsPage: React.FC<{
       setMsg({ type: 'ok', text: ar ? 'تم تأكيد التسوية البنكية للبطاقة وترحيلها إلى الخزينة الرئيسية' : 'Card gateway settled to the main treasury' });
       load();
     } catch (err) {
-      setMsg({ type: 'err', text: (err as Error).message });
+      setMsg({ type: 'err', text: errMessage(err) });
     }
   };
 

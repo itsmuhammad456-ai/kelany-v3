@@ -6,6 +6,7 @@ import { fmtMoney } from '../../i18n';
 import { fetchContainers, type ContainerOption } from '../../lib/containers';
 import { MethodButtons, type MethodChoice } from '../../components/payments/MethodButtons';
 import { Pagination, paginate, usePagination } from '../../components/Pagination';
+import { errMessage } from '../../lib/errors';
 
 // ===== Digital envelope (ظرف رقمي) — the manager's receive screen =====
 // One shift's pending operations grouped by payment method, expected
@@ -208,7 +209,7 @@ export const EnvelopeModal: React.FC<EnvelopeModalProps> = ({ lang, user, shiftI
       setEnv(e);
       setContainers(cs);
     } catch (e: unknown) {
-      setError((e as Error).message);
+      setError(errMessage(e));
     } finally {
       setLoading(false);
     }
@@ -235,7 +236,7 @@ export const EnvelopeModal: React.FC<EnvelopeModalProps> = ({ lang, user, shiftI
       await apiFetch(`/api/shifts/${shiftId}/operations/${op.id}/ledger`, { method: 'POST', body: JSON.stringify({ matched }) });
       await load();
     } catch (e: unknown) {
-      setMsg((e as Error).message);
+      setMsg(errMessage(e));
     } finally {
       setBusyOp(null);
     }
@@ -266,7 +267,7 @@ export const EnvelopeModal: React.FC<EnvelopeModalProps> = ({ lang, user, shiftI
       setMsg(ar ? 'تم تسجيل القرار على العملية' : 'Decision recorded for the operation');
       await load();
     } catch (e: unknown) {
-      setMsg((e as Error).message);
+      setMsg(errMessage(e));
     } finally {
       setBusyOp(null);
     }
@@ -297,7 +298,7 @@ export const EnvelopeModal: React.FC<EnvelopeModalProps> = ({ lang, user, shiftI
       setMsg(ar ? 'تم تصحيح الطريقة ونُقل المبلغ إلى الحاوية الصحيحة' : 'Method corrected — the money moved to the right container');
       await load();
     } catch (e: unknown) {
-      setMsg((e as Error).message);
+      setMsg(errMessage(e));
     } finally {
       setBusyOp(null);
     }
@@ -320,7 +321,7 @@ export const EnvelopeModal: React.FC<EnvelopeModalProps> = ({ lang, user, shiftI
       await load();
       onDone();
     } catch (e: unknown) {
-      setMsg((e as Error).message);
+      setMsg(errMessage(e));
     } finally {
       setReceiving(false);
     }

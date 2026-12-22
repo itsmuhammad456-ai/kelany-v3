@@ -18,6 +18,7 @@ import {
 import type { HotelProperty, Lang, RouteKey } from '../types';
 import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
+import { errMessage } from '../lib/errors';
 
 interface DashboardData {
   rooms: {
@@ -81,7 +82,7 @@ export const DashboardPage: React.FC<{
   useEffect(() => {
     apiFetch<DashboardData>('/api/dashboard')
       .then(setData)
-      .catch((e) => setError(e.message));
+      .catch((e) => setError(errMessage(e)));
   }, [refreshSignal]);
 
   if (error) return <div className="p-4 rounded-xl bg-rose-50 text-rose-700 text-sm">{error}</div>;

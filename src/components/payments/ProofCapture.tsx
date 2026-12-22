@@ -1,6 +1,7 @@
 import React, { useRef, useState } from 'react';
 import { ImagePlus, X } from 'lucide-react';
 import { proofFileUrl, uploadProofPhoto } from '../../lib/imageCompress';
+import { errMessage } from '../../lib/errors';
 
 // ===== Payment-proof photo capture (shifts D6) =====
 // WhatsApp is the main proof channel: the guest sends the transfer
@@ -32,7 +33,7 @@ export const ProofCapture: React.FC<ProofCaptureProps> = ({ ar, value, onChange,
       setPreview(out.previewUrl);
       onChange(out.path);
     } catch (e: unknown) {
-      setError((e as Error).message);
+      setError(errMessage(e));
     } finally {
       setUploading(false);
     }

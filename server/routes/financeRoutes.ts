@@ -1316,7 +1316,7 @@ financeRouter.post('/invoices/:id/void-request', requireAuth, requirePermission(
   const invId = Number(req.params.id);
   const reason = String(req.body?.reason || '').trim();
   if (!reason) {
-    res.status(400).json({ error: 'REASON_REQUIRED', message: 'Void reason is required' });
+    res.status(400).json({ error: 'REASON_REQUIRED', message: 'اكتب سبب الإلغاء أولاً — السبب إجباري.' });
     return;
   }
   const out = await withTransaction(async () => {

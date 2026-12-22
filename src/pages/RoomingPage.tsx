@@ -17,6 +17,8 @@ import { BookingWizardModal } from '../components/reservations/BookingWizardModa
 import { fetchContainers, type ContainerOption } from '../lib/containers';
 import { confirmedCollectedOf, guestDueOf, type PendingWarning } from '../lib/guestDue';
 import { GuestCreditLedgerModal } from '../components/GuestCreditLedgerModal';
+import { errMessage } from '../lib/errors';
+import { cairoToday, cairoDatePlus } from '../lib/dates';
 
 // =====================================================================
 // تسكين (Rooming) — the room-centric home of the receptionist.
@@ -108,8 +110,8 @@ interface RoomChannelMoney {
   booking?: { collection_mode?: string; channel_code?: string; channel_name_ar?: string; channel_name_en?: string };
 }
 
-const todayISO = () => new Date().toISOString().slice(0, 10);
-const tomorrowISO = () => new Date(Date.now() + 86400000).toISOString().slice(0, 10);
+const todayISO = () => cairoToday();
+const tomorrowISO = () => cairoDatePlus(1);
 const nightsBetween = (a: string, b: string) => Math.max(0, Math.round((new Date(b).getTime() - new Date(a).getTime()) / 86400000));
 
 interface RoomingPageProps {
@@ -193,7 +195,7 @@ export const RoomingPage: React.FC<RoomingPageProps> = ({ lang, user, property, 
       setMeta(m); setRooms(r.rooms || []); setBoard(b); setArchive(a.bookings || []); setSuites(s.suites || []); setGroups(g.groups || []);
       fetchContainers().then(setContainers).catch(() => {});
     } catch (e) {
-      setMsg((e as Error).message);
+      setMsg(errMessage(e));
     } finally {
       setLoading(false);
     }
@@ -343,7 +345,7 @@ export const RoomingPage: React.FC<RoomingPageProps> = ({ lang, user, property, 
   const act = async (fn: () => Promise<unknown>, okMsg: string) => {
     setMsg(''); setBusy(true);
     try { await fn(); setMsg(okMsg); await reloadAll(); }
-    catch (e) { setMsg((e as Error).message); }
+    catch (e) { setMsg(errMessage(e)); }
     finally { setBusy(false); }
   };
 
@@ -363,7 +365,7 @@ export const RoomingPage: React.FC<RoomingPageProps> = ({ lang, user, property, 
           : (ar ? 'تم تسجيل الخروج' : 'Checked out'));
         await reloadAll();
       })
-      .catch((e) => setMsg((e as Error).message))
+      .catch((e) => setMsg(errMessage(e)))
       .finally(() => setBusy(false));
   };
   const doExtend = (stay: FrontDeskStay, newOut: string) => act(
@@ -920,7 +922,7 @@ function RoomPageView(props: {
           {nextStay && (
             <div className="shrink-0 rounded-2xl border-2 border-amber-300 bg-amber-50 dark:bg-amber-950/40 p-3 flex flex-wrap items-center gap-3">
               <div className="text-xs"><span className="font-extrabold">{ar ? 'الغرفة فاضية الآن — لكنها محجوزة: ' : 'Empty now — but reserved: '}</span>{nextStay.full_name_ar || nextStay.full_name} • {ar ? 'وصول' : 'arrival'} {nextStay.check_in_date} • {nightsBetween(nextStay.check_in_date, nextStay.check_out_date)} {ar ? 'ليلة' : 'nights'}</div>
-              {nextStay.check_in_date <= new Date().toISOString().slice(0, 10) && btn(ar ? 'تسكين النزيل' : 'Check-in guest', <LogIn className="w-4 h-4" />, () => props.onCheckIn(nextStay), { gold: true, disabled: !props.canFrontDesk })}
+              {nextStay.check_in_date <= cairoToday() && btn(ar ? 'تسكين النزيل' : 'Check-in guest', <LogIn className="w-4 h-4" />, () => props.onCheckIn(nextStay), { gold: true, disabled: !props.canFrontDesk })}
             </div>
           )}
           <div className="flex-1 min-h-0 grid lg:grid-cols-2 gap-2">

@@ -3262,7 +3262,7 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   if (!isSupportedImage(original)) {
     throw new PreprocessError(
       'UNSUPPORTED_FILE_TYPE',
-      'Only JPEG, PNG or WebP images are accepted. HEIC (iPhone) photos are not supported — please retake as JPEG/PNG.'
+      'صيغة الصورة غير مدعومة (HEIC بتاعة آيفون) — صوّر بصيغة JPEG أو PNG وحاول تاني.'
     );
   }
 

@@ -1,12 +1,12 @@
 import { Router } from 'express';
 import type { Response } from 'express';
 import multer from 'multer';
-import path from 'node:path';
 import crypto from 'node:crypto';
 import { getDb, withTransaction } from '../db/database.ts';
 import { STORAGE_BUCKETS, StorageError, normalizeStoredKey, putObject } from '../db/storage.ts';
 import type { Db } from '../db/database.ts';
 import { formatDateISO, roundMoney } from '../utils/crypto.ts';
+import { sniffUpload } from '../utils/uploadMagic.ts';
 import {
   type AuthedRequest,
   requireAuth,
@@ -468,10 +468,9 @@ expenseRouter.post('/expenses', requireAuth, requirePermission('expenses.record'
 const receiptUpload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 10 * 1024 * 1024 },
-  fileFilter: (_req, file, cb) => {
-    if (file.mimetype.startsWith('image/') || file.mimetype === 'application/pdf') cb(null, true);
-    else cb(new AccountingError('INVALID_FILE_TYPE', 'ملف الإيصال يجب أن يكون صورة أو PDF', 400));
-  }
+  // No mimetype filter: the declared type is untrusted either way —
+  // sniffUpload (magic bytes) in the handler is the real gate.
+  fileFilter: (_req, _file, cb) => cb(null, true)
 });
 
 expenseRouter.post(
@@ -484,14 +483,21 @@ expenseRouter.post(
       res.status(400).json({ error: 'VALIDATION_ERROR', message: 'ملف الإيصال مطلوب (حقل file)' });
       return;
     }
-    const ext = path.extname(req.file.originalname || '').toLowerCase().slice(0, 10) || '';
-    const name = `exp-${Date.now()}-${crypto.randomBytes(6).toString('hex')}${ext}`;
+    // Magic bytes decide, not the declared mimetype/filename: an
+    // SVG/HTML disguised as a receipt photo/PDF is rejected here,
+    // and the stored extension/type come from the sniffed kind.
+    const sniffed = sniffUpload(req.file.buffer, { allowPdf: true });
+    if (!sniffed) {
+      res.status(400).json({ error: 'INVALID_FILE_TYPE', message: 'ملف الإيصال يجب أن يكون صورة حقيقية (JPG أو PNG أو WebP) أو PDF' });
+      return;
+    }
+    const name = `exp-${Date.now()}-${crypto.randomBytes(6).toString('hex')}${sniffed.ext}`;
     try {
       const key = await putObject(
         STORAGE_BUCKETS.expenseReceipts,
         name,
         req.file.buffer,
-        req.file.mimetype || 'application/octet-stream'
+        sniffed.contentType
       );
       res.status(201).json({ path: key });
     } catch (err) {

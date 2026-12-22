@@ -6,6 +6,7 @@ import type { HotelProperty, Lang, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
 import { Pagination, paginate, usePagination, useViewportPerPage } from '../components/Pagination';
+import { errMessage } from '../lib/errors';
 
 const ROOM_STATUSES = ['AVAILABLE', 'RESERVED', 'OCCUPIED', 'DIRTY', 'CLEANING', 'MAINTENANCE', 'OUT_OF_SERVICE'] as const;
 
@@ -192,7 +193,7 @@ export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; u
       setMeta(mRes);
       setSuites(sRes.suites || []);
     } catch (e: unknown) {
-      setError((e as Error).message);
+      setError(errMessage(e));
     }
   };
 
@@ -283,7 +284,7 @@ export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; u
       setBulkModal(null);
       setSelected(new Set());
       load();
-    } catch (e: unknown) { setError((e as Error).message); } finally { setSaving(false); }
+    } catch (e: unknown) { setError(errMessage(e)); } finally { setSaving(false); }
   };
 
   const floorsFor = (buildingId: number) => meta.floors.filter(f => f.building_id === buildingId);
@@ -308,7 +309,7 @@ export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; u
       else await apiFetch('/api/rooms', { method: 'POST', body: JSON.stringify(body) });
       setRoomModal(null);
       load();
-    } catch (e: unknown) { setError((e as Error).message); } finally { setSaving(false); }
+    } catch (e: unknown) { setError(errMessage(e)); } finally { setSaving(false); }
   };
 
   const saveType = async () => {
@@ -328,7 +329,7 @@ export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; u
       else await apiFetch('/api/rooms/types', { method: 'POST', body: JSON.stringify(body) });
       setTypeModal(null);
       load();
-    } catch (e: unknown) { setError((e as Error).message); } finally { setSaving(false); }
+    } catch (e: unknown) { setError(errMessage(e)); } finally { setSaving(false); }
   };
 
   const saveBuilding = async () => {
@@ -342,7 +343,7 @@ export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; u
       else await apiFetch('/api/rooms/buildings', { method: 'POST', body: JSON.stringify(body) });
       setBuildingModal(null);
       load();
-    } catch (e: unknown) { setError((e as Error).message); } finally { setSaving(false); }
+    } catch (e: unknown) { setError(errMessage(e)); } finally { setSaving(false); }
   };
 
   const saveFloor = async () => {
@@ -360,7 +361,7 @@ export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; u
       }
       setFloorModal(null);
       load();
-    } catch (e: unknown) { setError((e as Error).message); } finally { setSaving(false); }
+    } catch (e: unknown) { setError(errMessage(e)); } finally { setSaving(false); }
   };
 
   const savePlan = async () => {
@@ -385,7 +386,7 @@ export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; u
       else await apiFetch('/api/rooms/rate-plans', { method: 'POST', body: JSON.stringify(body) });
       setPlanModal(null);
       load();
-    } catch (e: unknown) { setError((e as Error).message); } finally { setSaving(false); }
+    } catch (e: unknown) { setError(errMessage(e)); } finally { setSaving(false); }
   };
 
   const saveSuite = async () => {
@@ -422,7 +423,7 @@ export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; u
       }
       setSuiteModal(null);
       load();
-    } catch (e: unknown) { setError((e as Error).message); } finally { setSaving(false); }
+    } catch (e: unknown) { setError(errMessage(e)); } finally { setSaving(false); }
   };
 
   const addSuiteRoom = async () => {
@@ -433,7 +434,7 @@ export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; u
       await apiFetch(`/api/rooms/suites/${addChildModal.suite.id}/rooms`, { method: 'POST', body: JSON.stringify({ roomId: Number(addChildModal.roomId) }) });
       setAddChildModal(null);
       load();
-    } catch (e: unknown) { setError((e as Error).message); } finally { setSaving(false); }
+    } catch (e: unknown) { setError(errMessage(e)); } finally { setSaving(false); }
   };
 
   const removeSuiteRoom = async (suite: SuiteRow, roomId: number, roomNumber: string) => {
@@ -442,7 +443,7 @@ export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; u
     try {
       await apiFetch(`/api/rooms/suites/${suite.id}/rooms/${roomId}`, { method: 'DELETE' });
       load();
-    } catch (e: unknown) { setError((e as Error).message); }
+    } catch (e: unknown) { setError(errMessage(e)); }
   };
 
   const applyStatus = async () => {
@@ -453,7 +454,7 @@ export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; u
       await apiFetch(`/api/rooms/${statusModal.room.id}/status`, { method: 'PATCH', body: JSON.stringify({ status: statusModal.status, reason: statusModal.reason }) });
       setStatusModal(null);
       load();
-    } catch (e: unknown) { setError((e as Error).message); } finally { setSaving(false); }
+    } catch (e: unknown) { setError(errMessage(e)); } finally { setSaving(false); }
   };
 
   const deactivateRoom = async (room: RoomRow) => {
@@ -462,14 +463,14 @@ export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; u
     try {
       await apiFetch(`/api/rooms/${room.id}`, { method: 'DELETE' });
       load();
-    } catch (e: unknown) { setError((e as Error).message); }
+    } catch (e: unknown) { setError(errMessage(e)); }
   };
 
   const reactivateRoom = async (room: RoomRow) => {
     try {
       await apiFetch(`/api/rooms/${room.id}`, { method: 'PATCH', body: JSON.stringify({ isActive: true }) });
       load();
-    } catch (e: unknown) { setError((e as Error).message); }
+    } catch (e: unknown) { setError(errMessage(e)); }
   };
 
   const tabs: Array<{ key: Tab; label: string; icon: React.ReactNode }> = [
@@ -1046,7 +1047,7 @@ export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; u
                 try {
                   await apiFetch(`/api/rooms/${roomModal.id}`, { method: 'PATCH', body: JSON.stringify({ bathroomType: e.target.value }) });
                   load();
-                } catch (err: unknown) { setError((err as Error).message); }
+                } catch (err: unknown) { setError(errMessage(err)); }
               }}
               className="input"
               disabled={!roomModal.id}

@@ -3,6 +3,8 @@ import { X, Users, BedDouble, Calendar, CheckCircle2, AlertTriangle, Search } fr
 import type { Lang } from '../../types';
 import { apiFetch } from '../../lib/api';
 import { fmtMoney } from '../../i18n';
+import { errMessage } from '../../lib/errors';
+import { cairoToday, cairoDatePlus } from '../../lib/dates';
 
 interface GuestOption {
   id: number;
@@ -38,8 +40,8 @@ export const QuickGroupBookingModal: React.FC<QuickGroupBookingModalProps> = ({
   lang, currency, groupId, groupName, roomTypes, ratePlans, bookingSources, corporateAccounts, onClose, onCreated
 }) => {
   const ar = lang === 'ar';
-  const todayStr = new Date().toISOString().slice(0, 10);
-  const plus = (n: number) => { const d = new Date(); d.setDate(d.getDate() + n); return d.toISOString().slice(0, 10); };
+  const todayStr = cairoToday();
+  const plus = (n: number) => cairoDatePlus(n);
 
   const [name, setName] = useState(groupName || '');
   const [leaderSearch, setLeaderSearch] = useState('');
@@ -106,7 +108,7 @@ export const QuickGroupBookingModal: React.FC<QuickGroupBookingModalProps> = ({
       });
       setResult(r);
     } catch (e: unknown) {
-      setErr((e as Error).message);
+      setErr(errMessage(e));
     } finally {
       setBusy(false);
     }

@@ -23,6 +23,7 @@ import { fmtMoney } from '../../i18n';
 import type { BoardData, FrontDeskStay } from '../../pages/frontdesk/types';
 import type { BookingRow } from './BookingCard';
 import { tentativeDeadlineLabel } from '../../lib/bookingConfirmation';
+import { cairoToday } from '../../lib/dates';
 
 interface TodayBoardProps {
   lang: Lang;
@@ -166,7 +167,7 @@ export const TodayBoard: React.FC<TodayBoardProps> = ({
 
   useEffect(() => {
     let alive = true;
-    const today = new Date().toISOString().slice(0, 10);
+    const today = cairoToday();
     Promise.allSettled([
       apiFetch<{ tasks: HkTaskRow[] }>(`/api/housekeeping/tasks?workDate=${today}`),
       apiFetch<{ tickets: TicketRow[] }>('/api/maintenance/tickets'),
@@ -222,7 +223,7 @@ export const TodayBoard: React.FC<TodayBoardProps> = ({
           </>
         )}
         <span className="ms-auto text-[11px] text-slate-400 font-semibold">
-          {board?.today || new Date().toISOString().slice(0, 10)}
+          {board?.today || cairoToday()}
         </span>
       </div>
 

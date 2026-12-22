@@ -3,6 +3,7 @@ import { Building2, KeyRound, Languages, ShieldCheck } from 'lucide-react';
 import type { HotelProperty, Lang, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
 import { t } from '../i18n';
+import { errMessage } from '../lib/errors';
 
 interface LoginPageProps {
   lang: Lang;
@@ -43,7 +44,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ lang, setLang, onLogin }) 
       });
       onLogin(res.token, res.user, res.property);
     } catch (err) {
-      setError((err as Error).message);
+      setError(errMessage(err));
     } finally {
       setLoading(false);
     }
@@ -58,8 +59,8 @@ export const LoginPage: React.FC<LoginPageProps> = ({ lang, setLang, onLogin }) 
               K
             </div>
             <div>
-              <h1 className="font-bold text-base">Kelany Hotel Management System</h1>
-              <p className="text-xs text-slate-400">Enterprise PMS + ERP Platform</p>
+              <h1 className="font-bold text-base">{lang === 'ar' ? 'نظام كيلاني لإدارة الفنادق' : 'Kelany Hotel Management System'}</h1>
+              <p className="text-xs text-slate-400">{lang === 'ar' ? 'منصة إدارة الحجوزات والتشغيل والحسابات' : 'Enterprise PMS + ERP Platform'}</p>
             </div>
           </div>
           <button

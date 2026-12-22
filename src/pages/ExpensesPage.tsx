@@ -10,6 +10,8 @@ import { fmtMoney } from '../i18n';
 import { Pagination } from '../components/Pagination';
 import { fetchStoredFileObjectUrl, openStoredFile } from '../lib/storedFile';
 import { compressImage } from '../lib/imageCompress';
+import { errMessage } from '../lib/errors';
+import { cairoToday } from '../lib/dates';
 
 // ===== Expenses — مصروفات الفندق =====
 // Three fully separate sections (BUFFET / OPERATIONS / FIXED), each with
@@ -130,7 +132,7 @@ function ModalShell({ title, onClose, children, wide }: { title: string; onClose
   );
 }
 
-const todayStr = () => new Date().toISOString().slice(0, 10);
+const todayStr = () => cairoToday();
 const monthStr = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
 const fmtDate = (d: string) => (d || '').slice(0, 10);
 
@@ -218,7 +220,7 @@ export const ExpensesPage: React.FC<{ lang: Lang; property: HotelProperty | null
       setExpenses(res.expenses || []);
       setTotal(res.total || 0);
     } catch (err) {
-      flash((err as Error).message, 'err');
+      flash(errMessage(err), 'err');
       setExpenses([]);
       setTotal(0);
     } finally {
@@ -319,7 +321,7 @@ export const ExpensesPage: React.FC<{ lang: Lang; property: HotelProperty | null
       loadList();
       loadSummary();
     } catch (err) {
-      flash((err as Error).message, 'err');
+      flash(errMessage(err), 'err');
     } finally {
       setGenerating(false);
     }
@@ -331,7 +333,7 @@ export const ExpensesPage: React.FC<{ lang: Lang; property: HotelProperty | null
       flash(ar ? 'تم حذف القالب' : 'Template deleted');
       loadTemplates();
     } catch (err) {
-      flash((err as Error).message, 'err');
+      flash(errMessage(err), 'err');
     }
   };
 
@@ -343,7 +345,7 @@ export const ExpensesPage: React.FC<{ lang: Lang; property: HotelProperty | null
       });
       loadTemplates();
     } catch (err) {
-      flash((err as Error).message, 'err');
+      flash(errMessage(err), 'err');
     }
   };
 
@@ -807,7 +809,7 @@ function RecordExpenseModal({ ar, baseCur, section, categories, containers, rece
       setReceiptPreview(URL.createObjectURL(blob));
     } catch (err) {
       // Server errors are shown verbatim (Arabic) — never swallowed.
-      setError((err as Error).message);
+      setError(errMessage(err));
     } finally {
       setUploading(false);
     }
@@ -868,7 +870,7 @@ function RecordExpenseModal({ ar, baseCur, section, categories, containers, rece
       onDone();
     } catch (err) {
       // 409s (e.g. receptionist cap, duplicate block) are shown verbatim.
-      const m = (err as Error).message;
+      const m = errMessage(err);
       setError(m);
       flash(m, 'err');
     } finally {
@@ -1134,7 +1136,7 @@ function TemplateModal({ ar, baseCur, initial, categories, containers, onClose, 
       flash(ar ? (isNew ? 'تم إضافة القالب' : 'تم حفظ القالب') : (isNew ? 'Template added' : 'Template saved'));
       onDone();
     } catch (err) {
-      const m = (err as Error).message;
+      const m = errMessage(err);
       setError(m);
       flash(m, 'err');
     } finally {

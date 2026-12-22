@@ -1669,7 +1669,7 @@ pmsRouter.get('/guests/:id', requireAuth, requirePermission('guests.view'), asyn
     )
     .get(gid, pid);
   if (!guest) {
-    res.status(404).json({ error: 'NOT_FOUND', message: 'Guest not found' });
+    res.status(404).json({ error: 'NOT_FOUND', message: 'النزيل غير موجود — ابحث عنه أو أنشئ ملف نزيل جديد.' });
     return;
   }
   // Batch C: stays history is server-paginated (weak-device safe) —
@@ -1866,7 +1866,7 @@ pmsRouter.patch('/guests/:id/flags', requireAuth, requirePermission('guests.mana
   const b = req.body || {};
   const guest = await db.prepare('SELECT * FROM guests WHERE id = ? AND property_id = ? AND merged_into_guest_id IS NULL').get(gid, pid) as Record<string, unknown> | undefined;
   if (!guest) {
-    res.status(404).json({ error: 'NOT_FOUND', message: 'Guest not found' });
+    res.status(404).json({ error: 'NOT_FOUND', message: 'النزيل غير موجود — ابحث عنه أو أنشئ ملف نزيل جديد.' });
     return;
   }
   const sets: string[] = [];
@@ -2132,7 +2132,7 @@ pmsRouter.post('/ocr/check-frame', requireAuth, requirePermission('ocr.scan'), u
     if ((req as unknown as Record<string, unknown>).ocrRejectedFile) {
       res.status(400).json({
         error: 'UNSUPPORTED_FILE_TYPE',
-        message: 'Only JPEG, PNG or WebP images are accepted. HEIC (iPhone) photos are not supported — please retake as JPEG/PNG.'
+        message: 'صيغة الصورة غير مدعومة (HEIC بتاعة آيفون) — صوّر بصيغة JPEG أو PNG وحاول تاني.'
       });
     } else {
       res.status(400).json({ error: 'IMAGE_REQUIRED', message: 'Upload an image to check' });
@@ -2148,7 +2148,7 @@ pmsRouter.post('/ocr/check-frame', requireAuth, requirePermission('ocr.scan'), u
   if (!detectImageFormat(uploadedBytes)) {
     res.status(400).json({
       error: 'UNSUPPORTED_FILE_TYPE',
-      message: 'Only JPEG, PNG or WebP images are accepted. HEIC (iPhone) photos are not supported — please retake as JPEG/PNG.'
+      message: 'صيغة الصورة غير مدعومة (HEIC بتاعة آيفون) — صوّر بصيغة JPEG أو PNG وحاول تاني.'
     });
     return;
   }
@@ -2161,11 +2161,11 @@ pmsRouter.post('/ocr/check-frame', requireAuth, requirePermission('ocr.scan'), u
     res.status(200).json(result);
   } catch (err) {
     if (err instanceof Error && err.message === 'CHECK_FRAME_TIMEOUT') {
-      res.status(503).json({ error: 'OCR_BUSY', message: 'The OCR engine is busy with another scan — please retry in a moment.' });
+      res.status(503).json({ error: 'OCR_BUSY', message: 'محرك قراءة البطاقة مشغول بمسح تاني — استنى لحظة وحاول تاني.' });
       return;
     }
     console.error('[ocr] unexpected frame-check failure:', err);
-    res.status(502).json({ error: 'OCR_ENGINE_FAILED', message: 'Frame check failed. Please retry.' });
+    res.status(502).json({ error: 'OCR_ENGINE_FAILED', message: 'تعذّر فحص صورة البطاقة — صوّرها أوضح وحاول تاني.' });
   }
 });
 
@@ -2178,10 +2178,10 @@ pmsRouter.post('/ocr/scan', requireAuth, requirePermission('ocr.scan'), upload.s
     if ((req as unknown as Record<string, unknown>).ocrRejectedFile) {
       res.status(400).json({
         error: 'UNSUPPORTED_FILE_TYPE',
-        message: 'Only JPEG, PNG or WebP images are accepted. HEIC (iPhone) photos are not supported — please retake as JPEG/PNG.'
+        message: 'صيغة الصورة غير مدعومة (HEIC بتاعة آيفون) — صوّر بصيغة JPEG أو PNG وحاول تاني.'
       });
     } else {
-      res.status(400).json({ error: 'IMAGE_REQUIRED', message: 'Upload an ID/Passport image to scan' });
+      res.status(400).json({ error: 'IMAGE_REQUIRED', message: 'ارفع صورة البطاقة أو جواز السفر أولاً.' });
     }
     return;
   }
@@ -2201,7 +2201,7 @@ pmsRouter.post('/ocr/scan', requireAuth, requirePermission('ocr.scan'), upload.s
     }
     res.status(400).json({
       error: 'UNSUPPORTED_FILE_TYPE',
-      message: 'Only JPEG, PNG or WebP images are accepted. HEIC (iPhone) photos are not supported — please retake as JPEG/PNG.'
+      message: 'صيغة الصورة غير مدعومة (HEIC بتاعة آيفون) — صوّر بصيغة JPEG أو PNG وحاول تاني.'
     });
     return;
   }
@@ -2313,14 +2313,14 @@ pmsRouter.post('/ocr/scan', requireAuth, requirePermission('ocr.scan'), upload.s
     }
     if (err instanceof OcrEngineError) {
       const status = err.code === 'OCR_BUSY' ? 503 : 502;
-      res.status(status).json({ error: err.code, message: `OCR engine failed: ${err.message}. Please retry.` });
+      res.status(status).json({ error: err.code, message: 'تعذّرت قراءة البطاقة — صوّرها أوضح وحاول تاني، أو اكتب البيانات يدويًا.' });
       return;
     }
     // The entire OCR execution is wrapped: ANY unexpected error is an
     // honest 502, never a re-throw (a re-thrown error here used to escape
     // as an unhandled rejection) and never a process crash.
     console.error('[ocr] unexpected scan failure:', err);
-    res.status(502).json({ error: 'OCR_ENGINE_FAILED', message: 'OCR engine failed. Please retry.' });
+    res.status(502).json({ error: 'OCR_ENGINE_FAILED', message: 'تعذّرت قراءة البطاقة — صوّرها أوضح وحاول تاني، أو اكتب البيانات يدويًا.' });
     return;
   }
   // Durable save (Vercel batch 2): the scratch upload (multer disk,
@@ -2499,7 +2499,7 @@ pmsRouter.post('/ocr/documents/:id/focus-field', requireAuth, requirePermission(
       return res.status(502).json({ error: 'OCR_ENGINE_UNAVAILABLE', message: err.message });
     }
     console.error('[ocr] focus-field failed', err);
-    return res.status(500).json({ error: 'OCR_FOCUS_FAILED', message: 'Focus re-read failed — try again or type the value manually' });
+    return res.status(500).json({ error: 'OCR_FOCUS_FAILED', message: 'تعذّرت إعادة القراءة المركزة — حاول تاني أو اكتب القيمة يدويًا.' });
   }
 });
 
@@ -3290,12 +3290,12 @@ pmsRouter.post('/reservations/groups/:id/pay', requireAuth, requirePermission('p
   }
   const containerId = b.containerId ? Number(b.containerId) : null;
   if (!containerId) {
-    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'containerId is required — pick the container, never the cashbox' });
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'اختر الحاوية أولاً — الدفع بيتم من حاوية، مش من خزنة مباشرة.' });
     return;
   }
   const target = await resolveCashTarget(db, pid, { containerId });
   if (!target) {
-    res.status(404).json({ error: 'CASH_BOX_NOT_FOUND', message: 'Container not found' });
+    res.status(404).json({ error: 'CASH_BOX_NOT_FOUND', message: 'الحاوية المختارة غير موجودة — اختر حاوية تانية.' });
     return;
   }
   const staleRateConfirmed = Boolean(b.staleRateConfirmed);
@@ -3447,25 +3447,25 @@ pmsRouter.post('/reservations/groups/quick-booking', requireAuth, requirePermiss
     return;
   }
   if (!(roomsCount >= 1 && roomsCount <= 20)) {
-    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'roomsCount must be between 1 and 20' });
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'عدد الغرف يجب أن يكون بين 1 و 20.' });
     return;
   }
   const checkInDate = String(b.checkInDate || '');
   const checkOutDate = String(b.checkOutDate || '');
   if (!checkInDate || !checkOutDate) {
-    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'checkInDate and checkOutDate are required' });
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'حدّد تاريخ الوصول وتاريخ المغادرة أولاً.' });
     return;
   }
   const guest = await db.prepare('SELECT id FROM guests WHERE id = ? AND property_id = ?').get(Number(b.leaderGuestId), pid);
   if (!guest) {
-    res.status(404).json({ error: 'NOT_FOUND', message: 'Leader guest not found' });
+    res.status(404).json({ error: 'NOT_FOUND', message: 'النزيل الرئيسي غير موجود — ابحث عنه أو أنشئ ملف نزيل جديد.' });
     return;
   }
   const available = await getAvailableRooms(db, pid, checkInDate, checkOutDate, Number(b.roomTypeId));
   if (available.length < roomsCount) {
     res.status(409).json({
       error: 'ROOMS_NOT_AVAILABLE',
-      message: `Only ${available.length} rooms of this type are free for ${checkInDate} → ${checkOutDate} — requested ${roomsCount}`,
+      message: `المتاح من هذا النوع ${available.length} غرفة فقط من ${checkInDate} إلى ${checkOutDate} — والمطلوب ${roomsCount}. قلّل عدد الغرف أو غيّر التواريخ.`,
       available: available.length,
       requested: roomsCount
     });
@@ -3481,7 +3481,7 @@ pmsRouter.post('/reservations/groups/quick-booking', requireAuth, requirePermiss
       groupCode = g.group_code;
     } else {
       const groupName = String(b.groupName || '').trim();
-      if (!groupName) throw new ReservationError('GROUP_NAME_REQUIRED', 'groupName is required when creating a new group', 400);
+      if (!groupName) throw new ReservationError('GROUP_NAME_REQUIRED', 'اسم المجموعة مطلوب عند إنشاء مجموعة جديدة.', 400);
       groupCode = await nextSequenceNumber(txDb, 'booking_groups', 'group_code', 'GRP', pid);
       groupId = Number(
         (await txDb
@@ -3968,7 +3968,7 @@ pmsRouter.get('/reservations/bookings/:id', requireAuth, requirePermission('rese
     )
     .get(bookingId, pid);
   if (!booking) {
-    res.status(404).json({ error: 'NOT_FOUND', message: 'Booking not found' });
+    res.status(404).json({ error: 'NOT_FOUND', message: 'الحجز غير موجود — حدّث الصفحة وحاول تاني.' });
     return;
   }
 
@@ -4115,7 +4115,7 @@ pmsRouter.get('/reservations/bookings/:id/stay-documents', requireAuth, requireP
     | { id: number; booking_number: string; status: string; notes: string }
     | undefined;
   if (!booking) {
-    res.status(404).json({ error: 'NOT_FOUND', message: 'Booking not found' });
+    res.status(404).json({ error: 'NOT_FOUND', message: 'الحجز غير موجود — حدّث الصفحة وحاول تاني.' });
     return;
   }
   const stays = await db.prepare(
@@ -4139,7 +4139,7 @@ pmsRouter.get('/guests/:id/stay-documents', requireAuth, requirePermission('gues
   const gid = Number(req.params.id);
   const guest = await db.prepare('SELECT * FROM guests WHERE id = ? AND property_id = ?').get(gid, pid) as Record<string, unknown> | undefined;
   if (!guest) {
-    res.status(404).json({ error: 'NOT_FOUND', message: 'Guest not found' });
+    res.status(404).json({ error: 'NOT_FOUND', message: 'النزيل غير موجود — ابحث عنه أو أنشئ ملف نزيل جديد.' });
     return;
   }
   const stays = await db.prepare(
@@ -4171,7 +4171,7 @@ pmsRouter.get('/reservations/bookings/:id/financials', requireAuth, requirePermi
     .prepare('SELECT id FROM bookings WHERE id = ? AND property_id = ?')
     .get(bookingId, req.user!.propertyId);
   if (!booking) {
-    res.status(404).json({ error: 'NOT_FOUND', message: 'Booking not found' });
+    res.status(404).json({ error: 'NOT_FOUND', message: 'الحجز غير موجود — حدّث الصفحة وحاول تاني.' });
     return;
   }
   res.json({ financials: await getBookingFinancialSummary(db, bookingId), services: await getBookingServicesSummary(db, bookingId) });
@@ -4184,7 +4184,7 @@ pmsRouter.get('/reservations/bookings/:id/services', requireAuth, requirePermiss
     .prepare('SELECT id FROM bookings WHERE id = ? AND property_id = ?')
     .get(bookingId, req.user!.propertyId);
   if (!booking) {
-    res.status(404).json({ error: 'NOT_FOUND', message: 'Booking not found' });
+    res.status(404).json({ error: 'NOT_FOUND', message: 'الحجز غير موجود — حدّث الصفحة وحاول تاني.' });
     return;
   }
   res.json(await getBookingServicesSummary(db, bookingId));
@@ -4198,7 +4198,7 @@ pmsRouter.get('/reservations/bookings/:id/audit', requireAuth, requirePermission
     .prepare('SELECT id FROM bookings WHERE id = ? AND property_id = ?')
     .get(bookingId, pid);
   if (!booking) {
-    res.status(404).json({ error: 'NOT_FOUND', message: 'Booking not found' });
+    res.status(404).json({ error: 'NOT_FOUND', message: 'الحجز غير موجود — حدّث الصفحة وحاول تاني.' });
     return;
   }
   const stayIds = await db
@@ -4253,7 +4253,7 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
       }
     | undefined;
   if (!bookingRow) {
-    res.status(404).json({ error: 'NOT_FOUND', message: 'Booking not found' });
+    res.status(404).json({ error: 'NOT_FOUND', message: 'الحجز غير موجود — حدّث الصفحة وحاول تاني.' });
     return;
   }
   const fxRate = await resolveBookingFxRate(db, pid, b.currency || bookingRow.currency, Boolean(b.staleRateConfirmed));

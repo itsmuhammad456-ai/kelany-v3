@@ -10,6 +10,7 @@ import { BOOKING_STATUS_META, STAY_STATUS_META, type BookingRow } from './Bookin
 import { GroupPaymentModal } from './GroupPaymentModal';
 import { PrintModal } from '../PrintModal';
 import type { ContainerOption } from '../../lib/containers';
+import { errMessage } from '../../lib/errors';
 
 export interface GroupSummary {
   groupId: number;
@@ -97,7 +98,7 @@ export const GroupFolioModal: React.FC<GroupFolioModalProps> = ({
       setSummary(r.summary);
       setGroupPayments(r.groupPayments || []);
     } catch (e: unknown) {
-      setErr((e as Error).message);
+      setErr(errMessage(e));
     } finally {
       setLoading(false);
     }
@@ -115,7 +116,7 @@ export const GroupFolioModal: React.FC<GroupFolioModalProps> = ({
       await load();
       onRefresh();
     } catch (e: unknown) {
-      setErr((e as Error).message);
+      setErr(errMessage(e));
     } finally {
       setBulkBusy(null);
     }
@@ -132,7 +133,7 @@ export const GroupFolioModal: React.FC<GroupFolioModalProps> = ({
       await load();
       onRefresh();
     } catch (e: unknown) {
-      setErr((e as Error).message);
+      setErr(errMessage(e));
     } finally {
       setCancelBusy(false);
     }

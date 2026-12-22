@@ -35,6 +35,8 @@ import {
   perPageFromStored, rowsForHeight,
   type KpiFilterKey, type PaymentFilterKey, type QuickFilterKey, type ReservationSortKey,
 } from '../lib/reservationFilters';
+import { errMessage } from '../lib/errors';
+import { cairoToday } from '../lib/dates';
 
 interface ReservationsPageProps {
   lang: Lang;
@@ -62,7 +64,7 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
 }) => {
   const ar = lang === 'ar';
   const cur = property?.currency || 'EGP';
-  const todayStr = new Date().toISOString().slice(0, 10);
+  const todayStr = cairoToday();
   const canCreate = user.permissions.includes('reservations.create');
 
   const [tab, setTab] = useState<'bookings' | 'groups' | 'today'>('bookings');
@@ -497,7 +499,7 @@ export const ReservationsPage: React.FC<ReservationsPageProps> = ({
       await loadBookings();
       setDetailsRefresh(r => r + 1);
     } catch (e: unknown) {
-      setStayErr((e as Error).message);
+      setStayErr(errMessage(e));
     } finally {
       setStayBusy(false);
     }

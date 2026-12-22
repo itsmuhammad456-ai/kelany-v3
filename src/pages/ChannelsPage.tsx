@@ -6,6 +6,9 @@ import {
 import type { HotelProperty, Lang } from '../types';
 import { apiFetch, apiUrl } from '../lib/api';
 import { fmtMoney } from '../i18n';
+import { errMessage } from '../lib/errors';
+import { statusLabel } from '../lib/statusAr';
+import { cairoToday } from '../lib/dates';
 
 // ─── Channels & Sync (Booking.com + Airbnb, iCal step (a)) ──────────────────
 // One screen, no scrolling: summary strip + tabs + paginated tables.
@@ -141,7 +144,7 @@ export const ChannelsPage: React.FC<{
   const [resolution, setResolution] = useState<'KEEP_KELANY' | 'CANCEL_KELANY' | 'MOVED'>('KEEP_KELANY');
   const [resolutionNote, setResolutionNote] = useState('');
   const [releaseReason, setReleaseReason] = useState('');
-  const [payoutForm, setPayoutForm] = useState({ amount: '', reference: '', receivedDate: new Date().toISOString().slice(0, 10), containerId: '', note: '' });
+  const [payoutForm, setPayoutForm] = useState({ amount: '', reference: '', receivedDate: cairoToday(), containerId: '', note: '' });
 
   const load = useCallback(async () => {
     try {
@@ -158,7 +161,7 @@ export const ChannelsPage: React.FC<{
       setContainers(li.containers || []);
       setSummary(sum);
     } catch (e) {
-      setFeedback({ type: 'err', text: (e as Error).message });
+      setFeedback({ type: 'err', text: errMessage(e) });
     }
   }, []);
 
@@ -186,7 +189,7 @@ export const ChannelsPage: React.FC<{
   useEffect(() => { if (tab === 'settlements') loadSettlements().catch(() => undefined); }, [tab, loadSettlements]);
 
   const ok = (text: string) => { setFeedback({ type: 'ok', text }); load(); };
-  const fail = (e: unknown) => setFeedback({ type: 'err', text: (e as Error).message });
+  const fail = (e: unknown) => setFeedback({ type: 'err', text: errMessage(e) });
 
   const copyText = async (text: string, key: string) => {
     try { await navigator.clipboard.writeText(text); setCopied(key); setTimeout(() => setCopied(''), 1500); } catch { /* clipboard unavailable */ }
@@ -319,7 +322,7 @@ export const ChannelsPage: React.FC<{
         })
       });
       setPayoutModal(null);
-      setPayoutForm({ amount: '', reference: '', receivedDate: new Date().toISOString().slice(0, 10), containerId: '', note: '' });
+      setPayoutForm({ amount: '', reference: '', receivedDate: cairoToday(), containerId: '', note: '' });
       ok(ar ? 'تم تسجيل الدفعة — المستحق انخفض بقيمتها' : 'Payout recorded — receivable reduced');
       await loadSettlements();
       await openSettlement(payoutModal.id);
@@ -560,7 +563,7 @@ export const ChannelsPage: React.FC<{
                         <td className="py-2 px-2 whitespace-nowrap">{r.started_at}</td>
                         <td className="py-2 px-2">{r.channel_name_ar || '—'} {r.room_number ? `#${r.room_number}` : r.suite_name_ar || ''}</td>
                         <td className="py-2 px-2">{r.trigger}</td>
-                        <td className="py-2 px-2"><span className={statusPill(r.status)}>{r.status}</span></td>
+                        <td className="py-2 px-2"><span className={statusPill(r.status)}>{statusLabel(r.status, ar)}</span></td>
                         <td className="py-2 px-2">{r.events_seen} / {r.events_new} / {r.events_released}{r.conflicts_new > 0 ? ` • ⚠ ${r.conflicts_new}` : ''}</td>
                         <td className="py-2 px-2 text-rose-600 truncate max-w-[220px]" title={r.error_text}>{r.error_text || ''}</td>
                       </tr>
@@ -633,7 +636,7 @@ export const ChannelsPage: React.FC<{
                   <button key={s.id} onClick={() => openSettlement(s.id)} className={`w-full text-start rounded-xl border p-2.5 cursor-pointer ${settlementDetail?.settlement.id === s.id ? 'border-[#c9a227] bg-amber-50/50 dark:bg-amber-900/10' : 'border-slate-100 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800'}`}>
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-bold text-xs">{ar ? s.channel_name_ar : s.channel_code} • {s.period_month}{s.stay_id ? ` • ${ar ? 'حجز واحد' : 'one stay'}` : ''}</span>
-                      <span className={statusPill(s.status)}>{s.status}</span>
+                      <span className={statusPill(s.status)}>{statusLabel(s.status, ar)}</span>
                     </div>
                     <div className="text-xs text-slate-500 mt-1">
                       {ar ? `إجمالي ${fmtMoney(s.gross_total, cur)} • عمولة ${fmtMoney(s.commission_total, cur)} • صافي متوقع ${fmtMoney(s.net_expected, cur)}` : `Gross ${fmtMoney(s.gross_total, cur)} • commission ${fmtMoney(s.commission_total, cur)} • net ${fmtMoney(s.net_expected, cur)}`}
@@ -662,8 +665,8 @@ export const ChannelsPage: React.FC<{
                       </div>
                     </div>
                     <div className="flex items-center gap-2">
-                      <span className={statusPill(settlementDetail.settlement.status)}>{settlementDetail.settlement.status}</span>
-                      <button onClick={() => { setPayoutModal(settlementDetail.settlement); setPayoutForm({ amount: String(settlementDetail.settlement.variance || ''), reference: '', receivedDate: new Date().toISOString().slice(0, 10), containerId: '', note: '' }); }} className="btn-primary text-xs" disabled={settlementDetail.settlement.status === 'SETTLED'}>
+                      <span className={statusPill(settlementDetail.settlement.status)}>{statusLabel(settlementDetail.settlement.status, ar)}</span>
+                      <button onClick={() => { setPayoutModal(settlementDetail.settlement); setPayoutForm({ amount: String(settlementDetail.settlement.variance || ''), reference: '', receivedDate: cairoToday(), containerId: '', note: '' }); }} className="btn-primary text-xs" disabled={settlementDetail.settlement.status === 'SETTLED'}>
                         {ar ? 'تسجيل دفعة' : 'Record payout'}
                       </button>
                     </div>
@@ -691,7 +694,7 @@ export const ChannelsPage: React.FC<{
                           <td className="py-2 px-2">{fmtMoney(l.commission, l.currency)} <span className="text-slate-400">({l.commission_rate}٪)</span></td>
                           <td className="py-2 px-2 font-bold">{fmtMoney(l.net_expected, l.currency)}</td>
                           <td className="py-2 px-2">{fmtMoney(l.received, l.currency)}</td>
-                          <td className="py-2 px-2"><span className={statusPill(l.status)}>{l.status}</span></td>
+                          <td className="py-2 px-2"><span className={statusPill(l.status)}>{statusLabel(l.status, ar)}</span></td>
                         </tr>
                       ))}
                     </tbody>
@@ -741,7 +744,7 @@ export const ChannelsPage: React.FC<{
                         <td className="py-2 px-2">#{b.room_number}</td>
                         <td className="py-2 px-2">{b.start_date} → {b.end_date}</td>
                         <td className="py-2 px-2">{b.kind === 'BLOCK' ? (ar ? 'حظر يدوي' : 'Manual block') : (ar ? 'حجز' : 'Reservation')}{b.indistinguishable ? ` • ${ar ? 'لا يُميَّز' : 'indistinguishable'}` : ''}</td>
-                        <td className="py-2 px-2"><span className={statusPill(b.status)}>{b.status}</span></td>
+                        <td className="py-2 px-2"><span className={statusPill(b.status)}>{statusLabel(b.status, ar)}</span></td>
                         <td className="py-2 px-2">
                           <div className="flex gap-1">
                             <button onClick={() => setBlockModal(b)} className="btn-xs btn-secondary flex items-center gap-1"><Eye size={11} /> {ar ? 'تفاصيل' : 'Details'}</button>
@@ -906,7 +909,7 @@ export const ChannelsPage: React.FC<{
               <div className="bg-slate-50 dark:bg-slate-800 rounded-lg p-2"><div className="text-slate-500">{ar ? 'القناة' : 'Channel'}</div><div className="font-bold">{ar ? blockModal.channel_name_ar : blockModal.channel_code}</div></div>
               <div className="bg-slate-50 dark:bg-slate-800 rounded-lg p-2"><div className="text-slate-500">{ar ? 'النوع' : 'Kind'}</div><div className="font-bold">{blockModal.kind}{blockModal.indistinguishable ? (ar ? ' (لا يُميَّز عن إغلاق يدوي)' : ' (indistinguishable)') : ''}</div></div>
               <div className="bg-slate-50 dark:bg-slate-800 rounded-lg p-2"><div className="text-slate-500">{ar ? 'الليالي' : 'Nights'}</div><div className="font-bold">{blockModal.start_date} → {blockModal.end_date}</div></div>
-              <div className="bg-slate-50 dark:bg-slate-800 rounded-lg p-2"><div className="text-slate-500">{ar ? 'الحالة' : 'Status'}</div><div className="font-bold">{blockModal.status}</div></div>
+              <div className="bg-slate-50 dark:bg-slate-800 rounded-lg p-2"><div className="text-slate-500">{ar ? 'الحالة' : 'Status'}</div><div className="font-bold">{statusLabel(blockModal.status, ar)}</div></div>
             </div>
             <p className="text-[11px] text-slate-500">{ar ? 'التحرير اليدوي للمدير فقط، ويُسجَّل بسبب. الحظر يُحرَّر تلقائياً عندما يختفي الحدث من تقويم القناة.' : 'Manual release is manager-only and logged with a reason. A block is released automatically when its event disappears from the channel calendar.'}</p>
             {(blockModal.status === 'ACTIVE' || blockModal.status === 'CONFLICT') && (

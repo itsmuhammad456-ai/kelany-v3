@@ -5,6 +5,7 @@ import { apiFetch } from '../../lib/api';
 import { fmtMoney } from '../../i18n';
 import { rateDiff, stayBaseRate, type PendingRateRequest } from './BookingCard';
 import type { BookingFinancialsFull, ServicesSummary } from './MultiCurrencyPaymentModal';
+import { errMessage } from '../../lib/errors';
 
 const CURRENCIES = ['EGP', 'USD', 'EUR', 'SAR', 'AED', 'GBP'];
 
@@ -295,7 +296,7 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
           stays: drafts.map(s => ({ roomId: s.roomId, checkInDate: s.checkInDate, checkOutDate: s.checkOutDate, halfDay: s.halfDay }))
         }));
       })
-      .catch((e: unknown) => setError((e as Error).message))
+      .catch((e: unknown) => setError(errMessage(e)))
       .finally(() => setLoading(false));
   }, [open, bookingId, baseCurrency, ar]);
 
@@ -308,7 +309,7 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
       );
       setAvailByStay(prev => ({ ...prev, [stay.key]: res.rooms || [] }));
     } catch (e: unknown) {
-      setError((e as Error).message);
+      setError(errMessage(e));
     } finally {
       setAvailLoading(prev => ({ ...prev, [stay.key]: false }));
     }
@@ -473,7 +474,7 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
         body: JSON.stringify(previewBody())
       })
         .then(p => { setPreview(p); setPreviewError(''); })
-        .catch((e: unknown) => { setPreview(null); setPreviewError((e as Error).message); })
+        .catch((e: unknown) => { setPreview(null); setPreviewError(errMessage(e)); })
         .finally(() => setPreviewLoading(false));
     }, 500);
     return () => clearTimeout(timer);
@@ -584,7 +585,7 @@ export const BookingEditModal: React.FC<BookingEditModalProps> = ({
       }
       onSaved();
     } catch (e: unknown) {
-      setError((e as Error).message);
+      setError(errMessage(e));
     } finally {
       setSaving(false);
     }

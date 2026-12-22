@@ -105,8 +105,15 @@ hrRouter.get('/hr/employees', requireAuth, requirePermission('hr.view'), async (
   const where: string[] = ['property_id = ?'];
   const params: Array<string | number> = [pid];
   if (search) {
-    where.push('(lower(full_name) LIKE lower(?) OR lower(employee_code) LIKE lower(?) OR lower(phone) LIKE lower(?))');
-    params.push(`%${search}%`, `%${search}%`, `%${search}%`);
+    // Phone is manager-only PII (masked in the response): a
+    // non-manager must not probe it through search either.
+    if (isManager(req.user!)) {
+      where.push('(lower(full_name) LIKE lower(?) OR lower(employee_code) LIKE lower(?) OR lower(phone) LIKE lower(?))');
+      params.push(`%${search}%`, `%${search}%`, `%${search}%`);
+    } else {
+      where.push('(lower(full_name) LIKE lower(?) OR lower(employee_code) LIKE lower(?))');
+      params.push(`%${search}%`, `%${search}%`);
+    }
   }
   if (department) {
     where.push('department = ?');

@@ -15,6 +15,7 @@ import {
   ModalShell, PageSkeleton, inputCls, btnNavy, btnGold, btnGhost, btnDanger, field,
   BlockedState, LoadError, errMessage, ContainerSelect, Chip
 } from '../components/HrShared';
+import { cairoToday } from '../lib/dates';
 
 interface ManagerSummaryRow {
   employeeId: number; todayStatus: string; insideNow: boolean; missingCheckout: boolean;
@@ -364,7 +365,7 @@ function EmployeeFormModal({ lang, currency, editing, users, saving, linkedUserI
   const [phone, setPhone] = useState(editing?.phone || '');
   const [nationalId, setNationalId] = useState(editing?.national_id || '');
   const [devicePersonId, setDevicePersonId] = useState(editing?.device_person_id || '');
-  const [hireDate, setHireDate] = useState(editing?.hire_date ? String(editing.hire_date).slice(0, 10) : new Date().toISOString().slice(0, 10));
+  const [hireDate, setHireDate] = useState(editing?.hire_date ? String(editing.hire_date).slice(0, 10) : cairoToday());
   const [baseSalary, setBaseSalary] = useState(editing?.base_salary != null ? String(editing.base_salary) : '');
   const [shiftName, setShiftName] = useState(editing?.shift_name || 'MORNING');
   const [leavePolicy, setLeavePolicy] = useState(editing?.leave_policy || 'WEEKLY');
@@ -373,7 +374,7 @@ function EmployeeFormModal({ lang, currency, editing, users, saving, linkedUserI
   const [restRotating, setRestRotating] = useState(!!editing?.leave_rest_rotating);
   const [monthlyLeaveDays, setMonthlyLeaveDays] = useState(String(editing?.leave_monthly_days ?? 4));
   const [userId, setUserId] = useState<string>(editing?.user_id ? String(editing.user_id) : '');
-  const [effectiveFrom, setEffectiveFrom] = useState(editing?.salary_effective_from ? String(editing.salary_effective_from).slice(0, 10) : new Date().toISOString().slice(0, 10));
+  const [effectiveFrom, setEffectiveFrom] = useState(editing?.salary_effective_from ? String(editing.salary_effective_from).slice(0, 10) : cairoToday());
   const [defaultContainerId, setDefaultContainerId] = useState<number | null>(editing?.default_container_id ?? null);
   const [allowances, setAllowances] = useState<Allowance[]>(editing ? parseAllowances(editing) : []);
   // GET /api/admin/users returns NO employee_id — the "already linked"
@@ -707,7 +708,7 @@ function QuickActionModal({ kind, employee, employees, currency, summaryRow, onC
   employee: Employee; employees: Employee[]; currency: string;
   summaryRow?: ManagerSummaryRow; onClose: () => void; onDone: () => void;
 }) {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = cairoToday();
   const [amount, setAmount] = useState('');
   const [reason, setReason] = useState('');
   const [startDate, setStartDate] = useState(today);

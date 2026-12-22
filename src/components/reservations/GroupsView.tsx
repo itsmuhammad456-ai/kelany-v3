@@ -6,6 +6,7 @@ import { fmtMoney } from '../../i18n';
 import { GroupFolioModal } from './GroupFolioModal';
 import { QuickGroupBookingModal } from './QuickGroupBookingModal';
 import type { ContainerOption } from '../../lib/containers';
+import { errMessage } from '../../lib/errors';
 
 export interface GroupRow {
   id: number;
@@ -141,7 +142,7 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
       loadGroups();
       onRefresh();
     } catch (e: unknown) {
-      alert((e as Error).message);
+      alert(errMessage(e));
     } finally {
       setSaving(false);
     }
@@ -176,7 +177,7 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
       loadGroups();
       onRefresh();
     } catch (e: unknown) {
-      setEditErr((e as Error).message);
+      setEditErr(errMessage(e));
     } finally {
       setEditBusy(false);
     }

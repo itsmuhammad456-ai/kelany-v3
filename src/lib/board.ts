@@ -6,6 +6,7 @@
  */
 import { fmtTime } from './hr';
 import { apiFetch, ApiError } from './api';
+import { translateServerMessage } from './errors';
 
 
 /** One stay row of GET /api/board/me arrivals/departures. */
@@ -163,7 +164,7 @@ export function friendlyErrorMessage(err: unknown, fallbackAr: string): string {
   // Arabic mode never shows a raw English server/network message:
   // a message with no Arabic letters becomes the Arabic fallback.
   const fallbackIsArabic = /[\u0600-\u06FF]/.test(fallbackAr);
-  if (fallbackIsArabic && !/[\u0600-\u06FF]/.test(raw)) return fallbackAr;
+  if (fallbackIsArabic && !/[\u0600-\u06FF]/.test(raw)) return translateServerMessage(raw) || fallbackAr;
   return raw;
 }
 

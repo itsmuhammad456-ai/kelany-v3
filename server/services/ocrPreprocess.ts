@@ -179,7 +179,7 @@ export async function preprocessImage(
   if (!detectImageFormat(input)) {
     throw new PreprocessError(
       'UNSUPPORTED_FILE_TYPE',
-      'Only JPEG, PNG or WebP images are accepted. HEIC (iPhone) photos are not supported — please retake as JPEG/PNG.'
+      'صيغة الصورة غير مدعومة (HEIC بتاعة آيفون) — صوّر بصيغة JPEG أو PNG وحاول تاني.'
     );
   }
   try {
@@ -337,7 +337,7 @@ export async function preprocessMinimal(input: Buffer, mode: PreprocessMode = 'f
   if (!detectImageFormat(input)) {
     throw new PreprocessError(
       'UNSUPPORTED_FILE_TYPE',
-      'Only JPEG, PNG or WebP images are accepted. HEIC (iPhone) photos are not supported — please retake as JPEG/PNG.'
+      'صيغة الصورة غير مدعومة (HEIC بتاعة آيفون) — صوّر بصيغة JPEG أو PNG وحاول تاني.'
     );
   }
   try {
@@ -367,7 +367,7 @@ export async function resizeOnlyImage(input: Buffer, mode: PreprocessMode = 'fas
   if (!detectImageFormat(input)) {
     throw new PreprocessError(
       'UNSUPPORTED_FILE_TYPE',
-      'Only JPEG, PNG or WebP images are accepted. HEIC (iPhone) photos are not supported — please retake as JPEG/PNG.'
+      'صيغة الصورة غير مدعومة (HEIC بتاعة آيفون) — صوّر بصيغة JPEG أو PNG وحاول تاني.'
     );
   }
   try {
@@ -388,7 +388,7 @@ export async function cropMrzBand(input: Buffer): Promise<Buffer> {
   if (!detectImageFormat(input)) {
     throw new PreprocessError(
       'UNSUPPORTED_FILE_TYPE',
-      'Only JPEG, PNG or WebP images are accepted. HEIC (iPhone) photos are not supported — please retake as JPEG/PNG.'
+      'صيغة الصورة غير مدعومة (HEIC بتاعة آيفون) — صوّر بصيغة JPEG أو PNG وحاول تاني.'
     );
   }
   try {
@@ -431,7 +431,7 @@ export async function cropIdStripBand(input: Buffer): Promise<Buffer> {
   if (!detectImageFormat(input)) {
     throw new PreprocessError(
       'UNSUPPORTED_FILE_TYPE',
-      'Only JPEG, PNG or WebP images are accepted. HEIC (iPhone) photos are not supported — please retake as JPEG/PNG.'
+      'صيغة الصورة غير مدعومة (HEIC بتاعة آيفون) — صوّر بصيغة JPEG أو PNG وحاول تاني.'
     );
   }
   try {

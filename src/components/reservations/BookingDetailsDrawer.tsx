@@ -12,6 +12,8 @@ import { tentativeDeadlineLabel, whatsAppConfirmationLink, type ConfirmationData
 import { BookingConfirmationModal } from './BookingConfirmationModal';
 import { BOOKING_STATUS_META, STAY_STATUS_META, RateLines, PendingRateBadge, bookingPendingRates, ChannelBadge, ChannelRow, channelStayTotals, channelSettlementStatus, resolveChannel, type BookingRow, type StaySummary, type ChannelSource } from './BookingCard';
 import type { ServicesSummary } from './MultiCurrencyPaymentModal';
+import { errMessage } from '../../lib/errors';
+import { statusLabel } from '../../lib/statusAr';
 
 interface AuditLogEntry {
   id: number;
@@ -181,7 +183,7 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
       });
       reloadDetail();
     } catch (e: unknown) {
-      setStatusError((e as Error).message);
+      setStatusError(errMessage(e));
     } finally {
       setStatusBusy(false);
     }
@@ -196,7 +198,7 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
       });
       reloadDetail();
     } catch (e: unknown) {
-      setStatusError((e as Error).message);
+      setStatusError(errMessage(e));
     } finally {
       setStatusBusy(false);
     }
@@ -213,7 +215,7 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
     };
   };
 
-  const sm = data ? (BOOKING_STATUS_META[data.booking.status] || BOOKING_STATUS_META.CONFIRMED) : BOOKING_STATUS_META.CONFIRMED;
+  const sm = data ? (BOOKING_STATUS_META[data.booking.status] || { ar: 'حالة غير معروفة', en: 'Unknown status', cls: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300' }) : BOOKING_STATUS_META.CONFIRMED;
   // Guest-account rule (see src/lib/guestDue.ts): pending counts as
   // collected on the guest — the drawer shows the guest's remaining,
   // never the official (approved-only) balance, in guest-facing lines.
@@ -821,7 +823,7 @@ export const BookingDetailsDrawer: React.FC<BookingDetailsDrawerProps> = ({
                                 p.status === 'APPROVED' ? 'text-emerald-600' : p.status === 'REJECTED' ? 'text-rose-600' : 'text-amber-600'
                               }`}>
                                 {p.status === 'APPROVED' ? <CheckCircle2 className="w-3 h-3" /> : <Clock className="w-3 h-3" />}
-                                {p.status}
+                                {statusLabel(p.status, ar)}
                               </div>
                             </div>
                           </div>

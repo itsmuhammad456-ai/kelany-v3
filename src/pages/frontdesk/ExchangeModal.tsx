@@ -12,6 +12,7 @@ import type {
   ExchangeRecord,
   FrontDeskStay
 } from './types';
+import { errMessage } from '../../lib/errors';
 
 // Guest currency exchange (الصرافة) at the front desk — built against the
 // frozen contract in frontdesk/types.ts. The employee holds base-currency
@@ -61,7 +62,7 @@ export const ExchangeModal: React.FC<ExchangeModalProps> = ({ lang, property, in
           ? ar
             ? 'خدمة الصرافة غير متاحة بعد — نقاط النهاية لم تُنشر على الخادم بعد.'
             : 'Currency exchange is not available yet — the endpoints are not deployed on the server.'
-          : (e as Error).message
+          : errMessage(e)
       );
     } finally {
       setOptionsLoading(false);
@@ -154,7 +155,7 @@ export const ExchangeModal: React.FC<ExchangeModalProps> = ({ lang, property, in
               ? ar
                 ? 'خدمة الصرافة غير متاحة بعد — نقاط النهاية لم تُنشر على الخادم بعد.'
                 : 'Currency exchange is not available yet — the endpoints are not deployed on the server.'
-              : (err as Error).message
+              : errMessage(err)
           );
           setQuoteLoading(false);
         });
@@ -202,7 +203,7 @@ export const ExchangeModal: React.FC<ExchangeModalProps> = ({ lang, property, in
       setExecuted(out.executed);
       onDone();
     } catch (e) {
-      setSubmitError((e as Error).message);
+      setSubmitError(errMessage(e));
     } finally {
       setSubmitting(false);
     }
@@ -223,7 +224,7 @@ export const ExchangeModal: React.FC<ExchangeModalProps> = ({ lang, property, in
       setReceipt(r.exchange);
       setPrintOpen(true);
     } catch (e) {
-      setReceiptError((e as Error).message);
+      setReceiptError(errMessage(e));
     } finally {
       setReceiptLoading(false);
     }

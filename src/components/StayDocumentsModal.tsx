@@ -3,6 +3,7 @@ import { Settings2, Printer, AlertTriangle, ImageOff } from 'lucide-react';
 import { PrintModal } from './PrintModal';
 import { apiFetch, apiUrl, getStoredToken } from '../lib/api';
 import type { HotelProperty, Lang } from '../types';
+import { errMessage } from '../lib/errors';
 
 /**
  * Stay guest documents — print sheet "طباعة وثائق النزلاء" (V2 parity,
@@ -268,7 +269,7 @@ export const StayDocumentsModal: React.FC<StayDocumentsModalProps> = ({ open, on
     let cancelled = false;
     apiFetch<StayDocumentsData>(url)
       .then((d) => { if (!cancelled) setData(d); })
-      .catch((e: Error) => { if (!cancelled) setError(e.message || 'Failed to load'); })
+      .catch((e: Error) => { if (!cancelled) setError(errMessage(e)); })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
   }, [open, bookingId, guestId]);

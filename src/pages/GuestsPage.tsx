@@ -10,6 +10,7 @@ import { StayDocumentsModal } from '../components/StayDocumentsModal';
 import { OcrImageLightbox } from '../components/OcrImageLightbox';
 import { normalizeWhatsAppPhone } from '../lib/bookingConfirmation';
 import type { GuestDirectoryCounts, GuestMoneyBookingLine, GuestMoneyCurrencyTotal } from '../lib/guestDirectory';
+import { errMessage } from '../lib/errors';
 
 /**
  * GuestDocThumb — inline thumbnail of a saved card image in the guest
@@ -170,7 +171,7 @@ const GuestFlagsForm: React.FC<{ guest: GuestRow; lang: Lang; onSaved: () => voi
       await apiFetch(`/api/guests/${guest.id}/flags`, { method: 'PATCH', body: JSON.stringify({ vipLevel, vipReason, isBlacklisted: blacklisted, blacklistReason }) });
       onSaved();
     } catch (e) {
-      setErr((e as Error).message);
+      setErr(errMessage(e));
     } finally {
       setSaving(false);
     }
@@ -500,7 +501,7 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
           ? `يوجد ملف نزيل بنفس الرقم القومي بالفعل${existing.guest_code ? ` (${existing.guest_code})` : ''} — ${existing.full_name_ar || existing.full_name || ''}. لم يتم إنشاء ملف مكرر.`
           : 'A guest with this ID number already exists — no duplicate was created.');
       } else {
-        setMsg(ar ? 'تعذّرت إضافة النزيل — راجع البيانات وحاول مرة أخرى.' : (err as Error).message);
+        setMsg(ar ? 'تعذّرت إضافة النزيل — راجع البيانات وحاول مرة أخرى.' : errMessage(err));
       }
     }
   };
@@ -537,7 +538,7 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
       setMergeConfirmed(false);
       setMergePreview(res.preview);
     } catch (err) {
-      setMsg((err as Error).message);
+      setMsg(errMessage(err));
     } finally {
       setMergeBusy(false);
     }
@@ -561,7 +562,7 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
       setMergeTgt(null);
       load();
     } catch (err) {
-      setMsg((err as Error).message);
+      setMsg(errMessage(err));
     } finally {
       setMergeBusy(false);
     }

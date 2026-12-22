@@ -6,6 +6,7 @@ import type { HotelProperty, Lang } from '../types';
 import { apiFetch, getStoredToken } from '../lib/api';
 import { fmtMoney } from '../i18n';
 import { PrintModal } from '../components/PrintModal';
+import { errMessage } from '../lib/errors';
 
 // ===== PROFESSIONAL REPORTS CENTER (comparison program item 1) =====
 // 9 V1-style tabs (NO electricity tab) + ready-made period presets
@@ -214,7 +215,7 @@ export const ReportsPage: React.FC<{ lang: Lang; property: HotelProperty | null;
       const data = await apiFetch<ReportData>(`/api/reports/summary?${query}`);
       setRep(data);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(errMessage(e));
     } finally {
       setLoading(false);
     }
@@ -241,7 +242,7 @@ export const ReportsPage: React.FC<{ lang: Lang; property: HotelProperty | null;
   const activeTab = TABS.find((t) => t.id === tab)!;
   const money = (n: number) => fmtMoney(n, cur);
 
-  if (loading) return <div className="p-4 text-xs text-slate-500">Loading...</div>;
+  if (loading) return <div className="p-4 text-xs text-slate-500">{ar ? 'جارٍ تحميل التقارير…' : 'Loading reports…'}</div>;
   if (error) {
     return (
       <div className="p-4 text-xs space-y-2">

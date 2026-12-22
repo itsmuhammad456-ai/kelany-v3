@@ -279,7 +279,7 @@ export async function createFbOrder(
   const b = body as Record<string, any>;
   const { orderType, bookingId, stayId, customerName, cashBoxId, containerId, items, discountAmount, applyTax, staffEmployeeId, payMode, creditCustomerId } = b;
   if (!Array.isArray(items) || items.length === 0) {
-    throw new Error('Order items are required');
+    throw new Error('أضف صنفًا واحدًا على الأقل للطلب.');
   }
   // CREDIT orders (migration 013): a walk-in customer with his own
   // card (sitting in reception) — the employee records the order on
@@ -312,7 +312,7 @@ export async function createFbOrder(
       | { id: number; full_name: string }
       | undefined;
     if (!staffEmployee) throw new Error('Valid staffEmployeeId required for STAFF orders');
-    if (!staffOnAccount && !cashBoxId && !containerId) throw new Error('A container is required for pay-now staff orders');
+    if (!staffOnAccount && !cashBoxId && !containerId) throw new Error('اختر الحاوية أولاً لإتمام الدفع.');
   }
 
   // F&B/POS tax is opt-in like booking tax: only when the hotel enabled
@@ -354,7 +354,7 @@ export async function createFbOrder(
           stock_qty_per_sale: number;
         }
       | undefined;
-    if (!mi) throw new Error(`Menu item ${line.menuItemId} not found`);
+    if (!mi) throw new Error('صنف القائمة غير موجود — حدّث القائمة واختر صنفًا تاني.');
     const qty = Number(line.quantity || 1);
     const lineTotal = roundMoney(mi.sale_price * qty);
     subtotal = roundMoney(subtotal + lineTotal);
@@ -419,8 +419,8 @@ export async function createFbOrder(
   }
 
   const disc = roundMoney(Number(discountAmount || 0));
-  if (disc < 0) throw new Error('Discount cannot be negative');
-  if (disc > subtotal) throw new Error('Discount cannot exceed the subtotal');
+  if (disc < 0) throw new Error('الخصم لا يمكن أن يكون سالبًا.');
+  if (disc > subtotal) throw new Error('الخصم أكبر من إجمالي الطلب — قلّل الخصم.');
   // Manager control on discounts: every discount needs a reason, and
   // a discount above 10% of the subtotal needs a manager (fb.manage
   // permission — the restaurant manager or the hotel manager). The
@@ -505,7 +505,7 @@ export async function createFbOrder(
   if (payStatus === 'PAID_DIRECT') {
     const fbBoxId = await getBoxIdByDepartment(db, pid, 'FB');
     effectiveCashTarget = await resolveCashTarget(db, pid, { containerId, cashBoxId: fbBoxId ?? cashBoxId });
-    if (!effectiveCashTarget) throw new Error('A cash box is required for direct payment');
+    if (!effectiveCashTarget) throw new Error('اختر الحاوية أولاً لإتمام الدفع.');
     if (effectiveCashTarget.container) await assertContainerCurrency(db, pid, effectiveCashTarget.container, await getBaseCurrency(db, pid));
     else await assertCashBoxBaseCurrency(db, pid, effectiveCashTarget.box);
   }

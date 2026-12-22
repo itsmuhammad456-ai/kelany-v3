@@ -16,6 +16,7 @@ import { getAvailableRooms, getReceivablesBase } from '../services/reservationSe
 import { computeCollections, todayInPropertyTimezone } from '../services/collectionService.ts';
 import { computeCashTotals, enrichCashBoxes } from './financeRoutes.ts';
 import { canViewFullNationalId, maskNationalId } from '../services/guestMergeService.ts';
+import { loginRateLimiter } from '../utils/loginRateLimit.ts';
 
 export const authRouter = Router();
 
@@ -101,7 +102,16 @@ async function deactivationBlockers(db: Db, propertyId: number, targetUserId: nu
 authRouter.post('/auth/login', async (req, res) => {
   const { username, password } = req.body || {};
   if (!username || !password) {
-    res.status(400).json({ error: 'MISSING_CREDENTIALS', message: 'Username and password are required' });
+    res.status(400).json({ error: 'MISSING_CREDENTIALS', message: 'اكتب اسم المستخدم وكلمة المرور أولاً.' });
+    return;
+  }
+  // Bounded rate limit (10 failures / 15 min per IP+username -> 60s
+  // pause, then reset): slows guessing, never locks the manager out
+  // permanently.
+  const retryAfter = loginRateLimiter.retryAfterSeconds(req.ip || '', String(username));
+  if (retryAfter > 0) {
+    res.setHeader('Retry-After', String(retryAfter));
+    res.status(429).json({ error: 'LOGIN_RATE_LIMITED', message: `محاولات دخول كتيرة غلط — استنى ${retryAfter} ثانية وحاول تاني.` });
     return;
   }
   const db = getDb();
@@ -128,9 +138,11 @@ authRouter.post('/auth/login', async (req, res) => {
     | undefined;
 
   if (!user || !verifyPassword(String(password), user.password_hash)) {
-    res.status(401).json({ error: 'INVALID_LOGIN', message: 'Invalid username or password' });
+    loginRateLimiter.recordFailure(req.ip || '', String(username));
+    res.status(401).json({ error: 'INVALID_LOGIN', message: 'اسم المستخدم أو كلمة المرور غير صحيحة — راجعهم وحاول تاني.' });
     return;
   }
+  loginRateLimiter.recordSuccess(req.ip || '', String(username));
 
   const token = generateToken();
   const expiresAt = new Date(Date.now() + 1000 * 60 * 60 * 24 * 7).toISOString().replace('T', ' ').slice(0, 19);

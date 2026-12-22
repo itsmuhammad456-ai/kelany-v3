@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import { X, ShieldAlert } from 'lucide-react';
 import type { Lang } from '../types';
-import { ApiError } from '../lib/api';
+import { errMessage } from '../lib/errors';
+
+export { errMessage };
 import { fetchContainers, containersForCurrency, containerLabel, type ContainerOption } from '../lib/containers';
 
 // Shared popup-modal shell + small building blocks for the HR track.
@@ -85,16 +87,6 @@ export const LoadError: React.FC<{ lang: Lang; message: string; onRetry: () => v
   </div>
 );
 
-export function errMessage(e: unknown): string {
-  const raw = e instanceof ApiError ? e.message : ((e as Error)?.message || '');
-  const ar = (() => { try { return localStorage.getItem('kelany_lang') !== 'en'; } catch { return true; } })();
-  if (!ar) return raw || 'Request failed';
-  // Arabic mode: server messages are Arabic; anything without Arabic
-  // letters is a raw network/English error — show an Arabic line
-  // instead of leaking it (e.g. "fetch failed", "HTTP 500").
-  if (raw && /[\u0600-\u06FF]/.test(raw) && !raw.includes('<')) return raw;
-  return 'حصل خطأ أثناء تنفيذ الطلب — حاول تاني، ولو فضل كده راجع الإدارة.';
-}
 
 /**
  * Container-only picker (Kelany payment rule: the user picks the

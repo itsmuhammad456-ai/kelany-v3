@@ -382,7 +382,7 @@ opsRouter.patch('/fb/menu/:id', requireAuth, requirePermission('fb.manage'), asy
     | { id: number; item_type: string }
     | undefined;
   if (!it) {
-    res.status(404).json({ error: 'NOT_FOUND', message: 'Menu item not found' });
+    res.status(404).json({ error: 'NOT_FOUND', message: 'صنف القائمة غير موجود — حدّث القائمة واختر صنفًا تاني.' });
     return;
   }
   const { nameAr, nameEn, categoryId, mealPeriod, salePrice, costPrice, itemType, inventoryItemId, stockQtyPerSale, isActive, warehouseId } = req.body || {};
@@ -426,7 +426,7 @@ opsRouter.put('/fb/menu/:id/recipe', requireAuth, requirePermission('fb.manage')
   const id = Number(req.params.id);
   const it = await db.prepare('SELECT * FROM menu_items WHERE id = ? AND property_id = ?').get(id, pid) as { id: number } | undefined;
   if (!it) {
-    res.status(404).json({ error: 'NOT_FOUND', message: 'Menu item not found' });
+    res.status(404).json({ error: 'NOT_FOUND', message: 'صنف القائمة غير موجود — حدّث القائمة واختر صنفًا تاني.' });
     return;
   }
   const { ingredients } = req.body || {};
@@ -737,7 +737,7 @@ opsRouter.post('/fb/cards/:bookingId/close', requireAuth, requirePermission('fb.
   const bookingId = Number(req.params.bookingId);
   const booking = await db.prepare('SELECT id FROM bookings WHERE id = ? AND property_id = ?').get(bookingId, pid);
   if (!booking) {
-    res.status(404).json({ error: 'NOT_FOUND', message: 'Booking not found' });
+    res.status(404).json({ error: 'NOT_FOUND', message: 'الحجز غير موجود — حدّث الصفحة وحاول تاني.' });
     return;
   }
   const openCount = (
@@ -765,7 +765,7 @@ opsRouter.post('/fb/cards/:bookingId/reopen', requireAuth, requirePermission('fb
   const bookingId = Number(req.params.bookingId);
   const booking = await db.prepare('SELECT id FROM bookings WHERE id = ? AND property_id = ?').get(bookingId, pid);
   if (!booking) {
-    res.status(404).json({ error: 'NOT_FOUND', message: 'Booking not found' });
+    res.status(404).json({ error: 'NOT_FOUND', message: 'الحجز غير موجود — حدّث الصفحة وحاول تاني.' });
     return;
   }
   const r = await db
@@ -878,7 +878,7 @@ opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('f
       throw new ReservationError('CREDIT_CARD_CLOSED', 'هذا الكارت مغلق بالفعل — لا يمكن الدفع عليه', 409);
     }
     const amt = roundMoney(Number(amount || 0));
-    if (amt <= 0) throw new Error('Amount must be positive');
+    if (amt <= 0) throw new Error('المبلغ يجب أن يكون أكبر من صفر.');
     const bal = await (await creditBalance(db, pid, customerId));
     if (amt > bal.remaining) {
       throw new ReservationError(
@@ -922,7 +922,7 @@ opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('f
     // source (buffet), never from the container's primary box.
     const fbBoxId = await getBoxIdByDepartment(db, pid, 'FB');
     const target = await resolveCashTarget(db, pid, { containerId, cashBoxId: fbBoxId ?? cashBoxId });
-    if (!target) throw new Error('Valid containerId required');
+    if (!target) throw new Error('اختر الحاوية أولاً — الدفع بيتم من حاوية.');
     const cb = target.box;
     const container = target.container;
     const cashName = container ? container.name_ar : cb.name_ar;
@@ -1080,7 +1080,7 @@ opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), async
           const mi = await db.prepare('SELECT sale_price FROM menu_items WHERE id = ? AND property_id = ?').get(Number(line.menuItemId), pid) as
             | { sale_price: number }
             | undefined;
-          if (!mi) throw new Error(`Menu item ${line.menuItemId} not found`);
+          if (!mi) throw new Error('صنف القائمة غير موجود — حدّث القائمة واختر صنفًا تاني.');
           subtotal = roundMoney(subtotal + Number(mi.sale_price || 0) * Number(line.quantity || 1));
         }
         if (disc > roundMoney(subtotal * 0.1)) {
@@ -1171,7 +1171,7 @@ opsRouter.patch('/fb/orders/:id', requireAuth, requirePermission('fb.operate'), 
     items?: Array<{ menuItemId: number; quantity: number }>;
     discountAmount?: number; discountReason?: string; applyTax?: boolean;
   };
-  if (!Array.isArray(items) || items.length === 0) throw new Error('Order items are required');
+  if (!Array.isArray(items) || items.length === 0) throw new Error('أضف صنفًا واحدًا على الأقل للطلب.');
   const isManager = req.user!.permissions.includes('fb.manage') || ['HOTEL_MANAGER', 'SYSTEM_ADMIN'].includes(req.user!.roleCode);
   // Linked payments block the edit (same rule as the void guard).
   const linkedPay = await db.prepare(
@@ -1192,7 +1192,7 @@ opsRouter.patch('/fb/orders/:id', requireAuth, requirePermission('fb.operate'), 
     const mi = await db.prepare('SELECT sale_price FROM menu_items WHERE id = ? AND property_id = ?').get(Number(line.menuItemId), pid) as
       | { sale_price: number }
       | undefined;
-    if (!mi) throw new Error(`Menu item ${line.menuItemId} not found`);
+    if (!mi) throw new Error('صنف القائمة غير موجود — حدّث القائمة واختر صنفًا تاني.');
     previewSubtotal = roundMoney(previewSubtotal + mi.sale_price * Number(line.quantity || 1));
   }
   const previewDisc = discountAmount !== undefined ? roundMoney(Number(discountAmount || 0)) : Math.min(Number(order.discount_amount || 0), previewSubtotal);
@@ -1246,9 +1246,9 @@ opsRouter.patch('/fb/orders/:id', requireAuth, requirePermission('fb.operate'), 
       const mi = await txDb.prepare('SELECT * FROM menu_items WHERE id = ? AND property_id = ?').get(Number(line.menuItemId), pid) as
         | { id: number; name_ar: string; sale_price: number; cost_price: number; warehouse_id: number | null; item_type: string; inventory_item_id: number | null; stock_qty_per_sale: number }
         | undefined;
-      if (!mi) throw new Error(`Menu item ${line.menuItemId} not found`);
+      if (!mi) throw new Error('صنف القائمة غير موجود — حدّث القائمة واختر صنفًا تاني.');
       const qty = Number(line.quantity || 1);
-      if (qty <= 0) throw new Error('Quantity must be positive');
+      if (qty <= 0) throw new Error('الكمية يجب أن تكون أكبر من صفر.');
       const lineTotal = roundMoney(mi.sale_price * qty);
       subtotal = roundMoney(subtotal + lineTotal);
       // Same recipe-link guard as creation: a recipe/stock item with
@@ -1278,8 +1278,8 @@ opsRouter.patch('/fb/orders/:id', requireAuth, requirePermission('fb.operate'), 
       resolvedLines.push({ menuItemId: mi.id, nameAr: mi.name_ar, qty, unitPrice: mi.sale_price, unitCost: roundMoney(computedCost / qty), lineTotal, whId });
     }
     const disc = discountAmount !== undefined ? roundMoney(Number(discountAmount || 0)) : roundMoney(Number(ord.discount_amount || 0));
-    if (disc < 0) throw new Error('Discount cannot be negative');
-    if (disc > subtotal) throw new Error('Discount cannot exceed the subtotal');
+    if (disc < 0) throw new Error('الخصم لا يمكن أن يكون سالبًا.');
+    if (disc > subtotal) throw new Error('الخصم أكبر من إجمالي الطلب — قلّل الخصم.');
     const discReason = String(discountReason !== undefined ? discountReason : ord.discount_reason || '').trim();
     if (disc > 0 && !discReason) {
       throw new ReservationError('DISCOUNT_REASON_REQUIRED', 'الخصم يحتاج سبباً — اكتب سبب الخصم قبل الحفظ', 400);
@@ -1506,7 +1506,7 @@ opsRouter.post('/fb/external-purchase', requireAuth, requirePermission('fb.opera
     // the source (buffet), never from the container's primary box.
     const fbBoxId = await getBoxIdByDepartment(db, pid, 'FB');
     const target = await resolveCashTarget(db, pid, { containerId, cashBoxId: fbBoxId ?? cashBoxId });
-    if (!target) throw new Error('Valid containerId required');
+    if (!target) throw new Error('اختر الحاوية أولاً — الدفع بيتم من حاوية.');
     const cb = target.box;
     const container = target.container;
     const cashName = container ? container.name_ar : cb.name_ar;
@@ -1521,7 +1521,7 @@ opsRouter.post('/fb/external-purchase', requireAuth, requirePermission('fb.opera
       const mi = await db.prepare('SELECT name_ar FROM menu_items WHERE id = ? AND property_id = ?').get(Number(menuItemId), pid) as
         | { name_ar: string }
         | undefined;
-      if (!mi) throw new Error('Menu item not found');
+      if (!mi) throw new Error('صنف القائمة غير موجود — حدّث القائمة واختر صنفًا تاني.');
       itemName = mi.name_ar;
       await db.prepare("UPDATE menu_items SET cost_price = ?, item_type = 'NON_STOCK' WHERE id = ?").run(unit, Number(menuItemId));
     }
@@ -1615,7 +1615,7 @@ opsRouter.post('/fb/orders/:id/pay', requireAuth, requirePermission('fb.operate'
     throw new ReservationError('ORDER_ARCHIVED', 'هذا الطلب مؤرشف (الكارت مغلق) ولا يمكن الدفع عليه', 409);
   }
   const amt = roundMoney(Number((req.body as Record<string, unknown>)?.amount || 0));
-  if (!(amt > 0)) throw new Error('Amount must be positive');
+  if (!(amt > 0)) throw new Error('المبلغ يجب أن يكون أكبر من صفر.');
   const paidRow = await db.prepare(
     `SELECT COALESCE(SUM(CASE WHEN direction = 'REFUND' THEN -amount ELSE amount END), 0) AS t FROM payments
      WHERE pos_order_id = ? AND property_id = ? AND status = 'APPROVED' AND direction IN ('INBOUND', 'REFUND') AND gateway_status != 'PENDING_GATEWAY'`
@@ -1821,7 +1821,7 @@ opsRouter.post('/fb/orders/:id/refund', requireAuth, requirePermission('fb.opera
   // folio, so the refunded amount becomes due on the booking again
   // and is collected through the folio payment flow.
   const amt = roundMoney(Number((req.body as Record<string, unknown>)?.amount || 0));
-  if (!(amt > 0)) throw new Error('Amount must be positive');
+  if (!(amt > 0)) throw new Error('المبلغ يجب أن يكون أكبر من صفر.');
   const reason = String((req.body as Record<string, unknown>)?.reason || '').trim();
   if (!reason) {
     throw new ReservationError('REFUND_REASON_REQUIRED', 'الاسترداد يحتاج سبباً — اكتب سبب الاسترداد قبل الحفظ', 400);
@@ -1946,7 +1946,7 @@ opsRouter.post('/fb/cards/:bookingId/pay', requireAuth, requirePermission('fb.op
     .filter((o) => o.remaining > 0);
   const cardRemaining = roundMoney(withRemaining.reduce((s, o) => s + o.remaining, 0));
   const amt = roundMoney(Number((req.body as Record<string, unknown>)?.amount || 0));
-  if (!(amt > 0)) throw new Error('Amount must be positive');
+  if (!(amt > 0)) throw new Error('المبلغ يجب أن يكون أكبر من صفر.');
   if (cardRemaining <= 0) {
     throw new ReservationError('CARD_ALREADY_PAID', 'لا يوجد متبقي بوفيه على هذه البطاقة', 409);
   }
@@ -2425,7 +2425,7 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
       | undefined;
     if (!emp) throw new Error('Employee not found');
     const amt = roundMoney(Number(amount || 0));
-    if (amt <= 0) throw new Error('Amount must be positive');
+    if (amt <= 0) throw new Error('المبلغ يجب أن يكون أكبر من صفر.');
     const bal = await (await staffBalance(db, pid, employeeId));
     if (amt > bal.remaining) throw new Error(`Amount exceeds the staff remaining balance (${bal.remaining})`);
     // P1-3 (Track 2): pay ONE staff order, linked via pos_order_id.
@@ -2460,7 +2460,7 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
     // the picked container (migration 023).
     const fbBoxId = await getBoxIdByDepartment(db, pid, 'FB');
     const target = await resolveCashTarget(db, pid, { containerId, cashBoxId: fbBoxId ?? cashBoxId });
-    if (!target) throw new Error('Valid containerId required');
+    if (!target) throw new Error('اختر الحاوية أولاً — الدفع بيتم من حاوية.');
     const cb = target.box;
     const container = target.container;
     const cashName = container ? container.name_ar : cb.name_ar;
@@ -2598,7 +2598,7 @@ opsRouter.post('/fb/staff/settle', requireAuth, requirePermission('fb.operate'),
     if (settleMode === 'CASH') {
       const cbId = await getBoxIdByDepartment(db, pid, 'FB') ?? (cashBoxId ? Number(cashBoxId) : null);
       cashTarget = await resolveCashTarget(db, pid, { containerId, cashBoxId: cbId });
-      if (!cashTarget) throw new Error('Valid containerId required for cash settlement');
+      if (!cashTarget) throw new Error('اختر الحاوية أولاً لإتمام التسوية النقدية.');
       if (cashTarget.container) await assertContainerCurrency(db, pid, cashTarget.container, await getBaseCurrency(db, pid));
       else await assertCashBoxBaseCurrency(db, pid, cashTarget.box);
     }
@@ -5308,9 +5308,9 @@ opsRouter.patch('/housekeeping/lost-found/:id', requireAuth, requirePermission('
   const id = Number(req.params.id);
   const { status, claimedByName, handedTo, notes } = req.body || {};
   const item = await db.prepare('SELECT * FROM lost_found_items WHERE id = ? AND property_id = ?').get(id, pid) as { id: number } | undefined;
-  if (!item) return res.status(404).json({ error: 'NOT_FOUND', message: 'Lost & found item not found' });
+  if (!item) return res.status(404).json({ error: 'NOT_FOUND', message: 'عنصر المفقودات غير موجود — حدّث الصفحة وحاول تاني.' });
   if (status && !['HELD', 'CLAIMED', 'DISPOSED', 'HANDED_TO_GUEST'].includes(status)) {
-    return res.status(400).json({ error: 'INVALID_STATUS', message: 'Invalid lost & found status' });
+    return res.status(400).json({ error: 'INVALID_STATUS', message: 'حالة المفقودات غير صالحة — اختر حالة من القائمة.' });
   }
   await db.prepare(
     `UPDATE lost_found_items SET

@@ -13,6 +13,8 @@ import {
   WEEKLY_STATE_META, applyRoomFilters, buildWeeklyWeek, computeWeeklyCell,
   countWeekMovements, weekStartISO,
 } from '../lib/weeklyCalendar';
+import { errMessage } from '../lib/errors';
+import { cairoToday } from '../lib/dates';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 interface CalRoom {
@@ -77,7 +79,7 @@ function addDays(dateStr: string, days: number): string {
 function diffDays(a: string, b: string): number {
   return Math.round((new Date(`${b}T00:00:00Z`).getTime() - new Date(`${a}T00:00:00Z`).getTime()) / 86400000);
 }
-function todayISO(): string { return new Date().toISOString().slice(0, 10); }
+function todayISO(): string { return cairoToday(); }
 function fmtDay(dateStr: string, lang: Lang): string {
   const d = new Date(`${dateStr}T00:00:00Z`);
   const days = lang === 'ar' ? ['أحد', 'إثن', 'ثلا', 'أرب', 'خمس', 'جمع', 'سبت'] : ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -479,7 +481,7 @@ export const CalendarPage: React.FC<{
       } catch (err: unknown) {
         // Rollback
         setStays(prev => prev.map(s => s.id === stayId ? { ...s, check_in_date: stay.check_in_date, check_out_date: stay.check_out_date, room_id: stay.room_id } : s));
-        setFeedback({ type: 'err', text: (err as Error).message });
+        setFeedback({ type: 'err', text: errMessage(err) });
         setTimeout(() => setFeedback(null), 4000);
       }
     };
@@ -517,7 +519,7 @@ export const CalendarPage: React.FC<{
       setSwapSourceId(null);
       load();
     } catch (err: unknown) {
-      setFeedback({ type: 'err', text: (err as Error).message });
+      setFeedback({ type: 'err', text: errMessage(err) });
     }
     setTimeout(() => setFeedback(null), 3000);
   };
@@ -993,7 +995,7 @@ export const CalendarPage: React.FC<{
                       setSelectedStay(null);
                       load();
                     } catch (err: unknown) {
-                      setFeedback({ type: 'err', text: (err as Error).message });
+                      setFeedback({ type: 'err', text: errMessage(err) });
                     }
                   }}
                   className={`btn-xs flex items-center gap-1 ${selectedStay.is_blacklisted && armedBlacklistStayId === selectedStay.id ? 'bg-red-600 text-white' : 'btn-green'}`}
@@ -1010,7 +1012,7 @@ export const CalendarPage: React.FC<{
                       setSelectedStay(null);
                       load();
                     } catch (err: unknown) {
-                      setFeedback({ type: 'err', text: (err as Error).message });
+                      setFeedback({ type: 'err', text: errMessage(err) });
                     }
                   }}
                   className="btn-xs bg-amber-500 hover:bg-amber-600 text-slate-950 font-extrabold flex items-center gap-1"
@@ -1027,7 +1029,7 @@ export const CalendarPage: React.FC<{
                       setSelectedStay(null);
                       load();
                     } catch (err: unknown) {
-                      setFeedback({ type: 'err', text: (err as Error).message });
+                      setFeedback({ type: 'err', text: errMessage(err) });
                     }
                   }}
                   className="btn-xs bg-blue-600 text-white flex items-center gap-1"

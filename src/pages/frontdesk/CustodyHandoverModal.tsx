@@ -3,6 +3,7 @@ import { HandCoins, X } from 'lucide-react';
 import type { Lang } from '../../types';
 import { apiFetch } from '../../lib/api';
 import { fmtMoney } from '../../i18n';
+import { errMessage } from '../../lib/errors';
 
 // ===== Custody handover modal (تسليم عهدة) — migration 045 =====
 // Explicit handover to a NAMED employee: container + amount + note,
@@ -74,7 +75,7 @@ export const CustodyHandoverModal: React.FC<CustodyHandoverModalProps> = ({
         setEmployees((empRes.employees || []).filter((e) => e.id !== currentUserId));
         setContainers((contRes.containers || []).filter((c) => c.is_active === 1));
       } catch (e: unknown) {
-        if (!cancelled) setError((e as Error).message);
+        if (!cancelled) setError(errMessage(e));
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -114,7 +115,7 @@ export const CustodyHandoverModal: React.FC<CustodyHandoverModalProps> = ({
       onDone();
       onClose();
     } catch (e: unknown) {
-      setError((e as Error).message);
+      setError(errMessage(e));
     } finally {
       setBusy(false);
     }
