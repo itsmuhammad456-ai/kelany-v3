@@ -105,7 +105,8 @@ test('laundry prices: create validates, auto-codes, rejects duplicates; view-onl
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
-    const laundryToken = await loginAs(api, 'laundry');
+    const laundryToken = await loginAs(api, 'manager');
+    const staffToken = await loginAs(api, 'laundry');
     const viewOnlyToken = await loginAs(api, 'fd_manager');
 
     const bad1 = await api('/api/laundry/services', {
@@ -127,7 +128,8 @@ test('laundry prices: create validates, auto-codes, rejects duplicates; view-onl
       token: viewOnlyToken,
       body: { nameAr: 'غسيل بطانية', price: 120 }
     });
-    assert.equal(forbidden.status, 403, 'laundry.view without laundry.operate must not manage prices');
+    assert.equal(forbidden.status, 403, 'laundry.view without laundry.manage must not manage prices');
+    assert.equal((await api('/api/laundry/services', { method: 'POST', token: staffToken, body: { nameAr: 'x', price: 1 } })).status, 403, 'laundry staff operate-only must not manage prices');
 
     const created = await api('/api/laundry/services', {
       method: 'POST',
