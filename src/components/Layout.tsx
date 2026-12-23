@@ -40,7 +40,8 @@ import {
   Smartphone,
   GraduationCap,
   ClipboardList,
-  PieChart
+  PieChart,
+  ScrollText
 } from 'lucide-react';
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { t } from '../i18n';
@@ -94,6 +95,7 @@ const ROUTE_ICONS: Record<RouteKey, React.ComponentType<{ className?: string }>>
   rooming: LayoutGrid,
   rooms: BedDouble,
   guests: Users,
+  guest_register: ScrollText,
   ocr: ScanText,
   approvals: CheckCircle2,
   profit_distribution: PieChart,

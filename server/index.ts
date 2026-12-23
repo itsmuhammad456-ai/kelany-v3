@@ -28,6 +28,7 @@ import { assistantRouter } from './routes/assistantRoutes.ts';
 import { cronRouter } from './routes/cronRoutes.ts';
 import { liveRouter } from './routes/liveRoutes.ts';
 import { trainingRouter, trainingWriteGuard } from './routes/trainingRoutes.ts';
+import { guestRegisterRouter } from './routes/guestRegisterRoutes.ts';
 import { ReservationError, startTentativeDeadlineScheduler } from './services/reservationService.ts';
 import { ApprovalError } from './services/approvalService.ts';
 import { AccountingError } from './services/accountingService.ts';
@@ -114,6 +115,7 @@ export function buildApp() {
   app.use('/api', expenseRouter);
   app.use('/api', channelRouter);
   app.use('/api', containerAdminRouter);
+  app.use('/api', guestRegisterRouter);
   app.use('/api', opsRouter);
   app.use('/api', shiftRouter);
   app.use('/api', assistantRouter);

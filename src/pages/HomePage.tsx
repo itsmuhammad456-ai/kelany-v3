@@ -3,7 +3,7 @@ import {
   BedDouble, BookOpen, Sparkles, Calculator, UtensilsCrossed, Shirt, Compass,
   BarChart3, UserCog, Shield, Settings, ScanText, DoorOpen, Wifi, WifiOff,
   Fingerprint, Download, X, ArrowLeft, CalendarDays, Users, CheckCircle2,
-  Wallet, Boxes, Receipt, Bell, Globe, LayoutGrid, Clock3, HandCoins, KeyRound, PieChart, UserPlus, Zap, GraduationCap
+  Wallet, Boxes, Receipt, Bell, Globe, LayoutGrid, Clock3, HandCoins, KeyRound, PieChart, UserPlus, Zap, GraduationCap, ScrollText
 } from 'lucide-react';
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
@@ -180,6 +180,7 @@ export const HomePage: React.FC<{
         { key: 'calendar', route: 'calendar', icon: CalendarDays, tone: 'text-teal-600 bg-teal-50 dark:bg-teal-950/50', perm: 'reservations.view', titleAr: 'التقويم', titleEn: 'Calendar', value: String(d?.arrivalsToday ?? 0), subAr: 'وصول اليوم', subEn: 'Arrivals today' },
         { key: 'channels', route: 'channels', icon: Globe, tone: 'text-sky-600 bg-sky-50 dark:bg-sky-950/50', perm: 'reservations.view', titleAr: 'القنوات والربط', titleEn: 'Channels & Sync', value: channelSummary ? String(channelSummary.openConflicts) : '—', subAr: channelSummary ? `تعارضات مفتوحة • مستحق ${fmtMoney(channelSummary.receivable?.total || 0, cur)}` : 'بوكينج / إير بي إن بي', subEn: channelSummary ? `Open conflicts • receivable ${fmtMoney(channelSummary.receivable?.total || 0, cur)}` : 'Booking.com / Airbnb' },
         { key: 'guests', route: 'guests', icon: Users, tone: 'text-cyan-600 bg-cyan-50 dark:bg-cyan-950/50', perm: 'guests.view', titleAr: 'الضيوف', titleEn: 'Guests', value: guestsCount === null ? '—' : guestsCount >= 100 ? '100+' : String(guestsCount), subAr: 'نزيل مسجل', subEn: 'Registered guests' },
+        { key: 'guest_register', route: 'guest_register', icon: ScrollText, tone: 'text-[#0d2a45] bg-amber-50 dark:bg-amber-950/50', perm: 'guests.manage', titleAr: 'كشف النزلاء', titleEn: 'Guest Register', value: String(d?.arrivalsToday ?? 0), subAr: 'كشف رسمي يومي — طباعة وتصدير', subEn: 'Official daily register — print & export' },
         { key: 'housekeeping', route: 'housekeeping', icon: Sparkles, tone: 'text-violet-600 bg-violet-50 dark:bg-violet-950/50', titleAr: 'النظافة', titleEn: 'Housekeeping', value: String(needCare), subAr: 'غرف تحتاج عناية', subEn: 'Rooms need attention' },
         { key: 'notifications', route: 'notifications', icon: Bell, tone: 'text-rose-600 bg-rose-50 dark:bg-rose-950/50', titleAr: 'الإشعارات', titleEn: 'Notifications', value: String(unreadCount), subAr: 'غير مقروء', subEn: 'Unread' },
         { key: 'collections', route: 'frontdesk', icon: HandCoins, tone: 'text-amber-600 bg-amber-50 dark:bg-amber-950/50', perm: 'frontdesk.operate', titleAr: 'التحصيل اليومي', titleEn: 'Daily Collections', value: collections ? String(collections.rows) : '—', subAr: collections ? `غرف عليها تحصيل${collections.overdueRows > 0 ? ` • ${collections.overdueRows} متأخرة` : ''}` : 'تحصيل يومي للنزلاء', subEn: collections ? `Rooms due${collections.overdueRows > 0 ? ` • ${collections.overdueRows} overdue` : ''}` : 'Daily guest collections' }

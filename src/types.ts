@@ -62,6 +62,7 @@ export type RouteKey =
   | 'rooming'
   | 'rooms'
   | 'guests'
+  | 'guest_register'
   | 'ocr'
   | 'approvals'
   | 'profit_distribution'

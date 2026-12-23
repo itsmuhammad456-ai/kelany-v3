@@ -19,6 +19,7 @@ const pageLoaders: Record<string, () => Promise<unknown>> = {
   rooming: () => import('./pages/RoomingPage'),
   rooms: () => import('./pages/RoomsPage'),
   guests: () => import('./pages/GuestsPage'),
+  guest_register: () => import('./pages/GuestRegisterPage'),
   ocr: () => import('./pages/OcrPage'),
   approvals: () => import('./pages/ApprovalsPage'),
   profit_distribution: () => import('./pages/ProfitDistributionPage'),
@@ -58,6 +59,7 @@ const ShiftsPage = lazy(() => import('./pages/ShiftsPage').then((m) => ({ defaul
 const RoomingPage = lazy(() => import('./pages/RoomingPage').then((m) => ({ default: m.RoomingPage })));
 const RoomsPage = lazy(() => import('./pages/RoomsPage').then((m) => ({ default: m.RoomsPage })));
 const GuestsPage = lazy(() => import('./pages/GuestsPage').then((m) => ({ default: m.GuestsPage })));
+const GuestRegisterPage = lazy(() => import('./pages/GuestRegisterPage').then((m) => ({ default: m.GuestRegisterPage })));
 const OcrPage = lazy(() => import('./pages/OcrPage').then((m) => ({ default: m.OcrPage })));
 const ApprovalsPage = lazy(() => import('./pages/ApprovalsPage').then((m) => ({ default: m.ApprovalsPage })));
 const ProfitDistributionPage = lazy(() => import('./pages/ProfitDistributionPage').then((m) => ({ default: m.ProfitDistributionPage })));
@@ -115,7 +117,7 @@ export default function App() {
       const parsed = JSON.parse(raw) as string[];
       // 'myboard' is deliberately in the valid list with NO entry in
       // ROUTE_PERMS below: every logged-in employee may open it.
-      const valid: RouteKey[] = ['myboard', 'calendar', 'reservations', 'frontdesk', 'shifts', 'rooming', 'rooms', 'guests', 'ocr', 'approvals', 'profit_distribution', 'fb', 'laundry', 'tours', 'accounting', 'cash', 'expenses', 'containers', 'inventory', 'housekeeping', 'hr', 'hr_employees', 'hr_attendance', 'hr_advances', 'hr_payroll', 'users', 'roles', 'reports', 'settings', 'admin', 'channels', 'notifications', 'my_devices', 'training'];
+      const valid: RouteKey[] = ['myboard', 'calendar', 'reservations', 'frontdesk', 'shifts', 'rooming', 'rooms', 'guests', 'guest_register', 'ocr', 'approvals', 'profit_distribution', 'fb', 'laundry', 'tours', 'accounting', 'cash', 'expenses', 'containers', 'inventory', 'housekeeping', 'hr', 'hr_employees', 'hr_attendance', 'hr_advances', 'hr_payroll', 'users', 'roles', 'reports', 'settings', 'admin', 'channels', 'notifications', 'my_devices', 'training'];
       return parsed.filter((r): r is RouteKey => valid.includes(r as RouteKey));
     } catch {
       return [];
@@ -191,6 +193,7 @@ export default function App() {
     rooming: ['rooms.view'],
     rooms: ['rooms.view'],
     guests: ['guests.view'],
+    guest_register: ['guests.manage'],
     ocr: ['ocr.scan'],
     approvals: ['approvals.view'],
     profit_distribution: ['profit_distribution.manage'],
@@ -473,6 +476,7 @@ export default function App() {
       {route === 'rooming' && <RoomingPage lang={lang} user={user} property={property} refreshSignal={signal} focusRoomId={isActive ? focusRoomId : null} onClearFocusRoom={() => setFocusRoomId(null)} onNavigate={navigate} onOpenBuffetCard={(bid) => { setFocusBookingId(bid); navigate('fb'); }} onOpenBooking={(bid) => { setFocusBookingId(bid); navigate('reservations'); }} />}
       {route === 'rooms' && <RoomsPage lang={lang} property={property} user={user} refreshSignal={signal} initialAction={isActive && pageAction?.route === 'rooms' ? pageAction.action : null} onActionConsumed={() => setPageAction(null)} />}
       {route === 'guests' && <GuestsPage lang={lang} user={user} refreshSignal={signal} focusGuestId={isActive ? focusGuestId : null} onClearFocusGuest={() => setFocusGuestId(null)} initialAction={isActive && pageAction?.route === 'guests' ? pageAction.action : null} onActionConsumed={() => setPageAction(null)} onNavigate={navigate} />}
+      {route === 'guest_register' && <GuestRegisterPage lang={lang} user={user} property={property} refreshSignal={signal} />}
       {route === 'ocr' && <OcrPage lang={lang} user={user} refreshSignal={signal} initialAction={isActive && pageAction?.route === 'ocr' ? pageAction.action : null} onActionConsumed={() => setPageAction(null)} onNavigate={navigate} />}
       {route === 'approvals' && <ApprovalsPage lang={lang} user={user} property={property} refreshSignal={signal} />}
       {route === 'profit_distribution' && <ProfitDistributionPage lang={lang} user={user} property={property} refreshSignal={signal} />}
