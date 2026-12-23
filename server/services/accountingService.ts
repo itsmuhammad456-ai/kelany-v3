@@ -215,7 +215,7 @@ export async function postDraftJournalEntry(
     .get(entryId, propertyId) as
     | { id: number; entry_number: string; entry_date: string; status: string; total_debit: number; total_credit: number }
     | undefined;
-  if (!entry) throw new AccountingError('NOT_FOUND', 'Journal entry not found', 404);
+  if (!entry) throw new AccountingError('NOT_FOUND', 'القيد غير موجود', 404);
   if (entry.status !== 'DRAFT') {
     throw new AccountingError('NOT_DRAFT', `Journal entry ${entry.entry_number} is ${entry.status}, not DRAFT`, 409);
   }
@@ -265,7 +265,7 @@ export async function reverseJournalEntry(
   reason: string
 ) {
   if (!reason || reason.trim().length < 3) {
-    throw new AccountingError('REASON_REQUIRED', 'Reversal reason is required');
+    throw new AccountingError('REASON_REQUIRED', 'سبب عكس القيد مطلوب — اكتب السبب أولاً');
   }
   const orig = await db
     .prepare('SELECT * FROM journal_entries WHERE id = ? AND property_id = ?')
@@ -282,12 +282,12 @@ export async function reverseJournalEntry(
       }
     | undefined;
 
-  if (!orig) throw new AccountingError('NOT_FOUND', 'Journal entry not found', 404);
+  if (!orig) throw new AccountingError('NOT_FOUND', 'القيد غير موجود', 404);
   if (orig.status === 'DRAFT') {
-    throw new AccountingError('JOURNAL_DRAFT', 'A draft journal never posted — it cannot be reversed', 409);
+    throw new AccountingError('JOURNAL_DRAFT', 'القيد المسودة لم يُرحَّل — لا يمكن عكسه', 409);
   }
   if (orig.status === 'REVERSED' || orig.reversed_by_entry_id) {
-    throw new AccountingError('ALREADY_REVERSED', 'Journal entry has already been reversed', 409);
+    throw new AccountingError('ALREADY_REVERSED', 'تم عكس هذا القيد بالفعل', 409);
   }
 
   const lines = await db
