@@ -14,7 +14,7 @@ export interface ContainerOption {
   kind: string;
   currency: string;
   /** Live balance (mirrors read from their primary box). */
-  balance: number;
+  balance?: number;
   is_shared: number;
   is_mirror: number;
   is_active: number;
@@ -37,7 +37,7 @@ export function containerLabel(c: ContainerOption, ar: boolean): string {
     c.boxes.length > 1
       ? ` — ${ar ? 'مشترك' : 'Shared'}: ${c.boxes.map((b) => b.box_name_ar).join('، ')}`
       : '';
-  return `${name} (${kind}) — ${c.balance.toLocaleString()} ${c.currency}${shared}`;
+  return c.balance === undefined ? `${name} (${kind}) — ${c.currency}${shared}` : `${name} (${kind}) — ${c.balance.toLocaleString()} ${c.currency}${shared}`;
 }
 
 /**
@@ -66,6 +66,6 @@ export function containersForCurrency(
 }
 
 export async function fetchContainers(): Promise<ContainerOption[]> {
-  const res = await apiFetch<{ containers: ContainerOption[] }>('/api/cash/containers');
+  const res = await apiFetch<{ containers: ContainerOption[] }>('/api/cash/containers/picker');
   return res.containers || [];
 }
