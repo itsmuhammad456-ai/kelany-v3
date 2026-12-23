@@ -142,7 +142,7 @@ type StaffAccount = {
 type TreasuryData = {
   buffetWallet: { id: number; code: string; nameAr: string; balance: number; currency: string } | null;
   hotelTreasury: { id: number; code: string; nameAr: string; balance: number; currency: string } | null;
-  buffetDue: number; staffDue: number; openRoomBuffet: number; creditDue: number; hotelDue: number;
+  buffetDue: number; staffDue: number; openRoomBuffet: number; creditDue: number; hotelDue: number | null;
   fxUnconvertedCurrencies?: string[];
   settlements: { id: number; settlement_number: string; from_name_ar: string; to_name_ar: string; amount: number; created_at: string }[];
 };
@@ -2740,7 +2740,7 @@ export const FbPage: React.FC<{
                 </div>
                 <div className="bg-white dark:bg-slate-900 rounded-xl border p-4 text-xs space-y-1">
                   <div className="font-extrabold text-sm">{ar ? 'متبقي الفندق الكلي (حجوزات)' : 'Hotel Collections Due (bookings)'}</div>
-                  <div className="flex justify-between text-sm pt-1"><span className="font-extrabold">{ar ? 'إجمالي متبقي الفندق' : 'Total hotel due'}</span><b>{fmtMoney(treasury.hotelDue, cur)}</b></div>
+                  <div className="flex justify-between text-sm pt-1"><span className="font-extrabold">{ar ? 'إجمالي متبقي الفندق' : 'Total hotel due'}</span><b>{treasury.hotelDue === null ? '—' : fmtMoney(treasury.hotelDue, cur)}</b></div>
                   <p className="text-slate-500">{ar ? 'رقم الفندق معروض منفصلاً تماماً عن متبقي البوفيه — لا يُجمعان أبداً.' : 'The hotel figure is shown fully separate from buffet due — they are never summed.'}</p>
                   {(treasury.fxUnconvertedCurrencies?.length || 0) > 0 && (
                     <p className="p-2 rounded-lg bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 font-semibold">{ar ? `تنبيه: لا يوجد سعر صرف لـ ${treasury.fxUnconvertedCurrencies!.join('، ')} — حجوزات هذه العملات غير مشمولة في إجمالي المتبقي، حدّث الأسعار أولاً.` : `Warning: no FX rate for ${treasury.fxUnconvertedCurrencies!.join(', ')} — bookings in those currencies are excluded from the due total; update rates first.`}</p>
