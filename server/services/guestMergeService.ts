@@ -7,9 +7,9 @@ import { getGuestCreditBalance, type GuestCreditBalance } from './guestCreditSer
  *
  * MASKING RULE (server-side, never UI-only): the full national ID
  * (guests.id_number and guests.spouse_id_number) is returned only to
- * holders of `guests.manage` — in the seeded RBAC that is exactly the
+ * holders of `ocr.view_pii` — in the seeded RBAC that is exactly the
  * people who work guest files: SYSTEM_ADMIN, HOTEL_MANAGER,
- * FRONT_DESK_MANAGER and RECEPTIONIST. Buffet / laundry / tours staff
+ * FRONT_DESK_MANAGER; RECEPTIONIST sees last 4 only. Buffet / laundry / tours staff
  * hold only `guests.view`, so every guest payload they receive carries
  * the ID masked to its last 4 characters. No new permission was added:
  * `guests.manage` already draws precisely the manager/reception line,
@@ -27,7 +27,7 @@ import { getGuestCreditBalance, type GuestCreditBalance } from './guestCreditSer
  * and the merge itself requires explicit confirmation.
  */
 
-export const FULL_NATIONAL_ID_PERMISSION = 'guests.manage';
+export const FULL_NATIONAL_ID_PERMISSION = 'ocr.view_pii';
 
 export function canViewFullNationalId(permissions: string[] | undefined | null): boolean {
   return Array.isArray(permissions) && permissions.includes(FULL_NATIONAL_ID_PERMISSION);
