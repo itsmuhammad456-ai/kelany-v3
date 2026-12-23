@@ -1,17 +1,18 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Receipt, Plus, UtensilsCrossed, Wrench, Home, Search, Eye, X, AlertTriangle,
-  CheckCircle2, ImagePlus, ClipboardPaste, Trash2, Pencil, Loader2, FileText,
-  Sparkles, Info, CalendarClock, Banknote, ChevronDown
+  CheckCircle2, Trash2, Pencil, Loader2, FileText,
+  Sparkles, Info, CalendarClock, ChevronDown
 } from 'lucide-react';
 import type { HotelProperty, Lang } from '../types';
-import { apiFetch, ApiError } from '../lib/api';
+import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
 import { Pagination } from '../components/Pagination';
 import { fetchStoredFileObjectUrl, openStoredFile } from '../lib/storedFile';
-import { compressImage } from '../lib/imageCompress';
 import { errMessage } from '../lib/errors';
 import { cairoToday } from '../lib/dates';
+import { ExpensePosModal } from '../components/ExpensePosModal';
+import { HelpTip } from '../components/HelpTip';
 
 // ===== Expenses — مصروفات الفندق =====
 // Three fully separate sections (BUFFET / OPERATIONS / FIXED), each with
@@ -109,6 +110,10 @@ const statusChip = (s: ExpenseStatus) =>
     : s === 'REJECTED'
       ? 'bg-rose-100 text-rose-700 dark:bg-rose-900/40 dark:text-rose-300'
       : 'bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300';
+
+const chipCls = (active: boolean) =>
+  `px-3 py-2 rounded-xl border-2 font-extrabold text-xs cursor-pointer active:scale-95 touch-manipulation select-none ${active ? 'text-white shadow' : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:border-amber-400'}`;
+const chipStyle = (active: boolean) => (active ? { background: '#0d2a45', borderColor: '#c9a227' } : undefined);
 
 const PAGE_SIZE = 10;
 
@@ -362,6 +367,7 @@ export const ExpensesPage: React.FC<{ lang: Lang; property: HotelProperty | null
           <Receipt className="w-5 h-5" style={{ color: '#c9a227' }} />
           {ar ? 'المصروفات' : 'Expenses'}
         </h2>
+        <HelpTip label="شرح المصروفات" text={'كل مصروفات الفندق: بوفيه وتشغيل وثابتة.\nدوس «مصروف سريع» وسجّل بثلاث لمسات: كارت الفئة، المبلغ من لوحة الأرقام، حفظ.\nمصروف المدير يترحّل فورًا، ومصروف الريسبشن ينتظر اعتماد المدير.\nمثال: كارت كهرباء ← 450 ← حفظ.'} />
         <span className="text-[11px] text-slate-500 font-bold">
           {ar ? 'معتمدة فقط تُخصم من الأرصدة — الاعتماد من مركز الموافقات' : 'Approved only affect balances — approval happens in the Approvals Center'}
         </span>
@@ -392,7 +398,7 @@ export const ExpensesPage: React.FC<{ lang: Lang; property: HotelProperty | null
             style={{ background: '#0d2a45' }}
           >
             <Plus className="w-4 h-4" />
-            {ar ? 'مصروف جديد' : 'New expense'}
+            {ar ? 'مصروف سريع' : 'Quick expense'}
           </button>
         </div>
       </div>
@@ -447,33 +453,49 @@ export const ExpensesPage: React.FC<{ lang: Lang; property: HotelProperty | null
         </span>
       </div>
 
-      {/* ===== Filters row (per tab) ===== */}
-      <div className="flex items-center gap-1.5 flex-wrap">
-        <select value={f.status} onChange={(e) => setFilter({ status: e.target.value })} className={inputCls}>
-          <option value="">{ar ? 'الحالة: الكل' : 'Status: All'}</option>
-          <option value="PENDING_APPROVAL">{STATUS_AR.PENDING_APPROVAL}</option>
-          <option value="APPROVED">{STATUS_AR.APPROVED}</option>
-          <option value="REJECTED">{STATUS_AR.REJECTED}</option>
-        </select>
-        <select value={f.categoryId} onChange={(e) => setFilter({ categoryId: e.target.value })} className={inputCls}>
-          <option value="">{ar ? 'الفئة: الكل' : 'Category: All'}</option>
-          {categories[tab].map((c) => <option key={c.id} value={c.id}>{c.name_ar}</option>)}
-        </select>
-        <select value={f.recorderId} onChange={(e) => setFilter({ recorderId: e.target.value })} className={inputCls}>
-          <option value="">{ar ? 'المسجِّل: الكل' : 'Recorder: All'}</option>
-          {recorders.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
-        </select>
-        <input type="date" value={f.from} onChange={(e) => setFilter({ from: e.target.value })} className={inputCls} title={ar ? 'من تاريخ' : 'From'} />
-        <span className="text-slate-400 text-xs">←</span>
-        <input type="date" value={f.to} onChange={(e) => setFilter({ to: e.target.value })} className={inputCls} title={ar ? 'إلى تاريخ' : 'To'} />
-        <div className="relative flex-1 min-w-[140px]">
-          <Search className="w-3.5 h-3.5 absolute start-2 top-1/2 -translate-y-1/2 text-slate-400" />
-          <input
-            value={f.q}
-            onChange={(e) => setFilter({ q: e.target.value })}
-            placeholder={ar ? 'بحث باسم المستفيد…' : 'Search payee…'}
-            className={`${inputCls} w-full ps-7`}
-          />
+      {/* ===== Filters row (per tab) — touch cards, no dropdowns ===== */}
+      <div className="space-y-1.5">
+        <div className="flex items-center gap-1.5 flex-wrap">
+          <span className="text-[11px] font-extrabold text-slate-500">{ar ? 'الحالة:' : 'Status:'}</span>
+          {[{ v: '', label: ar ? 'الكل' : 'All' }, ...(['PENDING_APPROVAL', 'APPROVED', 'REJECTED'] as ExpenseStatus[]).map((v) => ({ v, label: STATUS_AR[v] }))].map((o) => (
+            <button key={o.v || 'all'} onClick={() => setFilter({ status: o.v })} aria-pressed={f.status === o.v} className={chipCls(f.status === o.v)} style={chipStyle(f.status === o.v)}>
+              {o.label}
+            </button>
+          ))}
+          <span className="text-[11px] font-extrabold text-slate-500 ms-2">{ar ? 'المسجِّل:' : 'Recorder:'}</span>
+          <button onClick={() => setFilter({ recorderId: '' })} aria-pressed={f.recorderId === ''} className={chipCls(f.recorderId === '')} style={chipStyle(f.recorderId === '')}>
+            {ar ? 'الكل' : 'All'}
+          </button>
+          {recorders.map((r) => (
+            <button key={r.id} onClick={() => setFilter({ recorderId: String(r.id) })} aria-pressed={f.recorderId === String(r.id)} className={chipCls(f.recorderId === String(r.id))} style={chipStyle(f.recorderId === String(r.id))}>
+              {r.name}
+            </button>
+          ))}
+          <div className="flex items-center gap-1.5 ms-auto flex-wrap">
+            <input type="date" value={f.from} onChange={(e) => setFilter({ from: e.target.value })} className={inputCls} title={ar ? 'من تاريخ' : 'From'} />
+            <span className="text-slate-400 text-xs">←</span>
+            <input type="date" value={f.to} onChange={(e) => setFilter({ to: e.target.value })} className={inputCls} title={ar ? 'إلى تاريخ' : 'To'} />
+            <div className="relative min-w-[150px]">
+              <Search className="w-3.5 h-3.5 absolute start-2 top-1/2 -translate-y-1/2 text-slate-400" />
+              <input
+                value={f.q}
+                onChange={(e) => setFilter({ q: e.target.value })}
+                placeholder={ar ? 'بحث باسم المستفيد…' : 'Search payee…'}
+                className={`${inputCls} w-full ps-7`}
+              />
+            </div>
+          </div>
+        </div>
+        <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+          <span className="text-[11px] font-extrabold text-slate-500 shrink-0">{ar ? 'الفئة:' : 'Category:'}</span>
+          <button onClick={() => setFilter({ categoryId: '' })} aria-pressed={f.categoryId === ''} className={`${chipCls(f.categoryId === '')} shrink-0`} style={chipStyle(f.categoryId === '')}>
+            {ar ? 'الكل' : 'All'}
+          </button>
+          {categories[tab].map((c) => (
+            <button key={c.id} onClick={() => setFilter({ categoryId: String(c.id) })} aria-pressed={f.categoryId === String(c.id)} className={`${chipCls(f.categoryId === String(c.id))} shrink-0`} style={chipStyle(f.categoryId === String(c.id))}>
+              {c.name_ar}
+            </button>
+          ))}
         </div>
       </div>
 
@@ -627,8 +649,7 @@ export const ExpensesPage: React.FC<{ lang: Lang; property: HotelProperty | null
 
       {/* ===== Record popup ===== */}
       {recordOpen && (
-        <RecordExpenseModal
-          ar={ar}
+        <ExpensePosModal
           baseCur={baseCur}
           section={tab}
           categories={categories}
@@ -757,338 +778,6 @@ function ReceiptImage({ storageKey, ar }: { storageKey: string; ar: boolean }) {
   );
 }
 
-// ===== Record popup =====
-function RecordExpenseModal({ ar, baseCur, section, categories, containers, receiptThreshold, receptionistCap, onLoadCategories, onClose, onDone, flash }: {
-  ar: boolean;
-  baseCur: string;
-  section: Section;
-  categories: Record<Section, Category[]>;
-  containers: ContainerLite[];
-  receiptThreshold: number | null;
-  receptionistCap: number | null;
-  onLoadCategories: (s: Section) => void;
-  onClose: () => void;
-  onDone: () => void;
-  flash: (text: string, kind?: 'ok' | 'err') => void;
-}) {
-  const [sec, setSec] = useState<Section>(section);
-  const [categoryId, setCategoryId] = useState('');
-  const [containerId, setContainerId] = useState('');
-  const [amount, setAmount] = useState('');
-  const [payee, setPayee] = useState('');
-  const [date, setDate] = useState(todayStr());
-  const [notes, setNotes] = useState('');
-  const [receiptPath, setReceiptPath] = useState('');
-  const [receiptPreview, setReceiptPreview] = useState('');
-  const [noReceiptReason, setNoReceiptReason] = useState('');
-  const [uploading, setUploading] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState('');
-  const [success, setSuccess] = useState<{ voucher: string; duplicate: boolean } | null>(null);
-  const fileRef = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    if (categories[sec].length === 0) onLoadCategories(sec);
-    setCategoryId('');
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sec]);
-
-  const amt = Number(amount);
-  const receiptRequired = receiptThreshold !== null && Number.isFinite(amt) && amt >= receiptThreshold;
-  const reasonOk = noReceiptReason.trim().length >= 10;
-
-  const uploadReceiptFile = async (file: File) => {
-    setUploading(true);
-    setError('');
-    try {
-      const blob = await compressImage(file);
-      const fd = new FormData();
-      fd.append('file', blob, 'receipt.jpg');
-      const out = await apiFetch<{ path: string }>('/api/expenses/receipts', { method: 'POST', body: fd });
-      setReceiptPath(out.path);
-      setReceiptPreview(URL.createObjectURL(blob));
-    } catch (err) {
-      // Server errors are shown verbatim (Arabic) — never swallowed.
-      setError(errMessage(err));
-    } finally {
-      setUploading(false);
-    }
-  };
-
-  // Paste a receipt photo straight from WhatsApp (Ctrl+V) — the main
-  // proof channel: the guest/employee copies the screenshot, no file
-  // needs saving first.
-  const onPaste = (e: React.ClipboardEvent) => {
-    const items = e.clipboardData?.items || [];
-    for (const item of items) {
-      if (item.type.startsWith('image/')) {
-        const file = item.getAsFile();
-        if (file) {
-          e.preventDefault();
-          void uploadReceiptFile(file);
-        }
-        return;
-      }
-    }
-  };
-
-  const submit = async () => {
-    setError('');
-    if (!categoryId) return setError(ar ? 'اختر الفئة' : 'Pick a category');
-    if (!containerId) return setError(ar ? 'اختر الحاوية' : 'Pick a container');
-    if (!Number.isFinite(amt) || amt <= 0) return setError(ar ? 'أدخل مبلغًا صحيحًا أكبر من صفر' : 'Enter an amount greater than zero');
-    if (!payee.trim()) return setError(ar ? 'أدخل اسم المستفيد' : 'Enter the payee');
-    if (!date) return setError(ar ? 'اختر التاريخ' : 'Pick a date');
-    if (!receiptPath && receiptRequired) {
-      return setError(ar ? `الإيصال إجباري من ${fmtMoney(receiptThreshold, baseCur)} فأكثر — أرفق صورة الإيصال` : `Receipt is mandatory from ${fmtMoney(receiptThreshold, baseCur)} — attach the receipt photo`);
-    }
-    if (!receiptPath && !reasonOk) {
-      return setError(ar ? 'اكتب سبب عدم وجود إيصال (10 أحرف على الأقل)' : 'Write the no-receipt reason (at least 10 characters)');
-    }
-    setSubmitting(true);
-    try {
-      const out = await apiFetch<{ expense: Expense; duplicateWarning?: boolean | number }>(
-        '/api/expenses',
-        {
-          method: 'POST',
-          idempotent: true,
-          body: JSON.stringify({
-            section: sec,
-            categoryId: Number(categoryId),
-            amount: amt,
-            containerId: Number(containerId),
-            payee: payee.trim(),
-            date,
-            notes: notes.trim() || undefined,
-            receiptPath: receiptPath || undefined,
-            noReceiptReason: receiptPath ? undefined : noReceiptReason.trim()
-          })
-        }
-      );
-      const dup = out.duplicateWarning === true || out.duplicateWarning === 1 || out.expense.duplicate_warning === 1;
-      setSuccess({ voucher: out.expense.voucher_number, duplicate: dup });
-      onDone();
-    } catch (err) {
-      // 409s (e.g. receptionist cap, duplicate block) are shown verbatim.
-      const m = errMessage(err);
-      setError(m);
-      flash(m, 'err');
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  if (success) {
-    return (
-      <ModalShell title={ar ? 'تم تسجيل المصروف' : 'Expense recorded'} onClose={onClose}>
-        <div className="flex items-center gap-2">
-          <CheckCircle2 className="w-8 h-8 text-emerald-600 shrink-0" />
-          <div>
-            <div className="font-extrabold text-base">{ar ? 'تم تسجيل المصروف بنجاح' : 'Expense recorded'}</div>
-            <div className="text-slate-500">
-              {ar ? 'رقم السند' : 'Voucher number'}{' '}
-              <span className="font-mono font-black text-amber-600 text-sm">{success.voucher}</span>
-            </div>
-          </div>
-        </div>
-        {success.duplicate && (
-          <p className="rounded-lg bg-amber-50 dark:bg-amber-900/20 border-2 border-amber-400 dark:border-amber-700 px-3 py-2 font-extrabold text-amber-800 dark:text-amber-200 flex items-start gap-2">
-            <AlertTriangle className="w-5 h-5 shrink-0" />
-            {ar ? 'تنبيه: يوجد مصروف بنفس المبلغ والفئة في نفس اليوم — راجعه في مركز الموافقات قبل الاعتماد.' : 'Warning: another expense with the same amount and category exists today — review it in the Approvals Center before approving.'}
-          </p>
-        )}
-        <p className="text-slate-500 font-bold">
-          {ar
-            ? 'المصروف الآن بانتظار الاعتماد في مركز الموافقات (سند صرف) — لم يُخصم من أي رصيد بعد.'
-            : 'The expense is now pending approval in the Approvals Center (expense voucher) — nothing has been deducted yet.'}
-        </p>
-        <div className="flex justify-end">
-          <button onClick={onClose} className="px-5 py-2 rounded-lg text-white font-bold cursor-pointer" style={{ background: '#0d2a45' }}>
-            {ar ? 'تم' : 'Done'}
-          </button>
-        </div>
-      </ModalShell>
-    );
-  }
-
-  const boxHint = (c: ContainerLite) => {
-    const prim = c.boxes?.find((b) => b.is_primary === 1) || c.boxes?.[0];
-    return prim ? prim.box_name_ar : '';
-  };
-
-  return (
-    <ModalShell title={ar ? 'تسجيل مصروف جديد' : 'Record a new expense'} onClose={onClose} wide>
-      {error && (
-        <p className="rounded-lg bg-rose-50 dark:bg-rose-900/20 border border-rose-200 dark:border-rose-900 text-rose-700 dark:text-rose-300 px-2.5 py-2 font-bold flex items-start gap-2">
-          <AlertTriangle className="w-4 h-4 shrink-0 mt-px" />
-          <span>{error}</span>
-        </p>
-      )}
-      <div className="grid grid-cols-2 gap-2.5">
-        <div>
-          <label className={labelCls}>{ar ? 'القسم' : 'Section'}</label>
-          <select value={sec} onChange={(e) => setSec(e.target.value as Section)} className={`${inputCls} w-full`}>
-            {SECTIONS.map((s) => <option key={s} value={s}>{SECTION_AR[s]}</option>)}
-          </select>
-        </div>
-        <div>
-          <label className={labelCls}>{ar ? 'الفئة' : 'Category'}</label>
-          <select value={categoryId} onChange={(e) => setCategoryId(e.target.value)} className={`${inputCls} w-full`}>
-            <option value="">{ar ? '— اختر الفئة —' : '— Pick a category —'}</option>
-            {categories[sec].map((c) => <option key={c.id} value={c.id}>{c.name_ar}</option>)}
-          </select>
-        </div>
-        <div>
-          <label className={labelCls}>{ar ? 'المبلغ' : 'Amount'} ({baseCur})</label>
-          <input type="number" step="0.01" min="0" inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} className={`${inputCls} w-full font-black text-base text-center`} placeholder="0.00" autoFocus />
-          <p className="text-[11px] text-slate-500 mt-0.5">{ar ? 'بالعملة الأساسية فقط — لا يوجد تحويل عملات في المصروفات' : 'Base currency only — no FX in expenses'}</p>
-        </div>
-        <div>
-          <label className={labelCls}>{ar ? 'الحاوية (الصندوق يُستنتج منها)' : 'Container (box is derived from it)'}</label>
-          <select value={containerId} onChange={(e) => setContainerId(e.target.value)} className={`${inputCls} w-full`}>
-            <option value="">{ar ? '— اختر الحاوية —' : '— Pick a container —'}</option>
-            {containers.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.name_ar} ({c.currency}){boxHint(c) ? ` — ${boxHint(c)}` : ''}
-              </option>
-            ))}
-          </select>
-        </div>
-        <div>
-          <label className={labelCls}>{ar ? 'المستفيد (اسم الشخص/المحل)' : 'Payee'}</label>
-          <input value={payee} onChange={(e) => setPayee(e.target.value)} className={`${inputCls} w-full`} placeholder={ar ? 'مثال: محل السباكة / أحمد' : 'e.g. plumbing shop / Ahmed'} />
-        </div>
-        <div>
-          <label className={labelCls}>{ar ? 'التاريخ' : 'Date'}</label>
-          <input type="date" value={date} onChange={(e) => setDate(e.target.value)} className={`${inputCls} w-full`} />
-        </div>
-      </div>
-      <div>
-        <label className={labelCls}>{ar ? 'ملاحظات' : 'Notes'}</label>
-        <input value={notes} onChange={(e) => setNotes(e.target.value)} className={`${inputCls} w-full`} />
-      </div>
-
-      {/* ===== Evidence: receipt photo OR written reason ===== */}
-      <div>
-        <label className={labelCls}>{ar ? 'الدليل (الإثبات)' : 'Evidence'}</label>
-        <div
-          onPaste={onPaste}
-          tabIndex={0}
-          className="rounded-xl border-2 border-dashed border-slate-300 dark:border-slate-600 px-3 py-2.5 flex items-center gap-3 cursor-pointer hover:border-amber-500 focus:border-amber-500 outline-none"
-          onClick={() => fileRef.current?.click()}
-          title={ar ? 'انقر لاختيار صورة، أو الصق من واتساب بـ Ctrl+V' : 'Click to choose a photo, or paste from WhatsApp with Ctrl+V'}
-        >
-          <input
-            ref={fileRef}
-            type="file"
-            accept="image/*"
-            className="hidden"
-            onChange={(e) => {
-              const file = e.target.files?.[0];
-              if (file) void uploadReceiptFile(file);
-              e.target.value = '';
-            }}
-          />
-          {receiptPreview ? (
-            <img src={receiptPreview} alt="" className="w-16 h-16 object-cover rounded-lg border shrink-0" />
-          ) : (
-            <span className="w-12 h-12 rounded-lg bg-amber-50 dark:bg-amber-900/20 flex items-center justify-center shrink-0">
-              <ImagePlus className="w-6 h-6" style={{ color: '#c9a227' }} />
-            </span>
-          )}
-          <div className="min-w-0 flex-1">
-            <div className="font-extrabold">
-              {receiptPath
-                ? (ar ? 'تم إرفاق صورة الإيصال ✓' : 'Receipt photo attached ✓')
-                : uploading
-                  ? (ar ? 'جارٍ ضغط الإيصال ورفعه…' : 'Compressing and uploading…')
-                  : (ar ? 'صورة الإيصال (اختياري)' : 'Receipt photo (optional)')}
-            </div>
-            <div className="text-slate-500 flex items-center gap-1">
-              <ClipboardPaste className="w-3.5 h-3.5 shrink-0" />
-              {ar ? 'انقر لاختيار صورة، أو انسخها من واتساب والصقها هنا بـ Ctrl+V — تُضغط تلقائيًا إلى 1280px' : 'Click to choose, or copy from WhatsApp and paste here with Ctrl+V — auto-compressed to 1280px'}
-            </div>
-          </div>
-          {uploading && <Loader2 className="w-4 h-4 animate-spin shrink-0" />}
-          {receiptPath && (
-            <button
-              type="button"
-              onClick={(e) => { e.stopPropagation(); setReceiptPath(''); setReceiptPreview(''); }}
-              className="p-1 rounded hover:bg-rose-50 dark:hover:bg-rose-900/30 text-rose-600 cursor-pointer shrink-0"
-              title={ar ? 'إزالة الإيصال' : 'Remove receipt'}
-            >
-              <Trash2 className="w-4 h-4" />
-            </button>
-          )}
-        </div>
-        {!receiptPath && (
-          <div className="mt-2">
-            <label className={labelCls}>
-              {ar ? 'أو سبب عدم وجود إيصال' : 'Or the no-receipt reason'}
-              {receiptRequired && <span className="text-rose-600"> — {ar ? 'الإيصال إجباري بهذا المبلغ' : 'receipt is mandatory at this amount'}</span>}
-            </label>
-            <textarea
-              value={noReceiptReason}
-              onChange={(e) => setNoReceiptReason(e.target.value)}
-              rows={2}
-              placeholder={ar ? 'مثال: لا يوجد فاتورة — شراء من محل صغير بدون فواتير، دفعت نقدًا…' : 'e.g. no invoice — bought from a small shop with no invoices, paid cash…'}
-              className={`${inputCls} w-full resize-none`}
-            />
-            <p className={`text-[11px] ${noReceiptReason.trim().length > 0 && !reasonOk ? 'text-rose-600 font-bold' : 'text-slate-500'}`}>
-              {ar ? `مطلوب 10 أحرف على الأقل — كتبت ${noReceiptReason.trim().length}` : `At least 10 characters required — you wrote ${noReceiptReason.trim().length}`}
-            </p>
-          </div>
-        )}
-      </div>
-
-      {/* Live rules under the form */}
-      <div className="rounded-xl bg-amber-50 dark:bg-amber-900/10 border border-amber-200 dark:border-amber-900/60 px-3 py-2 space-y-1 text-[11px] font-bold text-amber-800 dark:text-amber-200">
-        <p className="flex items-start gap-1.5">
-          <Banknote className="w-4 h-4 shrink-0" />
-          {ar
-            ? (receiptThreshold !== null
-              ? `إيصال إجباري من ${fmtMoney(receiptThreshold, baseCur)} فأكثر${receiptRequired ? ' — المبلغ الحالي يستلزم إيصالًا' : ''}`
-              : 'لا يوجد حد للإيصال الإجباري حاليًا (بدون حد) — الإيصال اختياري دائمًا، والسبب المكتوب مطلوب عند عدم إرفاق إيصال')
-            : (receiptThreshold !== null
-              ? `Receipt mandatory from ${fmtMoney(receiptThreshold, baseCur)} and above${receiptRequired ? ' — the current amount requires a receipt' : ''}`
-              : 'No receipt threshold set (no limit) — receipt always optional, written reason required when no receipt is attached')}
-        </p>
-        <p className="flex items-start gap-1.5">
-          <AlertTriangle className="w-4 h-4 shrink-0" />
-          {ar
-            ? (receptionistCap !== null
-              ? `حد مصروف الريسبشن ${fmtMoney(receptionistCap, baseCur)} للمصروف الواحد — ما زاد عنه يحتاج اعتماد المدير`
-              : 'لا يوجد حد لمصروف الريسبشن حاليًا (بدون حد) — أي مبلغ يُسجَّل ويبقى معلّقًا حتى اعتماد المدير')
-            : (receptionistCap !== null
-              ? `Receptionist per-expense cap ${fmtMoney(receptionistCap, baseCur)} — above it needs manager approval`
-              : 'No receptionist expense cap set (no limit) — any amount records and stays pending until manager approval')}
-        </p>
-        <p className="flex items-start gap-1.5">
-          <Info className="w-4 h-4 shrink-0" />
-          {ar
-            ? 'المصروف يُسجَّل معلّقًا ولا يخصم من أي رصيد إلا بعد الاعتماد من مركز الموافقات (سند صرف).'
-            : 'The expense is recorded as pending and deducts nothing until approved in the Approvals Center (expense voucher).'}
-        </p>
-      </div>
-
-      <div className="flex justify-end gap-2">
-        <button onClick={onClose} className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-600 font-bold cursor-pointer">
-          {ar ? 'إلغاء' : 'Cancel'}
-        </button>
-        <button
-          onClick={submit}
-          disabled={submitting || uploading}
-          className="px-5 py-2 rounded-lg text-white font-bold cursor-pointer disabled:opacity-50 flex items-center gap-1.5"
-          style={{ background: '#0d2a45' }}
-        >
-          {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
-          {ar ? 'تسجيل المصروف' : 'Record expense'}
-        </button>
-      </div>
-    </ModalShell>
-  );
-}
-
 // ===== Fixed-template popup =====
 function TemplateModal({ ar, baseCur, initial, categories, containers, onClose, onDone, flash }: {
   ar: boolean;
@@ -1154,12 +843,15 @@ function TemplateModal({ ar, baseCur, initial, categories, containers, onClose, 
         <input value={name} onChange={(e) => setName(e.target.value)} className={`${inputCls} w-full`} placeholder={ar ? 'مثال: إيجار الشهر' : 'e.g. Monthly rent'} />
       </div>
       <div className="grid grid-cols-2 gap-2.5">
-        <div>
-          <label className={labelCls}>{ar ? 'الفئة' : 'Category'}</label>
-          <select value={categoryId} onChange={(e) => setCategoryId(e.target.value)} className={`${inputCls} w-full`}>
-            <option value="">{ar ? '— اختر الفئة —' : '— Pick a category —'}</option>
-            {categories.map((c) => <option key={c.id} value={c.id}>{c.name_ar}</option>)}
-          </select>
+        <div className="col-span-2">
+          <label className={labelCls}>{ar ? 'الفئة — دوس كارت' : 'Category — tap a card'}</label>
+          <div className="flex flex-wrap gap-1.5 max-h-32 overflow-y-auto">
+            {categories.map((c) => (
+              <button key={c.id} type="button" onClick={() => setCategoryId(String(c.id))} aria-pressed={categoryId === String(c.id)} className={chipCls(categoryId === String(c.id))} style={chipStyle(categoryId === String(c.id))}>
+                {c.name_ar}
+              </button>
+            ))}
+          </div>
         </div>
         <div>
           <label className={labelCls}>{ar ? 'المبلغ' : 'Amount'} ({baseCur})</label>
@@ -1169,15 +861,19 @@ function TemplateModal({ ar, baseCur, initial, categories, containers, onClose, 
           <label className={labelCls}>{ar ? 'يوم الاستحقاق (1–28)' : 'Due day (1–28)'}</label>
           <input type="number" min="1" max="28" value={day} onChange={(e) => setDay(e.target.value)} className={`${inputCls} w-full text-center`} />
         </div>
-        <div>
-          <label className={labelCls}>{ar ? 'الحاوية' : 'Container'}</label>
-          <select value={containerId} onChange={(e) => setContainerId(e.target.value)} className={`${inputCls} w-full`}>
-            <option value="">{ar ? '— اختر الحاوية —' : '— Pick a container —'}</option>
+        <div className="col-span-2">
+          <label className={labelCls}>{ar ? 'الدفع منين؟ — دوس كارت' : 'Paid from — tap a card'}</label>
+          <div className="flex flex-wrap gap-1.5">
             {containers.map((c) => {
               const prim = c.boxes?.find((b) => b.is_primary === 1) || c.boxes?.[0];
-              return <option key={c.id} value={c.id}>{c.name_ar} ({c.currency}){prim ? ` — ${prim.box_name_ar}` : ''}</option>;
+              const active = containerId === String(c.id);
+              return (
+                <button key={c.id} type="button" onClick={() => setContainerId(String(c.id))} aria-pressed={active} className={chipCls(active)} style={chipStyle(active)}>
+                  {c.name_ar} ({c.currency}){prim ? ` — ${prim.box_name_ar}` : ''}
+                </button>
+              );
             })}
-          </select>
+          </div>
         </div>
       </div>
       <p className="text-[11px] text-slate-500 font-bold">
