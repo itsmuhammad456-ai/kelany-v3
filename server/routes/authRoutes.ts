@@ -195,7 +195,10 @@ authRouter.post('/auth/logout', requireAuth, async (req: AuthedRequest, res) => 
 
 authRouter.get('/auth/me', requireAuth, async (req: AuthedRequest, res) => {
   const db = getDb();
-  const property = await db.prepare('SELECT * FROM properties WHERE id = ?').get(req.user!.propertyId);
+  const property = await db.prepare('SELECT * FROM properties WHERE id = ?').get(req.user!.propertyId) as Record<string, unknown> | undefined;
+  if (property && !req.user!.permissions.includes('admin.settings')) {
+    for (const k of ['tax_number', 'taxpayer_activity_code', 'branch_id']) delete property[k];
+  }
   res.json({ user: req.user, property });
 });
 
@@ -488,30 +491,36 @@ authRouter.get('/dashboard', requireAuth, requirePermission('dashboard.view'), a
     collections: collectionsCounts
   };
 
+  // Role scoping (069): dashboard.view alone never leaks money.
+  // Revenue/expenses/cash/inventory value need a money permission;
+  // department sales need that department (or money); receivables
+  // need reservations; approvals need approvals.view. Non-manager
+  // roles (HK/maintenance/tours/buffet/laundry/reception) get nulls.
+  const canMoney = hasPerm('accounting.view', 'cash.view', 'reports.view');
   res.json({
     rooms: roomStats,
-    availableByType,
+    availableByType: hasPerm('rooms.view') ? availableByType : [],
     occupancyRate,
     arrivalsToday,
     departuresToday,
-    revenueToday: roundMoney(revToday),
-    revenueMonth: roundMoney(revMonth),
-    expensesMonth: roundMoney(expMonth),
-    netOperatingMonth: roundMoney(revMonth - expMonth),
-    receivables: roundMoney(Math.max(0, receivables)),
-    receivablesFxUnconvertedCurrencies,
-    pendingPaymentsAmount: roundMoney(pendingPayments.amt),
-    pendingPaymentsCount: pendingPayments.cnt,
-    pendingApprovalsCount,
-    fbSalesMonth: roundMoney(fbSalesMonth),
-    laundrySalesMonth: roundMoney(laundrySalesMonth),
-    toursSalesMonth: roundMoney(toursSalesMonth),
-    cashTotal: roundMoney(cashTotal),
-    inventoryValue: roundMoney(inventoryValue),
-    lowStockCount,
-    openMaintenance,
-    recentApprovals,
-    cashBoxes,
+    revenueToday: canMoney ? roundMoney(revToday) : null,
+    revenueMonth: canMoney ? roundMoney(revMonth) : null,
+    expensesMonth: canMoney ? roundMoney(expMonth) : null,
+    netOperatingMonth: canMoney ? roundMoney(revMonth - expMonth) : null,
+    receivables: hasPerm('reservations.view') ? roundMoney(Math.max(0, receivables)) : null,
+    receivablesFxUnconvertedCurrencies: hasPerm('reservations.view') ? receivablesFxUnconvertedCurrencies : [],
+    pendingPaymentsAmount: hasPerm('payments.view') ? roundMoney(pendingPayments.amt) : null,
+    pendingPaymentsCount: hasPerm('payments.view') ? pendingPayments.cnt : null,
+    pendingApprovalsCount: hasPerm('approvals.view') ? pendingApprovalsCount : null,
+    fbSalesMonth: canMoney || hasPerm('fb.view') ? roundMoney(fbSalesMonth) : null,
+    laundrySalesMonth: canMoney || hasPerm('laundry.view') ? roundMoney(laundrySalesMonth) : null,
+    toursSalesMonth: canMoney || hasPerm('tours.view') ? roundMoney(toursSalesMonth) : null,
+    cashTotal: hasPerm('cash.view') ? roundMoney(cashTotal) : null,
+    inventoryValue: canMoney || hasPerm('inventory.view') ? roundMoney(inventoryValue) : null,
+    lowStockCount: hasPerm('inventory.view') ? lowStockCount : null,
+    openMaintenance: hasPerm('maintenance.view') ? openMaintenance : null,
+    recentApprovals: hasPerm('approvals.view') ? recentApprovals : [],
+    cashBoxes: hasPerm('cash.view') ? cashBoxes : [],
     homeBadges
   });
 });
@@ -689,10 +698,39 @@ authRouter.post('/notifications/digests', requireAuth, async (req: AuthedRequest
 
 authRouter.get('/settings', requireAuth, async (req: AuthedRequest, res) => {
   const db = getDb();
-  // Full effective settings: property row + KV settings + policies +
-  // approval rules + cash boxes. Old clients that only read
-  // `{ property }` keep working — the shape is a superset.
-  res.json(await getEffectiveSettings(db, req.user!.propertyId));
+  const full = await getEffectiveSettings(db, req.user!.propertyId);
+  const perms = new Set(req.user!.permissions);
+  if (perms.has('admin.settings')) { res.json(full); return; }
+  // Scoped settings (069): operational knobs only. No approval rules,
+  // no cash-box balances, no tax identity, no HR/HK policy unless the
+  // role works that area.
+  const prop = { ...(full.property as Record<string, unknown>) };
+  for (const k of ['tax_number', 'taxpayer_activity_code', 'branch_id', 'address', 'phone', 'email', 'street', 'building_number', 'postal_code']) delete prop[k];
+  const allow = new Set([
+    'half_day_percent', 'extra_bed_price', 'tentative_hold_hours', 'tentative_warning_hours_before',
+    'fx_stale_hours', 'active_currencies', 'payment_methods_enabled', 'fx_auto_refresh_hours',
+    'tax_default_on', 'collection_reminder_frequency', 'onboarding_completed',
+    'show_void_button', 'show_hard_delete_button', 'show_correct_payment_method_button', 'show_laundry_delete_button'
+  ]);
+  if (perms.has('expenses.record') || perms.has('expenses.view')) { allow.add('expense_receipt_threshold'); allow.add('expense_receptionist_cap'); }
+  const settings: Record<string, string> = {};
+  for (const [k, v] of Object.entries(full.settings as Record<string, string>)) {
+    if (allow.has(k)) settings[k] = v;
+    else if (k.startsWith('hk_') && perms.has('housekeeping.view')) settings[k] = v;
+    else if (k.startsWith('hr_') && (perms.has('hr.settings.manage') || perms.has('hr.view') || perms.has('hr.attendance.view'))) settings[k] = v;
+  }
+  res.json({
+    property: prop,
+    settings,
+    taxPolicy: full.taxPolicy,
+    bookingPolicy: full.bookingPolicy,
+    fxPolicy: full.fxPolicy,
+    paymentMethods: full.paymentMethods,
+    approvalRules: [],
+    cashBoxes: perms.has('cash.view')
+      ? (full.cashBoxes as Array<Record<string, unknown>>).map((b) => ({ id: b.id, code: b.code, name_ar: b.name_ar, name_en: b.name_en, box_type: b.box_type, currency: b.currency, is_active: b.is_active }))
+      : []
+  });
 });
 
 authRouter.put('/settings', requireAuth, requirePermission('admin.settings', 'hr.settings.manage'), async (req: AuthedRequest, res) => {
