@@ -808,7 +808,14 @@ hrRouter.post('/hr/payroll/runs/:id/lines/:lineId/waive-late', requireAuth, requ
   });
 });
 
-hrRouter.get('/hr/payroll/runs/:id/payslip/:employeeId', requireAuth, requirePermission('hr.view'), async (req: AuthedRequest, res) => {
+hrRouter.get('/hr/payroll/runs/:id/payslip/:employeeId', requireAuth, async (req: AuthedRequest, res) => {
+  if (!canViewSalaries(req.user!)) {
+    const own = await getDb().prepare('SELECT id FROM employees WHERE property_id = ? AND user_id = ?').get(req.user!.propertyId, req.user!.id) as { id: number } | undefined;
+    if (!own || Number(own.id) !== Number(req.params.employeeId)) {
+      res.status(403).json({ error: 'FORBIDDEN', message: 'لا يمكنك عرض كشف راتب موظف آخر — كشف راتبك أنت فقط' });
+      return;
+    }
+  }
   const db = getDb();
   const slip = await getPayslip(db, req.user!.propertyId, Number(req.params.id), Number(req.params.employeeId));
   if (!canViewSalaries(req.user!)) {
