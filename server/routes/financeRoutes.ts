@@ -57,6 +57,8 @@ import {
   type ContainerRow
 } from '../services/cashContainerService.ts';
 import { getEnabledPaymentMethods } from '../services/settingsService.ts';
+import { amountInWordsArabic, buildEtaDocument, computeInvoiceTotals, ETA_DISCLAIMER_AR, etaReadinessWarnings, roundPiastre } from '../services/eInvoiceService.ts';
+import { randomUUID } from 'node:crypto';
 import { getOwnerOverview } from '../services/ownerTasksService.ts';
 import {
   convertAmount,
@@ -1221,32 +1223,199 @@ financeRouter.post('/approvals/request', requireAuth, requirePermission('reserva
 // ===== INVOICES =====
 financeRouter.get('/invoices', requireAuth, requirePermission('invoices.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
+  const q = String(req.query.q || '').trim();
+  const type = String(req.query.type || '').trim();
+  const status = String(req.query.status || '').trim();
+  const conds = ['inv.property_id = ?'];
+  const params: unknown[] = [req.user!.propertyId];
+  if (q) {
+    conds.push('(inv.invoice_number LIKE ? OR inv.receiver_name LIKE ? OR inv.receiver_tax_id LIKE ? OR g.full_name_ar LIKE ? OR bk.booking_number LIKE ?)');
+    const like = `%${q}%`;
+    params.push(like, like, like, like, like);
+  }
+  if (['i', 'c', 'd'].includes(type)) { conds.push('inv.document_type = ?'); params.push(type); }
+  if (status) { conds.push('inv.status = ?'); params.push(status); }
   const rows = await db
     .prepare(
-      `SELECT inv.*, g.full_name_ar AS guest_name_ar, g.full_name AS guest_name_en, bk.booking_number
+      `SELECT inv.*, g.full_name_ar AS guest_name_ar, g.full_name AS guest_name_en, bk.booking_number,
+              rel.invoice_number AS related_invoice_number
        FROM invoices inv
        LEFT JOIN guests g ON g.id = inv.guest_id
        LEFT JOIN bookings bk ON bk.id = inv.booking_id
-       WHERE inv.property_id = ? ORDER BY inv.id DESC LIMIT 100`
+       LEFT JOIN invoices rel ON rel.id = inv.related_invoice_id
+       WHERE ${conds.join(' AND ')} ORDER BY inv.id DESC LIMIT 200`
     )
-    .all(req.user!.propertyId);
-  res.json({ invoices: rows });
+    .all(...params);
+  res.json({ invoices: rows, disclaimerAr: ETA_DISCLAIMER_AR });
+});
+
+async function loadInvoiceDetail(db: Db, pid: number, invId: number) {
+  const inv = await db.prepare(
+    `SELECT inv.*, g.full_name_ar AS guest_name_ar, bk.booking_number, rel.invoice_number AS related_invoice_number
+     FROM invoices inv
+     LEFT JOIN guests g ON g.id = inv.guest_id
+     LEFT JOIN bookings bk ON bk.id = inv.booking_id
+     LEFT JOIN invoices rel ON rel.id = inv.related_invoice_id
+     WHERE inv.id = ? AND inv.property_id = ?`
+  ).get(invId, pid) as Record<string, unknown> | undefined;
+  if (!inv) return null;
+  const lines = await db.prepare('SELECT * FROM invoice_lines WHERE invoice_id = ? ORDER BY id').all(invId) as Array<Record<string, unknown>>;
+  const creditNotes = await db.prepare(
+    "SELECT id, invoice_number, total_amount, credit_reason, issue_date, status FROM invoices WHERE related_invoice_id = ? AND document_type = 'c' ORDER BY id"
+  ).all(invId);
+  const prop = await db.prepare('SELECT * FROM properties WHERE id = ?').get(pid) as Record<string, unknown>;
+  const warnings = etaReadinessWarnings({
+    issuerTaxId: String(inv.issuer_tax_number || prop.tax_number || ''),
+    activityCode: String(inv.issuer_activity_code || prop.taxpayer_activity_code || ''),
+    receiverType: String(inv.receiver_type || 'P'),
+    receiverTaxId: String(inv.receiver_tax_id || ''),
+    lines: lines.map((l) => ({ itemCode: String(l.item_code || ''), description: String(l.description || '') })),
+    taxAmount: Number(inv.tax_amount || 0)
+  });
+  return { invoice: inv, lines, creditNotes, property: prop, etaWarnings: warnings, disclaimerAr: ETA_DISCLAIMER_AR };
+}
+
+financeRouter.get('/invoices/:id', requireAuth, requirePermission('invoices.view'), async (req: AuthedRequest, res) => {
+  const out = await loadInvoiceDetail(getDb(), req.user!.propertyId, Number(req.params.id));
+  if (!out) { res.status(404).json({ error: 'INVOICE_NOT_FOUND', message: 'الفاتورة غير موجودة.' }); return; }
+  res.json(out);
+});
+
+financeRouter.get('/invoices/:id/eta-json', requireAuth, requirePermission('invoices.view'), async (req: AuthedRequest, res) => {
+  const db = getDb();
+  const detail = await loadInvoiceDetail(db, req.user!.propertyId, Number(req.params.id));
+  if (!detail) { res.status(404).json({ error: 'INVOICE_NOT_FOUND', message: 'الفاتورة غير موجودة.' }); return; }
+  const inv = detail.invoice;
+  const prop = detail.property;
+  const totals = computeInvoiceTotals(detail.lines.map((l) => ({
+    description: String(l.description || ''),
+    quantity: Number(l.quantity || 1),
+    unitPrice: Number(l.unit_price || 0),
+    discountAmount: Number(l.discount_amount || 0),
+    taxRate: Number(l.tax_rate || 0),
+    serviceAmount: Number(l.service_amount || 0),
+    itemCode: String(l.item_code || ''),
+    itemType: String(l.item_type || 'EGS'),
+    unitType: String(l.unit_type || 'EA')
+  })));
+  const doc = buildEtaDocument({
+    documentType: (['i', 'c', 'd'].includes(String(inv.document_type)) ? String(inv.document_type) : 'i') as 'i' | 'c' | 'd',
+    internalID: String(inv.invoice_number),
+    dateTimeIssued: String(inv.issued_at || `${inv.issue_date}T00:00:00Z`),
+    taxpayerActivityCode: String(inv.issuer_activity_code || prop.taxpayer_activity_code || ''),
+    issuer: {
+      type: 'B',
+      id: String(inv.issuer_tax_number || prop.tax_number || ''),
+      name: String(inv.issuer_name || prop.name_ar || ''),
+      address: {
+        branchID: String(inv.issuer_branch_id || prop.branch_id || '0'),
+        country: 'EG',
+        governate: String(prop.governate || ''),
+        regionCity: String(prop.region_city || ''),
+        street: String(prop.street || prop.address || ''),
+        buildingNumber: String(prop.building_number || ''),
+        postalCode: String(prop.postal_code || '')
+      }
+    },
+    receiver: {
+      type: (['B', 'P', 'F'].includes(String(inv.receiver_type)) ? String(inv.receiver_type) : 'P') as 'B' | 'P' | 'F',
+      id: String(inv.receiver_tax_id || ''),
+      name: String(inv.receiver_name || inv.guest_name_ar || ''),
+      address: { country: 'EG', street: String(inv.receiver_address || '') }
+    },
+    currency: String(inv.currency || prop.currency || 'EGP'),
+    fxRate: Number(inv.fx_rate || 1),
+    totals,
+    references: inv.related_invoice_number ? [String(inv.related_invoice_number)] : [],
+    localUuid: String(inv.internal_uuid || '')
+  });
+  res.setHeader('Content-Disposition', `attachment; filename="${String(inv.invoice_number)}-eta.json"`);
+  res.json({ document: doc, etaWarnings: detail.etaWarnings, disclaimerAr: ETA_DISCLAIMER_AR });
+});
+
+// Credit note (إشعار دائن): a NEW linked document — the original is
+// never deleted or edited. Amount is capped at what remains uncredited.
+financeRouter.post('/invoices/:id/credit-note', requireAuth, requirePermission('invoices.manage'), async (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const invId = Number(req.params.id);
+  const reason = String(req.body?.reason || '').trim();
+  if (!reason) { res.status(400).json({ error: 'REASON_REQUIRED', message: 'اكتب سبب الإشعار الدائن أولاً — السبب إجباري.' }); return; }
+  const out = await withTransaction(async () => {
+    const inv = await db.prepare('SELECT * FROM invoices WHERE id = ? AND property_id = ?').get(invId, pid) as Record<string, unknown> | undefined;
+    if (!inv) throw new AccountingError('INVOICE_NOT_FOUND', 'الفاتورة غير موجودة', 404);
+    if (String(inv.document_type || 'i') !== 'i') throw new AccountingError('NOT_AN_INVOICE', 'الإشعار الدائن يرتبط بفاتورة أصلية فقط', 409);
+    if (String(inv.status) === 'VOIDED') throw new AccountingError('INVOICE_VOIDED', 'الفاتورة ملغاة — لا إشعار دائن عليها', 409);
+    const creditedRow = await db.prepare(
+      "SELECT COALESCE(SUM(total_amount),0) AS s FROM invoices WHERE related_invoice_id = ? AND document_type = 'c' AND status != 'VOIDED'"
+    ).get(invId) as { s: number };
+    const remaining = roundPiastre(Number(inv.total_amount) - Number(creditedRow.s || 0));
+    const requested = req.body?.amount === undefined || req.body?.amount === '' ? remaining : roundPiastre(Number(req.body.amount));
+    if (!(requested > 0)) throw new AccountingError('INVALID_AMOUNT', 'قيمة الإشعار الدائن يجب أن تكون أكبر من صفر');
+    if (requested > remaining + 0.005)
+      throw new AccountingError('CREDIT_EXCEEDS_INVOICE', `قيمة الإشعار (${requested}) أكبر من المتبقي من الفاتورة (${remaining})`, 409);
+    const ratio = Number(inv.total_amount) > 0 ? requested / Number(inv.total_amount) : 0;
+    const taxPart = roundPiastre(Number(inv.tax_amount || 0) * ratio);
+    const discountPart = roundPiastre(Number(inv.discount_amount || 0) * ratio);
+    const servicePart = roundPiastre(Number(inv.service_charge_amount || 0) * ratio);
+    const subtotalPart = roundPiastre(requested - taxPart);
+    const cnNum = await nextSequenceNumber(db, 'invoices', 'invoice_number', 'CN', pid);
+    const nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+    const ins = await db.prepare(
+      `INSERT INTO invoices (
+        property_id, invoice_number, invoice_type, document_type, booking_id, guest_id, corporate_account_id,
+        related_invoice_id, issue_date, issued_at, subtotal, discount_amount, tax_amount, service_charge_amount,
+        total_amount, paid_amount, status, notes, created_by, currency, fx_rate,
+        issuer_name, issuer_tax_number, issuer_activity_code, issuer_branch_id,
+        receiver_type, receiver_name, receiver_tax_id, receiver_address,
+        internal_uuid, credit_reason, amount_in_words
+      ) VALUES (?, ?, 'CREDIT_NOTE', 'c', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'ISSUED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      pid, cnNum, inv.booking_id ?? null, inv.guest_id ?? null, inv.corporate_account_id ?? null,
+      invId, formatDateISO(), nowIso, subtotalPart, discountPart, taxPart, servicePart,
+      requested, reason, req.user!.id, String(inv.currency || ''), Number(inv.fx_rate || 1),
+      String(inv.issuer_name || ''), String(inv.issuer_tax_number || ''), String(inv.issuer_activity_code || ''), String(inv.issuer_branch_id || '0'),
+      String(inv.receiver_type || 'P'), String(inv.receiver_name || ''), String(inv.receiver_tax_id || ''), String(inv.receiver_address || ''),
+      randomUUID(), reason, amountInWordsArabic(requested, String(inv.currency || 'EGP'))
+    );
+    const cnId = Number(ins.lastInsertRowid);
+    const origLines = await db.prepare('SELECT * FROM invoice_lines WHERE invoice_id = ? ORDER BY id').all(invId) as Array<Record<string, unknown>>;
+    for (const l of origLines) {
+      await db.prepare(
+        'INSERT INTO invoice_lines (invoice_id, folio_charge_id, description, quantity, unit_price, tax_amount, line_total, discount_amount, service_amount, tax_rate, item_code, item_type, unit_type) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+      ).run(
+        cnId, String(l.description || ''), Number(l.quantity || 1),
+        roundPiastre(Number(l.unit_price || 0) * ratio), roundPiastre(Number(l.tax_amount || 0) * ratio),
+        roundPiastre(Number(l.line_total || 0) * ratio), roundPiastre(Number(l.discount_amount || 0) * ratio),
+        roundPiastre(Number(l.service_amount || 0) * ratio), Number(l.tax_rate || 0),
+        String(l.item_code || ''), String(l.item_type || 'EGS'), String(l.unit_type || 'EA')
+      );
+    }
+    await writeArabicAuditLog(db, { propertyId: pid, userId: req.user!.id, username: req.user!.username, action: 'INVOICE_CREDIT_NOTE', entityType: 'INVOICE', entityId: cnId, entityLabel: cnNum, messageAr: `إشعار دائن ${cnNum} مرتبط بالفاتورة ${String(inv.invoice_number)} بقيمة ${requested}`, reason });
+    return { creditNoteId: cnId, creditNoteNumber: cnNum, amount: requested, remainingAfter: roundPiastre(remaining - requested), relatedInvoiceNumber: String(inv.invoice_number) };
+  });
+  res.status(201).json(out);
 });
 
 financeRouter.post('/invoices/generate', requireAuth, requirePermission('invoices.manage'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const bookingId = Number(req.body?.bookingId);
+  const bookingNumber = String(req.body?.bookingNumber || '').trim();
   const out = await withTransaction(async () => {
-    const bk = await db.prepare('SELECT * FROM bookings WHERE id = ? AND property_id = ?').get(bookingId, pid) as
+    const bkRow = bookingNumber
+      ? await db.prepare('SELECT * FROM bookings WHERE booking_number = ? AND property_id = ?').get(bookingNumber, pid)
+      : await db.prepare('SELECT * FROM bookings WHERE id = ? AND property_id = ?').get(Number(req.body?.bookingId), pid);
+    const bk = bkRow as
       | { id: number; primary_guest_id: number; corporate_account_id: number | null; currency: string }
       | undefined;
-    if (!bk) throw new AccountingError('BOOKING_NOT_FOUND', 'Booking not found', 404);
+    if (!bk) throw new AccountingError('BOOKING_NOT_FOUND', 'الحجز غير موجود — تأكد من رقم الحجز', 404);
+    const bookingId = bk.id;
 
     const charges = await db
-      .prepare("SELECT * FROM folio_charges WHERE booking_id = ? AND status = 'POSTED'")
+      .prepare("SELECT * FROM folio_charges WHERE booking_id = ? AND status = 'POSTED' ORDER BY id")
       .all(bookingId) as Array<{
       id: number;
+      charge_type: string;
       description: string;
       quantity: number;
       unit_price: number;
@@ -1259,6 +1428,32 @@ financeRouter.post('/invoices/generate', requireAuth, requirePermission('invoice
     const total = roundMoney(charges.reduce((s, c) => s + c.total_amount, 0));
     const taxTotal = roundMoney(charges.reduce((s, c) => s + c.tax_amount, 0));
     const subtotal = roundMoney(total - taxTotal);
+    // ETA breakdown: discount lines reduce sales, service-charge lines
+    // are shown separately (they stay inside the net — ETA has no
+    // separate service field, it is a service line like any other).
+    const discountTotal = roundPiastre(Math.abs(charges.filter((c) => c.charge_type === 'DISCOUNT').reduce((sum, c) => sum + Math.min(0, c.total_amount), 0)));
+    const serviceTotal = roundPiastre(charges.filter((c) => c.charge_type === 'SERVICE_CHARGE').reduce((sum, c) => sum + (c.total_amount - c.tax_amount), 0));
+    const prop = await db.prepare('SELECT * FROM properties WHERE id = ?').get(pid) as Record<string, unknown>;
+    const guest = await db.prepare('SELECT full_name_ar, full_name FROM guests WHERE id = ?').get(bk.primary_guest_id) as
+      | { full_name_ar: string; full_name: string }
+      | undefined;
+    const corp = bk.corporate_account_id
+      ? (await db.prepare('SELECT name, tax_number FROM corporate_accounts WHERE id = ?').get(bk.corporate_account_id) as
+          | { name: string; tax_number: string }
+          | undefined)
+      : undefined;
+    // Receiver: explicit body wins; else corporate account = business
+    // (B) with its tax number, else the guest as a person (P).
+    const receiverType = ['B', 'P', 'F'].includes(String(req.body?.receiverType || ''))
+      ? String(req.body.receiverType)
+      : corp
+        ? 'B'
+        : 'P';
+    const receiverName = String(req.body?.receiverName || corp?.name || guest?.full_name_ar || guest?.full_name || '').trim();
+    const receiverTaxId = String(req.body?.receiverTaxId || (receiverType === 'B' ? corp?.tax_number || '' : '') || '').trim();
+    const receiverAddress = String(req.body?.receiverAddress || '').trim();
+    const baseCurrency = await getBaseCurrency(db, pid);
+    const fxRate = (await storedRateOrNull(db, pid, bk.currency, baseCurrency)) ?? 1;
 
     // Paid in the booking currency (same rule as the financial summary —
     // never sum base-currency amounts against a booking-currency total).
@@ -1290,22 +1485,43 @@ financeRouter.post('/invoices/generate', requireAuth, requirePermission('invoice
     const status = paid >= total ? 'PAID' : paid > 0 ? 'PARTIALLY_PAID' : 'ISSUED';
     const invNum = await nextSequenceNumber(db, 'invoices', 'invoice_number', 'INV', pid);
 
+    const nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
     const ins = await db
       .prepare(
         `INSERT INTO invoices (
-          property_id, invoice_number, invoice_type, booking_id, guest_id, corporate_account_id,
-          issue_date, subtotal, tax_amount, total_amount, paid_amount, status, created_by
-        ) VALUES (?, ?, 'GUEST_FOLIO', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          property_id, invoice_number, invoice_type, document_type, booking_id, guest_id, corporate_account_id,
+          issue_date, issued_at, subtotal, discount_amount, tax_amount, service_charge_amount, total_amount,
+          paid_amount, status, created_by, currency, fx_rate,
+          issuer_name, issuer_tax_number, issuer_activity_code, issuer_branch_id,
+          receiver_type, receiver_name, receiver_tax_id, receiver_address,
+          internal_uuid, amount_in_words
+        ) VALUES (?, ?, 'GUEST_FOLIO', 'i', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
-      .run(pid, invNum, bookingId, bk.primary_guest_id, bk.corporate_account_id, formatDateISO(), subtotal, taxTotal, total, paid, status, req.user!.id);
+      .run(
+        pid, invNum, bookingId, bk.primary_guest_id, bk.corporate_account_id,
+        formatDateISO(), nowIso, subtotal, discountTotal, taxTotal, serviceTotal, total,
+        paid, status, req.user!.id, bk.currency, fxRate,
+        String(prop.name_ar || ''), String(prop.tax_number || ''), String(prop.taxpayer_activity_code || ''), String(prop.branch_id || '0'),
+        receiverType, receiverName, receiverTaxId, receiverAddress,
+        randomUUID(), amountInWordsArabic(total, bk.currency)
+      );
 
     const invId = Number(ins.lastInsertRowid);
     for (const c of charges) {
+      const net = roundPiastre(c.total_amount - c.tax_amount);
+      const lineTaxRate = c.tax_amount > 0 && net > 0 ? roundPiastre((c.tax_amount / net) * 100) : 0;
       await db.prepare(
-        'INSERT INTO invoice_lines (invoice_id, folio_charge_id, description, quantity, unit_price, tax_amount, line_total) VALUES (?, ?, ?, ?, ?, ?, ?)'
-      ).run(invId, c.id, c.description, c.quantity, c.unit_price, c.tax_amount, c.total_amount);
+        'INSERT INTO invoice_lines (invoice_id, folio_charge_id, description, quantity, unit_price, tax_amount, line_total, discount_amount, service_amount, tax_rate, item_code, item_type, unit_type) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+      ).run(
+        invId, c.id, c.description, c.quantity,
+        c.charge_type === 'DISCOUNT' ? 0 : roundPiastre(c.quantity > 0 ? net / c.quantity : net),
+        c.tax_amount, c.total_amount,
+        c.charge_type === 'DISCOUNT' ? roundPiastre(Math.abs(Math.min(0, c.total_amount))) : 0,
+        c.charge_type === 'SERVICE_CHARGE' ? net : 0,
+        lineTaxRate, '', 'EGS', c.charge_type === 'ROOM' ? 'EA' : 'EA'
+      );
     }
-    return { invoiceId: invId, invoiceNumber: invNum, total, paid, status, legacyFxUnknown };
+    return { invoiceId: invId, invoiceNumber: invNum, total, paid, status, legacyFxUnknown, disclaimerAr: ETA_DISCLAIMER_AR };
   });
   res.status(201).json(out);
 });

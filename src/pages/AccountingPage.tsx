@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { HelpTip } from '../components/HelpTip';
+import { PrintModal } from '../components/PrintModal';
 import { HELP } from '../lib/helpTexts';
 import { Calculator, RotateCcw, Plus, Lock, X, Eye, Pencil, Trash2, Download, Printer, Search, Landmark, Scale, FileText, ChevronDown, ChevronRight, AlertTriangle } from 'lucide-react';
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
@@ -138,7 +139,18 @@ type Statements = {
 };
 
 type Period = { id: number; period_name: string; start_date: string; end_date: string; status: string };
-type Invoice = { id: number; invoice_number: string; guest_name_ar: string; booking_number: string; issue_date: string; total_amount: number; paid_amount: number; status: string };
+type Invoice = {
+  id: number; invoice_number: string; guest_name_ar: string; booking_number: string; issue_date: string;
+  total_amount: number; paid_amount: number; status: string;
+  document_type?: string; currency?: string; receiver_name?: string; receiver_type?: string; receiver_tax_id?: string;
+  related_invoice_number?: string | null; subtotal?: number; discount_amount?: number; tax_amount?: number;
+  service_charge_amount?: number; issuer_name?: string; issuer_tax_number?: string; amount_in_words?: string;
+  internal_uuid?: string; issued_at?: string; credit_reason?: string; fx_rate?: number;
+};
+type InvoiceLine = { id: number; description: string; quantity: number; unit_price: number; tax_amount: number; line_total: number; discount_amount?: number; service_amount?: number; tax_rate?: number };
+type InvoiceDetail = { invoice: Invoice; lines: InvoiceLine[]; creditNotes: Array<{ id: number; invoice_number: string; total_amount: number; credit_reason: string }>; etaWarnings: string[]; disclaimerAr: string };
+const ETA_DISCLAIMER = 'تنسيق متوافق للتصدير، الربط الرسمي بمنظومة الفاتورة الإلكترونية خطوة منفصلة — الفاتورة لم تُرسل لمصلحة الضرائب ولم تحصل على UUID رسمي منها.';
+const DOC_TYPE_AR: Record<string, string> = { i: 'فاتورة', c: 'إشعار دائن', d: 'إشعار مدين' };
 
 const ACCOUNT_TYPES = ['ASSET', 'LIABILITY', 'EQUITY', 'REVENUE', 'EXPENSE'] as const;
 const TYPE_AR: Record<string, string> = {
@@ -234,6 +246,12 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
   const [tb, setTb] = useState<Tb | null>(null);
   const [statements, setStatements] = useState<Statements | null>(null);
   const [invoices, setInvoices] = useState<Invoice[]>([]);
+  const [invQ, setInvQ] = useState('');
+  const [invType, setInvType] = useState('');
+  const [invDetail, setInvDetail] = useState<InvoiceDetail | null>(null);
+  const [invPrint, setInvPrint] = useState(false);
+  const [genModal, setGenModal] = useState<null | { bookingNumber: string; receiverType: string; receiverName: string; receiverTaxId: string; receiverAddress: string }>(null);
+  const [creditModal, setCreditModal] = useState<null | { invoice: Invoice; amount: string; reason: string }>(null);
   // Ledger tab
   const [ledgerAccountId, setLedgerAccountId] = useState('');
   const [ledgerFrom, setLedgerFrom] = useState('');
@@ -305,6 +323,55 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
   const flash = (text: string, kind: 'ok' | 'err' = 'ok') => {
     setMsg(text);
     setMsgKind(kind);
+  };
+
+  const loadInvoices = async (q = invQ, type = invType) => {
+    const params = new URLSearchParams();
+    if (q.trim()) params.set('q', q.trim());
+    if (type) params.set('type', type);
+    const res = await apiFetch<{ invoices: Invoice[] }>(`/api/invoices${params.toString() ? `?${params}` : ''}`);
+    setInvoices(res.invoices);
+  };
+  const openInvoice = async (id: number) => {
+    try { setInvDetail(await apiFetch<InvoiceDetail>(`/api/invoices/${id}`)); }
+    catch (e) { flash(errMessage(e), 'err'); }
+  };
+  const downloadEtaJson = async (inv: Invoice) => {
+    try {
+      const res = await apiFetch<unknown>(`/api/invoices/${inv.id}/eta-json`);
+      const blob = new Blob([JSON.stringify(res, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = `${inv.invoice_number}-eta.json`; a.click();
+      URL.revokeObjectURL(url);
+      flash(ar ? 'تم تصدير ملف JSON بتنسيق مصلحة الضرائب (تصدير فقط — لم يُرسل للمصلحة).' : 'ETA-format JSON exported (export only — not submitted).');
+    } catch (e) { flash(errMessage(e), 'err'); }
+  };
+  const submitGenerate = async () => {
+    if (!genModal) return;
+    try {
+      const res = await apiFetch<{ invoiceId: number; invoiceNumber: string }>('/api/invoices/generate', {
+        method: 'POST',
+        body: JSON.stringify({ bookingNumber: genModal.bookingNumber.trim(), receiverType: genModal.receiverType, receiverName: genModal.receiverName.trim(), receiverTaxId: genModal.receiverTaxId.trim(), receiverAddress: genModal.receiverAddress.trim() })
+      });
+      setGenModal(null);
+      flash(ar ? `تم إصدار الفاتورة ${res.invoiceNumber} برقم مسلسل.` : `Invoice ${res.invoiceNumber} issued.`);
+      await loadInvoices();
+      await openInvoice(res.invoiceId);
+    } catch (e) { flash(errMessage(e), 'err'); }
+  };
+  const submitCredit = async () => {
+    if (!creditModal) return;
+    try {
+      const res = await apiFetch<{ creditNoteNumber: string; remainingAfter: number }>(`/api/invoices/${creditModal.invoice.id}/credit-note`, {
+        method: 'POST',
+        body: JSON.stringify({ amount: creditModal.amount === '' ? undefined : Number(creditModal.amount), reason: creditModal.reason.trim() })
+      });
+      setCreditModal(null);
+      flash(ar ? `تم إصدار الإشعار الدائن ${res.creditNoteNumber} مرتبطًا بالفاتورة الأصلية (لم تُحذف ولم تُعدَّل). المتبقي من الفاتورة: ${res.remainingAfter}` : `Credit note ${res.creditNoteNumber} issued, linked to the original.`);
+      await loadInvoices();
+      if (invDetail) await openInvoice(invDetail.invoice.id);
+    } catch (e) { flash(errMessage(e), 'err'); }
   };
 
   const loadBase = async () => {
@@ -1777,32 +1844,192 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
       )}
 
       {tab === 'invoices' && (
-        <div className="bg-white dark:bg-slate-900 rounded-xl border overflow-x-auto">
-          <table className="w-full text-xs">
-            <thead className="bg-slate-50 dark:bg-slate-800">
-              <tr>
-                <th className="p-2.5 text-start">{ar ? 'رقم الفاتورة' : 'Invoice #'}</th>
-                <th className="p-2.5 text-start">{ar ? 'النزيل / الحجز' : 'Guest / Booking'}</th>
-                <th className="p-2.5 text-start">{ar ? 'التاريخ' : 'Date'}</th>
-                <th className="p-2.5 text-end">{ar ? 'الإجمالي' : 'Total'}</th>
-                <th className="p-2.5 text-end">{ar ? 'المدفوع' : 'Paid'}</th>
-                <th className="p-2.5 text-start">{ar ? 'الحالة' : 'Status'}</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {invoices.map((inv) => (
-                <tr key={inv.id}>
-                  <td className="p-2.5 font-mono font-bold">{inv.invoice_number}</td>
-                  <td className="p-2.5">{inv.guest_name_ar} ({inv.booking_number})</td>
-                  <td className="p-2.5">{inv.issue_date}</td>
-                  <td className="p-2.5 text-end font-bold">{fmtMoney(inv.total_amount, cur)}</td>
-                  <td className="p-2.5 text-end text-emerald-600">{fmtMoney(inv.paid_amount, cur)}</td>
-                  <td className="p-2.5 font-bold">{statusLabel(inv.status, ar)}</td>
+        <div className="space-y-3">
+          <div className="flex items-center gap-2 flex-wrap">
+            <h3 className="font-extrabold text-sm">{ar ? 'الفواتير الإلكترونية (تنسيق مصلحة الضرائب)' : 'E-Invoices (ETA format)'}</h3>
+            <HelpTip text={ar ? 'فاتورة برقم مسلسل من الحجز: بيانات المُصدِر من الإعدادات (الاسم والرقم الضريبي وكود النشاط)، والمستلم نزيل أو شركة برقمها الضريبي، والبنود والضريبة والخدمة والخصم منفصلة، والمبلغ بالحروف، وطباعة A4 وتصدير JSON بشكل منظومة المصلحة. الإلغاء لا يحذف الفاتورة: يصدر إشعار دائن مرتبط بها. تنبيه صادق: هذا تنسيق متوافق للتصدير فقط — الربط الرسمي بمنظومة الفاتورة الإلكترونية (توقيع إلكتروني وإرسال وUUID رسمي) خطوة منفصلة لم تتم بعد.' : 'Sequential invoice from a booking, ETA-shaped export. Official ETA submission is a separate step.'} />
+            <span className="flex-1" />
+            <button onClick={() => setGenModal({ bookingNumber: '', receiverType: 'P', receiverName: '', receiverTaxId: '', receiverAddress: '' })} className="px-3 py-1.5 rounded-lg bg-amber-500 text-slate-950 font-bold text-xs flex items-center gap-1"><Plus className="w-3.5 h-3.5" />{ar ? 'إصدار فاتورة من حجز' : 'Issue from booking'}</button>
+          </div>
+          <div className="rounded-xl border border-amber-300 bg-amber-50 dark:bg-amber-950/30 dark:border-amber-900 px-3.5 py-2.5 text-xs font-bold text-amber-900 dark:text-amber-100 leading-6">
+            {ar ? ETA_DISCLAIMER : 'Export-compatible format only — official ETA integration is a separate step; nothing was submitted and no official UUID exists.'}
+          </div>
+          <div className="flex flex-wrap gap-2 items-center">
+            <div className="relative flex-1 min-w-52">
+              <Search className="w-4 h-4 absolute top-2 start-2 text-slate-400" />
+              <input value={invQ} onChange={(e) => { setInvQ(e.target.value); }} onKeyDown={(e) => { if (e.key === 'Enter') void loadInvoices(e.currentTarget.value, invType); }} placeholder={ar ? 'بحث برقم الفاتورة أو المستلم أو الرقم الضريبي أو رقم الحجز…' : 'Search…'} className={`${inputCls} ps-8`} />
+            </div>
+            <select value={invType} onChange={(e) => { setInvType(e.target.value); void loadInvoices(invQ, e.target.value); }} className="px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-bold">
+              <option value="">{ar ? 'كل المستندات' : 'All documents'}</option>
+              <option value="i">{ar ? 'فواتير' : 'Invoices'}</option>
+              <option value="c">{ar ? 'إشعارات دائنة' : 'Credit notes'}</option>
+            </select>
+            <button onClick={() => void loadInvoices()} className="px-3 py-1.5 rounded-lg border font-bold text-xs">{ar ? 'بحث' : 'Search'}</button>
+          </div>
+          <div className="bg-white dark:bg-slate-900 rounded-xl border overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead className="bg-slate-50 dark:bg-slate-800">
+                <tr>
+                  <th className="p-2.5 text-start">{ar ? 'الرقم المسلسل' : 'Number'}</th>
+                  <th className="p-2.5 text-start">{ar ? 'النوع' : 'Type'}</th>
+                  <th className="p-2.5 text-start">{ar ? 'المستلم / الحجز' : 'Receiver / Booking'}</th>
+                  <th className="p-2.5 text-start">{ar ? 'التاريخ' : 'Date'}</th>
+                  <th className="p-2.5 text-end">{ar ? 'الإجمالي' : 'Total'}</th>
+                  <th className="p-2.5 text-end">{ar ? 'المدفوع' : 'Paid'}</th>
+                  <th className="p-2.5 text-start">{ar ? 'الحالة' : 'Status'}</th>
+                  <th className="p-2.5 text-start">{ar ? 'إجراءات' : 'Actions'}</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {invoices.length === 0 && (
+                  <tr><td colSpan={8} className="p-4 text-center text-slate-500 font-bold">{ar ? 'لا توجد فواتير بعد — اصدر أول فاتورة من حجز عليه بنود منشورة.' : 'No invoices yet.'}</td></tr>
+                )}
+                {invoices.map((inv) => (
+                  <tr key={inv.id}>
+                    <td className="p-2.5 font-mono font-bold" dir="ltr">{inv.invoice_number}</td>
+                    <td className="p-2.5 font-bold">{ar ? DOC_TYPE_AR[inv.document_type || 'i'] || 'فاتورة' : inv.document_type || 'i'}{inv.related_invoice_number ? <span className="block text-[10px] text-slate-500" dir="ltr">↩ {inv.related_invoice_number}</span> : null}</td>
+                    <td className="p-2.5">{inv.receiver_name || inv.guest_name_ar || '—'}{inv.booking_number ? <span className="text-slate-500"> ({inv.booking_number})</span> : null}{inv.receiver_tax_id ? <span className="block text-[10px] text-slate-500">{ar ? 'رقم ضريبي: ' : 'Tax ID: '}{inv.receiver_tax_id}</span> : null}</td>
+                    <td className="p-2.5">{inv.issue_date}</td>
+                    <td className="p-2.5 text-end font-bold">{fmtMoney(inv.total_amount, inv.currency || cur)}</td>
+                    <td className="p-2.5 text-end text-emerald-600">{fmtMoney(inv.paid_amount, inv.currency || cur)}</td>
+                    <td className="p-2.5 font-bold">{statusLabel(inv.status, ar)}</td>
+                    <td className="p-2.5">
+                      <div className="flex gap-1">
+                        <button title={ar ? 'عرض وطباعة' : 'View/print'} onClick={() => void openInvoice(inv.id)} className="p-1.5 rounded border hover:bg-slate-50 dark:hover:bg-slate-800"><Eye className="w-3.5 h-3.5" /></button>
+                        <button title={ar ? 'تصدير JSON بتنسيق المصلحة' : 'ETA JSON'} onClick={() => void downloadEtaJson(inv)} className="p-1.5 rounded border hover:bg-slate-50 dark:hover:bg-slate-800"><Download className="w-3.5 h-3.5" /></button>
+                        {(inv.document_type || 'i') === 'i' && inv.status !== 'VOIDED' && (
+                          <button title={ar ? 'إشعار دائن (بدل الحذف)' : 'Credit note'} onClick={() => setCreditModal({ invoice: inv, amount: '', reason: '' })} className="p-1.5 rounded border hover:bg-slate-50 dark:hover:bg-slate-800"><RotateCcw className="w-3.5 h-3.5" /></button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </div>
+      )}
+
+      {/* --- Issue invoice popup --- */}
+      {genModal && (
+        <ModalShell title={ar ? 'إصدار فاتورة من حجز' : 'Issue invoice from booking'} onClose={() => setGenModal(null)}>
+          <div className="space-y-3">
+            <p className="text-[11px] text-slate-500 leading-5">{ar ? 'البنود والضريبة والخدمة والخصم تُؤخذ من بنود الحجز المنشورة، وبيانات المُصدِر من الإعدادات. الضريبة تظهر فقط لو كانت محسوبة فعلًا على الحجز (اختيارية دائمًا).' : 'Lines/tax/service/discount come from the booking folio; issuer data from Settings.'}</p>
+            <div><label className={labelCls}>{ar ? 'رقم الحجز' : 'Booking number'}</label><input value={genModal.bookingNumber} onChange={(e) => setGenModal({ ...genModal, bookingNumber: e.target.value })} className={inputCls} placeholder="BK-2026-0001" dir="ltr" /></div>
+            <div><label className={labelCls}>{ar ? 'نوع المستلم' : 'Receiver type'}</label>
+              <select value={genModal.receiverType} onChange={(e) => setGenModal({ ...genModal, receiverType: e.target.value })} className={inputCls}>
+                <option value="P">{ar ? 'فرد (نزيل)' : 'Person (guest)'}</option>
+                <option value="B">{ar ? 'شركة (برقم ضريبي)' : 'Business (tax ID)'}</option>
+                <option value="F">{ar ? 'أجنبي' : 'Foreigner'}</option>
+              </select></div>
+            <div><label className={labelCls}>{ar ? 'اسم المستلم (اختياري — الافتراضي النزيل/الشركة)' : 'Receiver name (optional)'}</label><input value={genModal.receiverName} onChange={(e) => setGenModal({ ...genModal, receiverName: e.target.value })} className={inputCls} /></div>
+            {genModal.receiverType === 'B' && (
+              <div><label className={labelCls}>{ar ? 'الرقم الضريبي للمستلم' : 'Receiver tax ID'}</label><input value={genModal.receiverTaxId} onChange={(e) => setGenModal({ ...genModal, receiverTaxId: e.target.value })} className={inputCls} dir="ltr" /></div>
+            )}
+            <div><label className={labelCls}>{ar ? 'عنوان المستلم (اختياري)' : 'Receiver address (optional)'}</label><input value={genModal.receiverAddress} onChange={(e) => setGenModal({ ...genModal, receiverAddress: e.target.value })} className={inputCls} /></div>
+            <div className="flex justify-end gap-2 pt-1">
+              <button onClick={() => setGenModal(null)} className="px-4 py-2 rounded border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
+              <button disabled={!genModal.bookingNumber.trim()} onClick={() => void submitGenerate()} className="px-4 py-2 rounded bg-amber-500 text-slate-950 font-bold disabled:opacity-40">{ar ? 'إصدار الفاتورة' : 'Issue'}</button>
+            </div>
+          </div>
+        </ModalShell>
+      )}
+
+      {/* --- Credit note popup --- */}
+      {creditModal && (
+        <ModalShell title={ar ? `إشعار دائن على الفاتورة ${creditModal.invoice.invoice_number}` : 'Credit note'} onClose={() => setCreditModal(null)}>
+          <div className="space-y-3">
+            <p className="text-[11px] text-slate-500 leading-5">{ar ? 'الفاتورة الأصلية لا تُحذف ولا تُعدَّل أبدًا — يصدر مستند جديد برقم مسلسل مرتبط بها (نفس قاعدة منظومة المصلحة). اترك القيمة فارغة للإشعار بكامل المتبقي.' : 'The original is never deleted; a linked document is issued.'}</p>
+            <div><label className={labelCls}>{ar ? `القيمة (${creditModal.invoice.currency || cur}) — إجمالي الفاتورة ${creditModal.invoice.total_amount}` : 'Amount'}</label><input type="number" step="0.01" min={0} value={creditModal.amount} onChange={(e) => setCreditModal({ ...creditModal, amount: e.target.value })} className={inputCls} placeholder={String(creditModal.invoice.total_amount)} /></div>
+            <div><label className={labelCls}>{ar ? 'السبب (إجباري)' : 'Reason (required)'}</label><input value={creditModal.reason} onChange={(e) => setCreditModal({ ...creditModal, reason: e.target.value })} className={inputCls} placeholder={ar ? 'مثال: تصحيح سعر ليلة / إلغاء خدمة' : ''} /></div>
+            <div className="flex justify-end gap-2 pt-1">
+              <button onClick={() => setCreditModal(null)} className="px-4 py-2 rounded border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
+              <button disabled={!creditModal.reason.trim()} onClick={() => void submitCredit()} className="px-4 py-2 rounded bg-amber-500 text-slate-950 font-bold disabled:opacity-40">{ar ? 'إصدار الإشعار الدائن' : 'Issue credit note'}</button>
+            </div>
+          </div>
+        </ModalShell>
+      )}
+
+      {/* --- Invoice detail popup --- */}
+      {invDetail && !invPrint && (
+        <ModalShell title={`${ar ? DOC_TYPE_AR[invDetail.invoice.document_type || 'i'] : 'Invoice'} ${invDetail.invoice.invoice_number}`} onClose={() => setInvDetail(null)} wide>
+          <div className="space-y-3">
+            <div className="grid grid-cols-2 gap-3">
+              <div className="rounded-lg border p-2.5"><div className="font-extrabold mb-1">{ar ? 'المُصدِر' : 'Issuer'}</div><div>{invDetail.invoice.issuer_name || property?.name_ar || '—'}</div>{invDetail.invoice.issuer_tax_number ? <div className="text-slate-500">{ar ? 'رقم ضريبي: ' : 'Tax ID: '}{invDetail.invoice.issuer_tax_number}</div> : <div className="text-amber-600 font-bold">{ar ? 'الرقم الضريبي غير مسجل في الإعدادات' : 'Tax ID not set'}</div>}</div>
+              <div className="rounded-lg border p-2.5"><div className="font-extrabold mb-1">{ar ? 'المستلم' : 'Receiver'}</div><div>{invDetail.invoice.receiver_name || invDetail.invoice.guest_name_ar || '—'}</div>{invDetail.invoice.receiver_tax_id ? <div className="text-slate-500">{ar ? 'رقم ضريبي: ' : 'Tax ID: '}{invDetail.invoice.receiver_tax_id}</div> : null}{invDetail.invoice.booking_number ? <div className="text-slate-500">{ar ? 'حجز: ' : 'Booking: '}{invDetail.invoice.booking_number}</div> : null}</div>
+            </div>
+            <div className="overflow-x-auto rounded-lg border">
+              <table className="w-full text-xs">
+                <thead className="bg-slate-50 dark:bg-slate-800"><tr><th className="p-2 text-start">{ar ? 'البند' : 'Item'}</th><th className="p-2 text-end">{ar ? 'الكمية' : 'Qty'}</th><th className="p-2 text-end">{ar ? 'سعر الوحدة' : 'Unit'}</th>{(invDetail.invoice.tax_amount || 0) > 0 && <th className="p-2 text-end">{ar ? 'الضريبة' : 'Tax'}</th>}<th className="p-2 text-end">{ar ? 'الإجمالي' : 'Total'}</th></tr></thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {invDetail.lines.map((l) => (
+                    <tr key={l.id}><td className="p-2">{l.description}</td><td className="p-2 text-end">{l.quantity}</td><td className="p-2 text-end">{fmtMoney(l.unit_price, invDetail.invoice.currency || cur)}</td>{(invDetail.invoice.tax_amount || 0) > 0 && <td className="p-2 text-end">{fmtMoney(l.tax_amount, invDetail.invoice.currency || cur)}</td>}<td className="p-2 text-end font-bold">{fmtMoney(l.line_total, invDetail.invoice.currency || cur)}</td></tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div className="space-y-1 text-xs font-bold">
+              <div className="flex justify-between"><span>{ar ? 'الصافي قبل الضريبة' : 'Net'}</span><span>{fmtMoney(invDetail.invoice.subtotal || 0, invDetail.invoice.currency || cur)}</span></div>
+              {(invDetail.invoice.discount_amount || 0) > 0 && <div className="flex justify-between text-emerald-600"><span>{ar ? 'منه خصم' : 'Discount included'}</span><span>{fmtMoney(invDetail.invoice.discount_amount || 0, invDetail.invoice.currency || cur)}</span></div>}
+              {(invDetail.invoice.service_charge_amount || 0) > 0 && <div className="flex justify-between"><span>{ar ? 'منه رسم خدمة' : 'Service included'}</span><span>{fmtMoney(invDetail.invoice.service_charge_amount || 0, invDetail.invoice.currency || cur)}</span></div>}
+              {(invDetail.invoice.tax_amount || 0) > 0 && <div className="flex justify-between"><span>{ar ? 'ضريبة القيمة المضافة' : 'VAT'}</span><span>{fmtMoney(invDetail.invoice.tax_amount || 0, invDetail.invoice.currency || cur)}</span></div>}
+              <div className="flex justify-between text-sm border-t pt-1"><span>{ar ? 'الإجمالي المستحق' : 'Total due'}</span><span>{fmtMoney(invDetail.invoice.total_amount, invDetail.invoice.currency || cur)}</span></div>
+              {invDetail.invoice.amount_in_words ? <div className="text-slate-600 dark:text-slate-300">{invDetail.invoice.amount_in_words}</div> : null}
+              <div className="flex justify-between text-slate-500"><span>{ar ? 'المدفوع' : 'Paid'}</span><span>{fmtMoney(invDetail.invoice.paid_amount, invDetail.invoice.currency || cur)}</span></div>
+            </div>
+            {invDetail.creditNotes.length > 0 && (
+              <div className="rounded-lg border border-rose-200 bg-rose-50 dark:bg-rose-950/30 p-2.5 space-y-1">
+                <div className="font-extrabold">{ar ? 'إشعارات دائنة مرتبطة' : 'Linked credit notes'}</div>
+                {invDetail.creditNotes.map((cn) => <div key={cn.id} className="flex justify-between"><span dir="ltr" className="font-mono">{cn.invoice_number}</span><span>{cn.credit_reason}</span><span className="font-bold">{fmtMoney(cn.total_amount, invDetail.invoice.currency || cur)}</span></div>)}
+              </div>
+            )}
+            <div className="rounded-lg border border-amber-300 bg-amber-50 dark:bg-amber-950/30 p-2.5 space-y-1">
+              <div className="font-extrabold text-amber-900 dark:text-amber-100">{ar ? ETA_DISCLAIMER : invDetail.disclaimerAr}</div>
+              {invDetail.etaWarnings.map((w) => <div key={w} className="text-amber-800 dark:text-amber-200">• {w}</div>)}
+            </div>
+            <div className="flex flex-wrap justify-end gap-2">
+              <button onClick={() => void downloadEtaJson(invDetail.invoice)} className="px-3 py-2 rounded border font-bold flex items-center gap-1"><Download className="w-3.5 h-3.5" />{ar ? 'تصدير JSON (تنسيق المصلحة)' : 'ETA JSON'}</button>
+              {(invDetail.invoice.document_type || 'i') === 'i' && invDetail.invoice.status !== 'VOIDED' && (
+                <button onClick={() => setCreditModal({ invoice: invDetail.invoice, amount: '', reason: '' })} className="px-3 py-2 rounded border font-bold flex items-center gap-1"><RotateCcw className="w-3.5 h-3.5" />{ar ? 'إشعار دائن' : 'Credit note'}</button>
+              )}
+              <button onClick={() => setInvPrint(true)} className="px-3 py-2 rounded bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 font-bold flex items-center gap-1"><Printer className="w-3.5 h-3.5" />{ar ? 'طباعة A4' : 'Print A4'}</button>
+            </div>
+          </div>
+        </ModalShell>
+      )}
+
+      {/* --- A4 print sheet --- */}
+      {invDetail && invPrint && (
+        <PrintModal open onClose={() => setInvPrint(false)} title={`${ar ? DOC_TYPE_AR[invDetail.invoice.document_type || 'i'] : 'Invoice'} ${invDetail.invoice.invoice_number}`} lang={lang} property={property}>
+          <div className="space-y-4 text-slate-900" dir={ar ? 'rtl' : 'ltr'}>
+            <div className="grid grid-cols-2 gap-4 text-xs">
+              <div><div className="font-extrabold">{ar ? 'المُصدِر (البائع)' : 'Issuer'}</div><div className="font-bold">{invDetail.invoice.issuer_name || property?.name_ar}</div>{invDetail.invoice.issuer_tax_number ? <div>{ar ? 'رقم التسجيل الضريبي: ' : 'Tax ID: '}{invDetail.invoice.issuer_tax_number}</div> : null}<div>{property?.address || ''}</div></div>
+              <div><div className="font-extrabold">{ar ? 'المستلم (المشتري)' : 'Receiver'}</div><div className="font-bold">{invDetail.invoice.receiver_name || invDetail.invoice.guest_name_ar || '—'}</div>{invDetail.invoice.receiver_tax_id ? <div>{ar ? 'رقم التسجيل الضريبي: ' : 'Tax ID: '}{invDetail.invoice.receiver_tax_id}</div> : null}{invDetail.invoice.booking_number ? <div>{ar ? 'رقم الحجز: ' : 'Booking: '}{invDetail.invoice.booking_number}</div> : null}</div>
+            </div>
+            <div className="flex justify-between text-xs border-y py-2">
+              <span>{ar ? 'الرقم المسلسل الداخلي: ' : 'Internal ID: '}<b dir="ltr">{invDetail.invoice.invoice_number}</b></span>
+              <span>{ar ? 'تاريخ الإصدار: ' : 'Issued: '}{invDetail.invoice.issue_date}</span>
+              {invDetail.invoice.related_invoice_number ? <span>{ar ? 'مرتبط بالفاتورة: ' : 'Ref: '}<b dir="ltr">{invDetail.invoice.related_invoice_number}</b></span> : null}
+            </div>
+            <table className="w-full text-xs border">
+              <thead><tr className="bg-slate-100"><th className="p-2 text-start border">{ar ? 'البند' : 'Item'}</th><th className="p-2 text-end border">{ar ? 'الكمية' : 'Qty'}</th><th className="p-2 text-end border">{ar ? 'سعر الوحدة' : 'Unit price'}</th>{(invDetail.invoice.tax_amount || 0) > 0 && <th className="p-2 text-end border">{ar ? 'الضريبة' : 'Tax'}</th>}<th className="p-2 text-end border">{ar ? 'الإجمالي' : 'Total'}</th></tr></thead>
+              <tbody>
+                {invDetail.lines.map((l) => (
+                  <tr key={l.id}><td className="p-2 border">{l.description}</td><td className="p-2 text-end border">{l.quantity}</td><td className="p-2 text-end border">{fmtMoney(l.unit_price, invDetail.invoice.currency || cur)}</td>{(invDetail.invoice.tax_amount || 0) > 0 && <td className="p-2 text-end border">{fmtMoney(l.tax_amount, invDetail.invoice.currency || cur)}</td>}<td className="p-2 text-end border font-bold">{fmtMoney(l.line_total, invDetail.invoice.currency || cur)}</td></tr>
+                ))}
+              </tbody>
+            </table>
+            <div className="ms-auto w-72 space-y-1 text-xs font-bold">
+              <div className="flex justify-between"><span>{ar ? 'الصافي قبل الضريبة' : 'Net'}</span><span>{fmtMoney(invDetail.invoice.subtotal || 0, invDetail.invoice.currency || cur)}</span></div>
+              {(invDetail.invoice.discount_amount || 0) > 0 && <div className="flex justify-between"><span>{ar ? 'منه خصم' : 'Discount included'}</span><span>{fmtMoney(invDetail.invoice.discount_amount || 0, invDetail.invoice.currency || cur)}</span></div>}
+              {(invDetail.invoice.service_charge_amount || 0) > 0 && <div className="flex justify-between"><span>{ar ? 'منه رسم خدمة' : 'Service included'}</span><span>{fmtMoney(invDetail.invoice.service_charge_amount || 0, invDetail.invoice.currency || cur)}</span></div>}
+              {(invDetail.invoice.tax_amount || 0) > 0 && <div className="flex justify-between"><span>{ar ? 'ضريبة القيمة المضافة' : 'VAT'}</span><span>{fmtMoney(invDetail.invoice.tax_amount || 0, invDetail.invoice.currency || cur)}</span></div>}
+              <div className="flex justify-between text-sm border-t-2 border-slate-900 pt-1"><span>{ar ? 'الإجمالي المستحق' : 'Total due'}</span><span>{fmtMoney(invDetail.invoice.total_amount, invDetail.invoice.currency || cur)}</span></div>
+            </div>
+            {invDetail.invoice.amount_in_words ? <div className="text-xs font-bold border rounded p-2">{invDetail.invoice.amount_in_words}</div> : null}
+            <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded p-2 font-bold">{ar ? ETA_DISCLAIMER : 'Export-compatible format only; official ETA submission is a separate step.'}</div>
+          </div>
+        </PrintModal>
       )}
 
       {/* --- COA add/edit popup (admin only) --- */}

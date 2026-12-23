@@ -446,6 +446,7 @@ export async function getEffectiveSettings(db: Db, propertyId: number) {
 const PROPERTY_FIELDS = [
   'name_ar', 'name_en', 'currency', 'tax_rate', 'service_charge_rate', 'city_tax_rate',
   'timezone', 'date_format', 'check_in_time', 'check_out_time', 'address', 'phone', 'email', 'tax_number',
+  'taxpayer_activity_code', 'branch_id', 'governate', 'region_city', 'street', 'building_number', 'postal_code',
   'require_gateway_settlement_for_card', 'enable_separation_of_duties', 'allow_negative_stock',
   'tax_enabled', 'service_charge_enabled', 'city_tax_enabled', 'pos_tax_enabled',
   'deposit_percent', 'deposit_block_checkin', 'cancel_free_days', 'cancel_fee_nights', 'no_show_fee_nights',

@@ -130,6 +130,13 @@ const FILES: PgMigrationFile[] = [
     name: 'schema-q.sql',
     ids: ['063'],
   },
+  {
+    // Migration 064 (e-invoice ETA format/export) ships separately:
+    // the live cloud ledger holds 001-063, so 064 must apply alone.
+    file: 'schema-r.sql',
+    name: 'schema-r.sql',
+    ids: ['064'],
+  },
 ];
 
 export async function runPgMigrations(): Promise<string[]> {

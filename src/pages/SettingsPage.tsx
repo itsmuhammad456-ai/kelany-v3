@@ -124,7 +124,7 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
   const openModal = (section: string) => {
     if (!data) return;
     const base: Record<string, unknown> = {
-      hotel: { name_ar: p.name_ar, name_en: p.name_en, currency: p.currency, timezone: p.timezone, default_language: p.default_language || 'ar', address: p.address, phone: p.phone, email: p.email, tax_number: p.tax_number, check_in_time: p.check_in_time, check_out_time: p.check_out_time },
+      hotel: { name_ar: p.name_ar, name_en: p.name_en, currency: p.currency, timezone: p.timezone, default_language: p.default_language || 'ar', address: p.address, phone: p.phone, email: p.email, tax_number: p.tax_number, taxpayer_activity_code: p.taxpayer_activity_code ?? '', branch_id: p.branch_id ?? '0', governate: p.governate ?? '', region_city: p.region_city ?? '', street: p.street ?? '', building_number: p.building_number ?? '', postal_code: p.postal_code ?? '', check_in_time: p.check_in_time, check_out_time: p.check_out_time },
       finance: { tax_enabled: data.taxPolicy.taxEnabled, tax_rate: data.taxPolicy.taxRate, service_charge_enabled: data.taxPolicy.serviceEnabled, service_charge_rate: data.taxPolicy.serviceRate, city_tax_enabled: data.taxPolicy.cityTaxEnabled, city_tax_rate: data.taxPolicy.cityTaxRate, pos_tax_enabled: data.taxPolicy.posTaxEnabled, tax_default_on: data.taxPolicy.taxDefaultOn ?? s.tax_default_on === '1', expense_receipt_threshold: Number(s.expense_receipt_threshold ?? 0), expense_receptionist_cap: Number(s.expense_receptionist_cap ?? 0) },
       booking: { deposit_percent: data.bookingPolicy.depositPercent, cancel_free_days: data.bookingPolicy.cancelFreeDays, cancel_fee_nights: data.bookingPolicy.cancelFeeNights, no_show_fee_nights: data.bookingPolicy.noShowFeeNights, half_day_percent: data.bookingPolicy.halfDayPercent, extra_bed_price: data.bookingPolicy.extraBedPrice ?? 0, half_day_checkin_time: data.bookingPolicy.halfDayCheckinTime, half_day_checkout_time: data.bookingPolicy.halfDayCheckoutTime, default_adults: data.bookingPolicy.defaultAdults, default_children: data.bookingPolicy.defaultChildren, collection_reminder_frequency: s.collection_reminder_frequency ?? 'day2',
         // Pending-aging escalation (program item 17, GAP §17): master
@@ -593,6 +593,20 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
                 {field(ar ? 'الهاتف' : 'Phone', <input className={inputCls} value={String(form.phone ?? '')} onChange={(e) => set('phone', e.target.value)} />)}
                 {field(ar ? 'البريد' : 'Email', <input className={inputCls} value={String(form.email ?? '')} onChange={(e) => set('email', e.target.value)} />)}
                 {field(ar ? 'الرقم الضريبي' : 'Tax number', <input className={inputCls} value={String(form.tax_number ?? '')} onChange={(e) => set('tax_number', e.target.value)} />)}
+                <p className="text-[11px] text-amber-700 dark:text-amber-400 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 rounded-lg p-2">{ar ? 'بيانات الفاتورة الإلكترونية (المُصدِر): تُطبع على الفاتورة وتدخل في ملف التصدير بتنسيق مصلحة الضرائب. تنسيق متوافق للتصدير، الربط الرسمي بمنظومة الفاتورة الإلكترونية خطوة منفصلة — النظام لا يرسل للمصلحة ولا يحصل على UUID رسمي.' : 'E-invoice issuer data: printed on invoices and included in the ETA-format export. Export-compatible format only; official ETA integration is a separate step.'}</p>
+                <div className="grid grid-cols-2 gap-3">
+                  {field(ar ? 'كود النشاط الضريبي' : 'Taxpayer activity code', <input className={inputCls} value={String(form.taxpayer_activity_code ?? '')} onChange={(e) => set('taxpayer_activity_code', e.target.value)} placeholder="مثال: 5510" />)}
+                  {field(ar ? 'كود الفرع' : 'Branch ID', <input className={inputCls} value={String(form.branch_id ?? '0')} onChange={(e) => set('branch_id', e.target.value)} />)}
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  {field(ar ? 'المحافظة' : 'Governate', <input className={inputCls} value={String(form.governate ?? '')} onChange={(e) => set('governate', e.target.value)} />)}
+                  {field(ar ? 'المدينة / المنطقة' : 'Region / city', <input className={inputCls} value={String(form.region_city ?? '')} onChange={(e) => set('region_city', e.target.value)} />)}
+                </div>
+                <div className="grid grid-cols-3 gap-3">
+                  {field(ar ? 'الشارع' : 'Street', <input className={inputCls} value={String(form.street ?? '')} onChange={(e) => set('street', e.target.value)} />)}
+                  {field(ar ? 'رقم المبنى' : 'Building no.', <input className={inputCls} value={String(form.building_number ?? '')} onChange={(e) => set('building_number', e.target.value)} />)}
+                  {field(ar ? 'الرمز البريدي' : 'Postal code', <input className={inputCls} value={String(form.postal_code ?? '')} onChange={(e) => set('postal_code', e.target.value)} />)}
+                </div>
               </>)}
               {modal === 'finance' && (<>
                 {checkField(ar ? 'تفعيل الضريبة' : 'Enable tax', ar ? 'إذا أوقفتها، لن تُحسب الضريبة في أي حجز ولن تظهر في الفواتير.' : 'When off, no tax is charged on any booking and it never appears on invoices.', 'tax_enabled')}
