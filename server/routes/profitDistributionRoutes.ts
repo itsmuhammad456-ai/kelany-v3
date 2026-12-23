@@ -56,20 +56,21 @@ import {
 export const profitDistributionRouter = Router();
 
 const MANAGE = requirePermission('profit_distribution.manage');
+const VIEW = requirePermission('profit_distribution.view', 'profit_distribution.manage');
 
-profitDistributionRouter.get('/profit-distributions/overview', requireAuth, MANAGE, async (req: AuthedRequest, res) => {
+profitDistributionRouter.get('/profit-distributions/overview', requireAuth, VIEW, async (req: AuthedRequest, res) => {
   const db = getDb();
   res.json(await getOverview(db, req.user!.propertyId));
 });
 
-profitDistributionRouter.get('/profit-distributions/periods', requireAuth, MANAGE, async (req: AuthedRequest, res) => {
+profitDistributionRouter.get('/profit-distributions/periods', requireAuth, VIEW, async (req: AuthedRequest, res) => {
   const db = getDb();
   res.json({ periods: await listPeriodsWithDistribution(db, req.user!.propertyId) });
 });
 
 // ---------- partners ----------
 
-profitDistributionRouter.get('/profit-distributions/partners', requireAuth, MANAGE, async (req: AuthedRequest, res) => {
+profitDistributionRouter.get('/profit-distributions/partners', requireAuth, VIEW, async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const partners = await listPartners(db, pid);
@@ -112,12 +113,12 @@ profitDistributionRouter.put('/profit-distributions/partners/:id', requireAuth, 
   });
 });
 
-profitDistributionRouter.get('/profit-distributions/partners/:id/statement', requireAuth, MANAGE, async (req: AuthedRequest, res) => {
+profitDistributionRouter.get('/profit-distributions/partners/:id/statement', requireAuth, VIEW, async (req: AuthedRequest, res) => {
   const db = getDb();
   res.json(await getPartnerStatement(db, req.user!.propertyId, Number(req.params.id)));
 });
 
-profitDistributionRouter.get('/profit-distributions/partners/:id/balance', requireAuth, MANAGE, async (req: AuthedRequest, res) => {
+profitDistributionRouter.get('/profit-distributions/partners/:id/balance', requireAuth, VIEW, async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const partner = await getPartnerOrThrow(db, pid, Number(req.params.id));
@@ -128,13 +129,13 @@ profitDistributionRouter.get('/profit-distributions/partners/:id/balance', requi
 // NOTE: registered BEFORE the /:id routes below — Express matches in
 // registration order and /:id would swallow /withdrawals otherwise.
 
-profitDistributionRouter.get('/profit-distributions/withdrawals', requireAuth, MANAGE, async (req: AuthedRequest, res) => {
+profitDistributionRouter.get('/profit-distributions/withdrawals', requireAuth, VIEW, async (req: AuthedRequest, res) => {
   const db = getDb();
   const partnerId = req.query.partnerId ? Number(req.query.partnerId) : undefined;
   res.json({ withdrawals: await listWithdrawals(db, req.user!.propertyId, partnerId) });
 });
 
-profitDistributionRouter.get('/profit-distributions/withdrawals/preview', requireAuth, MANAGE, async (req: AuthedRequest, res) => {
+profitDistributionRouter.get('/profit-distributions/withdrawals/preview', requireAuth, VIEW, async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const partnerId = Number(req.query.partnerId || 0);
@@ -155,7 +156,7 @@ profitDistributionRouter.get('/profit-distributions/withdrawals/preview', requir
   res.json({ partner, balance, container, portionInMain, mainBoxName, currency: balance.currency });
 });
 
-profitDistributionRouter.get('/profit-distributions/withdrawals/:id', requireAuth, MANAGE, async (req: AuthedRequest, res) => {
+profitDistributionRouter.get('/profit-distributions/withdrawals/:id', requireAuth, VIEW, async (req: AuthedRequest, res) => {
   const db = getDb();
   res.json({ withdrawal: await getWithdrawalOrThrow(db, req.user!.propertyId, Number(req.params.id)) });
 });
@@ -201,7 +202,7 @@ profitDistributionRouter.post('/profit-distributions/withdrawals', requireAuth, 
 
 // ---------- distributions ----------
 
-profitDistributionRouter.get('/profit-distributions', requireAuth, MANAGE, async (req: AuthedRequest, res) => {
+profitDistributionRouter.get('/profit-distributions', requireAuth, VIEW, async (req: AuthedRequest, res) => {
   const db = getDb();
   res.json({ distributions: await listDistributions(db, req.user!.propertyId) });
 });
@@ -220,12 +221,12 @@ profitDistributionRouter.post('/profit-distributions', requireAuth, MANAGE, asyn
   });
 });
 
-profitDistributionRouter.get('/profit-distributions/:id', requireAuth, MANAGE, async (req: AuthedRequest, res) => {
+profitDistributionRouter.get('/profit-distributions/:id', requireAuth, VIEW, async (req: AuthedRequest, res) => {
   const db = getDb();
   res.json(await getDistributionDetail(db, req.user!.propertyId, Number(req.params.id)));
 });
 
-profitDistributionRouter.get('/profit-distributions/:id/report', requireAuth, MANAGE, async (req: AuthedRequest, res) => {
+profitDistributionRouter.get('/profit-distributions/:id/report', requireAuth, VIEW, async (req: AuthedRequest, res) => {
   const db = getDb();
   res.json(await getDistributionReport(db, req.user!.propertyId, Number(req.params.id)));
 });
