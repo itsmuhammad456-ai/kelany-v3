@@ -42,6 +42,7 @@ export interface ConfirmationData {
   nights: number;
   total: number;
   paid: number;
+  pending?: number;
   due: number;
   currency: string;
   status: string; // CONFIRMED | TENTATIVE | …
@@ -65,15 +66,27 @@ export function confirmationMessageAr(d: ConfirmationData): string {
     if (d.tentativeDeadlineAt) {
       lines.push(`برجاء تأكيد الحجز قبل ${tentativeDeadlineLabel(d.tentativeDeadlineAt)} وإلا سيتم تحرير الغرفة.`);
     }
-  } else {
+  } else if (d.status === 'CANCELLED') {
+    lines.push(`حجزك في ${d.hotelName || 'الفندق'} ملغى — هذا إشعار بحالة الحجز وليس تأكيدًا.`);
+  } else if (d.status === 'NO_SHOW') {
+    lines.push(`سُجّل حجزك في ${d.hotelName || 'الفندق'} عدم حضور — تواصل معنا إن كان هناك خطأ.`);
+  } else if (d.status === 'CHECKED_OUT' || d.status === 'PARTIAL_OUT') {
+    lines.push(`انتهت إقامتك في ${d.hotelName || 'الفندق'} وتم تسجيل المغادرة — شكرًا لزيارتك.`);
+  } else if (['CONFIRMED','CHECKED_IN','PARTIAL_IN'].includes(d.status)) {
     lines.push(`تم تأكيد حجزك في ${d.hotelName || 'الفندق'} بنجاح.`);
+  } else {
+    lines.push(`تفاصيل حجزك في ${d.hotelName || 'الفندق'} كما يلي.`);
   }
   lines.push(`رقم الحجز: ${d.bookingNumber}`);
   if (d.roomNumbers.length > 0) lines.push(`الغرفة: ${d.roomNumbers.join('، ')}`);
   lines.push(`الوصول: ${d.checkInDate} — المغادرة: ${d.checkOutDate} (${d.nights} ${d.nights === 1 ? 'ليلة' : 'ليالٍ'})`);
   lines.push(`الإجمالي: ${money(d.total, d.currency)}`);
-  if (d.paid > 0) lines.push(`المدفوع: ${money(d.paid, d.currency)}`);
-  lines.push(d.due > 0 ? `المتبقي عند الوصول: ${money(d.due, d.currency)}` : 'المبلغ مدفوع بالكامل.');
+  const pending = Math.max(0, Number(d.pending || 0));
+  if (d.paid > 0) lines.push(`المدفوع والمؤكد: ${money(d.paid, d.currency)}`);
+  if (pending > 0) lines.push(`مبلغ معلّق بانتظار التأكيد: ${money(pending, d.currency)} — لن يُطلب منك مرة أخرى.`);
+  if (d.due > 0) lines.push(`المتبقي: ${money(d.due, d.currency)}`);
+  else if (pending > 0) lines.push('لا متبقي عليك الآن — والمبلغ المعلّق بانتظار تأكيد الإدارة وليس مدفوعًا مؤكدًا بعد.');
+  else lines.push('المبلغ مدفوع بالكامل.');
   lines.push('نتطلع لاستقبالك، وأي استفسار رد على هذه الرسالة.');
   return lines.join('\n');
 }
