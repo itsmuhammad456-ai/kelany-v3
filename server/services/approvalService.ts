@@ -2,8 +2,8 @@ import { formatDateISO, roundMoney } from '../utils/crypto.ts';
 import type { Db } from '../db/database.ts';
 import { type AuthUser, writeArabicAuditLog, writeAuditLog } from '../middleware/auth.ts';
 import { emitNotification, type NotificationType } from './notificationService.ts';
-import { AccountingError, getAccountIdByRole, getCostCenterIdByCode, nextSequenceNumber, postDraftJournalEntry, postJournalEntry } from './accountingService.ts';
-import { applyContainerDelta, containerAmountForPayment, getContainerOrThrow } from './cashContainerService.ts';
+import { AccountingError, getAccountIdByRole, getCostCenterIdByCode, nextSequenceNumber, postDraftJournalEntry, postJournalEntry, reverseJournalEntry } from './accountingService.ts';
+import { applyContainerDelta, assertContainerCurrency, containerAmountForPayment, getContainerOrThrow } from './cashContainerService.ts';
 import { autoArchiveFbCard } from './fbAutoArchive.ts';
 import { executeExchangeTransfer, getExchangeOrThrow } from './currencyExchangeService.ts';
 import { executeExpensePosting, getExpenseOrThrow } from './expenseService.ts';
@@ -201,20 +201,20 @@ export async function decideApprovalRequest(
     | undefined;
 
   if (!reqRow) {
-    throw new ApprovalError('NOT_FOUND', 'Approval request not found', 404);
+    throw new ApprovalError('NOT_FOUND', 'طلب الاعتماد غير موجود — حدّث الصفحة وحاول تاني', 404);
   }
 
   // Strictly prevent duplicate execution or re-deciding non-pending requests
   if (reqRow.status !== 'PENDING_APPROVAL') {
     throw new ApprovalError(
       'ALREADY_DECIDED',
-      `Approval request ${reqRow.request_number} is already ${reqRow.status} and cannot be modified`,
+      `طلب الاعتماد ${reqRow.request_number} تم البت فيه بالفعل ولا يمكن تعديله`,
       409
     );
   }
 
   if (reqRow.executed_at) {
-    throw new ApprovalError('ALREADY_EXECUTED', 'Approval operation has already been executed', 409);
+    throw new ApprovalError('ALREADY_EXECUTED', 'تم تنفيذ هذا الطلب بالفعل — لا يمكن تنفيذه مرة أخرى', 409);
   }
 
   // Enforce Separation of Duties (SoD)
@@ -236,7 +236,7 @@ export async function decideApprovalRequest(
   if ((prop.enable_separation_of_duties || rule.require_sod) && isSelfDecision && !isSystemAdmin) {
     throw new ApprovalError(
       'SOD_VIOLATION',
-      'Separation of Duties: requester cannot approve or reject their own request',
+      'فصل المهام: لا يمكنك اعتماد أو رفض طلبك بنفسك — يلزم شخص آخر',
       403
     );
   }
@@ -266,7 +266,7 @@ export async function decideApprovalRequest(
   if (!elevatedRoles.has(params.user.roleCode) && !hasSpecific) {
     throw new ApprovalError(
       'ROLE_NOT_AUTHORIZED',
-      `Role ${params.user.roleCode} is not authorized to decide level ${reqRow.current_level} (requires ${requiredRole})`,
+      reqRow.operation_type === 'RATE_OVERRIDE' ? 'اعتماد تعديل السعر للمدير فقط — لا يمكنك البت في هذا الطلب' : 'ليس لديك صلاحية للبت في هذا الطلب — التحكم للمدير أو من له صلاحية',
       403
     );
   }
@@ -274,7 +274,7 @@ export async function decideApprovalRequest(
   if (params.decision === 'REJECTED') {
     const rejectReason = (params.reason || '').trim();
     if (!rejectReason) {
-      throw new ApprovalError('REJECTION_REASON_REQUIRED', 'A rejection reason must be provided');
+      throw new ApprovalError('REJECTION_REASON_REQUIRED', 'سبب الرفض مطلوب — اكتب السبب أولاً');
     }
 
     // Flag a self-rejection by the System Admin in the decision trail, so
@@ -523,8 +523,8 @@ export async function decideApprovalRequest(
   // Flag a self-approval by the System Admin in the decision trail so it
   // stays visible in the Approvals Center history.
   const approveReason = selfDecisionBySystemAdmin
-    ? `${params.reason || 'Approved'} [SELF_APPROVAL_BY_SYSTEM_ADMIN]`
-    : params.reason || 'Approved';
+    ? `${params.reason || 'تم الاعتماد'} [SELF_APPROVAL_BY_SYSTEM_ADMIN]`
+    : params.reason || 'تم الاعتماد';
   await db.prepare(
     `INSERT INTO approval_decisions (approval_request_id, level, decision, reason, decided_by)
      VALUES (?, ?, 'APPROVED', ?, ?)`
@@ -578,7 +578,7 @@ export async function decideApprovalRequest(
   ).run(params.user.id, new Date().toISOString(), new Date().toISOString(), reqRow.id);
 
   if (upd.changes !== 1) {
-    throw new ApprovalError('CONCURRENT_APPROVAL', 'Approval state changed concurrently', 409);
+    throw new ApprovalError('CONCURRENT_APPROVAL', 'تغيّرت حالة الطلب أثناء الاعتماد — حدّث الصفحة', 409);
   }
 
   await writeAuditLog(db, {
@@ -588,7 +588,7 @@ export async function decideApprovalRequest(
     action: 'APPROVAL_APPROVED',
     entityType: 'APPROVAL_REQUEST',
     entityId: reqRow.id,
-    reason: params.reason || 'Approved',
+    reason: params.reason || 'تم الاعتماد',
     after: { status: 'APPROVED', operationType: reqRow.operation_type, executionResult, selfDecisionBySystemAdmin }
   });
 
@@ -991,7 +991,7 @@ async function executeApprovedOperation(
       | undefined;
 
     if (!payment || payment.status !== 'PENDING_APPROVAL') {
-      throw new ApprovalError('INVALID_PAYMENT_STATE', 'Payment is not in PENDING_APPROVAL state', 409);
+      throw new ApprovalError('INVALID_PAYMENT_STATE', 'الدفعة ليست بانتظار الاعتماد', 409);
     }
 
     // P0-1 backstop (Track 2): a payment linked to a buffet order that
@@ -1018,7 +1018,7 @@ async function executeApprovedOperation(
       .prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?')
       .get(payment.cash_box_id, propertyId) as { id: number; account_id: number; current_balance: number; name_ar: string; currency: string };
     if (!cashBox) {
-      throw new ApprovalError('CASH_BOX_MISSING', 'Cash box not found', 404);
+      throw new ApprovalError('CASH_BOX_MISSING', 'الخزنة غير موجودة', 404);
     }
 
     // The payment was recorded against a CONTAINER (the box is derived
@@ -1554,6 +1554,47 @@ async function executeApprovedOperation(
   if (reqRow.operation_type === 'LEAVE_REQUEST') {
     const exec = await executeLeaveApproval(db, propertyId, Number(reqRow.entity_id), approver);
     return { leaveId: exec.leaveId };
+  }
+
+  if (reqRow.operation_type === 'JOURNAL_REVERSAL') {
+    const rev = await reverseJournalEntry(db, propertyId, Number(payload.journalEntryId || reqRow.entity_id), approver.id, approver.username, String(payload.reason || reqRow.reason || 'عكس بطلب اعتماد'));
+    return { journalEntryId: rev.id, entryNumber: rev.entryNumber };
+  }
+
+  if (reqRow.operation_type === 'CHANNEL_COMMISSION_SETTLE') {
+    const amount = roundMoney(Number(payload.amount || reqRow.amount));
+    const reference = String(payload.reference || reqRow.entity_id);
+    const dup = await db.prepare(`SELECT id FROM journal_entries WHERE property_id=? AND source_module='CHANNELS' AND reference_number=? AND status IN ('POSTED','REVERSED')`).get(propertyId, reference);
+    if (dup) throw new ApprovalError('DUPLICATE_REFERENCE', 'هذا المرجع مسجل بالفعل لتسوية عمولة — لا تكرر التسوية', 409);
+    const payableId = await getAccountIdByRole(db, propertyId, 'CHANNEL_COMMISSION_PAYABLE');
+    const bal = await db.prepare(`SELECT COALESCE(SUM(jl.credit-jl.debit),0) AS balance FROM journal_lines jl JOIN journal_entries je ON je.id=jl.journal_entry_id WHERE jl.account_id=? AND je.property_id=? AND je.status IN ('POSTED','REVERSED')`).get(payableId, propertyId) as {balance:number};
+    if (amount > roundMoney(bal.balance) + 0.01) throw new ApprovalError('INSUFFICIENT_PAYABLE', 'مبلغ تسوية العمولة أكبر من رصيد العمولات المستحقة الآن', 409);
+    const container = await getContainerOrThrow(db, propertyId, Number(payload.containerId));
+    await assertContainerCurrency(db, propertyId, container, await getBaseCurrency(db, propertyId));
+    const channelId = payload.channelId ? Number(payload.channelId) : null;
+    const je = await postJournalEntry(db, { propertyId, entryDate: today, sourceModule:'CHANNELS', sourceId: channelId ?? 'COMMISSION_SETTLE', referenceNumber: reference, description:`تسوية عمولات مستحقة باعتماد المدير: ${amount} — مرجع ${reference}`, createdBy: reqRow.requested_by, approvedBy: approver.id, lines:[{accountId:payableId,debit:amount,credit:0,description:`تسوية عمولة ${reference}`,partyType:'CHANNEL',partyId:channelId},{accountId:container.account_id,debit:0,credit:amount,description:`دفع عمولة من ${container.name_ar}`,partyType:'CHANNEL',partyId:channelId}] });
+    await applyContainerDelta(db, propertyId, container, -amount, { txType:'WITHDRAWAL', boxTxType:'PAYMENT', description:`تسوية عمولات مستحقة ${reference}`, journalEntryId:je.id, referenceType:'COMMISSION_SETTLEMENT', referenceId:reference, userId:approver.id });
+    return { journalEntryId: je.id, entryNumber: je.entryNumber, amount };
+  }
+
+  if (reqRow.operation_type === 'FB_STAFF_PAYROLL_SETTLE') {
+    const items = Array.isArray(payload.items) ? payload.items as Array<{employeeId:number;name:string;amount:number}> : [];
+    const settled: Array<{employeeId:number;amount:number}> = [];
+    for (const item of items) {
+      const emp = await db.prepare('SELECT id, full_name FROM employees WHERE id=? AND property_id=?').get(Number(item.employeeId), propertyId) as {id:number;full_name:string}|undefined;
+      if (!emp) continue;
+      const tot = await db.prepare(`SELECT COALESCE(SUM(total_amount),0) AS t FROM pos_orders WHERE property_id=? AND buyer_type='STAFF' AND staff_employee_id=? AND payment_status='CHARGED_TO_ROOM'`).get(propertyId, emp.id) as {t:number};
+      const paid = await db.prepare(`SELECT COALESCE(SUM(amount),0) AS t FROM staff_buffet_payments WHERE property_id=? AND employee_id=?`).get(propertyId, emp.id) as {t:number};
+      const remaining = roundMoney(Number(tot.t||0)-Number(paid.t||0));
+      const amt = roundMoney(Math.min(Number(item.amount||0), Math.max(0,remaining)));
+      if (amt <= 0) continue;
+      const je = await postJournalEntry(db, { propertyId, entryDate: today, sourceModule:'FB_STAFF', referenceNumber:`STFSET-${emp.id}-${Date.now()}`, description:`تسوية بوفيه بخصم من راتب ${emp.full_name} باعتماد المدير`, createdBy:reqRow.requested_by, approvedBy:approver.id, lines:[{accountId:await getAccountIdByRole(db,propertyId,'SALARY_PAYABLE'),debit:amt,credit:0,description:`تسوية بوفيه — ${emp.full_name}`,partyType:'EMPLOYEE',partyId:emp.id},{accountId:await getAccountIdByRole(db,propertyId,'STAFF_AR'),debit:0,credit:amt,description:`تسوية بوفيه — ${emp.full_name}`,partyType:'EMPLOYEE',partyId:emp.id}] });
+      const setRes = await db.prepare(`INSERT INTO staff_buffet_settlements (property_id,employee_id,period_start,period_end,total_amount,settlement_mode,journal_entry_id,created_by) VALUES (?,?,?,?,?,'PAYROLL',?,?)`).run(propertyId, emp.id, String(payload.periodStart||today.slice(0,7)+'-01'), String(payload.periodEnd||today), amt, je.id, approver.id);
+      await db.prepare(`INSERT INTO staff_buffet_payments (property_id,employee_id,amount,payment_method,cash_box_id,container_id,settlement_id,journal_entry_id,notes,created_by) VALUES (?,?,?,'PAYROLL',NULL,NULL,?,?,?,?)`).run(propertyId, emp.id, amt, Number(setRes.lastInsertRowid), je.id, 'خصم بوفيه من الراتب باعتماد المدير', approver.id);
+      await db.prepare(`UPDATE pos_orders SET staff_pay_status='SETTLED', is_archived=true, archived_at=? WHERE property_id=? AND buyer_type='STAFF' AND staff_employee_id=? AND staff_pay_status='ON_ACCOUNT'`).run(new Date().toISOString(), propertyId, emp.id);
+      settled.push({employeeId:emp.id, amount:amt});
+    }
+    return { settled, totalSettled: roundMoney(settled.reduce((x,i)=>x+i.amount,0)) };
   }
 
   return { approved: true };
