@@ -622,7 +622,18 @@ pmsRouter.get('/rooms/meta', requireAuth, requirePermission('rooms.view'), async
   const roomStats = await db.prepare(
     `SELECT status, COUNT(*) AS c FROM rooms WHERE property_id = ? AND is_active = true GROUP BY status`
   ).all(pid);
-  res.json({ buildings, floors, roomTypes, ratePlans, bookingSources, corporateAccounts, roomStats });
+  // Role scoping (069): rates/plans/corporate accounts are
+  // reservations/manager data — HK/laundry/maintenance get structure only.
+  const perms = new Set(req.user!.permissions);
+  const canRates = perms.has('rooms.manage') || perms.has('reservations.view');
+  res.json({
+    buildings, floors,
+    roomTypes: canRates ? roomTypes : (roomTypes as Array<Record<string, unknown>>).map((t) => { const c = { ...t }; delete c.base_rate; return c; }),
+    ratePlans: canRates ? ratePlans : [],
+    bookingSources: perms.has('reservations.view') ? bookingSources : [],
+    corporateAccounts: canRates ? corporateAccounts : [],
+    roomStats
+  });
 });
 
 pmsRouter.get('/rooms', requireAuth, requirePermission('rooms.view'), async (req: AuthedRequest, res) => {
@@ -647,8 +658,18 @@ pmsRouter.get('/rooms', requireAuth, requirePermission('rooms.view'), async (req
        WHERE r.property_id = ? AND r.is_active = true
        ORDER BY r.room_number ASC`
     )
-    .all(pid);
-  res.json({ rooms });
+    .all(pid) as Array<Record<string, unknown>>;
+  const perms = new Set(req.user!.permissions);
+  const canRates = perms.has('rooms.manage') || perms.has('reservations.view');
+  const canGuest = perms.has('reservations.view') || perms.has('guests.view');
+  res.json({
+    rooms: rooms.map((r) => {
+      const c = { ...r };
+      if (!canRates) { delete c.base_rate; delete c.effective_rate; delete c.base_rate_override; }
+      if (!canGuest) c.current_guest_info = null;
+      return c;
+    })
+  });
 });
 
 // Room photo (wave-3 item 22) — GET /api/rooms/:id/image/:index.
@@ -740,13 +761,30 @@ pmsRouter.patch('/rooms/:id/status', requireAuth, requirePermission('rooms.manag
   const { status, reason } = req.body || {};
   const allowed = ['AVAILABLE', 'RESERVED', 'OCCUPIED', 'DIRTY', 'CLEANING', 'MAINTENANCE', 'OUT_OF_SERVICE'];
   if (!allowed.includes(status)) {
-    res.status(400).json({ error: 'INVALID_STATUS', message: 'Invalid room status' });
+    res.status(400).json({ error: 'INVALID_STATUS', message: 'حالة الغرفة غير صالحة — اختر حالة من القائمة' });
     return;
+  }
+  // Per-role transitions (069): HK moves cleanliness only,
+  // maintenance moves block/return only, rooms.manage moves all.
+  const perms = new Set(req.user!.permissions);
+  if (!perms.has('rooms.manage')) {
+    const hkOk = perms.has('housekeeping.operate') && ['DIRTY', 'CLEANING', 'AVAILABLE'].includes(status);
+    const mtOk = perms.has('maintenance.operate') && ['MAINTENANCE', 'OUT_OF_SERVICE', 'DIRTY'].includes(status);
+    if (!hkOk && !mtOk) {
+      res.status(403).json({ error: 'FORBIDDEN', message: 'ليس لديك صلاحية لنقل الغرفة لهذه الحالة — النظافة لحالات التنظيف والصيانة لحالات الحظر فقط' });
+      return;
+    }
   }
   await withTransaction(async () => {
     const db = getDb();
     const rm = await db.prepare('SELECT id, status FROM rooms WHERE id = ? AND property_id = ?').get(roomId, pid) as { id: number; status: string } | undefined;
-    if (!rm) throw new ReservationError('ROOM_NOT_FOUND', 'Room not found', 404);
+    if (!rm) throw new ReservationError('ROOM_NOT_FOUND', 'الغرفة غير موجودة — حدّث الصفحة وحاول تاني', 404);
+    if (!perms.has('rooms.manage') && status === 'AVAILABLE' && !['DIRTY', 'CLEANING'].includes(rm.status)) {
+      throw new ReservationError('INVALID_TRANSITION', 'لا يمكن إتاحة الغرفة من حالتها الحالية — الإتاحة بعد التنظيف فقط', 409);
+    }
+    if (!perms.has('rooms.manage') && ['DIRTY', 'CLEANING'].includes(status) && ['OCCUPIED', 'RESERVED'].includes(rm.status) && perms.has('housekeeping.operate') && !perms.has('maintenance.operate')) {
+      throw new ReservationError('INVALID_TRANSITION', 'الغرفة مشغولة أو محجوزة — لا يمكن تغيير حالة نظافتها يدويًا الآن', 409);
+    }
     await db.prepare('UPDATE rooms SET status = ? WHERE id = ?').run(status, roomId);
     // Keep the cleanliness dimension in sync when the manual status is
     // itself a cleanliness state; the check-in gate still reads hk_status.
@@ -3276,13 +3314,13 @@ pmsRouter.post('/reservations/groups/:id/pay', requireAuth, requirePermission('p
   const base = summary.baseCurrency;
   const amountBase = roundMoney(Number(b.amountBase ?? b.amount ?? 0));
   if (!(amountBase > 0)) {
-    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'amountBase must be greater than zero' });
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'مبلغ الدفعة الجماعية يجب أن يكون أكبر من صفر' });
     return;
   }
   if (amountBase > summary.totalsBase.guestDue + 0.01) {
     res.status(409).json({
       error: 'GROUP_PAYMENT_EXCEEDS_DUE',
-      message: `Group payment ${amountBase} ${base} exceeds the group balance due ${summary.totalsBase.guestDue} ${base} — pay at most the due`,
+      message: `الدفعة الجماعية ${amountBase} ${base} أكبر من مستحق المجموعة ${summary.totalsBase.guestDue} ${base} — ادفع المستحق فقط`,
       due: summary.totalsBase.guestDue,
       currency: base
     });
@@ -3329,7 +3367,7 @@ pmsRouter.post('/reservations/groups/:id/pay', requireAuth, requirePermission('p
   if (plan.length === 0) {
     res.status(409).json({
       error: 'GROUP_PAYMENT_NOT_ALLOCATED',
-      message: 'Nothing could be allocated — every booking with a due is in a currency with no stored exchange rate',
+      message: 'تعذر توزيع الدفعة — لا يوجد سعر صرف محفوظ لعملات الحجوزات المستحقة',
       skipped
     });
     return;
