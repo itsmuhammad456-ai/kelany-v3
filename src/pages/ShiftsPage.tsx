@@ -8,6 +8,7 @@ import { fmtMoney } from '../i18n';
 import { Pagination } from '../components/Pagination';
 import { EnvelopeModal, type EnvelopeData } from './frontdesk/EnvelopeModal';
 import { CustodyHandoverModal } from './frontdesk/CustodyHandoverModal';
+import { ShiftHandoverModal, HandoverSnapshotView, type HandoverSnapshot } from './frontdesk/ShiftHandoverModal';
 import { errMessage } from '../lib/errors';
 import { cairoToday } from '../lib/dates';
 
@@ -101,6 +102,25 @@ const HANDOVER_STATUS_CHIP: Record<string, string> = {
   COMPLETED: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300'
 };
 
+interface FullHandoverRow {
+  id: number;
+  shiftNumber: string;
+  shiftName: string;
+  handoverNumber: string;
+  handoverDate: string;
+  outgoingName: string;
+  incomingName: string | null;
+  managerApproverName: string | null;
+  signoffMode: string;
+  baseCurrency: string;
+  totalExpected: number;
+  totalCounted: number;
+  totalDiscrepancy: number;
+  hasDiscrepancy: boolean;
+  discrepancyReason: string;
+  createdAt: string;
+}
+
 interface ShiftsPageProps {
   lang: Lang;
   user: UserSession;
@@ -149,6 +169,16 @@ export const ShiftsPage: React.FC<ShiftsPageProps> = ({ lang, user, property, re
   // Custody handover ledger (migration 045).
   const [handovers, setHandovers] = useState<HandoverRow[]>([]);
   const [handoverForm, setHandoverForm] = useState(false);
+  // Complete shift handover (migration 067): modal + manager history.
+  const [fullHandoverForm, setFullHandoverForm] = useState(false);
+  const [fullHandovers, setFullHandovers] = useState<FullHandoverRow[]>([]);
+  const [fullTotal, setFullTotal] = useState(0);
+  const [fullPage, setFullPage] = useState(1);
+  const [fullDate, setFullDate] = useState('');
+  const [fullUserId, setFullUserId] = useState('');
+  const [fullOnlyDisc, setFullOnlyDisc] = useState(false);
+  const [fullEmployees, setFullEmployees] = useState<Array<{ id: number; full_name: string }>>([]);
+  const [snapshotView, setSnapshotView] = useState<HandoverSnapshot | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -205,6 +235,42 @@ export const ShiftsPage: React.FC<ShiftsPageProps> = ({ lang, user, property, re
   useEffect(() => {
     void loadHandovers();
   }, [loadHandovers, refreshSignal]);
+
+  const loadFullHandovers = useCallback(async () => {
+    try {
+      const qs = new URLSearchParams({ page: String(fullPage), pageSize: '10' });
+      if (fullDate) qs.set('date', fullDate);
+      if (fullUserId) qs.set('userId', fullUserId);
+      if (fullOnlyDisc) qs.set('onlyDiscrepancy', '1');
+      const res = await apiFetch<{ handovers: FullHandoverRow[]; total: number }>(
+        `/api/shifts/full-handovers?${qs.toString()}`
+      );
+      setFullHandovers(res.handovers || []);
+      setFullTotal(res.total || 0);
+    } catch {
+      setFullHandovers([]);
+      setFullTotal(0);
+    }
+  }, [fullPage, fullDate, fullUserId, fullOnlyDisc]);
+
+  useEffect(() => {
+    void loadFullHandovers();
+  }, [loadFullHandovers, refreshSignal]);
+
+  useEffect(() => {
+    apiFetch<{ employees: Array<{ id: number; full_name: string }> }>('/api/shifts/employees')
+      .then((res) => setFullEmployees(res.employees || []))
+      .catch(() => setFullEmployees([]));
+  }, []);
+
+  const openSnapshot = async (id: number) => {
+    try {
+      const res = await apiFetch<{ snapshot: HandoverSnapshot }>(`/api/shifts/full-handovers/${id}`);
+      setSnapshotView(res.snapshot);
+    } catch (e: unknown) {
+      setMsg(errMessage(e));
+    }
+  };
 
   const acceptHandover = async (handoverId: number) => {
     setBusy(true);
@@ -379,6 +445,14 @@ export const ShiftsPage: React.FC<ShiftsPageProps> = ({ lang, user, property, re
                     : (ar ? `الفرق: ${Number(current.variance || 0) > 0 ? '+' : ''}${fmtMoney(current.variance || 0, cur)}` : `Difference: ${fmtMoney(current.variance || 0, cur)}`)}
                 </div>
               </div>
+              {canOpen && (
+                <button
+                  onClick={() => setFullHandoverForm(true)}
+                  className="px-4 py-2.5 rounded-xl bg-amber-500 text-slate-950 font-extrabold cursor-pointer"
+                >
+                  تسليم الوردية الكامل
+                </button>
+              )}
               {canReceive && (
                 <button
                   onClick={() => setEnvelopeShiftId(current.id)}
@@ -409,7 +483,13 @@ export const ShiftsPage: React.FC<ShiftsPageProps> = ({ lang, user, property, re
                   </button>
                 )}
                 {canOpen && (
-                  <button onClick={() => setCloseForm(true)} className="px-3 py-2 rounded-xl bg-amber-500 text-slate-950 font-extrabold cursor-pointer">
+                  <button onClick={() => setFullHandoverForm(true)} className="px-3 py-2 rounded-xl bg-amber-500 text-slate-950 font-extrabold cursor-pointer flex items-center gap-1">
+                    <HandCoins className="w-4 h-4" />
+                    تسليم الوردية الكامل
+                  </button>
+                )}
+                {canOpen && (
+                  <button onClick={() => setCloseForm(true)} className="px-3 py-2 rounded-xl border-2 border-amber-500 font-extrabold cursor-pointer">
                     {ar ? 'إغلاق الوردية (عدّ الدرج)' : 'Close Shift (count drawer)'}
                   </button>
                 )}
@@ -524,6 +604,101 @@ export const ShiftsPage: React.FC<ShiftsPageProps> = ({ lang, user, property, re
                 )}
               </div>
             ))}
+          </div>
+        )}
+      </div>
+
+
+      {/* Complete shift handover history (سجل تسليمات الورديات) — 067.
+          Manager (shifts.receive) sees all; reception sees own only
+          (server-scoped). Discrepancy rows are highlighted. */}
+      <div className="p-3 rounded-xl border-2 border-[#0d2a45]/20 bg-white dark:bg-slate-900">
+        <div className="flex flex-wrap items-center gap-2 mb-2">
+          <div className="font-extrabold flex items-center gap-1.5">
+            <HandCoins className="w-4 h-4 text-amber-500" />
+            سجل تسليمات الورديات
+            <HelpTip text={HELP.shiftHandover} />
+          </div>
+          <input
+            type="date"
+            value={fullDate}
+            onChange={(e) => { setFullDate(e.target.value); setFullPage(1); }}
+            className="px-2 py-1 rounded-lg border bg-white dark:bg-slate-800 text-xs"
+          />
+          <select
+            value={fullUserId}
+            onChange={(e) => { setFullUserId(e.target.value); setFullPage(1); }}
+            className="px-2 py-1 rounded-lg border bg-white dark:bg-slate-800 text-xs"
+          >
+            <option value="">كل الموظفين</option>
+            {fullEmployees.map((e) => (
+              <option key={e.id} value={e.id}>{e.full_name}</option>
+            ))}
+          </select>
+          <label className="flex items-center gap-1 font-bold cursor-pointer">
+            <input
+              type="checkbox"
+              checked={fullOnlyDisc}
+              onChange={(e) => { setFullOnlyDisc(e.target.checked); setFullPage(1); }}
+            />
+            اللي فيها فرق بس
+          </label>
+          <span className="text-[11px] text-slate-500 font-semibold">
+            {canReceive ? 'أنت شايف كل التسليمات' : 'أنت شايف تسليماتك بس'}
+          </span>
+        </div>
+        {fullHandovers.length === 0 ? (
+          <div className="text-slate-500 font-semibold">لا توجد تسليمات ورديات مطابقة — التسليم الكامل من بطاقة الوردية المفتوحة فوق.</div>
+        ) : (
+          <div className="space-y-1.5">
+            {fullHandovers.map((h) => (
+              <div
+                key={h.id}
+                className={`flex flex-wrap items-center gap-x-4 gap-y-1 p-2 rounded-xl border ${
+                  h.hasDiscrepancy
+                    ? 'border-rose-300 bg-rose-50 dark:bg-rose-900/20'
+                    : 'border-slate-200 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-800/30'
+                }`}
+              >
+                <div className="min-w-[210px]">
+                  <div className="font-bold">
+                    {h.handoverNumber} • {SHIFT_NAME_AR[h.shiftName] || h.shiftName} ({h.shiftNumber}) • {h.handoverDate}
+                  </div>
+                  <div className="text-[11px] text-slate-500">
+                    من {h.outgoingName} ← إلى {h.incomingName || `اعتماد مدير: ${h.managerApproverName || '—'}`}
+                  </div>
+                </div>
+                <div className="text-[11px] font-semibold">
+                  المتوقع {fmtMoney(h.totalExpected, h.baseCurrency)} • المعدود {fmtMoney(h.totalCounted, h.baseCurrency)}
+                </div>
+                {h.hasDiscrepancy ? (
+                  <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-700 font-extrabold text-[11px]">
+                    ⚠ فرق {fmtMoney(h.totalDiscrepancy, h.baseCurrency)}
+                    {h.discrepancyReason ? ` — ${h.discrepancyReason}` : ''}
+                  </span>
+                ) : (
+                  <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 font-extrabold text-[11px]">مطابق ✓</span>
+                )}
+                <button
+                  onClick={() => openSnapshot(h.id)}
+                  className="ms-auto px-2.5 py-1.5 rounded-lg bg-[#0d2a45] text-white font-bold text-[11px] cursor-pointer"
+                >
+                  عرض اللقطة
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+        {fullTotal > 10 && (
+          <div className="mt-2">
+            <Pagination
+              page={fullPage}
+              totalPages={Math.max(1, Math.ceil(fullTotal / 10))}
+              onPage={setFullPage}
+              total={fullTotal}
+              perPage={10}
+              lang={lang}
+            />
           </div>
         )}
       </div>
@@ -719,6 +894,39 @@ export const ShiftsPage: React.FC<ShiftsPageProps> = ({ lang, user, property, re
             void loadHandovers();
           }}
         />
+      )}
+
+
+      {/* Complete shift handover popup (migration 067) */}
+      {fullHandoverForm && current && (
+        <ShiftHandoverModal
+          currentUserId={user.id}
+          shiftId={current.id}
+          onClose={() => setFullHandoverForm(false)}
+          onDone={() => {
+            setMsg('تم تسليم الوردية الكامل وحفظ اللقطة في سجل تسليمات الورديات');
+            void loadFullHandovers();
+          }}
+        />
+      )}
+
+      {/* Frozen handover snapshot popup */}
+      {snapshotView && (
+        <div className="fixed inset-0 bg-black/55 z-50 flex items-center justify-center p-3" onClick={() => setSnapshotView(null)}>
+          <div
+            className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700 w-full max-w-3xl p-4 shadow-2xl text-xs max-h-[94vh] overflow-y-auto"
+            onClick={(e) => e.stopPropagation()}
+            dir="rtl"
+          >
+            <div className="flex items-center justify-between mb-2 no-print">
+              <div className="font-black text-sm">لقطة تسليم الوردية — ثابتة ما تتعدلش</div>
+              <button onClick={() => setSnapshotView(null)} className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <HandoverSnapshotView snapshot={snapshotView} />
+          </div>
+        </div>
       )}
 
       {/* Envelope */}

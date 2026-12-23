@@ -150,6 +150,13 @@ const FILES: PgMigrationFile[] = [
     name: 'schema-t.sql',
     ids: ['066'],
   },
+  {
+    // Migration 067 (shift handover snapshots) ships separately:
+    // the live cloud ledger holds 001-066, so 067 must apply alone.
+    file: 'schema-u.sql',
+    name: 'schema-u.sql',
+    ids: ['067'],
+  },
 ];
 
 export async function runPgMigrations(): Promise<string[]> {

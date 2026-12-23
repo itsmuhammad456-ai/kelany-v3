@@ -24,6 +24,12 @@ import {
   listHandovers,
   listShiftEmployees
 } from '../services/custodyService.ts';
+import {
+  buildHandoverPreview,
+  createShiftHandover,
+  getShiftHandover,
+  listShiftHandovers
+} from '../services/shiftHandoverService.ts';
 
 export const shiftRouter = Router();
 
@@ -277,6 +283,66 @@ shiftRouter.get('/shifts/handovers', requireAuth, requirePermission('shifts.view
 shiftRouter.get('/shifts/employees', requireAuth, requirePermission('shifts.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   res.json({ employees: await listShiftEmployees(db, req.user!.propertyId) });
+});
+
+
+// ------------------------------------------------- full shift handover
+// (migration 067, تسليم الورديات): end-of-shift receptionist→
+// receptionist record — per-container counted vs expected, pending
+// drawer payments, arrivals/departures, dues, rooms, open items,
+// two-sided password sign-off (or manager approval). Immutable
+// snapshot, one per shift. Registered BEFORE GET /shifts/:id so
+// 'full-handovers' is never read as a shift id. Permissions:
+// preview/create = shifts.open (own handover), history/detail =
+// shifts.view scoped in the service (own only; shifts.receive sees
+// all), enforced server-side with Arabic 403s.
+
+shiftRouter.get('/shifts/full-handovers', requireAuth, requirePermission('shifts.view'), async (req: AuthedRequest, res) => {
+  const db = getDb();
+  const q = req.query as Record<string, string>;
+  res.json(
+    await listShiftHandovers(db, req.user!.propertyId, req.user!, {
+      date: q.date || undefined,
+      userId: q.userId ? Number(q.userId) : undefined,
+      onlyDiscrepancy: q.onlyDiscrepancy === '1' || q.onlyDiscrepancy === 'true',
+      page: q.page ? Number(q.page) : undefined,
+      pageSize: q.pageSize ? Number(q.pageSize) : undefined
+    })
+  );
+});
+
+shiftRouter.get('/shifts/full-handovers/:handoverId', requireAuth, requirePermission('shifts.view'), async (req: AuthedRequest, res) => {
+  const db = getDb();
+  res.json(await getShiftHandover(db, req.user!.propertyId, req.user!, Number(req.params.handoverId)));
+});
+
+shiftRouter.get('/shifts/:id/handover-preview', requireAuth, requirePermission('shifts.open'), async (req: AuthedRequest, res) => {
+  const db = getDb();
+  res.json(await buildHandoverPreview(db, req.user!.propertyId, Number(req.params.id)));
+});
+
+shiftRouter.post('/shifts/:id/full-handover', requireAuth, requirePermission('shifts.open'), async (req: AuthedRequest, res) => {
+  const b = (req.body || {}) as Record<string, unknown>;
+  const out = await withTransaction(async () => {
+    const db = getDb();
+    return await createShiftHandover(db, req.user!.propertyId, req.user!, Number(req.params.id), {
+      counts: Array.isArray(b.counts)
+        ? (b.counts as Array<Record<string, unknown>>).map((c) => ({
+            containerId: Number(c.containerId),
+            counted: Number(c.counted)
+          }))
+        : [],
+      discrepancyReason: b.discrepancyReason ? String(b.discrepancyReason) : undefined,
+      notes: b.notes ? String(b.notes) : undefined,
+      openItems: Array.isArray(b.openItems) ? (b.openItems as unknown[]).map((x) => String(x)) : undefined,
+      outgoingPassword: String(b.outgoingPassword || ''),
+      incomingUserId: b.incomingUserId ? Number(b.incomingUserId) : null,
+      incomingPassword: b.incomingPassword ? String(b.incomingPassword) : undefined,
+      managerUserId: b.managerUserId ? Number(b.managerUserId) : null,
+      managerPassword: b.managerPassword ? String(b.managerPassword) : undefined
+    });
+  });
+  res.status(201).json(out);
 });
 
 shiftRouter.get('/shifts/:id', requireAuth, requirePermission('shifts.view'), async (req: AuthedRequest, res) => {

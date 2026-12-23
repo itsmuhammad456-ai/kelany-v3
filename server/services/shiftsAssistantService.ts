@@ -2,6 +2,7 @@ import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { getCurrentShift, type ShiftRow } from './shiftService.ts';
 import { listHandoversToday } from './custodyService.ts';
+import { latestShiftHandover } from './shiftHandoverService.ts';
 import { getEmployeeForUser } from './myBoardService.ts';
 import { formatDateAr } from './availabilityAssistantService.ts';
 import { formatDateISO } from '../utils/crypto.ts';
@@ -652,6 +653,23 @@ export async function getHandoverAnswer(
     for (const h of d.custody) {
       lines.push(`• ${h.fromName} سلّم لـ${h.toName} — ${h.containerName} (${h.amount} ${h.currency}) — ${h.statusAr}${h.acceptedBy ? `، وقبلها ${h.acceptedBy}` : ''}.`);
     }
+  }
+  // Complete shift handover (migration 067): latest frozen snapshot,
+  // scoped like the history page (own only without shifts.receive).
+  try {
+    const full = await latestShiftHandover(db, pid, user);
+    if (full) {
+      lines.push(
+        `آخر تسليم وردية كامل (${full.handoverNumber} — ${full.handoverDate}): من ${full.outgoingName} إلى ${full.incomingName || 'اعتماد مدير: ' + (full.managerApproverName || '—')} — المتوقع ${full.totalExpected} ${full.baseCurrency} والمعدود ${full.totalCounted}` +
+          (full.hasDiscrepancy
+            ? ` — ⚠ فرق ${full.totalDiscrepancy > 0 ? '+' : ''}${full.totalDiscrepancy} والسبب: ${full.discrepancyReason || 'غير مكتوب'}.`
+            : ' — مطابق بدون فروق ✓.')
+      );
+    } else {
+      lines.push('ولسه مفيش تسليم وردية كامل مسجل — بيتم من زر «تسليم الوردية الكامل» في صفحة الورديات أو مكتب الاستقبال: عدّ كل حاوية، سبب أي فرق، والمستلم يوقّع بكلمة سره.');
+    }
+  } catch {
+    // Snapshot table not migrated yet on an old DB — custody answer stands.
   }
   lines.push('التسليم والاستلام يتم من صفحة الورديات فقط.');
   return { answer: lines.join('\n'), rich, sources: shiftSources(d.date) };

@@ -13,6 +13,7 @@ import { ExchangeModal } from './frontdesk/ExchangeModal';
 import { CollectionReminderWindow } from '../components/reservations/CollectionReminderWindow';
 import { CollectionListModal } from '../components/reservations/CollectionListModal';
 import { HandoverTodayModal } from './frontdesk/HandoverTodayModal';
+import { ShiftHandoverModal } from './frontdesk/ShiftHandoverModal';
 import { CollectionsMonitor } from '../components/reservations/CollectionsMonitor';
 import type { CollectionsToday } from '../lib/collections';
 import { buildNeedsAttention } from '../lib/needsAttention';
@@ -49,7 +50,8 @@ export const FrontDeskPage: React.FC<{ lang: Lang; user: UserSession; property: 
   // replaced the old handover panel after its first verified live
   // receive (plan §7). The shift_handovers table + endpoints stay as
   // history; only the panel usage was removed here.
-  const [fdShift, setFdShift] = useState<{ number: string; name: string; status: string; pendingCount: number; pendingTotal: number } | null>(null);
+  const [fdShift, setFdShift] = useState<{ id: number; number: string; name: string; status: string; pendingCount: number; pendingTotal: number } | null>(null);
+  const [fullHandoverOpen, setFullHandoverOpen] = useState(false);
 
   const load = async () => {
     setLoadError('');
@@ -79,12 +81,13 @@ export const FrontDeskPage: React.FC<{ lang: Lang; user: UserSession; property: 
         const env = await apiFetch<{ operations: Array<{ status: string; direction: string; amount: number }> }>(`/api/shifts/${s.id}`);
         const pending = env.operations.filter((o) => o.status === 'PENDING');
         setFdShift({
+          id: s.id,
           number: s.shift_number, name: s.shift_name, status: s.status,
           pendingCount: pending.length,
           pendingTotal: pending.reduce((sum, o) => sum + (o.direction === 'OUTBOUND' ? -Number(o.amount || 0) : Number(o.amount || 0)), 0)
         });
       } catch {
-        setFdShift({ number: s.shift_number, name: s.shift_name, status: s.status, pendingCount: 0, pendingTotal: 0 });
+        setFdShift({ id: s.id, number: s.shift_number, name: s.shift_name, status: s.status, pendingCount: 0, pendingTotal: 0 });
       }
     } catch {
       setFdShift(null);
@@ -361,6 +364,14 @@ export const FrontDeskPage: React.FC<{ lang: Lang; user: UserSession; property: 
                     : (ar ? 'افتح وردية جديدة من صفحة الورديات' : 'Open a new shift from the Shifts page')}
               </div>
             </div>
+            {fdShift && (fdShift.status === 'OPEN' || fdShift.status === 'CLOSED') && user.permissions.includes('shifts.open') && (
+              <button
+                onClick={() => setFullHandoverOpen(true)}
+                className="shrink-0 px-2.5 py-1.5 rounded-lg bg-amber-500 text-slate-950 font-extrabold text-[11px] cursor-pointer"
+              >
+                تسليم الوردية
+              </button>
+            )}
             <button
               onClick={() => onNavigate?.('shifts')}
               className="shrink-0 px-2.5 py-1.5 rounded-lg bg-[#0d2a45] text-white font-bold text-[11px] cursor-pointer"
@@ -402,6 +413,17 @@ export const FrontDeskPage: React.FC<{ lang: Lang; user: UserSession; property: 
       {/* Custody handovers today (program item 18, GAP §18): the list
           behind the "تسليم العهدة" counter — same single source as the
           custody ledger; the footer button navigates to it. */}
+      {fullHandoverOpen && fdShift && (
+        <ShiftHandoverModal
+          currentUserId={user.id}
+          shiftId={fdShift.id}
+          onClose={() => setFullHandoverOpen(false)}
+          onDone={() => {
+            setMsg('تم تسليم الوردية الكامل وحفظ اللقطة');
+            load();
+          }}
+        />
+      )}
       <HandoverTodayModal
         open={handoverOpen}
         summary={board.handoversToday ?? { total: 0, completed: 0, pending: 0, handovers: [] }}
