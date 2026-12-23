@@ -116,7 +116,10 @@ export const PERMISSIONS_SEED = [
   // Advanced notifications (migration 038): VAPID push + routing.
   { code: 'notifications.manage', module: 'notifications', name_ar: 'إدارة إعدادات الإشعارات والتوجيه', name_en: 'Manage Notification Settings & Routing' },
   // Professional profit distribution (migration 043).
-  { code: 'profit_distribution.manage', module: 'accounting', name_ar: 'إدارة توزيع الأرباح والشركاء', name_en: 'Manage Profit Distribution & Partners' }
+  { code: 'profit_distribution.manage', module: 'accounting', name_ar: 'إدارة توزيع الأرباح والشركاء', name_en: 'Manage Profit Distribution & Partners' },
+  // Owner/partner periodic reports (migration 065) — SYSTEM_ADMIN +
+  // HOTEL_MANAGER only via the all-permissions maps above.
+  { code: 'owner_reports.view', module: 'accounting', name_ar: 'تقارير المالك والشركاء الدورية', name_en: 'Owner & Partner Periodic Reports' }
 ] as const;
 
 const ROLE_PERMISSION_MAP: Record<string, string[]> = {

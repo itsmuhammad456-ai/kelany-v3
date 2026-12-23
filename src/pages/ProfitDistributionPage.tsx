@@ -8,6 +8,7 @@ import {
   ModalShell, inputCls, btnNavy, btnGold, btnGhost, btnDanger, btnGreen, field,
   BlockedState, LoadError, errMessage, ContainerSelect, Chip
 } from '../components/HrShared';
+import { OwnerReportTab } from '../components/OwnerReportTab';
 import {
   DIST_STATUS_AR, DIST_STATUS_CLS,
   fetchOverview, fetchPeriods, fetchPartners, createPartnerApi, updatePartnerApi,
@@ -41,7 +42,8 @@ export const ProfitDistributionPage: React.FC<{
   const cur = property?.currency || 'EGP';
   const perms = user.permissions || [];
   const canManage = perms.includes('profit_distribution.manage');
-  const [tab, setTab] = useState<'distributions' | 'withdrawals' | 'partners'>('distributions');
+  const canOwnerReport = perms.includes('owner_reports.view');
+  const [tab, setTab] = useState<'distributions' | 'withdrawals' | 'partners' | 'owner_report'>('distributions');
   const [overview, setOverview] = useState<ProfitOverview | null>(null);
   const [distributions, setDistributions] = useState<Distribution[]>([]);
   const [withdrawals, setWithdrawals] = useState<Withdrawal[]>([]);
@@ -147,7 +149,8 @@ export const ProfitDistributionPage: React.FC<{
           [
             ['distributions', ar ? 'التوزيعات' : 'Distributions'],
             ['withdrawals', ar ? 'السحوبات' : 'Withdrawals'],
-            ['partners', ar ? 'الشركاء' : 'Partners']
+            ['partners', ar ? 'الشركاء' : 'Partners'],
+            ...(canOwnerReport ? [['owner_report', ar ? 'تقرير مالك/شريك' : 'Owner/Partner Report']] as const : [])
           ] as const
         ).map(([k, lbl]) => (
           <button
@@ -267,6 +270,10 @@ export const ProfitDistributionPage: React.FC<{
             );
           })}
         </div>
+      )}
+
+      {tab === 'owner_report' && canOwnerReport && (
+        <OwnerReportTab lang={lang} property={property} currency={cur} />
       )}
 
       {createOpen && (

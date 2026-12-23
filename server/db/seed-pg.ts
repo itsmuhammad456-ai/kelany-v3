@@ -1380,6 +1380,7 @@ export async function seedPgSkeleton(): Promise<void> {
     // Schema-c §5 permissions + grants (not in the frozen 042 seed).
     const extraPerms: Array<{ code: string; module: string; name_ar: string; name_en: string; roles: string[] }> = [
       { code: 'profit_distribution.manage', module: 'accounting', name_ar: 'إدارة توزيع الأرباح والشركاء', name_en: 'Manage Profit Distribution & Partners', roles: ['SYSTEM_ADMIN', 'HOTEL_MANAGER', 'ACCOUNTING_MANAGER', 'ACCOUNTANT'] },
+      { code: 'owner_reports.view', module: 'accounting', name_ar: 'تقارير المالك والشركاء الدورية', name_en: 'Owner & Partner Periodic Reports', roles: ['SYSTEM_ADMIN', 'HOTEL_MANAGER'] },
       { code: 'tours.settle', module: 'tours', name_ar: 'سداد شركات الرحلات', name_en: 'Settle Tour Suppliers', roles: ['SYSTEM_ADMIN', 'HOTEL_MANAGER', 'ACCOUNTING_MANAGER', 'TREASURER'] }
     ];
     for (const p of extraPerms) {

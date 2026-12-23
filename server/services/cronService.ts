@@ -3,6 +3,7 @@ import { runNotificationDigests } from './notificationDigests.ts';
 import { autoCheckoutOpenSessions } from './attendanceService.ts';
 import { processPushOutbox, type PushSender } from './pushService.ts';
 import { processTentativeDeadlines } from './reservationService.ts';
+import { ensureScheduledMonthlyOwnerReport } from './ownerReportService.ts';
 
 /**
  * Cron tick (Vercel batch 4) — the scheduled-work dispatcher for
@@ -65,6 +66,9 @@ export interface CronTickPropertyResult {
   tentativeWarned: number[];
   tentativeReleased: number[];
   tentativeBlockedByPayment: number[];
+  /** Scheduled owner monthly summary (migration 065): month ensured + created now. */
+  ownerReportMonth?: string;
+  ownerReportCreated?: boolean;
   error?: string;
 }
 
@@ -166,6 +170,22 @@ export async function runCronTick(db: Db, options: CronTickOptions = {}): Promis
       const digests = await runNotificationDigests(db, p.id, now);
       result.digestsCreated = digests.created;
       await recordRun(db, p.id, 'digests', cairoDate, digests.created.join(',') || 'none', now);
+
+      // Scheduled owner/partner monthly summary: ensure last month's
+      // stored snapshot exists (catch-up + idempotent unique key, so
+      // any tick cadence produces exactly one per month).
+      try {
+        const ownerReport = await ensureScheduledMonthlyOwnerReport(db, p.id, cairoDate);
+        result.ownerReportMonth = ownerReport.month;
+        result.ownerReportCreated = ownerReport.created;
+        await recordRun(
+          db, p.id, 'owner-monthly-report', ownerReport.month,
+          ownerReport.created ? 'created' : 'already-existed', now
+        );
+      } catch (err) {
+        // Pre-065 DB (table missing) must not fail the whole tick.
+        console.error(`[cron] owner monthly report failed for property ${p.id}:`, err instanceof Error ? err.message : err);
+      }
 
       const auto = await autoCheckoutOpenSessions(db, p.id, null, now);
       result.autoCheckoutClosed = auto.closed;

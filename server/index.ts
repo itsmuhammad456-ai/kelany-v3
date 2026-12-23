@@ -18,6 +18,7 @@ import { pmsRouter } from './routes/pmsRoutes.ts';
 import { financeRouter } from './routes/financeRoutes.ts';
 import { guestCreditRouter } from './routes/guestCreditRoutes.ts';
 import { profitDistributionRouter } from './routes/profitDistributionRoutes.ts';
+import { ownerReportRouter } from './routes/ownerReportRoutes.ts';
 import { containerAdminRouter } from './routes/containerAdminRoutes.ts';
 import { expenseRouter } from './routes/expenseRoutes.ts';
 import { channelRouter } from './routes/channelRoutes.ts';
@@ -109,6 +110,7 @@ export function buildApp() {
   app.use('/api', financeRouter);
   app.use('/api', guestCreditRouter);
   app.use('/api', profitDistributionRouter);
+  app.use('/api', ownerReportRouter);
   app.use('/api', expenseRouter);
   app.use('/api', channelRouter);
   app.use('/api', containerAdminRouter);

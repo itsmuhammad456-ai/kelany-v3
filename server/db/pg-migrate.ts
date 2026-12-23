@@ -137,6 +137,13 @@ const FILES: PgMigrationFile[] = [
     name: 'schema-r.sql',
     ids: ['064'],
   },
+  {
+    // Migration 065 (owner/partner periodic reports) ships separately:
+    // the live cloud ledger holds 001-064, so 065 must apply alone.
+    file: 'schema-s.sql',
+    name: 'schema-s.sql',
+    ids: ['065'],
+  },
 ];
 
 export async function runPgMigrations(): Promise<string[]> {

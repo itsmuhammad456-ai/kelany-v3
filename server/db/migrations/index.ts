@@ -62,6 +62,7 @@ import { migration061 } from './061_remove_qr_attendance.ts';
 import { migration062 } from './062_speed_indexes.ts';
 import { migration063 } from './063_training_mode.ts';
 import { migration064 } from './064_einvoice_eta_format.ts';
+import { migration065 } from './065_owner_reports.ts';
 
 export const ALL_MIGRATIONS = [
   migration001,
@@ -127,5 +128,6 @@ export const ALL_MIGRATIONS = [
   migration061,
   migration062,
   migration063,
-  migration064
+  migration064,
+  migration065
 ];
