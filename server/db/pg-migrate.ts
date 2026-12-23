@@ -165,6 +165,13 @@ const FILES: PgMigrationFile[] = [
     name: 'schema-v.sql',
     ids: ['068'],
   },
+  {
+    // Migration 069 (role-team scoping) ships separately:
+    // the live cloud ledger holds 001-068, so 069 must apply alone.
+    file: 'schema-w.sql',
+    name: 'schema-w.sql',
+    ids: ['069'],
+  },
 ];
 
 export async function runPgMigrations(): Promise<string[]> {
