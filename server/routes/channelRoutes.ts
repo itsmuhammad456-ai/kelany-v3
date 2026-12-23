@@ -369,7 +369,7 @@ channelRouter.get('/channels/sync-runs', requireAuth, requirePermission('reserva
 
 // ─── Settlements & payouts ─────────────────────────────────────────────────
 
-channelRouter.get('/channels/settlements', requireAuth, requirePermission('reservations.view'), async (req: AuthedRequest, res) => {
+channelRouter.get('/channels/settlements', requireAuth, requirePermission('reservations.view', 'accounting.view', 'profit_distribution.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const where = ['s.property_id = ?'];
@@ -385,7 +385,7 @@ channelRouter.get('/channels/settlements', requireAuth, requirePermission('reser
   res.json({ settlements });
 });
 
-channelRouter.get('/channels/settlements/:id', requireAuth, requirePermission('reservations.view'), async (req: AuthedRequest, res) => {
+channelRouter.get('/channels/settlements/:id', requireAuth, requirePermission('reservations.view', 'accounting.view', 'profit_distribution.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const id = Number(req.params.id);
