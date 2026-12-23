@@ -310,6 +310,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
     tentativeDeadlineAt: string | null;
     stayRooms: Array<{ stayId: number; roomNumber: string }>;
     total: number;
+    pending: number;
   } | null>(null);
   const [paymentOpen, setPaymentOpen] = useState(false);
   const [paymentDone, setPaymentDone] = useState(false);
@@ -1223,7 +1224,8 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
         stayRooms: (res.stays || [])
           .filter((st) => st.id)
           .map((st, i) => ({ stayId: Number(st.id), roomNumber: String(st.roomNumber || stays[i]?.roomNumber || '') })),
-        total: res.financials?.totalAmount ?? netTotal
+        total: res.financials?.totalAmount ?? netTotal,
+        pending: res.financials?.pendingApprovalAmount || 0
       });
       onCreated(res.bookingId, 'refresh');
     } catch (e: unknown) {
@@ -2296,7 +2298,8 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                 checkOutDate: stays.map(st => st.checkOutDate).sort().slice(-1)[0] || checkOut,
                 nights,
                 total: createdBooking.total,
-                paid: Math.max(0, createdBooking.total - createdBooking.guestDue),
+                paid: Math.max(0, createdBooking.total - createdBooking.guestDue - createdBooking.pending),
+                pending: createdBooking.pending,
                 due: createdBooking.guestDue,
                 currency: createdBooking.currency,
                 status: createdBooking.status,
@@ -2483,7 +2486,8 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
               checkOutDate: stays.map(st => st.checkOutDate).sort().slice(-1)[0] || checkOut,
               nights,
               total: createdBooking.total,
-              paid: Math.max(0, createdBooking.total - createdBooking.guestDue),
+              paid: Math.max(0, createdBooking.total - createdBooking.guestDue - createdBooking.pending),
+                pending: createdBooking.pending,
               due: createdBooking.guestDue,
               currency: createdBooking.currency,
               status: createdBooking.status,
