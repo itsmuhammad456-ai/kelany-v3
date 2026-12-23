@@ -47,6 +47,22 @@ import { getSetting } from '../services/fxService.ts';
 
 export const opsRouter = Router();
 
+// Role scoping (069): a department direct-payment container must be
+// active, base-currency (checked by caller) and either shared or
+// primary-owned by that department's box. Picking the main bank /
+// treasury wallet from laundry/tours is refused in Arabic.
+function assertDeptContainer(container: { is_active?: unknown; is_shared?: unknown; primary_box_id?: unknown; name_ar?: string } | null, deptBoxId: number | null, deptAr: string): void {
+  if (!container) return;
+  const active = container.is_active === true || Number(container.is_active) === 1;
+  if (!active) throw new ReservationError('CONTAINER_INACTIVE', 'الحاوية المختارة غير نشطة — اختر حاوية أخرى', 409);
+  const shared = container.is_shared === true || Number(container.is_shared) === 1;
+  if (!shared && deptBoxId && Number(container.primary_box_id || 0) !== Number(deptBoxId)) {
+    throw new ReservationError('CONTAINER_FORBIDDEN', `الحاوية «${container.name_ar || ''}» ليست من حاويات ${deptAr} — اختر النقدية المشتركة أو حاوية القسم`, 403);
+  }
+}
+const isManagerRole = (u: { roleCode?: string }) => u.roleCode === 'HOTEL_MANAGER' || u.roleCode === 'SYSTEM_ADMIN';
+
+
 // ===== EXPANDED BUFFET HELPERS (migration 012) =====
 // Open buffet due on guest folios, capped per booking at the folio's
 // own unpaid balance. A folio payment settles the WHOLE folio (room +
@@ -439,8 +455,8 @@ opsRouter.put('/fb/menu/:id/recipe', requireAuth, requirePermission('fb.manage')
     await db.prepare('DELETE FROM recipe_ingredients WHERE menu_item_id = ?').run(id);
     for (const ing of ingredients) {
       const inv = await db.prepare('SELECT id FROM inventory_items WHERE id = ? AND property_id = ?').get(Number(ing.inventoryItemId), pid);
-      if (!inv) throw new Error(`Inventory item ${ing.inventoryItemId} not found`);
-      if (Number(ing.quantity) <= 0) throw new Error('Ingredient quantity must be positive');
+      if (!inv) throw new ReservationError('VALIDATION_ERROR', 'صنف المخزون غير موجود — حدّث الصفحة', 400);
+      if (Number(ing.quantity) <= 0) throw new ReservationError('VALIDATION_ERROR', 'كمية المكوّن يجب أن تكون أكبر من صفر', 400);
       await db.prepare('INSERT INTO recipe_ingredients (menu_item_id, inventory_item_id, quantity) VALUES (?, ?, ?)').run(
         id,
         Number(ing.inventoryItemId),
@@ -749,7 +765,17 @@ opsRouter.post('/fb/cards/:bookingId/close', requireAuth, requirePermission('fb.
       .get(bookingId, pid) as { cnt: number }
   ).cnt;
   if (openCount === 0) {
-    res.status(400).json({ error: 'NO_OPEN_CARD', message: 'This booking has no open POS card to close' });
+    res.status(400).json({ error: 'NO_OPEN_CARD', message: 'لا يوجد كارت بوفيه مفتوح لهذا الحجز لإغلاقه' });
+    return;
+  }
+  const openRow = await db.prepare(
+    `SELECT COALESCE(SUM(total_amount - COALESCE((SELECT SUM(CASE WHEN p.direction='REFUND' THEN -p.amount ELSE p.amount END) FROM payments p WHERE p.pos_order_id=po.id AND p.property_id=? AND p.status='APPROVED' AND p.direction IN ('INBOUND','REFUND') AND p.gateway_status!='PENDING_GATEWAY'),0)),0) AS remaining
+     FROM pos_orders po WHERE booking_id=? AND property_id=? AND order_type='ROOM_CHARGE' AND is_archived=false AND payment_status!='VOIDED'`
+  ).get(pid, bookingId, pid) as { remaining: number };
+  const fin = await getBookingFinancialSummary(db, bookingId);
+  const cardRemaining = roundMoney(Math.min(Math.max(0, Number(openRow.remaining||0)), Math.max(0, fin.guestDue)));
+  if (cardRemaining > 0.01) {
+    res.status(409).json({ error: 'CARD_HAS_REMAINING', message: `لا يمكن إغلاق كارت البوفيه — ما زال عليه متبقٍ ${cardRemaining} ${fin.currency} — حصّل المتبقي أولاً`, remaining: cardRemaining });
     return;
   }
   await db.prepare(
@@ -795,7 +821,7 @@ opsRouter.post('/fb/credit-customers', requireAuth, requirePermission('fb.operat
     const pid = req.user!.propertyId;
     const { name, phone, notes, creditLimit } = req.body || {};
     const nameAr = String(name || '').trim();
-    if (!nameAr) throw new Error('اسم العميل مطلوب لفتح الكارت');
+    if (!nameAr) throw new ReservationError('VALIDATION_ERROR', 'اسم العميل مطلوب لفتح الكارت', 400);
     const limit = Math.max(0, roundMoney(Number(creditLimit || 0)));
     const r = await db
       .prepare(
@@ -874,12 +900,12 @@ opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('f
     const cc = await db.prepare("SELECT * FROM fb_credit_customers WHERE id = ? AND property_id = ?").get(customerId, pid) as
       | { id: number; name_ar: string; status: string }
       | undefined;
-    if (!cc) throw new Error('Credit card not found');
+    if (!cc) throw new ReservationError('VALIDATION_ERROR', 'كارت العميل غير موجود — حدّث الصفحة', 400);
     if (cc.status !== 'OPEN') {
       throw new ReservationError('CREDIT_CARD_CLOSED', 'هذا الكارت مغلق بالفعل — لا يمكن الدفع عليه', 409);
     }
     const amt = roundMoney(Number(amount || 0));
-    if (amt <= 0) throw new Error('المبلغ يجب أن يكون أكبر من صفر.');
+    if (amt <= 0) throw new ReservationError('VALIDATION_ERROR', 'المبلغ يجب أن يكون أكبر من صفر.', 400);
     const bal = await (await creditBalance(db, pid, customerId));
     if (amt > bal.remaining) {
       throw new ReservationError(
@@ -899,7 +925,7 @@ opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('f
         `SELECT id, order_number, total_amount, payment_status, is_archived FROM pos_orders
          WHERE id = ? AND property_id = ? AND credit_customer_id = ?`
       ).get(payOrderId, pid, customerId) as typeof payOrder;
-      if (!payOrder) throw new Error('Order not found on this credit card');
+      if (!payOrder) throw new ReservationError('VALIDATION_ERROR', 'الطلب غير موجود على هذا الكارت', 400);
       if (payOrder.payment_status === 'VOIDED') {
         throw new ReservationError('ORDER_VOIDED', 'هذا الطلب ملغى ولا يمكن الدفع عليه', 409);
       }
@@ -923,7 +949,7 @@ opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('f
     // source (buffet), never from the container's primary box.
     const fbBoxId = await getBoxIdByDepartment(db, pid, 'FB');
     const target = await resolveCashTarget(db, pid, { containerId, cashBoxId: fbBoxId ?? cashBoxId });
-    if (!target) throw new Error('اختر الحاوية أولاً — الدفع بيتم من حاوية.');
+    if (!target) throw new ReservationError('VALIDATION_ERROR', 'اختر الحاوية أولاً — الدفع بيتم من حاوية.', 400);
     const cb = target.box;
     const container = target.container;
     const cashName = container ? container.name_ar : cb.name_ar;
@@ -1025,7 +1051,7 @@ opsRouter.post('/fb/credit-customers/:id/close', requireAuth, requirePermission(
     const cc = await db.prepare("SELECT * FROM fb_credit_customers WHERE id = ? AND property_id = ?").get(customerId, pid) as
       | { id: number; name_ar: string; status: string }
       | undefined;
-    if (!cc) throw new Error('Credit card not found');
+    if (!cc) throw new ReservationError('VALIDATION_ERROR', 'كارت العميل غير موجود — حدّث الصفحة', 400);
     if (cc.status !== 'OPEN') {
       throw new ReservationError('CREDIT_CARD_CLOSED', 'هذا الكارت مغلق بالفعل', 409);
     }
@@ -1081,7 +1107,7 @@ opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), async
           const mi = await db.prepare('SELECT sale_price FROM menu_items WHERE id = ? AND property_id = ?').get(Number(line.menuItemId), pid) as
             | { sale_price: number }
             | undefined;
-          if (!mi) throw new Error('صنف القائمة غير موجود — حدّث القائمة واختر صنفًا تاني.');
+          if (!mi) throw new ReservationError('VALIDATION_ERROR', 'صنف القائمة غير موجود — حدّث القائمة واختر صنفًا تاني.', 400);
           subtotal = roundMoney(subtotal + Number(mi.sale_price || 0) * Number(line.quantity || 1));
         }
         if (disc > roundMoney(subtotal * 0.1)) {
@@ -1121,7 +1147,7 @@ opsRouter.post('/fb/orders/repeat', requireAuth, requirePermission('fb.operate')
   await runIdempotent(req, res, async (db: Db): Promise<{ statusCode: number; body: Record<string, unknown> }> => {
     const pid = req.user!.propertyId;
     const bookingId = Number((req.body as Record<string, unknown> | undefined)?.bookingId);
-    if (!bookingId) throw new Error('bookingId is required');
+    if (!bookingId) throw new ReservationError('VALIDATION_ERROR', 'اختر الحجز أولاً', 400);
     return await (await repeatLastFbOrder(db, pid, req.user!, bookingId));
   });
 });
@@ -1172,7 +1198,7 @@ opsRouter.patch('/fb/orders/:id', requireAuth, requirePermission('fb.operate'), 
     items?: Array<{ menuItemId: number; quantity: number }>;
     discountAmount?: number; discountReason?: string; applyTax?: boolean;
   };
-  if (!Array.isArray(items) || items.length === 0) throw new Error('أضف صنفًا واحدًا على الأقل للطلب.');
+  if (!Array.isArray(items) || items.length === 0) throw new ReservationError('VALIDATION_ERROR', 'أضف صنفًا واحدًا على الأقل للطلب.', 400);
   const isManager = req.user!.permissions.includes('fb.manage') || ['HOTEL_MANAGER', 'SYSTEM_ADMIN'].includes(req.user!.roleCode);
   // Linked payments block the edit (same rule as the void guard).
   const linkedPay = await db.prepare(
@@ -1193,7 +1219,7 @@ opsRouter.patch('/fb/orders/:id', requireAuth, requirePermission('fb.operate'), 
     const mi = await db.prepare('SELECT sale_price FROM menu_items WHERE id = ? AND property_id = ?').get(Number(line.menuItemId), pid) as
       | { sale_price: number }
       | undefined;
-    if (!mi) throw new Error('صنف القائمة غير موجود — حدّث القائمة واختر صنفًا تاني.');
+    if (!mi) throw new ReservationError('VALIDATION_ERROR', 'صنف القائمة غير موجود — حدّث القائمة واختر صنفًا تاني.', 400);
     previewSubtotal = roundMoney(previewSubtotal + mi.sale_price * Number(line.quantity || 1));
   }
   const previewDisc = discountAmount !== undefined ? roundMoney(Number(discountAmount || 0)) : Math.min(Number(order.discount_amount || 0), previewSubtotal);
@@ -1212,7 +1238,7 @@ opsRouter.patch('/fb/orders/:id', requireAuth, requirePermission('fb.operate'), 
 
   await runIdempotent(req, res, async (txDb: Db) => {
     const ord = await txDb.prepare('SELECT * FROM pos_orders WHERE id = ? AND property_id = ?').get(orderId, pid) as typeof order;
-    if (!ord || ord.payment_status === 'VOIDED') throw new Error('Order not found or voided');
+    if (!ord || ord.payment_status === 'VOIDED') throw new ReservationError('VALIDATION_ERROR', 'الطلب غير موجود أو ملغى', 400);
     const defaultWh = await txDb.prepare("SELECT id FROM warehouses WHERE property_id = ? AND department = 'FB' LIMIT 1").get(pid) as { id: number } | undefined;
     // 1. Restore the old deductions to their exact warehouses.
     const traced = await txDb
@@ -1247,9 +1273,9 @@ opsRouter.patch('/fb/orders/:id', requireAuth, requirePermission('fb.operate'), 
       const mi = await txDb.prepare('SELECT * FROM menu_items WHERE id = ? AND property_id = ?').get(Number(line.menuItemId), pid) as
         | { id: number; name_ar: string; sale_price: number; cost_price: number; warehouse_id: number | null; item_type: string; inventory_item_id: number | null; stock_qty_per_sale: number }
         | undefined;
-      if (!mi) throw new Error('صنف القائمة غير موجود — حدّث القائمة واختر صنفًا تاني.');
+      if (!mi) throw new ReservationError('VALIDATION_ERROR', 'صنف القائمة غير موجود — حدّث القائمة واختر صنفًا تاني.', 400);
       const qty = Number(line.quantity || 1);
-      if (qty <= 0) throw new Error('الكمية يجب أن تكون أكبر من صفر.');
+      if (qty <= 0) throw new ReservationError('VALIDATION_ERROR', 'الكمية يجب أن تكون أكبر من صفر.', 400);
       const lineTotal = roundMoney(mi.sale_price * qty);
       subtotal = roundMoney(subtotal + lineTotal);
       // Same recipe-link guard as creation: a recipe/stock item with
@@ -1279,8 +1305,8 @@ opsRouter.patch('/fb/orders/:id', requireAuth, requirePermission('fb.operate'), 
       resolvedLines.push({ menuItemId: mi.id, nameAr: mi.name_ar, qty, unitPrice: mi.sale_price, unitCost: roundMoney(computedCost / qty), lineTotal, whId });
     }
     const disc = discountAmount !== undefined ? roundMoney(Number(discountAmount || 0)) : roundMoney(Number(ord.discount_amount || 0));
-    if (disc < 0) throw new Error('الخصم لا يمكن أن يكون سالبًا.');
-    if (disc > subtotal) throw new Error('الخصم أكبر من إجمالي الطلب — قلّل الخصم.');
+    if (disc < 0) throw new ReservationError('VALIDATION_ERROR', 'الخصم لا يمكن أن يكون سالبًا.', 400);
+    if (disc > subtotal) throw new ReservationError('VALIDATION_ERROR', 'الخصم أكبر من إجمالي الطلب — قلّل الخصم.', 400);
     const discReason = String(discountReason !== undefined ? discountReason : ord.discount_reason || '').trim();
     if (disc > 0 && !discReason) {
       throw new ReservationError('DISCOUNT_REASON_REQUIRED', 'الخصم يحتاج سبباً — اكتب سبب الخصم قبل الحفظ', 400);
@@ -1500,14 +1526,14 @@ opsRouter.post('/fb/external-purchase', requireAuth, requirePermission('fb.opera
     const { menuItemId, description, supplierName, quantity, unitCost, cashBoxId, containerId } = req.body || {};
     const qty = Number(quantity || 1);
     const unit = roundMoney(Number(unitCost || 0));
-    if (qty <= 0 || unit <= 0) throw new Error('Quantity and unit cost must be positive');
+    if (qty <= 0 || unit <= 0) throw new ReservationError('VALIDATION_ERROR', 'الكمية وتكلفة الوحدة يجب أن تكونا أكبر من صفر', 400);
     const total = roundMoney(qty * unit);
     // Buffet flow: the cashier pays from the BUFFET box's portion of
     // the picked container (migration 023) — the box is derived from
     // the source (buffet), never from the container's primary box.
     const fbBoxId = await getBoxIdByDepartment(db, pid, 'FB');
     const target = await resolveCashTarget(db, pid, { containerId, cashBoxId: fbBoxId ?? cashBoxId });
-    if (!target) throw new Error('اختر الحاوية أولاً — الدفع بيتم من حاوية.');
+    if (!target) throw new ReservationError('VALIDATION_ERROR', 'اختر الحاوية أولاً — الدفع بيتم من حاوية.', 400);
     const cb = target.box;
     const container = target.container;
     const cashName = container ? container.name_ar : cb.name_ar;
@@ -1522,7 +1548,7 @@ opsRouter.post('/fb/external-purchase', requireAuth, requirePermission('fb.opera
       const mi = await db.prepare('SELECT name_ar FROM menu_items WHERE id = ? AND property_id = ?').get(Number(menuItemId), pid) as
         | { name_ar: string }
         | undefined;
-      if (!mi) throw new Error('صنف القائمة غير موجود — حدّث القائمة واختر صنفًا تاني.');
+      if (!mi) throw new ReservationError('VALIDATION_ERROR', 'صنف القائمة غير موجود — حدّث القائمة واختر صنفًا تاني.', 400);
       itemName = mi.name_ar;
       await db.prepare("UPDATE menu_items SET cost_price = ?, item_type = 'NON_STOCK' WHERE id = ?").run(unit, Number(menuItemId));
     }
@@ -1616,7 +1642,7 @@ opsRouter.post('/fb/orders/:id/pay', requireAuth, requirePermission('fb.operate'
     throw new ReservationError('ORDER_ARCHIVED', 'هذا الطلب مؤرشف (الكارت مغلق) ولا يمكن الدفع عليه', 409);
   }
   const amt = roundMoney(Number((req.body as Record<string, unknown>)?.amount || 0));
-  if (!(amt > 0)) throw new Error('المبلغ يجب أن يكون أكبر من صفر.');
+  if (!(amt > 0)) throw new ReservationError('VALIDATION_ERROR', 'المبلغ يجب أن يكون أكبر من صفر.', 400);
   const paidRow = await db.prepare(
     `SELECT COALESCE(SUM(CASE WHEN direction = 'REFUND' THEN -amount ELSE amount END), 0) AS t FROM payments
      WHERE pos_order_id = ? AND property_id = ? AND status = 'APPROVED' AND direction IN ('INBOUND', 'REFUND') AND gateway_status != 'PENDING_GATEWAY'`
@@ -1822,7 +1848,7 @@ opsRouter.post('/fb/orders/:id/refund', requireAuth, requirePermission('fb.opera
   // folio, so the refunded amount becomes due on the booking again
   // and is collected through the folio payment flow.
   const amt = roundMoney(Number((req.body as Record<string, unknown>)?.amount || 0));
-  if (!(amt > 0)) throw new Error('المبلغ يجب أن يكون أكبر من صفر.');
+  if (!(amt > 0)) throw new ReservationError('VALIDATION_ERROR', 'المبلغ يجب أن يكون أكبر من صفر.', 400);
   const reason = String((req.body as Record<string, unknown>)?.reason || '').trim();
   if (!reason) {
     throw new ReservationError('REFUND_REASON_REQUIRED', 'الاسترداد يحتاج سبباً — اكتب سبب الاسترداد قبل الحفظ', 400);
@@ -1947,7 +1973,7 @@ opsRouter.post('/fb/cards/:bookingId/pay', requireAuth, requirePermission('fb.op
     .filter((o) => o.remaining > 0);
   const cardRemaining = roundMoney(withRemaining.reduce((s, o) => s + o.remaining, 0));
   const amt = roundMoney(Number((req.body as Record<string, unknown>)?.amount || 0));
-  if (!(amt > 0)) throw new Error('المبلغ يجب أن يكون أكبر من صفر.');
+  if (!(amt > 0)) throw new ReservationError('VALIDATION_ERROR', 'المبلغ يجب أن يكون أكبر من صفر.', 400);
   if (cardRemaining <= 0) {
     throw new ReservationError('CARD_ALREADY_PAID', 'لا يوجد متبقي بوفيه على هذه البطاقة', 409);
   }
@@ -2103,8 +2129,8 @@ opsRouter.post('/fb/orders/:id/void', requireAuth, requirePermission('fb.operate
     const order = await db.prepare('SELECT * FROM pos_orders WHERE id = ? AND property_id = ?').get(orderId, pid) as
       | { id: number; order_number: string; payment_status: string; journal_entry_id: number | null; booking_id: number | null; total_amount: number; customer_name: string }
       | undefined;
-    if (!order) throw new Error('Order not found');
-    if (order.payment_status === 'VOIDED') throw new Error('Order is already voided');
+    if (!order) throw new ReservationError('VALIDATION_ERROR', 'الطلب غير موجود — حدّث الصفحة', 400);
+    if (order.payment_status === 'VOIDED') throw new ReservationError('VALIDATION_ERROR', 'الطلب ملغى بالفعل', 400);
 
     // P0-1 (Track 2): the void path NEVER looked at the order's
     // payments. A paid ROOM_CHARGE order could be voided — folio
@@ -2424,11 +2450,11 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
     const emp = await db.prepare('SELECT id, full_name FROM employees WHERE id = ? AND property_id = ? AND is_active = true').get(employeeId, pid) as
       | { id: number; full_name: string }
       | undefined;
-    if (!emp) throw new Error('Employee not found');
+    if (!emp) throw new ReservationError('VALIDATION_ERROR', 'الموظف غير موجود — حدّث الصفحة وحاول تاني', 400);
     const amt = roundMoney(Number(amount || 0));
-    if (amt <= 0) throw new Error('المبلغ يجب أن يكون أكبر من صفر.');
+    if (amt <= 0) throw new ReservationError('VALIDATION_ERROR', 'المبلغ يجب أن يكون أكبر من صفر.', 400);
     const bal = await (await staffBalance(db, pid, employeeId));
-    if (amt > bal.remaining) throw new Error(`Amount exceeds the staff remaining balance (${bal.remaining})`);
+    if (amt > bal.remaining) throw new ReservationError('VALIDATION_ERROR', `المبلغ أكبر من متبقي الموظف (${bal.remaining})`, 400);
     // P1-3 (Track 2): pay ONE staff order, linked via pos_order_id.
     const payOrderId = orderId ? Number(orderId) : null;
     let payOrder: { id: number; order_number: string; total_amount: number; payment_status: string; staff_pay_status: string; is_archived: number } | undefined;
@@ -2437,7 +2463,7 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
         `SELECT id, order_number, total_amount, payment_status, staff_pay_status, is_archived FROM pos_orders
          WHERE id = ? AND property_id = ? AND buyer_type = 'STAFF' AND staff_employee_id = ?`
       ).get(payOrderId, pid, employeeId) as typeof payOrder;
-      if (!payOrder) throw new Error('Order not found on this staff account');
+      if (!payOrder) throw new ReservationError('VALIDATION_ERROR', 'الطلب غير موجود على حساب هذا الموظف', 400);
       if (payOrder.payment_status === 'VOIDED') {
         throw new ReservationError('ORDER_VOIDED', 'هذا الطلب ملغى ولا يمكن الدفع عليه', 409);
       }
@@ -2461,7 +2487,7 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
     // the picked container (migration 023).
     const fbBoxId = await getBoxIdByDepartment(db, pid, 'FB');
     const target = await resolveCashTarget(db, pid, { containerId, cashBoxId: fbBoxId ?? cashBoxId });
-    if (!target) throw new Error('اختر الحاوية أولاً — الدفع بيتم من حاوية.');
+    if (!target) throw new ReservationError('VALIDATION_ERROR', 'اختر الحاوية أولاً — الدفع بيتم من حاوية.', 400);
     const cb = target.box;
     const container = target.container;
     const cashName = container ? container.name_ar : cb.name_ar;
@@ -2571,7 +2597,7 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
 // (SALARY_PAYABLE), credit Staff AR — no cash moves. One balanced
 // journal entry per employee, one settlement row per employee.
 opsRouter.post('/fb/staff/settle', requireAuth, requirePermission('fb.operate'), async (req: AuthedRequest, res) => {
-  await runIdempotent(req, res, async (db: Db) => {
+  await runIdempotent(req, res, async (db: Db): Promise<{ statusCode?: number; body: any }> => {
     const pid = req.user!.propertyId;
     const { employeeId, mode, cashBoxId, containerId, periodStart, periodEnd } = req.body || {};
     const settleMode = mode === 'PAYROLL' ? 'PAYROLL' : 'CASH';
@@ -2583,7 +2609,7 @@ opsRouter.post('/fb/staff/settle', requireAuth, requirePermission('fb.operate'),
       const emp = await db.prepare('SELECT id, full_name FROM employees WHERE id = ? AND property_id = ? AND is_active = true').get(Number(employeeId), pid) as
         | { id: number; full_name: string }
         | undefined;
-      if (!emp) throw new Error('Employee not found');
+      if (!emp) throw new ReservationError('VALIDATION_ERROR', 'الموظف غير موجود — حدّث الصفحة وحاول تاني', 400);
       targets = [emp];
     } else {
       targets = await db.prepare('SELECT id, full_name FROM employees WHERE property_id = ? AND is_active = true ORDER BY full_name').all(pid) as Array<{
@@ -2592,6 +2618,21 @@ opsRouter.post('/fb/staff/settle', requireAuth, requirePermission('fb.operate'),
       }>;
     }
 
+    if (settleMode === 'PAYROLL' && !isManagerRole(req.user!)) {
+      const items: Array<{employeeId:number;name:string;amount:number}> = [];
+      for (const emp of targets) { const bal = await staffBalance(db, pid, emp.id); if (bal.remaining > 0) items.push({employeeId: emp.id, name: emp.full_name, amount: bal.remaining}); }
+      if (items.length === 0) return { body: { ok: true, settled: [], totalSettled: 0 } };
+      const total = roundMoney(items.reduce((x,i)=>x+i.amount,0));
+      const dup = await db.prepare(`SELECT id FROM approval_requests WHERE property_id=? AND operation_type='FB_STAFF_PAYROLL_SETTLE' AND status='PENDING_APPROVAL' AND entity_id=?`).get(pid, items.map(i=>i.employeeId).join(','));
+      if (dup) throw new ReservationError('APPROVAL_PENDING', 'يوجد طلب اعتماد معلّق بالفعل لتسوية بوفيه هؤلاء الموظفين من الراتب — انتظر قرار المدير', 409);
+      const approval = await createApprovalRequest(db, {
+        propertyId: pid, operationType: 'FB_STAFF_PAYROLL_SETTLE', entityType: 'STAFF_BUFFET', entityId: items.map(i=>i.employeeId).join(','),
+        amount: total, currency: await getBaseCurrency(db, pid),
+        reason: `خصم بوفيه من رواتب ${items.length} موظف بقيمة ${total} — يحتاج اعتماد المدير`,
+        payload: { items, periodStart: start, periodEnd: end }, requestedBy: req.user!.id
+      });
+      return { statusCode: 202, body: { ok: true, pendingApproval: true, approvalRequestId: approval.id, requestNumber: approval.requestNumber, totalSettled: 0, message: 'أُرسل طلب خصم البوفيه من الراتب لاعتماد المدير — لم يُخصم شيء بعد' } };
+    }
     // The user picks a CONTAINER for cash settlement; the box is the
     // BUFFET box (migration 023) — the settlement collects buffet
     // money, so it lands in the FB portion of the container.
@@ -2599,7 +2640,7 @@ opsRouter.post('/fb/staff/settle', requireAuth, requirePermission('fb.operate'),
     if (settleMode === 'CASH') {
       const cbId = await getBoxIdByDepartment(db, pid, 'FB') ?? (cashBoxId ? Number(cashBoxId) : null);
       cashTarget = await resolveCashTarget(db, pid, { containerId, cashBoxId: cbId });
-      if (!cashTarget) throw new Error('اختر الحاوية أولاً لإتمام التسوية النقدية.');
+      if (!cashTarget) throw new ReservationError('VALIDATION_ERROR', 'اختر الحاوية أولاً لإتمام التسوية النقدية.', 400);
       if (cashTarget.container) await assertContainerCurrency(db, pid, cashTarget.container, await getBaseCurrency(db, pid));
       else await assertCashBoxBaseCurrency(db, pid, cashTarget.box);
     }
@@ -2775,7 +2816,8 @@ opsRouter.get('/fb/treasury', requireAuth, requirePermission('fb.view'), async (
   );
   const fxUnconvertedCurrencies = [...new Set([...openRoomBuffet.fxUnconvertedCurrencies, ...hotelDueFxUnconverted])].sort();
 
-  const settlements = await db
+  const canTreasury = req.user!.permissions.some((x:string)=>['cash.view','accounting.view','reports.view','fb.manage'].includes(x)) || isManagerRole(req.user!);
+  const settlements = canTreasury ? await db
     .prepare(
       `SELECT fs.*, cb1.name_ar AS from_name_ar, cb2.name_ar AS to_name_ar
        FROM fb_settlements fs
@@ -2783,15 +2825,15 @@ opsRouter.get('/fb/treasury', requireAuth, requirePermission('fb.view'), async (
        JOIN cash_boxes cb2 ON cb2.id = fs.to_box_id
        WHERE fs.property_id = ? ORDER BY fs.id DESC LIMIT 20`
     )
-    .all(pid);
+    .all(pid) : [];
   res.json({
     buffetWallet: buffetWallet ? { id: buffetWallet.id, code: buffetWallet.code, nameAr: buffetWallet.name_ar, balance: buffetWallet.current_balance, currency: buffetWallet.currency } : null,
-    hotelTreasury: hotelTreasury ? { id: hotelTreasury.id, code: hotelTreasury.code, nameAr: hotelTreasury.name_ar, balance: hotelTreasury.current_balance, currency: hotelTreasury.currency } : null,
+    hotelTreasury: canTreasury && hotelTreasury ? { id: hotelTreasury.id, code: hotelTreasury.code, nameAr: hotelTreasury.name_ar, balance: hotelTreasury.current_balance, currency: hotelTreasury.currency } : null,
     buffetDue,
     staffDue: roundMoney(Math.max(0, Number(staffDue.due || 0))),
     openRoomBuffet: roundMoney(openRoomBuffet.due),
     creditDue,
-    hotelDue,
+    hotelDue: canTreasury ? hotelDue : null,
     // Currencies with no stored FX rate: their dues were EXCLUDED from
     // hotelDue / capped buffet figures above — warn in the UI, never
     // show them converted 1:1.
@@ -2804,13 +2846,15 @@ opsRouter.post('/fb/settlement', requireAuth, requirePermission('fb.operate'), a
   await runIdempotent(req, res, async (db: Db) => {
     const pid = req.user!.propertyId;
     const { fromBoxId, toBoxId, amount, notes } = req.body || {};
-    const fromId =
-      fromBoxId ?? (await db.prepare("SELECT id FROM cash_boxes WHERE property_id = ? AND code = 'CB-FB'").get(pid) as { id: number } | undefined)?.id;
-    const toId =
-      toBoxId ?? (await db.prepare("SELECT id FROM cash_boxes WHERE property_id = ? AND code = 'CB-MAIN'").get(pid) as { id: number } | undefined)?.id;
+    const fbBox = await db.prepare("SELECT id FROM cash_boxes WHERE property_id = ? AND code = 'CB-FB'").get(pid) as { id: number } | undefined;
+    const mainBox = await db.prepare("SELECT id FROM cash_boxes WHERE property_id = ? AND code = 'CB-MAIN'").get(pid) as { id: number } | undefined;
+    const fromId = fbBox?.id; const toId = mainBox?.id;
+    if ((fromBoxId && Number(fromBoxId) !== Number(fromId)) || (toBoxId && Number(toBoxId) !== Number(toId))) {
+      throw new ReservationError('SETTLEMENT_BOX_FORBIDDEN', 'تسوية البوفيه من خزنة البوفيه إلى خزينة الفندق الرئيسية فقط — لا يمكن اختيار خزنة أخرى', 403);
+    }
     const amt = roundMoney(Number(amount || 0));
-    if (amt <= 0 || !fromId || !toId || Number(fromId) === Number(toId)) {
-      throw new Error('Valid positive amount and two distinct cash boxes required');
+    if (amt <= 0 || !fromId || !toId) {
+      throw new ReservationError('VALIDATION_ERROR', 'أدخل مبلغ تسوية أكبر من صفر — التسوية من خزنة البوفيه إلى الخزينة الرئيسية', 400);
     }
     const fromBox = await db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(Number(fromId), pid) as
       | { id: number; account_id: number; current_balance: number; name_ar: string; currency: string }
@@ -2818,7 +2862,7 @@ opsRouter.post('/fb/settlement', requireAuth, requirePermission('fb.operate'), a
     const toBox = await db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(Number(toId), pid) as
       | { id: number; account_id: number; current_balance: number; name_ar: string; currency: string }
       | undefined;
-    if (!fromBox || !toBox) throw new Error('Cash box not found');
+    if (!fromBox || !toBox) throw new ReservationError('VALIDATION_ERROR', 'الخزنة غير موجودة — راجع إعدادات الخزائن', 400);
     if (fromBox.currency !== toBox.currency) {
       throw new ReservationError(
         'CURRENCY_MISMATCH',
@@ -3370,7 +3414,7 @@ opsRouter.post('/fb/stock-count', requireAuth, requirePermission('fb.operate'), 
     const pid = req.user!.propertyId;
     const { itemId, warehouseId, countedQty, notes } = req.body || {};
     const counted = Number(countedQty);
-    if (!Number.isFinite(counted) || counted < 0) throw new Error('Counted quantity must be a non-negative number');
+    if (!Number.isFinite(counted) || counted < 0) throw new ReservationError('VALIDATION_ERROR', 'الكمية المعدودة يجب أن تكون رقمًا صفرًا أو أكبر', 400);
     const bal = await db.prepare('SELECT quantity FROM stock_balances WHERE warehouse_id = ? AND item_id = ?').get(Number(warehouseId), Number(itemId)) as
       | { quantity: number }
       | undefined;
@@ -3438,8 +3482,8 @@ opsRouter.post('/fb/stock-count/:id/apply', requireAuth, requirePermission('fb.o
     const c = await db.prepare('SELECT * FROM fb_stock_counts WHERE id = ? AND property_id = ?').get(Number(req.params.id), pid) as
       | { id: number; item_id: number; warehouse_id: number; difference: number; status: string; counted_qty: number; system_qty: number }
       | undefined;
-    if (!c) throw new Error('Stock count not found');
-    if (c.status !== 'PENDING') throw new Error('Stock count is already decided');
+    if (!c) throw new ReservationError('VALIDATION_ERROR', 'جرد المخزون غير موجود', 400);
+    if (c.status !== 'PENDING') throw new ReservationError('VALIDATION_ERROR', 'تم البت في هذا الجرد بالفعل', 400);
     if (c.difference !== 0) {
       await recordStockMovement(db, {
         propertyId: pid,
@@ -3555,7 +3599,7 @@ opsRouter.post('/fb/shift/close', requireAuth, requirePermission('fb.operate'), 
     const shift = await db.prepare("SELECT * FROM fb_shifts WHERE property_id = ? AND status = 'OPEN' ORDER BY id DESC LIMIT 1").get(pid) as
       | { id: number; opened_at: string; opening_cash: number; cash_box_id: number | null }
       | undefined;
-    if (!shift) throw new Error('No open buffet shift');
+    if (!shift) throw new ReservationError('VALIDATION_ERROR', 'لا توجد وردية بوفيه مفتوحة', 400);
     const { countedCash } = req.body || {};
     const counted = roundMoney(Number(countedCash || 0));
     // Cash in/out during the shift, in the shift window. When the shift
@@ -3754,21 +3798,21 @@ function validLaundryMoney(v: unknown): v is number {
   return typeof v === 'number' && Number.isFinite(v) && v >= 0;
 }
 
-opsRouter.post('/laundry/services', requireAuth, requirePermission('laundry.operate'), async (req: AuthedRequest, res) => {
+opsRouter.post('/laundry/services', requireAuth, requirePermission('laundry.manage'), async (req: AuthedRequest, res) => {
   await runIdempotent(req, res, async (db: Db): Promise<{ statusCode?: number; body: { ok?: boolean; serviceId?: number; code?: string; error?: string; message?: string } }> => {
     const pid = req.user!.propertyId;
     const { code, nameAr, nameEn, price, costEstimate } = req.body || {};
     const name_ar = typeof nameAr === 'string' ? nameAr.trim() : '';
-    if (!name_ar) throw new Error('Service name (Arabic) is required');
-    if (!validLaundryMoney(price)) throw new Error('Price must be a number >= 0');
+    if (!name_ar) throw new ReservationError('VALIDATION_ERROR', 'اسم خدمة اللاندري بالعربي مطلوب', 400);
+    if (!validLaundryMoney(price)) throw new ReservationError('VALIDATION_ERROR', 'السعر يجب أن يكون رقمًا صفرًا أو أكبر', 400);
     const cost_estimate = costEstimate === undefined ? 0 : costEstimate;
-    if (!validLaundryMoney(cost_estimate)) throw new Error('Cost estimate must be a number >= 0');
+    if (!validLaundryMoney(cost_estimate)) throw new ReservationError('VALIDATION_ERROR', 'التكلفة التقديرية يجب أن تكون رقمًا صفرًا أو أكبر', 400);
     const finalCode =
       typeof code === 'string' && code.trim() ? code.trim().toUpperCase() : await nextLaundryServiceCode(db, pid);
-    if (!/^[A-Z0-9-]+$/.test(finalCode)) throw new Error('Service code must be letters, digits and dashes only');
+    if (!/^[A-Z0-9-]+$/.test(finalCode)) throw new ReservationError('VALIDATION_ERROR', 'كود الخدمة حروف وأرقام وشرطات فقط', 400);
     const dup = await db.prepare('SELECT id FROM laundry_services WHERE property_id = ? AND code = ?').get(pid, finalCode);
     if (dup) {
-      return { statusCode: 409, body: { error: 'DUPLICATE_CODE', message: `Laundry service code already exists: ${finalCode}` } };
+      return { statusCode: 409, body: { error: 'DUPLICATE_CODE', message: `كود خدمة اللاندري موجود بالفعل: ${finalCode}` } };
     }
     const ins = await db
       .prepare(
@@ -3791,14 +3835,14 @@ opsRouter.post('/laundry/services', requireAuth, requirePermission('laundry.oper
   });
 });
 
-opsRouter.patch('/laundry/services/:id', requireAuth, requirePermission('laundry.operate'), async (req: AuthedRequest, res) => {
+opsRouter.patch('/laundry/services/:id', requireAuth, requirePermission('laundry.manage'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const svc = await db.prepare('SELECT * FROM laundry_services WHERE id = ? AND property_id = ?').get(Number(req.params.id), pid) as
     | { id: number; code: string; name_ar: string; name_en: string; price: number; cost_estimate: number }
     | undefined;
   if (!svc) {
-    res.status(404).json({ error: 'NOT_FOUND', message: 'Laundry service not found' });
+    res.status(404).json({ error: 'NOT_FOUND', message: 'خدمة اللاندري غير موجودة' });
     return;
   }
   // The code is the stable key printed on old orders — immutable.
@@ -3809,7 +3853,7 @@ opsRouter.patch('/laundry/services/:id', requireAuth, requirePermission('laundry
   if (nameAr !== undefined) {
     const v = typeof nameAr === 'string' ? nameAr.trim() : '';
     if (!v) {
-      res.status(400).json({ error: 'INVALID_NAME', message: 'Service name (Arabic) is required' });
+      res.status(400).json({ error: 'INVALID_NAME', message: 'اسم خدمة اللاندري بالعربي مطلوب' });
       return;
     }
     updates.push('name_ar = ?');
@@ -3823,7 +3867,7 @@ opsRouter.patch('/laundry/services/:id', requireAuth, requirePermission('laundry
   }
   if (price !== undefined) {
     if (!validLaundryMoney(price)) {
-      res.status(400).json({ error: 'INVALID_PRICE', message: 'Price must be a number >= 0' });
+      res.status(400).json({ error: 'INVALID_PRICE', message: 'السعر يجب أن يكون رقمًا صفرًا أو أكبر' });
       return;
     }
     updates.push('price = ?');
@@ -3832,7 +3876,7 @@ opsRouter.patch('/laundry/services/:id', requireAuth, requirePermission('laundry
   }
   if (costEstimate !== undefined) {
     if (!validLaundryMoney(costEstimate)) {
-      res.status(400).json({ error: 'INVALID_COST', message: 'Cost estimate must be a number >= 0' });
+      res.status(400).json({ error: 'INVALID_COST', message: 'التكلفة التقديرية يجب أن تكون رقمًا صفرًا أو أكبر' });
       return;
     }
     updates.push('cost_estimate = ?');
@@ -3840,7 +3884,7 @@ opsRouter.patch('/laundry/services/:id', requireAuth, requirePermission('laundry
     after.cost_estimate = costEstimate;
   }
   if (updates.length === 0) {
-    res.status(400).json({ error: 'NO_CHANGES', message: 'Nothing to update' });
+    res.status(400).json({ error: 'NO_CHANGES', message: 'لا توجد تعديلات للحفظ' });
     return;
   }
   await db.prepare(`UPDATE laundry_services SET ${updates.join(', ')} WHERE id = ?`).run(...vals, svc.id);
@@ -3859,21 +3903,21 @@ opsRouter.patch('/laundry/services/:id', requireAuth, requirePermission('laundry
   res.json({ ok: true });
 });
 
-opsRouter.delete('/laundry/services/:id', requireAuth, requirePermission('laundry.operate'), async (req: AuthedRequest, res) => {
+opsRouter.delete('/laundry/services/:id', requireAuth, requirePermission('laundry.manage'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const svc = await db.prepare('SELECT * FROM laundry_services WHERE id = ? AND property_id = ?').get(Number(req.params.id), pid) as
     | { id: number; code: string; name_ar: string; price: number }
     | undefined;
   if (!svc) {
-    res.status(404).json({ error: 'NOT_FOUND', message: 'Laundry service not found' });
+    res.status(404).json({ error: 'NOT_FOUND', message: 'خدمة اللاندري غير موجودة' });
     return;
   }
   const used = await db.prepare('SELECT COUNT(*) AS n FROM laundry_order_items WHERE laundry_service_id = ?').get(svc.id) as { n: number };
   if (used.n > 0) {
     res.status(409).json({
       error: 'LAUNDRY_SERVICE_IN_USE',
-      message: `Service ${svc.code} is used in ${used.n} order(s) and cannot be deleted — edit its name or price instead`
+      message: `الخدمة ${svc.code} مستخدمة في ${used.n} طلب ولا يمكن حذفها — عدّل اسمها أو سعرها بدلاً من الحذف`
     });
     return;
   }
@@ -3892,6 +3936,14 @@ opsRouter.delete('/laundry/services/:id', requireAuth, requirePermission('laundr
   res.json({ ok: true });
 });
 
+opsRouter.get('/laundry/in-house', requireAuth, requirePermission('laundry.view'), async (req: AuthedRequest, res) => {
+  const rows = await getDb().prepare(
+    `SELECT b.id AS booking_id, b.booking_number, s.id AS stay_id, r.room_number, g.full_name_ar AS guest_name_ar, s.check_in_date, s.check_out_date
+     FROM stays s JOIN bookings b ON b.id=s.booking_id JOIN rooms r ON r.id=s.room_id LEFT JOIN guests g ON g.id=b.primary_guest_id
+     WHERE b.property_id=? AND s.status='CHECKED_IN' ORDER BY r.room_number LIMIT 200`
+  ).all(req.user!.propertyId);
+  res.json({ inHouse: rows });
+});
 opsRouter.get('/laundry/orders', requireAuth, requirePermission('laundry.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const orders = await db
@@ -3915,12 +3967,13 @@ opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operat
   await runIdempotent(req, res, async (db: Db) => {
     const pid = req.user!.propertyId;
     const { bookingId, stayId, expectedDeliveryDate, billingMode, items } = req.body || {};
-    if (!Array.isArray(items) || items.length === 0) throw new Error('Laundry items required');
+    if (!Array.isArray(items) || items.length === 0) throw new ReservationError('VALIDATION_ERROR', 'أضف صنف لاندري واحدًا على الأقل', 400);
+    if (items.length > 50) throw new ReservationError('VALIDATION_ERROR', 'عدد أصناف اللاندري كبير جدًا — الحد الأقصى 50 صنفًا في الطلب', 400);
     // A ROOM_CHARGE order must have a booking to charge — otherwise the
     // folio charge would have nowhere to go and the journal would debit
     // Guest AR with no guest attached.
     if ((billingMode || 'ROOM_CHARGE') !== 'DIRECT_PAYMENT' && !bookingId) {
-      throw new Error('A booking is required for room-charge laundry');
+      throw new ReservationError('VALIDATION_ERROR', 'اختر حجز النزيل أولاً لإضافة اللاندري على الفاتورة', 400);
     }
     // Derive guest + room from the booking when the caller did not pass
     // them (the old UI only sent bookingId, so room/guest stayed NULL and
@@ -3929,10 +3982,23 @@ opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operat
     let lndBookingNumber = '';
     let lndBookingCurrency = '';
     if (bookingId) {
-      const bk = await db.prepare('SELECT primary_guest_id, booking_number, currency FROM bookings WHERE id = ? AND property_id = ?').get(Number(bookingId), pid) as
-        | { primary_guest_id: number; booking_number: string; currency: string }
+      const bk = await db.prepare('SELECT primary_guest_id, booking_number, currency, status FROM bookings WHERE id = ? AND property_id = ?').get(Number(bookingId), pid) as
+        | { primary_guest_id: number; booking_number: string; currency: string; status: string }
         | undefined;
-      if (!bk) throw new Error('Booking not found');
+      if (!bk) throw new ReservationError('VALIDATION_ERROR', 'الحجز غير موجود — حدّث الصفحة وحاول تاني', 400);
+      if ((billingMode || 'ROOM_CHARGE') !== 'DIRECT_PAYMENT' && !['CHECKED_IN','CONFIRMED','PARTIAL_IN'].includes(bk.status)) {
+        throw new ReservationError('BOOKING_NOT_IN_HOUSE', 'لا يمكن إضافة لاندري على حجز غير مقيم أو منتهٍ — اختر نزيلًا مقيمًا', 409);
+      }
+      if (guestId && Number(guestId) !== Number(bk.primary_guest_id)) {
+        const stayGuest = await db.prepare('SELECT id FROM stays WHERE booking_id=? AND guest_id=? LIMIT 1').get(Number(bookingId), Number(guestId));
+        if (!stayGuest) throw new ReservationError('GUEST_MISMATCH', 'الضيف المختار لا يطابق هذا الحجز — راجع النزيل والغرفة', 409);
+      }
+      if (stayId) {
+        const st = await db.prepare('SELECT room_id, status FROM stays WHERE id=? AND booking_id=?').get(Number(stayId), Number(bookingId)) as {room_id:number;status:string}|undefined;
+        if (!st) throw new ReservationError('STAY_MISMATCH', 'الإقامة المختارة لا تخص هذا الحجز', 409);
+        if (roomId && Number(roomId) !== Number(st.room_id)) throw new ReservationError('ROOM_MISMATCH', 'الغرفة المختارة لا تطابق إقامة النزيل', 409);
+        roomId = st.room_id;
+      }
       lndBookingNumber = bk.booking_number;
       lndBookingCurrency = bk.currency;
       if (!guestId) guestId = bk.primary_guest_id;
@@ -3953,8 +4019,9 @@ opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operat
       const svc = await db.prepare('SELECT * FROM laundry_services WHERE id = ? AND property_id = ?').get(Number(it.serviceId), pid) as
         | { id: number; name_ar: string; price: number; cost_estimate: number }
         | undefined;
-      if (!svc) throw new Error('Laundry service not found');
-      const qty = Number(it.quantity || 1);
+      if (!svc) throw new ReservationError('VALIDATION_ERROR', 'خدمة اللاندري غير موجودة — حدّث الصفحة', 400);
+      const qty = Number(it.quantity ?? 1);
+      if (!Number.isInteger(qty) || qty < 1 || qty > 100) throw new ReservationError('INVALID_QUANTITY', 'كمية كل صنف لاندري يجب أن تكون عددًا صحيحًا من 1 إلى 100', 400);
       const lt = roundMoney(svc.price * qty);
       totalAmount = roundMoney(totalAmount + lt);
       totalCost = roundMoney(totalCost + svc.cost_estimate * qty);
@@ -3975,7 +4042,8 @@ opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operat
       // front-desk drawer the old CASH_FRONT_DESK default resolved.
       const laundryBoxId = await getBoxIdByDepartment(db, pid, 'LAUNDRY');
       laundryTarget = await resolveCashTarget(db, pid, { containerId, cashBoxId: laundryBoxId ?? cashBoxId });
-      if (!laundryTarget) throw new Error('A cash box is required for direct-payment laundry');
+      if (!laundryTarget) throw new ReservationError('VALIDATION_ERROR', 'اختر الحاوية أولاً لتحصيل اللاندري نقدًا', 400);
+      assertDeptContainer(laundryTarget.container, laundryBoxId, 'اللاندري');
       if (laundryTarget.container) await assertContainerCurrency(db, pid, laundryTarget.container, await getBaseCurrency(db, pid));
       else await assertCashBoxBaseCurrency(db, pid, laundryTarget.box);
     }
@@ -4114,7 +4182,7 @@ opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operat
 
 opsRouter.patch('/laundry/orders/:id/status', requireAuth, requirePermission('laundry.operate'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  const { status, incidentNotes } = req.body || {};
+  const { status, incidentNotes, reason, cancelReason } = req.body || {};
   // Physical pipeline: RECEIVED (استلام) -> PROCESSING (قيد الغسيل) ->
   // READY (جاهز) -> DELIVERED (تم التسليم). CANCELLED is allowed from any
   // step before delivery. Steps only move forward — a delivered order can
@@ -4129,18 +4197,57 @@ opsRouter.patch('/laundry/orders/:id/status', requireAuth, requirePermission('la
     CANCELLED: []
   };
   if (!ALLOWED.includes(status)) {
-    res.status(400).json({ error: 'INVALID_STATUS', message: `Unknown laundry status: ${status}` });
+    res.status(400).json({ error: 'INVALID_STATUS', message: 'حالة اللاندري غير صالحة — اختر حالة من القائمة' });
     return;
   }
   const order = await db
-    .prepare('SELECT status FROM laundry_orders WHERE id = ? AND property_id = ?')
-    .get(Number(req.params.id), req.user!.propertyId) as { status: string } | undefined;
+    .prepare('SELECT * FROM laundry_orders WHERE id = ? AND property_id = ?')
+    .get(Number(req.params.id), req.user!.propertyId) as any;
   if (!order) {
-    res.status(404).json({ error: 'NOT_FOUND', message: 'Laundry order not found' });
+    res.status(404).json({ error: 'NOT_FOUND', message: 'طلب اللاندري غير موجود — حدّث الصفحة' });
     return;
   }
   if (status !== order.status && !NEXT[order.status]?.includes(status)) {
-    res.status(400).json({ error: 'INVALID_TRANSITION', message: `Cannot move laundry from ${order.status} to ${status}` });
+    res.status(400).json({ error: 'INVALID_TRANSITION', message: 'لا يمكن نقل طلب اللاندري لهذه الحالة من حالته الحالية' });
+    return;
+  }
+  if (status === 'CANCELLED' && order.status !== 'CANCELLED') {
+    const why = String(cancelReason || reason || incidentNotes || '').trim();
+    if (!why) { res.status(400).json({ error: 'CANCEL_REASON_REQUIRED', message: 'سبب إلغاء طلب اللاندري مطلوب — اكتب السبب أولاً' }); return; }
+    const pid = req.user!.propertyId; const oid = Number(req.params.id);
+    // Guest-credit spend already approved cannot be silently unwound here.
+    const credit = await db.prepare(`SELECT id,status FROM guest_credit_transactions WHERE property_id=? AND service_type='LAUNDRY' AND service_order_id=? ORDER BY id DESC LIMIT 1`).get(pid, oid) as {id:number;status:string}|undefined;
+    if (credit && credit.status === 'APPROVED') { res.status(409).json({ error:'CREDIT_ALREADY_APPROVED', message:'لا يمكن إلغاء الطلب بعد اعتماد الصرف من رصيد الضيف — راجع المدير لعكس العملية' }); return; }
+    await withTransaction(async () => { const tx = db;
+      if (order.journal_entry_id) {
+        try { await reverseJournalEntry(tx, pid, Number(order.journal_entry_id), req.user!.id, req.user!.username, `إلغاء طلب لاندري ${order.order_number} — ${why}`); }
+        catch (e:any) { if (!String(e?.message||'').includes('already') && e?.code !== 'ALREADY_REVERSED') throw e; }
+      }
+      await tx.prepare(`UPDATE folio_charges SET total_amount=0, unit_price=0, quantity=0, description=description || ' (ملغى)' WHERE property_id=? AND source_module='LAUNDRY' AND source_id=?`).run(pid, String(oid));
+      if (order.billing_mode === 'DIRECT_PAYMENT') {
+        const ctx = await tx.prepare(`SELECT * FROM cash_container_transactions WHERE property_id=? AND reference_type='LAUNDRY' AND reference_id=? AND signed_amount>0 ORDER BY id DESC LIMIT 1`).get(pid, String(oid)) as any;
+        if (ctx) {
+          const cont = await tx.prepare('SELECT * FROM cash_containers WHERE id=? AND property_id=?').get(ctx.container_id, pid) as any;
+          if (cont) await applyContainerDelta(tx, pid, cont, -Number(order.total_amount), { txType:'WITHDRAWAL', boxTxType:'PAYMENT', description:`إلغاء لاندري ${order.order_number} — ${why}`, journalEntryId: order.journal_entry_id, boxId: ctx.cash_box_id, userId: req.user!.id, referenceType:'LAUNDRY_CANCEL', referenceId:String(oid) });
+        } else {
+          const btx = await tx.prepare(`SELECT * FROM cash_box_transactions WHERE property_id=? AND reference_type='LAUNDRY' AND reference_id=? AND signed_amount>0 ORDER BY id DESC LIMIT 1`).get(pid, String(oid)) as any;
+          if (btx) {
+            const box = await tx.prepare('SELECT * FROM cash_boxes WHERE id=?').get(btx.cash_box_id) as any;
+            const nb = roundMoney(Number(box.current_balance)-Number(order.total_amount));
+            await tx.prepare('UPDATE cash_boxes SET current_balance=? WHERE id=?').run(nb, box.id);
+            await tx.prepare(`INSERT INTO cash_box_transactions (property_id,cash_box_id,tx_type,amount,signed_amount,balance_after,reference_type,reference_id,description,journal_entry_id,created_by) VALUES (?,?, 'PAYMENT', ?, ?, ?, 'LAUNDRY_CANCEL', ?, ?, ?, ?)`).run(pid, box.id, order.total_amount, -Number(order.total_amount), nb, String(oid), `إلغاء لاندري ${order.order_number} — ${why}`, order.journal_entry_id, req.user!.id);
+          }
+        }
+      }
+      if (credit && credit.status === 'PENDING_APPROVAL') {
+        await tx.prepare(`UPDATE guest_credit_transactions SET status='REJECTED' WHERE id=?`).run(credit.id);
+        await tx.prepare(`UPDATE approval_requests SET status='REJECTED', rejection_reason=? WHERE property_id=? AND operation_type='GUEST_CREDIT_SPEND' AND entity_id=? AND status='PENDING_APPROVAL'`).run(`أُلغي طلب اللاندري — ${why}`, pid, String(credit.id));
+      }
+      await tx.prepare(`UPDATE laundry_orders SET status='CANCELLED', incident_notes=?, has_incident=true WHERE id=? AND property_id=?`).run(why, oid, pid);
+      await writeArabicAuditLog(tx, { propertyId: pid, userId: req.user!.id, username: req.user!.username, action:'LAUNDRY_ORDER_CANCELLED', entityType:'LAUNDRY_ORDER', entityId: oid, entityLabel: order.order_number, messageAr:`تم إلغاء طلب اللاندري ${order.order_number} بقيمة ${order.total_amount} وعكس القيد والفاتورة — السبب: ${why}`, reason: why, after:{status:'CANCELLED', amount:order.total_amount} });
+    });
+    broadcastEvent(pid, 'LAUNDRY_CHANGED', { orderId: oid, status });
+    res.json({ ok: true, cancelled: true });
     return;
   }
   await db.prepare(
@@ -4163,8 +4270,9 @@ opsRouter.get('/tours', requireAuth, requirePermission('tours.view'), async (req
     .prepare(
       `SELECT t.*, s.name AS supplier_name FROM tours t LEFT JOIN suppliers s ON s.id = t.supplier_id WHERE t.property_id = ?`
     )
-    .all(req.user!.propertyId);
-  res.json({ tours });
+    .all(req.user!.propertyId) as Array<Record<string, unknown>>;
+  const canProfit = req.user!.permissions.some((x:string)=>['tours.profit.view','tours.settle','accounting.view'].includes(x)) || isManagerRole(req.user!);
+  res.json({ tours: canProfit ? tours : tours.map((t)=>{ const c={...t}; delete c.cost_per_person; delete c.commission_percent; return c; }) });
 });
 
 opsRouter.get('/tours/bookings', requireAuth, requirePermission('tours.view'), async (req: AuthedRequest, res) => {
@@ -4177,8 +4285,9 @@ opsRouter.get('/tours/bookings', requireAuth, requirePermission('tours.view'), a
        LEFT JOIN bookings bk ON bk.id = tb.booking_id
        WHERE tb.property_id = ? ORDER BY tb.tour_date DESC, tb.id DESC LIMIT 100`
     )
-    .all(req.user!.propertyId);
-  res.json({ bookings });
+    .all(req.user!.propertyId) as Array<Record<string, unknown>>;
+  const canProfit = req.user!.permissions.some((x:string)=>['tours.profit.view','tours.settle','accounting.view'].includes(x)) || isManagerRole(req.user!);
+  res.json({ bookings: canProfit ? bookings : bookings.map((t)=>{ const c={...t}; delete c.total_cost; delete c.commission_amount; return c; }) });
 });
 
 opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'), async (req: AuthedRequest, res) => {
@@ -4188,21 +4297,36 @@ opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'
     const tour = await db.prepare('SELECT * FROM tours WHERE id = ? AND property_id = ?').get(Number(tourId), pid) as
       | { id: number; name_ar: string; capacity: number; adult_price: number; child_price: number; cost_per_person: number; commission_percent: number }
       | undefined;
-    if (!tour) throw new Error('Tour not found');
+    if (!tour) throw new ReservationError('VALIDATION_ERROR', 'الرحلة غير موجودة — حدّث الصفحة وحاول تاني', 400);
 
-    const ad = Number(adults || 1);
-    const ch = Number(children || 0);
+    const ad = Number(adults ?? 1);
+    const ch = Number(children ?? 0);
+    if (!Number.isInteger(ad) || ad < 1 || ad > 200 || !Number.isInteger(ch) || ch < 0 || ch > 200) {
+      throw new ReservationError('INVALID_PARTICIPANTS', 'عدد البالغين والأطفال يجب أن يكون أعدادًا صحيحة — بالغ واحد على الأقل', 400);
+    }
+    if (bookingId && (billingMode || 'ROOM_CHARGE') !== 'DIRECT_PAYMENT') {
+      const bk = await db.prepare('SELECT primary_guest_id,status FROM bookings WHERE id=? AND property_id=?').get(Number(bookingId), pid) as {primary_guest_id:number;status:string}|undefined;
+      if (!bk) throw new ReservationError('VALIDATION_ERROR', 'الحجز غير موجود — حدّث الصفحة وحاول تاني', 400);
+      if (!['CHECKED_IN','CONFIRMED','PARTIAL_IN'].includes(bk.status)) throw new ReservationError('BOOKING_NOT_IN_HOUSE','لا يمكن حجز رحلة على حجز منتهٍ أو ملغى',409);
+      if (guestId && Number(guestId)!==Number(bk.primary_guest_id)) {
+        const sg = await db.prepare('SELECT id FROM stays WHERE booking_id=? AND guest_id=? LIMIT 1').get(Number(bookingId), Number(guestId));
+        if (!sg) throw new ReservationError('GUEST_MISMATCH','الضيف المختار لا يطابق هذا الحجز',409);
+      }
+      if (stayId) { const st=await db.prepare('SELECT id FROM stays WHERE id=? AND booking_id=?').get(Number(stayId),Number(bookingId)); if(!st) throw new ReservationError('STAY_MISMATCH','الإقامة المختارة لا تخص هذا الحجز',409); }
+    }
     // tourDate defaults to today (the insert below already did this,
     // but the capacity check passed the raw undefined through and
     // SQLite refused to bind it — a 500 on any booking without a date).
-    const tourDateFinal = tourDate || formatDateISO();
+    const tourDateFinal = String(tourDate || formatDateISO()).slice(0,10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(tourDateFinal) || Number.isNaN(Date.parse(tourDateFinal))) throw new ReservationError('INVALID_DATE','تاريخ الرحلة غير صالح — اختر تاريخًا صحيحًا',400);
+    if (tourDateFinal < formatDateISO()) throw new ReservationError('PAST_DATE','لا يمكن حجز رحلة في تاريخ مضى — اختر اليوم أو تاريخًا قادمًا',400);
     const bookedCount = (
       await db
         .prepare("SELECT COALESCE(SUM(adults + children), 0) AS cnt FROM tour_bookings WHERE tour_id = ? AND tour_date = ? AND status != 'CANCELLED'")
         .get(tour.id, tourDateFinal) as { cnt: number }
     ).cnt;
     if (bookedCount + ad + ch > tour.capacity) {
-      throw new Error(`Tour capacity exceeded (remaining seats: ${tour.capacity - bookedCount})`);
+      throw new ReservationError('CAPACITY_EXCEEDED', `عدد المشاركين أكبر من الأماكن المتبقية في الرحلة (${Math.max(0, tour.capacity - bookedCount)})`, 409);
     }
 
     const totalAmount = roundMoney(ad * tour.adult_price + ch * tour.child_price);
@@ -4224,7 +4348,8 @@ opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'
       // drawer the old CASH_FRONT_DESK default resolved.
       const toursBoxId = await getBoxIdByDepartment(db, pid, 'TOURS');
       tourTarget = await resolveCashTarget(db, pid, { containerId, cashBoxId: toursBoxId ?? cashBoxId });
-      if (!tourTarget) throw new Error('A cash box is required for direct-payment tour booking');
+      if (!tourTarget) throw new ReservationError('VALIDATION_ERROR', 'اختر الحاوية أولاً لتحصيل الرحلة نقدًا', 400);
+      assertDeptContainer(tourTarget.container, toursBoxId, 'الرحلات');
       if (tourTarget.container) await assertContainerCurrency(db, pid, tourTarget.container, await getBaseCurrency(db, pid));
       else await assertCashBoxBaseCurrency(db, pid, tourTarget.box);
     }
@@ -4255,7 +4380,7 @@ opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'
         pid,
         num,
         tour.id,
-        tourDate || formatDateISO(),
+        tourDateFinal,
         bookingId ? Number(bookingId) : null,
         stayId ? Number(stayId) : null,
         guestId ? Number(guestId) : null,
@@ -4308,7 +4433,7 @@ opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'
     // whole booking — no tour without its payment.
     let tourCreditSpend: { transactionId: number; approvalRequestId: number } | null = null;
     if (billingMode === 'GUEST_CREDIT') {
-      if (!bookingId) throw new Error('A booking is required for guest-credit tour booking');
+      if (!bookingId) throw new ReservationError('VALIDATION_ERROR', 'اختر حجز النزيل أولاً للصرف من رصيده', 400);
       const tourGuestId = guestId
         ? Number(guestId)
         : Number(
@@ -4318,7 +4443,7 @@ opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'
                 | undefined
             )?.primary_guest_id || 0
           );
-      if (!tourGuestId) throw new Error('Booking has no guest to charge credit from');
+      if (!tourGuestId) throw new ReservationError('VALIDATION_ERROR', 'هذا الحجز بلا ضيف يُصرف من رصيده', 400);
       const tx = await createSpendTx(db, {
         propertyId: pid,
         user: req.user!,
@@ -4348,7 +4473,8 @@ opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'
       tourCreditSpend = { transactionId: tx.id, approvalRequestId: approval.id };
     }
 
-    return { statusCode: 201, body: { tourBookingId: tid, tourBookingNumber: num, totalAmount, commissionAmount, ...(tourCreditSpend ? { guestCredit: true, ...tourCreditSpend, pendingApproval: true } : {}) } };
+    const canProfit = req.user!.permissions.some((x:string)=>['tours.profit.view','tours.settle','accounting.view'].includes(x)) || isManagerRole(req.user!);
+    return { statusCode: 201, body: { tourBookingId: tid, tourBookingNumber: num, totalAmount, ...(canProfit ? { commissionAmount } : {}), ...(tourCreditSpend ? { guestCredit: true, ...tourCreditSpend, pendingApproval: true } : {}) } };
   });
 });
 
@@ -4360,7 +4486,7 @@ opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'
 // TOURS cash box with a balanced journal; it needs tours.settle (manager /
 // accounting / treasurer), NOT tours.operate — a receptionist may book a
 // tour but may never pay a supplier out of the safe.
-opsRouter.get('/tours/control', requireAuth, requirePermission('tours.view'), async (req: AuthedRequest, res) => {
+opsRouter.get('/tours/control', requireAuth, requirePermission('tours.profit.view', 'tours.settle', 'accounting.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const q = req.query as Record<string, string | undefined>;
   res.json(
@@ -4373,7 +4499,7 @@ opsRouter.get('/tours/control', requireAuth, requirePermission('tours.view'), as
   );
 });
 
-opsRouter.get('/tours/profit-report', requireAuth, requirePermission('tours.view'), async (req: AuthedRequest, res) => {
+opsRouter.get('/tours/profit-report', requireAuth, requirePermission('tours.profit.view', 'tours.settle', 'accounting.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const q = req.query as Record<string, string | undefined>;
   res.json(
@@ -4386,7 +4512,7 @@ opsRouter.get('/tours/profit-report', requireAuth, requirePermission('tours.view
   );
 });
 
-opsRouter.get('/tours/settlements', requireAuth, requirePermission('tours.view'), async (req: AuthedRequest, res) => {
+opsRouter.get('/tours/settlements', requireAuth, requirePermission('tours.profit.view', 'tours.settle', 'accounting.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const q = req.query as Record<string, string | undefined>;
   res.json({
@@ -4763,16 +4889,18 @@ opsRouter.post('/inventory/pos/:id/receive', requireAuth, requirePermission('inv
 // ===== MAINTENANCE & HOUSEKEEPING =====
 opsRouter.get('/maintenance/tickets', requireAuth, requirePermission('maintenance.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
+  const canCosts = req.user!.permissions.includes('maintenance.costs') || isManagerRole(req.user!);
+  const seeAll = canCosts || req.user!.permissions.includes('rooms.manage');
   const tickets = await db
     .prepare(
       `SELECT mr.*, r.room_number, u.full_name AS assigned_name
        FROM maintenance_requests mr
        LEFT JOIN rooms r ON r.id = mr.room_id
        LEFT JOIN users u ON u.id = mr.assigned_to
-       WHERE mr.property_id = ? ORDER BY mr.id DESC LIMIT 100`
+       WHERE mr.property_id = ? ${seeAll ? '' : 'AND (mr.assigned_to = ? OR mr.reported_by = ?)'} ORDER BY mr.id DESC LIMIT 100`
     )
-    .all(req.user!.propertyId);
-  res.json({ tickets });
+    .all(...(seeAll ? [req.user!.propertyId] : [req.user!.propertyId, req.user!.id, req.user!.id])) as Array<Record<string, unknown>>;
+  res.json({ tickets: canCosts ? tickets : tickets.map((t)=>{ const c={...t}; delete c.labor_cost; delete c.parts_cost; return c; }) });
 });
 
 opsRouter.post('/maintenance/tickets', requireAuth, requirePermission('maintenance.operate'), async (req: AuthedRequest, res) => {
@@ -4801,12 +4929,23 @@ opsRouter.patch('/maintenance/tickets/:id', requireAuth, requirePermission('main
   const db = getDb();
   const pid = req.user!.propertyId;
   const tid = Number(req.params.id);
-  const { status, laborCost, sparePartItemId, sparePartWarehouseId, sparePartQty } = req.body || {};
+  const { status, laborCost, sparePartItemId, sparePartWarehouseId, sparePartQty, assignedTo } = req.body || {};
   await withTransaction(async () => {
     const tk = await db.prepare('SELECT * FROM maintenance_requests WHERE id = ? AND property_id = ?').get(tid, pid) as
       | { id: number; room_id: number | null; stop_sale_room: number; parts_cost: number }
       | undefined;
-    if (!tk) throw new Error('Ticket not found');
+    if (!tk) throw new ReservationError('VALIDATION_ERROR', 'تذكرة الصيانة غير موجودة — حدّث الصفحة', 400);
+    const canCosts = req.user!.permissions.includes('maintenance.costs') || isManagerRole(req.user!);
+    const tkAny = tk as unknown as { assigned_to?: number|null; reported_by?: number|null };
+    if (!canCosts && !req.user!.permissions.includes('rooms.manage') && Number(tkAny.assigned_to||0) !== req.user!.id && Number(tkAny.reported_by||0) !== req.user!.id) {
+      throw new ReservationError('FORBIDDEN', 'لا يمكنك تعديل تذكرة صيانة ليست مسندة إليك', 403);
+    }
+    if ((laborCost !== undefined || sparePartItemId) && !canCosts) {
+      throw new ReservationError('COSTS_FORBIDDEN', 'تسجيل تكاليف العمالة وقطع الغيار بصلاحية تكاليف الصيانة فقط', 403);
+    }
+    if (status && !['OPEN','IN_PROGRESS','COMPLETED','CANCELLED','ON_HOLD'].includes(String(status))) {
+      throw new ReservationError('INVALID_STATUS', 'حالة تذكرة الصيانة غير صالحة', 400);
+    }
 
     let addedPartsCost = 0;
     if (sparePartItemId && sparePartWarehouseId && sparePartQty) {
@@ -4829,10 +4968,11 @@ opsRouter.patch('/maintenance/tickets/:id', requireAuth, requirePermission('main
       `UPDATE maintenance_requests SET
          status = COALESCE(?, status),
          labor_cost = COALESCE(?, labor_cost),
+         assigned_to = COALESCE(?, assigned_to),
          parts_cost = parts_cost + ?,
          completed_at = CASE WHEN ? = 'COMPLETED' THEN ? ELSE completed_at END
        WHERE id = ?`
-    ).run(status ?? null, laborCost !== undefined ? Number(laborCost) : null, addedPartsCost, status || '', new Date().toISOString(), tid);
+    ).run(status ?? null, laborCost !== undefined ? Number(laborCost) : null, assignedTo ? Number(assignedTo) : null, addedPartsCost, status || '', new Date().toISOString(), tid);
 
     if (status === 'COMPLETED' && tk.room_id && tk.stop_sale_room) {
       await db.prepare("UPDATE rooms SET status = 'DIRTY', hk_status = 'DIRTY' WHERE id = ? AND status = 'MAINTENANCE'").run(tk.room_id);
@@ -4881,6 +5021,14 @@ function hkCanSeeAll(req: AuthedRequest): boolean {
   return true;
 }
 
+async function assertHkUser(db: Db, pid: number, userId: number): Promise<void> {
+  const u = await db.prepare(
+    `SELECT u.id FROM users u JOIN roles r ON r.id=u.role_id
+     WHERE u.id=? AND u.property_id=? AND u.is_active=true AND (r.code IN ('HOUSEKEEPING_STAFF','HOUSEKEEPING_SUPERVISOR')
+       OR EXISTS (SELECT 1 FROM role_permissions rp JOIN permissions p ON p.id=rp.permission_id WHERE rp.role_id=r.id AND p.code='housekeeping.operate'))`
+  ).get(userId, pid);
+  if (!u) throw new ReservationError('NOT_HK_USER', 'لا يمكن إسناد مهمة النظافة إلا لمستخدم نظافة نشط', 400);
+}
 opsRouter.get('/housekeeping/tasks', requireAuth, requirePermission('housekeeping.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
@@ -4939,7 +5087,8 @@ opsRouter.get('/housekeeping/tasks', requireAuth, requirePermission('housekeepin
                 ht.due_at ASC NULLS LAST, ht.id DESC LIMIT 200`
     )
     .all(...vals) as Array<Record<string, unknown>>;
-  res.json({ tasks: await Promise.all(tasks.map(async (t) => await hkTaskView(db, pid, t))) });
+  const seeGuest = hkCanSeeAll(req) || req.user!.permissions.includes('reservations.view');
+  res.json({ tasks: await Promise.all(tasks.map(async (t) => await hkTaskView(db, pid, seeGuest ? t : { ...t, arrival_guest: null }))) });
 });
 
 opsRouter.post('/housekeeping/tasks', requireAuth, requirePermission('housekeeping.assign', 'housekeeping.operate'), async (req: AuthedRequest, res) => {
@@ -4949,6 +5098,7 @@ opsRouter.post('/housekeeping/tasks', requireAuth, requirePermission('housekeepi
   const type = HK_TASK_TYPES.includes(taskType) ? taskType : 'CHECKOUT_CLEAN';
   const date = String(workDate || formatDateISO());
   const out = await withTransaction(async () => {
+    if (assignedTo) await assertHkUser(db, pid, Number(assignedTo));
     // One open task per room: a new trigger while one is open upgrades
     // priority + attaches a note instead of duplicating.
     const open = await db
@@ -4967,7 +5117,8 @@ opsRouter.post('/housekeeping/tasks', requireAuth, requirePermission('housekeepi
       return { task: await hkTaskView(db, pid, await hkTaskRow(db, pid, open.id) as unknown as Record<string, unknown>), deduped: true };
     }
     const room = await db.prepare('SELECT id FROM rooms WHERE id = ? AND property_id = ?').get(Number(roomId), pid) as { id: number } | undefined;
-    if (!room) throw new Error('Room not found');
+    if (!room) throw new ReservationError('VALIDATION_ERROR', 'الغرفة غير موجودة — حدّث الصفحة', 400);
+    if (assignedTo) await assertHkUser(db, pid, Number(assignedTo));
     const items = await getChecklistTemplate(db, pid, type);
     const priority = await derivePriority(db, pid, Number(roomId), type, date);
     const due = dueAt ? String(dueAt) : await deriveDueAt(db, pid, Number(roomId), type, date);
@@ -5001,7 +5152,7 @@ opsRouter.post('/housekeeping/tasks/assign', requireAuth, requirePermission('hou
   const pid = req.user!.propertyId;
   const { taskIds, userId, auto, workDate, coverageOf, assignments } = req.body || {};
   const ids: number[] = Array.isArray(taskIds) ? taskIds.map(Number) : [];
-  if (ids.length === 0 && !Array.isArray(assignments)) return res.status(400).json({ error: 'NO_TASKS', message: 'taskIds required' });
+  if (ids.length === 0 && !Array.isArray(assignments)) return res.status(400).json({ error: 'NO_TASKS', message: 'اختر مهمة نظافة واحدة على الأقل' });
   const date = String(workDate || formatDateISO());
   const out = await withTransaction(async () => {
     let list: Array<{ taskId: number; userId: number }> = [];
@@ -5019,13 +5170,15 @@ opsRouter.post('/housekeeping/tasks/assign', requireAuth, requirePermission('hou
         return { applied: [] as Array<{ taskId: number; userId: number }>, unassigned, auto: true };
       }
     } else {
-      if (!userId) throw new Error('userId required for manual assign');
+      if (!userId) throw new ReservationError('VALIDATION_ERROR', 'اختر عامل النظافة أولاً', 400);
       list = ids.map((taskId) => ({ taskId, userId: Number(userId) }));
     }
     const applied: Array<{ taskId: number; userId: number }> = [];
     for (const a of list) {
       const task = await hkTaskRow(db, pid, a.taskId);
       if (!task || task.status === 'READY' || task.status === 'CANCELLED') continue;
+      if (['SUBMITTED','INSPECTED'].includes(task.status)) throw new ReservationError('REASSIGN_AFTER_SUBMIT', 'لا يمكن إعادة إسناد مهمة بعد تسليمها للفحص — حتى لا يفحص العامل عمله بنفسه', 409);
+      await assertHkUser(db, pid, a.userId);
       const prev = task.assigned_to;
       const isCover = Boolean(coverageOf) || Array.isArray(assignments); // explicit mapping = coverage confirm
       await db.prepare('UPDATE housekeeping_tasks SET assigned_to = ?, coverage_of = CASE WHEN ? THEN id ELSE coverage_of END WHERE id = ?').run(
@@ -5049,7 +5202,7 @@ opsRouter.post('/housekeeping/tasks/coverage-suggest', requireAuth, requirePermi
   const db = getDb();
   const pid = req.user!.propertyId;
   const { absentUserId, workDate } = req.body || {};
-  if (!absentUserId) return res.status(400).json({ error: 'ABSENT_USER_REQUIRED', message: 'absentUserId required' });
+  if (!absentUserId) return res.status(400).json({ error: 'ABSENT_USER_REQUIRED', message: 'اختر العامل الغائب أولاً' });
   const out = await suggestCoverage(db, pid, Number(absentUserId), String(workDate || formatDateISO()));
   res.json(out);
 });
@@ -5066,8 +5219,8 @@ opsRouter.post('/housekeeping/tasks/:id/inspect', requireAuth, requirePermission
   const to = pass === undefined ? (numScore !== null && numScore >= settings.inspectionPassScore ? 'INSPECTED' : 'NEEDS_RECLEAN') : pass ? 'INSPECTED' : 'NEEDS_RECLEAN';
   const out = await withTransaction(async () => {
     const task = await hkTaskRow(db, pid, taskId);
-    if (!task) throw new Error('Task not found');
-    if (task.status === 'NEEDS_RECLEAN' && to === 'NEEDS_RECLEAN') throw new Error('ALREADY_NEEDS_RECLEAN');
+    if (!task) throw new ReservationError('VALIDATION_ERROR', 'مهمة النظافة غير موجودة — حدّث الصفحة', 400);
+    if (task.status === 'NEEDS_RECLEAN' && to === 'NEEDS_RECLEAN') throw new ReservationError('VALIDATION_ERROR', 'المهمة تحتاج إعادة تنظيف بالفعل', 400);
     // Third fail escalates: max 2 re-cleans, then the supervisor decides
     // (task stays NEEDS_RECLEAN with a flag note; no silent 3rd loop).
     if (to === 'NEEDS_RECLEAN' && task.reclean_count >= 2) {
@@ -5091,15 +5244,17 @@ opsRouter.patch('/housekeeping/tasks/:id', requireAuth, requirePermission('house
   const { status, checklistJson, lostFoundNotes, notes, assignedTo, score, note } = req.body || {};
   const out = await withTransaction(async () => {
     let task = await hkTaskRow(db, pid, taskId);
-    if (!task) throw new Error('Task not found');
+    if (!task) throw new ReservationError('VALIDATION_ERROR', 'مهمة النظافة غير موجودة — حدّث الصفحة', 400);
 
     // Reassignment (manager/supervisor only) — logs history.
     if (assignedTo !== undefined && assignedTo !== null) {
       const perms = req.user!.permissions || [];
       if (!perms.includes('housekeeping.assign') && !perms.includes('housekeeping.operate')) {
-        throw new ReservationError('ASSIGN_PERMISSION_REQUIRED', 'ASSIGN_PERMISSION_REQUIRED', 403);
+        throw new ReservationError('ASSIGN_PERMISSION_REQUIRED', 'إعادة إسناد مهام النظافة للمشرف فقط', 403);
       }
-      if (!perms.includes('housekeeping.assign')) throw new ReservationError('ASSIGN_PERMISSION_REQUIRED', 'ASSIGN_PERMISSION_REQUIRED', 403);
+      if (!perms.includes('housekeeping.assign')) throw new ReservationError('ASSIGN_PERMISSION_REQUIRED', 'إعادة إسناد مهام النظافة للمشرف فقط', 403);
+      if (['SUBMITTED','INSPECTED','READY'].includes(task.status)) throw new ReservationError('REASSIGN_AFTER_SUBMIT', 'لا يمكن إعادة إسناد مهمة بعد تسليمها للفحص — حتى لا يفحص العامل عمله بنفسه', 409);
+      await assertHkUser(db, pid, Number(assignedTo));
       const prev = task.assigned_to;
       await db.prepare('UPDATE housekeeping_tasks SET assigned_to = ? WHERE id = ?').run(Number(assignedTo), taskId);
       await db.prepare(
@@ -5308,7 +5463,7 @@ opsRouter.get('/housekeeping/board', requireAuth, requirePermission('housekeepin
       todayProgressPct: progressPct,
       avgCleaningMinutes: avgMin !== null ? Math.round(avgMin) : null
     },
-    blocking,
+    blocking: hkCanSeeAll(req) ? blocking : blocking.map((b)=>({ ...b, guest_name: null })),
     heatMap
   });
 });
@@ -5349,7 +5504,8 @@ opsRouter.get('/housekeeping/team', requireAuth, requirePermission('housekeeping
       avg_score: avg !== null ? Math.round(avg * 10) / 10 : null
     };
   }));
-  res.json({ workDate, team });
+  const seeTeam = req.user!.permissions.includes('housekeeping.view_team') || req.user!.permissions.includes('housekeeping.assign');
+  res.json({ workDate, team: seeTeam ? team : team.filter((t)=>t.user_id===req.user!.id) });
 });
 
 opsRouter.get('/housekeeping/leaderboard', requireAuth, requirePermission('housekeeping.view'), async (req: AuthedRequest, res) => {
@@ -5384,7 +5540,7 @@ opsRouter.get('/housekeeping/templates', requireAuth, requirePermission('houseke
 opsRouter.post('/housekeeping/templates', requireAuth, requirePermission('housekeeping.assign'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const { taskType, itemLabelAr, itemLabelEn, isRequired } = req.body || {};
-  if (!taskType || !itemLabelAr) return res.status(400).json({ error: 'INVALID_TEMPLATE', message: 'taskType and itemLabelAr required' });
+  if (!taskType || !itemLabelAr) return res.status(400).json({ error: 'INVALID_TEMPLATE', message: 'نوع المهمة واسم البند بالعربي مطلوبان' });
   const maxOrd = await db
     .prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM housekeeping_checklist_templates WHERE property_id = ? AND task_type = ?')
     .get(req.user!.propertyId, taskType) as { m: number };
