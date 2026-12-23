@@ -33,23 +33,23 @@ interface DashboardData {
   occupancyRate: number;
   arrivalsToday: number;
   departuresToday: number;
-  revenueToday: number;
-  revenueMonth: number;
-  expensesMonth: number;
-  netOperatingMonth: number;
-  receivables: number;
+  revenueToday: number | null;
+  revenueMonth: number | null;
+  expensesMonth: number | null;
+  netOperatingMonth: number | null;
+  receivables: number | null;
   /** Currencies with no stored FX rate — their dues were EXCLUDED from receivables. */
   receivablesFxUnconvertedCurrencies?: string[];
-  pendingPaymentsAmount: number;
-  pendingPaymentsCount: number;
-  pendingApprovalsCount: number;
-  fbSalesMonth: number;
-  laundrySalesMonth: number;
-  toursSalesMonth: number;
-  cashTotal: number;
-  inventoryValue: number;
-  lowStockCount: number;
-  openMaintenance: number;
+  pendingPaymentsAmount: number | null;
+  pendingPaymentsCount: number | null;
+  pendingApprovalsCount: number | null;
+  fbSalesMonth: number | null;
+  laundrySalesMonth: number | null;
+  toursSalesMonth: number | null;
+  cashTotal: number | null;
+  inventoryValue: number | null;
+  lowStockCount: number | null;
+  openMaintenance: number | null;
   recentApprovals: Array<{
     id: number;
     request_number: string;
@@ -169,7 +169,7 @@ export const DashboardPage: React.FC<{
     {
       labelAr: 'اللاندري والرحلات (الشهر)',
       labelEn: 'Laundry & Tours (Month)',
-      value: fmtMoney(data.laundrySalesMonth + data.toursSalesMonth, cur),
+      value: fmtMoney((data.laundrySalesMonth || 0) + (data.toursSalesMonth || 0), cur),
       subAr: `لاندري: ${fmtMoney(data.laundrySalesMonth, cur)} • رحلات: ${fmtMoney(data.toursSalesMonth, cur)}`,
       subEn: `Laundry: ${fmtMoney(data.laundrySalesMonth, cur)} • Tours: ${fmtMoney(data.toursSalesMonth, cur)}`,
       route: 'tours',
@@ -206,7 +206,7 @@ export const DashboardPage: React.FC<{
             {lang === 'ar' ? 'اضغط على أي مؤشر للانتقال مباشرة إلى تفاصيله الفعلية' : 'Click any metric to inspect live underlying transactions'}
           </p>
         </div>
-        {data.pendingApprovalsCount > 0 && (
+        {(data.pendingApprovalsCount || 0) > 0 && (
           <button
             onClick={() => onNavigate('approvals')}
             className="px-3.5 py-2 rounded-xl bg-amber-500 text-slate-950 text-xs font-bold flex items-center gap-2 hover:bg-amber-400"
