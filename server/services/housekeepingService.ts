@@ -230,7 +230,7 @@ export async function listHousekeepers(db: Db, propertyId: number): Promise<Hous
        FROM employees e
        WHERE e.property_id = ? AND e.is_active = true
          AND (e.department LIKE '%نظافة%' OR e.department LIKE '%housekeeping%'
-              OR e.user_id IN (SELECT u.id FROM users u JOIN roles r ON r.id = u.role_id WHERE r.code = 'HOUSEKEEPING_STAFF'))
+              OR e.user_id IN (SELECT u.id FROM users u JOIN roles r ON r.id = u.role_id WHERE r.code IN ('HOUSEKEEPING_STAFF','HOUSEKEEPING_SUPERVISOR')))
        ORDER BY e.full_name`
     )
     .all(propertyId) as HousekeeperRow[];
@@ -240,7 +240,7 @@ export async function listHousekeepers(db: Db, propertyId: number): Promise<Hous
     .prepare(
       `SELECT NULL AS employee_id, u.id AS user_id, u.full_name, 'MORNING' AS shift_name
        FROM users u JOIN roles r ON r.id = u.role_id
-       WHERE u.property_id = ? AND r.code = 'HOUSEKEEPING_STAFF' AND u.is_active = true`
+       WHERE u.property_id = ? AND r.code IN ('HOUSEKEEPING_STAFF','HOUSEKEEPING_SUPERVISOR') AND u.is_active = true`
     )
     .all(propertyId) as HousekeeperRow[];
   for (const e of extra) {
@@ -396,7 +396,7 @@ export function validateTransition(
     return 'INSPECTION_REQUIRED_BEFORE_READY';
   }
   const isAssignee = task.assigned_to === actor.id;
-  const canAssign = actor.permissions.includes('housekeeping.assign') || actor.permissions.includes('housekeeping.operate');
+  const canAssign = actor.permissions.includes('housekeeping.assign');
   const canInspect = actor.permissions.includes('housekeeping.inspect');
   switch (to) {
     case 'IN_PROGRESS':
@@ -423,7 +423,7 @@ export function validateTransition(
         return null;
       }
       if (!canInspect && !canAssign) return 'INSPECT_PERMISSION_REQUIRED';
-      if (isAssignee && !canInspect) return 'INSPECTOR_CANNOT_BE_ASSIGNEE';
+      if (isAssignee) return 'INSPECTOR_CANNOT_BE_ASSIGNEE';
       return null;
     case 'CANCELLED':
     case 'ON_HOLD':
@@ -556,26 +556,38 @@ export async function applyTaskTransition(
   const now = opts.now || new Date().toISOString().slice(0, 19).replace('T', ' ');
   const settings = await getHkSettings(db, propertyId);
   const err = validateTransition(task, to, actor, { ...opts, inspectionRequired: settings.inspectionRequired });
-  if (err) throw new ReservationError(err, err, 409);
+  if (err) {
+    const ar: Record<string,string> = {
+      INSPECTION_REQUIRED_BEFORE_READY:'يلزم فحص المهمة قبل اعتمادها جاهزة',
+      ONLY_ASSIGNEE_CAN_RECLEAN:'إعادة التنظيف للعامل المسند إليه أو المشرف فقط',
+      ONLY_ASSIGNEE_CAN_START:'بدء المهمة للعامل المسند إليه أو المشرف فقط',
+      ONLY_ASSIGNEE_CAN_SUBMIT:'تسليم المهمة للعامل المسند إليه أو المشرف فقط',
+      INSPECT_PERMISSION_REQUIRED:'فحص النظافة للمشرف فقط',
+      INSPECTOR_CANNOT_BE_ASSIGNEE:'لا يمكن فحص عملك بنفسك — يفحصه المشرف',
+      INSPECTION_SCORE_REQUIRED:'درجة الفحص مطلوبة',
+      ASSIGN_PERMISSION_REQUIRED:'هذا الإجراء لمشرف النظافة فقط'
+    };
+    throw new ReservationError(err.split(':')[0], ar[err] || 'لا يمكن نقل مهمة النظافة لهذه الحالة من حالتها الحالية', 409);
+  }
 
   // Submit requires every REQUIRED checklist item ticked.
   if (to === 'SUBMITTED') {
     const prog = checklistProgress(normalizeChecklist(task.checklist_json));
     if (!prog.allRequiredDone) {
-      throw new ReservationError('CHECKLIST_INCOMPLETE', `Checklist incomplete: ${prog.requiredDone}/${prog.requiredTotal} required items done`, 409);
+      throw new ReservationError('CHECKLIST_INCOMPLETE', `قائمة الفحص غير مكتملة: تم ${prog.requiredDone} من ${prog.requiredTotal} بند مطلوب`, 409);
     }
   }
   // Fail (NEEDS_RECLEAN): score below the pass threshold, or explicit fail.
   if (to === 'NEEDS_RECLEAN') {
     const score = opts.score;
     if (score !== undefined && score !== null && score >= settings.inspectionPassScore) {
-      throw new ReservationError('SCORE_PASSES', `Score ${score} meets the pass threshold ${settings.inspectionPassScore} — use INSPECTED`, 409);
+      throw new ReservationError('SCORE_PASSES', `الدرجة ${score} ناجحة (الحد ${settings.inspectionPassScore}) — اعتمد الفحص بدل إعادة التنظيف`, 409);
     }
   }
   if (to === 'INSPECTED') {
     const score = opts.score;
     if (score !== null && score !== undefined && score < settings.inspectionPassScore) {
-      throw new ReservationError('SCORE_FAILS', `Score ${score} is below the pass threshold ${settings.inspectionPassScore} — use NEEDS_RECLEAN`, 409);
+      throw new ReservationError('SCORE_FAILS', `الدرجة ${score} أقل من حد النجاح ${settings.inspectionPassScore} — اطلب إعادة التنظيف`, 409);
     }
   }
 
