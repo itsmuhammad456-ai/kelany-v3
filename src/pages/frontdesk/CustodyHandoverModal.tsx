@@ -69,7 +69,7 @@ export const CustodyHandoverModal: React.FC<CustodyHandoverModalProps> = ({
       try {
         const [empRes, contRes] = await Promise.all([
           apiFetch<{ employees: EmployeeRow[] }>('/api/shifts/employees'),
-          apiFetch<{ containers: ContainerRow[] }>('/api/cash/containers')
+          apiFetch<{ containers: ContainerRow[] }>('/api/cash/containers/picker')
         ]);
         if (cancelled) return;
         setEmployees((empRes.employees || []).filter((e) => e.id !== currentUserId));
