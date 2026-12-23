@@ -26,7 +26,8 @@ test('pure: maskNationalId keeps last 4, empties stay empty, short values fully 
   assert.equal(maskNationalId(''), '');
   assert.equal(maskNationalId(null), '');
   assert.equal(maskNationalId('123'), '••••');
-  assert.equal(canViewFullNationalId(['guests.view', 'guests.manage']), true);
+  assert.equal(canViewFullNationalId(['guests.view', 'guests.manage']), false);
+  assert.equal(canViewFullNationalId(['guests.view', 'ocr.view_pii']), true);
   assert.equal(canViewFullNationalId(['guests.view']), false);
   assert.equal(canViewFullNationalId([]), false);
 });
@@ -249,7 +250,7 @@ test('route: merge transfers credit + all linked records, blacklist survives, pr
   }
 });
 
-test('route: national ID masked for buffet/laundry/tours, full for reception/manager — list, detail, search, booking', async () => {
+test('route: national ID masked for reception, blocked buffet/laundry/tours, full manager/FDM — list, detail, search, booking', async () => {
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
@@ -272,31 +273,21 @@ test('route: national ID masked for buffet/laundry/tours, full for reception/man
 
     for (const username of ['buffet', 'laundry', 'tours']) {
       const token = await loginAs(api, username);
-      const list = await api('/api/guests?q=', { token });
-      assert.equal(list.status, 200, `${username} list`);
-      const row = (list.json.guests as any[]).find((g) => g.id === guestId);
-      assert.ok(row, `${username} sees the guest in the directory`);
-      assert.equal(row.id_number, '••••••••••9999', `${username} list ID masked to last 4`);
-      assert.equal(row.spouse_id_number, '••••••••••7777', `${username} spouse ID masked`);
-      assert.equal(row.national_id_masked, true);
-      assert.ok(!JSON.stringify(list.json).includes('28805150109999'), `${username} list must not contain the full ID anywhere`);
-
-      const detail = await api(`/api/guests/${guestId}`, { token });
-      assert.equal(detail.json.guest.id_number, '••••••••••9999', `${username} detail masked`);
-
+      assert.equal((await api('/api/guests?q=', { token })).status, 403, `${username} no guest directory`);
       const search = await api(`/api/search?q=${encodeURIComponent('نزيل تقنيع')}`, { token });
       assert.ok(!JSON.stringify(search.json).includes('28805150109999'), `${username} search masked`);
+      assert.equal((await api(`/api/reservations/bookings/${bookingId}`, { token })).status, 403, `${username} no booking`);
     }
+    // Reception sees guest files but ID masked everywhere.
+    const rec = await loginAs(api, 'reception');
+    const recDetail = await api(`/api/guests/${guestId}`, { token: rec });
+    assert.equal(recDetail.json.guest.id_number, '••••••••••9999', 'reception detail masked');
+    assert.equal(recDetail.json.guest.national_id_masked, true);
+    const recBk = await api(`/api/reservations/bookings/${bookingId}`, { token: rec });
+    assert.equal(recBk.json.booking.id_number, '••••••••••9999', 'reception booking masked');
+    assert.ok(!JSON.stringify(recBk.json).includes('28805150109999'));
 
-    // Tours holds reservations.view: the booking payload is masked too.
-    const tours = await loginAs(api, 'tours');
-    const bk = await api(`/api/reservations/bookings/${bookingId}`, { token: tours });
-    assert.equal(bk.status, 200, JSON.stringify(bk.json).slice(0, 200));
-    assert.equal(bk.json.booking.id_number, '••••••••••9999', 'booking payload masked for tours');
-    const docs = await api(`/api/reservations/bookings/${bookingId}/stay-documents`, { token: tours });
-    assert.ok(!JSON.stringify(docs.json).includes('28805150109999'), 'stay-documents masked for tours');
-
-    for (const username of ['reception', 'fd_manager', 'manager']) {
+    for (const username of ['fd_manager', 'manager']) {
       const token = await loginAs(api, username);
       const detail = await api(`/api/guests/${guestId}`, { token });
       assert.equal(detail.json.guest.id_number, '28805150109999', `${username} sees the full ID`);
