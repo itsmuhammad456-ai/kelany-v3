@@ -16,7 +16,9 @@ export const ROLES_SEED = [
   { code: 'LAUNDRY_STAFF', name_ar: 'مسؤول اللاندري', name_en: 'Laundry Staff' },
   { code: 'TOURS_STAFF', name_ar: 'مسؤول الرحلات', name_en: 'Tours Coordinator' },
   { code: 'MAINTENANCE_STAFF', name_ar: 'الصيانة', name_en: 'Maintenance Technician' },
-  { code: 'HOUSEKEEPING_STAFF', name_ar: 'النظافة', name_en: 'Housekeeping Staff' },
+  { code: 'HOUSEKEEPING_STAFF', name_ar: 'عامل نظافة', name_en: 'Housekeeping Worker' },
+  { code: 'HOUSEKEEPING_SUPERVISOR', name_ar: 'مشرف النظافة', name_en: 'Housekeeping Supervisor' },
+  { code: 'OWNER', name_ar: 'المالك (عرض فقط)', name_en: 'Owner (Read Only)' },
   { code: 'HR_STAFF', name_ar: 'الموارد البشرية', name_en: 'HR Specialist' }
 ] as const;
 
@@ -69,9 +71,11 @@ export const PERMISSIONS_SEED = [
   { code: 'fb.manage', module: 'fb', name_ar: 'إدارة القوائم والوصفات', name_en: 'Manage Menus & Recipes' },
   { code: 'laundry.view', module: 'laundry', name_ar: 'عرض اللاندري', name_en: 'View Laundry' },
   { code: 'laundry.operate', module: 'laundry', name_ar: 'تشغيل طلبات اللاندري', name_en: 'Operate Laundry' },
+  { code: 'laundry.manage', module: 'laundry', name_ar: 'إدارة أسعار اللاندري', name_en: 'Manage Laundry Prices' },
   { code: 'tours.view', module: 'tours', name_ar: 'عرض الرحلات', name_en: 'View Tours' },
   { code: 'tours.operate', module: 'tours', name_ar: 'حجز وإدارة الرحلات', name_en: 'Operate Tours' },
   { code: 'tours.settle', module: 'tours', name_ar: 'سداد شركات الرحلات', name_en: 'Settle Tour Suppliers' },
+  { code: 'tours.profit.view', module: 'tours', name_ar: 'عرض تكلفة وأرباح الرحلات', name_en: 'View Tour Costs & Profit' },
   // Inventory & Procurement
   { code: 'inventory.view', module: 'inventory', name_ar: 'عرض المخازن والمشتريات', name_en: 'View Inventory & Procurement' },
   { code: 'inventory.operate', module: 'inventory', name_ar: 'استلام وصرف وتحويل وجرد المخزون', name_en: 'Operate Inventory & POs' },
@@ -80,6 +84,7 @@ export const PERMISSIONS_SEED = [
   // Maintenance, Housekeeping, HR
   { code: 'maintenance.view', module: 'maintenance', name_ar: 'عرض الصيانة', name_en: 'View Maintenance' },
   { code: 'maintenance.operate', module: 'maintenance', name_ar: 'تشغيل طلبات الصيانة', name_en: 'Operate Maintenance' },
+  { code: 'maintenance.costs', module: 'maintenance', name_ar: 'عرض وتسجيل تكاليف الصيانة', name_en: 'View & Record Maintenance Costs' },
   { code: 'housekeeping.view', module: 'housekeeping', name_ar: 'عرض النظافة', name_en: 'View Housekeeping' },
   { code: 'housekeeping.operate', module: 'housekeeping', name_ar: 'تحديث مهام النظافة واعتماد الجاهزية', name_en: 'Operate Housekeeping' },
   { code: 'housekeeping.assign', module: 'housekeeping', name_ar: 'تعيين مهام النظافة وتوزيع اليوم', name_en: 'Assign Housekeeping Tasks & Day Board' },
@@ -99,6 +104,7 @@ export const PERMISSIONS_SEED = [
   { code: 'hr.attendance.approve', module: 'hr', name_ar: 'اعتماد الإجازات والورديات الإضافية', name_en: 'Approve Leaves & Extra Shifts' },
   { code: 'hr.devices.manage', module: 'hr', name_ar: 'إدارة أجهزة الحضور', name_en: 'Manage Attendance Devices' },
   { code: 'hr.attendance.view', module: 'hr', name_ar: 'عرض لوحة الحضور', name_en: 'View Attendance Board' },
+  { code: 'hr.attendance.scan', module: 'hr', name_ar: 'مسح حضور الموظفين', name_en: 'Scan Employee Attendance' },
   { code: 'hr.advances.request', module: 'hr', name_ar: 'طلب سلفة', name_en: 'Request Salary Advance' },
   { code: 'hr.advances.disburse', module: 'hr', name_ar: 'صرف سلفة', name_en: 'Disburse Salary Advance' },
   { code: 'hr.advances.exceed_cap', module: 'hr', name_ar: 'تجاوز حد السلفة المستحقة', name_en: 'Exceed Earned Advance Cap' },
@@ -120,6 +126,7 @@ export const PERMISSIONS_SEED = [
   { code: 'profit_distribution.manage', module: 'accounting', name_ar: 'إدارة توزيع الأرباح والشركاء', name_en: 'Manage Profit Distribution & Partners' },
   // Owner/partner periodic reports (migration 065) — SYSTEM_ADMIN +
   // HOTEL_MANAGER only via the all-permissions maps above.
+  { code: 'profit_distribution.view', module: 'accounting', name_ar: 'عرض توزيع الأرباح والشركاء', name_en: 'View Profit Distribution & Partners' },
   { code: 'owner_reports.view', module: 'accounting', name_ar: 'تقارير المالك والشركاء الدورية', name_en: 'Owner & Partner Periodic Reports' }
 ] as const;
 
@@ -137,28 +144,27 @@ const ROLE_PERMISSION_MAP: Record<string, string[]> = {
     'invoices.view', 'invoices.manage', 'cash.view', 'fb.view', 'laundry.view', 'tours.view',
     'housekeeping.view', 'maintenance.view', 'reports.view', 'reports.export',
     'expenses.view', 'expenses.record', 'shifts.view', 'shifts.open', 'shifts.receive',
-    'hr.attendance.view', 'hr.attendance.manual', 'hr.attendance.correct', 'hr.attendance.approve'
+    'hr.attendance.view', 'hr.attendance.scan', 'hr.attendance.manual', 'hr.attendance.correct', 'hr.attendance.approve'
   ],
   RECEPTIONIST: [
     'board.view', 'dashboard.view', 'rooms.view', 'reservations.view', 'reservations.create', 'reservations.edit',
     'frontdesk.operate', 'guests.view', 'guests.manage', 'ocr.scan',
-    'payments.view', 'payments.record', 'cash.view', 'invoices.view', 'fb.view', 'laundry.view', 'laundry.operate',
-    'tours.view', 'tours.operate', 'housekeeping.view', 'maintenance.view', 'reports.view',
-    'expenses.view', 'expenses.record', 'shifts.view', 'shifts.open',
-    'hr.view'
+    'payments.view', 'payments.record', 'invoices.view', 'fb.view', 'laundry.view', 'laundry.operate',
+    'tours.view', 'tours.operate', 'housekeeping.view', 'maintenance.view',
+    'expenses.view', 'expenses.record', 'shifts.view', 'shifts.open', 'hr.attendance.scan'
   ],
   ACCOUNTING_MANAGER: [
     'board.view', 'dashboard.view', 'reservations.view', 'guests.view', 'payments.view', 'payments.record',
     'payments.fx_override', 'payments.gateway_settle', 'approvals.view', 'approvals.decide', 'invoices.view', 'invoices.manage',
     'accounting.view', 'accounting.post_manual', 'accounting.close_period', 'cash.view', 'cash.operate',
     'inventory.view', 'inventory.approve_purchase', 'hr.view', 'hr.payroll.prepare', 'reports.view', 'reports.export', 'admin.audit',
-    'expenses.view', 'expenses.record', 'expenses.manage', 'shifts.view', 'profit_distribution.manage', 'tours.settle'
+    'expenses.view', 'expenses.record', 'expenses.manage', 'shifts.view', 'profit_distribution.manage', 'profit_distribution.view', 'tours.settle', 'tours.profit.view', 'maintenance.costs', 'laundry.manage'
   ],
   ACCOUNTANT: [
     'board.view', 'dashboard.view', 'payments.view', 'payments.gateway_settle', 'approvals.view',
     'invoices.view', 'invoices.manage', 'accounting.view', 'accounting.post_manual',
     'cash.view', 'inventory.view', 'reports.view', 'reports.export', 'shifts.view',
-    'hr.view', 'hr.payroll.prepare', 'profit_distribution.manage'
+    'hr.view', 'hr.payroll.prepare', 'profit_distribution.view', 'expenses.view'
   ],
   TREASURER: [
     'board.view', 'dashboard.view', 'payments.view', 'payments.record', 'payments.gateway_settle',
@@ -175,20 +181,30 @@ const ROLE_PERMISSION_MAP: Record<string, string[]> = {
     'expenses.view', 'expenses.record'
   ],
   BUFFET_STAFF: [
-    'board.view', 'dashboard.view', 'fb.view', 'fb.operate', 'reservations.view', 'guests.view'
+    'board.view', 'dashboard.view', 'fb.view', 'fb.operate'
   ],
   LAUNDRY_STAFF: [
-    'board.view', 'dashboard.view', 'laundry.view', 'laundry.operate', 'rooms.view', 'guests.view'
+    'board.view', 'dashboard.view', 'laundry.view', 'laundry.operate', 'rooms.view'
   ],
   TOURS_STAFF: [
-    'board.view', 'dashboard.view', 'tours.view', 'tours.operate', 'guests.view', 'reservations.view'
+    'board.view', 'dashboard.view', 'tours.view', 'tours.operate'
   ],
   MAINTENANCE_STAFF: [
     'board.view', 'dashboard.view', 'maintenance.view', 'maintenance.operate', 'rooms.view', 'inventory.view'
   ],
   HOUSEKEEPING_STAFF: [
-    'board.view', 'dashboard.view', 'housekeeping.view', 'housekeeping.operate', 'housekeeping.assign', 'housekeeping.inspect', 'housekeeping.view_team',
+    'board.view', 'dashboard.view', 'housekeeping.view', 'housekeeping.operate',
     'rooms.view', 'maintenance.operate'
+  ],
+  HOUSEKEEPING_SUPERVISOR: [
+    'board.view', 'dashboard.view', 'housekeeping.view', 'housekeeping.operate', 'housekeeping.assign',
+    'housekeeping.inspect', 'housekeeping.view_team', 'rooms.view', 'maintenance.view', 'maintenance.operate'
+  ],
+  OWNER: [
+    'board.view', 'dashboard.view', 'rooms.view', 'reservations.view', 'reports.view', 'reports.export',
+    'accounting.view', 'invoices.view', 'expenses.view', 'cash.view', 'profit_distribution.view',
+    'owner_reports.view', 'fb.view', 'laundry.view', 'tours.view', 'housekeeping.view',
+    'maintenance.view', 'inventory.view'
   ],
   HR_STAFF: [
     'board.view', 'dashboard.view', 'hr.view', 'hr.manage', 'reports.view', 'reports.export',
