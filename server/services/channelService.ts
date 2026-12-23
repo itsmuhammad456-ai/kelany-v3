@@ -391,7 +391,7 @@ export async function importListingFeed(
   if (!listing) return await failRun(db, propertyId, listingId, trigger, 'Listing not found');
   if (!listing.is_active) return await failRun(db, propertyId, listingId, trigger, 'Listing is inactive');
   const channel = await getChannelById(db, propertyId, listing.channel_id);
-  if (!channel) return await failRun(db, propertyId, listingId, trigger, 'Channel not found');
+  if (!channel) return await failRun(db, propertyId, listingId, trigger, 'القناة غير موجودة');
 
   let text = opts.rawText;
   let httpStatus = 200;
@@ -620,7 +620,7 @@ export async function stayChannelMoney(db: Db, propertyId: number, stayId: numbe
     .prepare(
       `SELECT s.id AS stay_id, s.booking_id, b.booking_number, r.room_number, s.check_in_date, s.check_out_date,
               s.channel_gross, s.channel_commission, s.channel_commission_rate, s.channel_net_receivable,
-              s.subtotal_room, s.half_day_amount, b.currency, b.channel_id
+              s.subtotal_room, s.half_day_amount, s.collection_mode, s.extension_of_stay_id, b.currency, b.channel_id
        FROM stays s JOIN bookings b ON b.id = s.booking_id JOIN rooms r ON r.id = s.room_id
        WHERE s.id = ? AND s.property_id = ?`
     )
@@ -629,10 +629,10 @@ export async function stayChannelMoney(db: Db, propertyId: number, stayId: numbe
         stay_id: number; booking_id: number; booking_number: string; room_number: string;
         check_in_date: string; check_out_date: string; channel_gross: number; channel_commission: number;
         channel_commission_rate: number; channel_net_receivable: number; subtotal_room: number;
-        half_day_amount: number; currency: string; channel_id: number | null;
+        half_day_amount: number; collection_mode: string; extension_of_stay_id: number | null; currency: string; channel_id: number | null;
       }
     | undefined;
-  if (!row || !row.channel_id) return null;
+  if (!row || !row.channel_id || row.collection_mode !== 'CHANNEL_COLLECTED' || row.extension_of_stay_id) return null;
   const channel = await getChannelById(db, propertyId, row.channel_id);
   if (!channel) return null;
   const gross = row.channel_gross > 0 ? row.channel_gross : roundMoney(row.subtotal_room + (row.half_day_amount || 0));
@@ -695,7 +695,8 @@ export async function generateMonthlySettlement(db: Db, propertyId: number, chan
   return await withTransaction(async () => {
     const db = getDb();
     const channel = await getChannelById(db, propertyId, channelId);
-    if (!channel) throw new ChannelError('CHANNEL_NOT_FOUND', 'Channel not found', 404);
+    if (!channel) throw new ChannelError('CHANNEL_NOT_FOUND', 'القناة غير موجودة', 404);
+    if ((channel as {settlement_mode?:string}).settlement_mode !== 'MONTHLY') throw new ChannelError('SETTLEMENT_MODE_MISMATCH', 'هذه القناة لا تُسوّى شهريًا — التسوية لكل حجز على حدة', 409);
     let settlement = await db.prepare('SELECT id FROM channel_settlements WHERE property_id = ? AND channel_id = ? AND period_month = ? AND stay_id IS NULL').get(propertyId, channelId, periodMonth) as { id: number } | undefined;
     if (!settlement) {
       settlement = {
@@ -733,13 +734,15 @@ export async function generatePerReservationSettlement(db: Db, propertyId: numbe
   return await withTransaction(async () => {
     const db = getDb();
     const money = await stayChannelMoney(db, propertyId, stayId);
-    if (!money) throw new ChannelError('NOT_CHANNEL_STAY', 'Stay is not a channel-collected stay', 400);
+    if (!money) throw new ChannelError('NOT_CHANNEL_STAY', 'هذه الإقامة ليست تحصيلًا من قناة — لا تسوية قناة عليها', 400);
     const stay = await db.prepare('SELECT check_out_date, status FROM stays WHERE id = ?').get(stayId) as { check_out_date: string; status: string };
     if (stay.status !== 'CHECKED_OUT' && stay.status !== 'CHECKED_IN') {
-      throw new ChannelError('STAY_NOT_CONSUMED', 'Settlement is generated after check-in', 409);
+      throw new ChannelError('STAY_NOT_CONSUMED', 'تُنشأ تسوية القناة بعد تسجيل الوصول', 409);
     }
     const periodMonth = String(stay.check_out_date).slice(0, 7);
     const channelId = (await db.prepare('SELECT channel_id FROM bookings WHERE id = ?').get(money.bookingId) as { channel_id: number }).channel_id;
+    const ch = await getChannelById(db, propertyId, channelId);
+    if (!ch || (ch as {settlement_mode?:string}).settlement_mode !== 'PER_RESERVATION') throw new ChannelError('SETTLEMENT_MODE_MISMATCH', 'هذه القناة تُسوّى شهريًا — لا تسوية لكل حجز', 409);
     let settlement = await db.prepare('SELECT id FROM channel_settlements WHERE property_id = ? AND channel_id = ? AND stay_id = ?').get(propertyId, channelId, stayId) as { id: number } | undefined;
     if (!settlement) {
       settlement = {
@@ -773,15 +776,15 @@ export async function recordPayout(
   }
 ): Promise<{ payoutId: number; allocated: number; settlementStatus: string; variance: number }> {
   const amount = roundMoney(params.amount);
-  if (!(amount > 0)) throw new ChannelError('INVALID_AMOUNT', 'Payout amount must be greater than 0', 400);
-  if (!params.reference || !String(params.reference).trim()) throw new ChannelError('REFERENCE_REQUIRED', 'Payout reference is mandatory', 400);
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(params.receivedDate)) throw new ChannelError('INVALID_DATE', 'receivedDate must be YYYY-MM-DD', 400);
+  if (!(amount > 0)) throw new ChannelError('INVALID_AMOUNT', 'مبلغ دفعة القناة يجب أن يكون أكبر من صفر', 400);
+  if (!params.reference || !String(params.reference).trim()) throw new ChannelError('REFERENCE_REQUIRED', 'مرجع دفعة القناة مطلوب — أدخل رقم التحويل', 400);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(params.receivedDate)) throw new ChannelError('INVALID_DATE', 'تاريخ استلام الدفعة غير صالح', 400);
   const channel = await getChannelById(db, propertyId, params.channelId);
-  if (!channel) throw new ChannelError('CHANNEL_NOT_FOUND', 'Channel not found', 404);
+  if (!channel) throw new ChannelError('CHANNEL_NOT_FOUND', 'القناة غير موجودة', 404);
   const settlement = await db.prepare('SELECT * FROM channel_settlements WHERE id = ? AND property_id = ? AND channel_id = ?').get(params.settlementId, propertyId, params.channelId) as
     | { id: number; net_expected: number; received_total: number; status: string }
     | undefined;
-  if (!settlement) throw new ChannelError('SETTLEMENT_NOT_FOUND', 'Settlement not found', 404);
+  if (!settlement) throw new ChannelError('SETTLEMENT_NOT_FOUND', 'تسوية القناة غير موجودة', 404);
   const container = await getContainerOrThrow(db, propertyId, params.containerId);
   await assertContainerCurrency(db, propertyId, container, params.currency);
   // Booking currency of the settlement lines (all lines share the booking currency in practice).
@@ -795,12 +798,20 @@ export async function recordPayout(
   if (String(params.currency).toUpperCase() === bookingCurrency.toUpperCase()) {
     amountBookingCurrency = amount;
   } else {
-    if (!params.fxRate || !(params.fxRate > 0)) throw new ChannelError('FX_RATE_REQUIRED', 'A stored FX rate is required to convert the payout into the booking currency', 400);
+    if (!params.fxRate || !(params.fxRate > 0)) throw new ChannelError('FX_RATE_REQUIRED', 'يلزم سعر صرف لتحويل دفعة القناة لعملة الحجز', 400);
     amountBookingCurrency = roundMoney(amount * Number(params.fxRate));
   }
 
+  const openDiff = roundMoney(Number(settlement.net_expected||0) - Number(settlement.received_total||0));
+  if (amountBookingCurrency > openDiff + 0.01) throw new ChannelError('PAYOUT_EXCEEDS_OPEN', `دفعة القناة أكبر من الفرق المفتوح على التسوية (${Math.max(0,openDiff)} ${bookingCurrency}) — لا تسجل أكثر من المستحق`, 409);
+  const dupPayout = await db.prepare(`SELECT id FROM channel_payouts WHERE property_id=? AND channel_id=? AND LOWER(TRIM(reference))=LOWER(TRIM(?))`).get(propertyId, params.channelId, String(params.reference).trim());
+  if (dupPayout) throw new ChannelError('DUPLICATE_REFERENCE', 'مرجع دفعة القناة مسجل بالفعل — لا تكرر الدفعة', 409);
   return await withTransaction(async () => {
     const db = getDb();
+    const dup2 = await db.prepare(`SELECT id FROM channel_payouts WHERE property_id=? AND channel_id=? AND LOWER(TRIM(reference))=LOWER(TRIM(?))`).get(propertyId, params.channelId, String(params.reference).trim());
+    if (dup2) throw new ChannelError('DUPLICATE_REFERENCE', 'مرجع دفعة القناة مسجل بالفعل — لا تكرر الدفعة', 409);
+    const fresh = await db.prepare('SELECT net_expected, received_total FROM channel_settlements WHERE id=?').get(params.settlementId) as {net_expected:number;received_total:number};
+    if (amountBookingCurrency > roundMoney(fresh.net_expected-fresh.received_total) + 0.01) throw new ChannelError('PAYOUT_EXCEEDS_OPEN', 'دفعة القناة أكبر من الفرق المفتوح على التسوية', 409);
     const payoutId = Number(
       (await db.prepare(
         `INSERT INTO channel_payouts (property_id, channel_id, settlement_id, amount, currency, amount_booking_currency, fx_rate, reference, received_date, container_id, recorded_by, note)
@@ -885,15 +896,15 @@ export async function writeOffVariance(
   params: { settlementId: number; amount: number; reason: string; userId: number; username: string }
 ): Promise<{ variance: number; status: string }> {
   const amount = roundMoney(params.amount);
-  if (!(amount > 0)) throw new ChannelError('INVALID_AMOUNT', 'Write-off amount must be greater than 0', 400);
-  if (!params.reason || params.reason.trim().length < 3) throw new ChannelError('REASON_REQUIRED', 'A reason is required to write off a variance', 400);
+  if (!(amount > 0)) throw new ChannelError('INVALID_AMOUNT', 'مبلغ شطب الفرق يجب أن يكون أكبر من صفر', 400);
+  if (!params.reason || params.reason.trim().length < 3) throw new ChannelError('REASON_REQUIRED', 'سبب شطب فرق التسوية مطلوب', 400);
   return await withTransaction(async () => {
     const db = getDb();
     const settlement = await db.prepare('SELECT * FROM channel_settlements WHERE id = ? AND property_id = ?').get(params.settlementId, propertyId) as
       | { id: number; channel_id: number; variance: number; net_expected: number }
       | undefined;
-    if (!settlement) throw new ChannelError('SETTLEMENT_NOT_FOUND', 'Settlement not found', 404);
-    if (amount > roundMoney(settlement.variance) + 0.005) throw new ChannelError('WRITE_OFF_TOO_LARGE', 'Write-off cannot exceed the open variance', 409);
+    if (!settlement) throw new ChannelError('SETTLEMENT_NOT_FOUND', 'تسوية القناة غير موجودة', 404);
+    if (amount > roundMoney(settlement.variance) + 0.005) throw new ChannelError('WRITE_OFF_TOO_LARGE', 'لا يمكن شطب مبلغ أكبر من الفرق المفتوح', 409);
     const channel = (await getChannelById(db, propertyId, settlement.channel_id))!;
     await postJournalEntry(db, {
       propertyId,
