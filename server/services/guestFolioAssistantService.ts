@@ -464,7 +464,7 @@ async function fillFolioFigures(
       `SELECT payment_method, status, direction, currency, created_at,
               COALESCE(amount_booking_currency,
                        CASE WHEN currency = ? THEN COALESCE(original_amount, amount)
-                            ELSE round(amount * ?, 2) END) AS amount_booking
+                            ELSE round(amount * (? * 1.0), 2) END) AS amount_booking
        FROM payments WHERE booking_id = ? ORDER BY created_at DESC, id DESC`
     )
     .all(bookingCur, legacyRate, target.bookingId) as Array<{

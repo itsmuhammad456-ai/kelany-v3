@@ -90,7 +90,8 @@ export function parseDeadlineMs(raw?: string | null): number {
   if (!raw) return NaN;
   const text = String(raw).trim();
   const iso = text.includes('T') ? text : text.replace(' ', 'T');
-  const withZone = /(Z|[+-]\d{2}:?\d{2})$/.test(iso) ? iso : `${iso}Z`;
+  const zoned = iso.replace(/([+-]\d{2})$/, '$1:00'); // PG timestamptz '+00'
+  const withZone = /(Z|[+-]\d{2}:?\d{2})$/.test(zoned) ? zoned : `${zoned}Z`;
   return Date.parse(withZone);
 }
 

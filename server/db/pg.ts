@@ -5,8 +5,18 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 types.setTypeParser(1700, (v) => parseFloat(v)); // numeric -> number
 types.setTypeParser(20, (v) => parseInt(v, 10)); // int8 -> number
 types.setTypeParser(16, (v) => (v === 't' ? 1 : 0)); // boolean -> 0/1, exactly like SQLite (node:sqlite returns INTEGER 0/1 for boolean columns). The whole app — server truthy checks AND the frontend's strict `=== 1` comparisons — relies on 0/1, so Postgres must not return native true/false here.
-types.setTypeParser(1114, (v) => v); // timestamp -> ISO string
-types.setTypeParser(1184, (v) => v); // timestamptz -> ISO string
+// timestamp/timestamptz -> house format 'YYYY-MM-DD HH:MM:SS' (UTC),
+// exactly what SQLite datetime('now') produced and what every parser
+// in the app expects. Raw PG text ('2026-12-23 13:16:15.128+00')
+// broke them: '+00' is not a parseable offset for Date.parse after
+// the space->T swap, so tentative-deadline extend read NaN, fell
+// back to now, and shortened the deadline. Session timezone is UTC
+// (see getPool options), so dropping the offset keeps the instant.
+export function normalizePgTimestamp(v: string): string {
+  return v.slice(0, 19);
+}
+types.setTypeParser(1114, normalizePgTimestamp); // timestamp
+types.setTypeParser(1184, normalizePgTimestamp); // timestamptz
 types.setTypeParser(1082, (v) => v); // date -> 'YYYY-MM-DD' string
 types.setTypeParser(114, (v) => v); // json -> raw text
 types.setTypeParser(3802, (v) => v); // jsonb -> raw text

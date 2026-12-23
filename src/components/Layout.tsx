@@ -208,7 +208,7 @@ export const Layout: React.FC<LayoutProps> = ({
 
   const loadFx = async () => {
     try {
-      const data = await apiFetch<{ baseCurrency: string; rates: Array<{ from: string; to: string; rate: number | null }> }>('/api/fx/rates/all');
+      const data = await apiFetch<{ baseCurrency: string; rates: Array<{ from: string; to: string; rate: number | null }> }>('/api/fx/rates/all?stored=1');
       setFxRates((data.rates || []).slice(0, 2));
     } catch {
       // FX pill is decorative; hide it on failure

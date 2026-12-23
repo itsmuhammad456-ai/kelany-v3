@@ -5083,7 +5083,7 @@ opsRouter.get('/housekeeping/board', requireAuth, requirePermission('housekeepin
   const vipArrivals = await db
     .prepare(
       `SELECT COUNT(*) AS c FROM stays s JOIN bookings b ON b.id = s.booking_id JOIN guests g ON g.id = b.primary_guest_id
-       WHERE s.property_id = ? AND s.check_in_date = ? AND s.status = 'CONFIRMED' AND COALESCE(g.vip_level, 0) > 0`
+       WHERE s.property_id = ? AND s.check_in_date = ? AND s.status = 'CONFIRMED' AND UPPER(COALESCE(g.vip_level, 'STANDARD')) NOT IN ('', 'STANDARD')`
     )
     .get(pid, workDate) as { c: number };
 

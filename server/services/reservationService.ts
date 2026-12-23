@@ -111,7 +111,12 @@ export function parseSqlTs(raw: unknown): number {
   if (!raw) return NaN;
   const text = String(raw).trim();
   const iso = text.includes('T') ? text : text.replace(' ', 'T');
-  const withZone = /(Z|[+-]\d{2}:?\d{2})$/.test(iso) ? iso : `${iso}Z`;
+  // Postgres timestamptz text ends '+00' (hour-only offset) — the old
+  // regex demanded 4 offset digits, appended 'Z' after '+00', and
+  // Date.parse returned NaN: extend then fell back to now+hours and
+  // SHORTENED a 24h deadline by ~22h. Normalise '+00' -> '+00:00'.
+  const zoned = iso.replace(/([+-]\d{2})$/, '$1:00');
+  const withZone = /(Z|[+-]\d{2}:?\d{2})$/.test(zoned) ? zoned : `${zoned}Z`;
   return Date.parse(withZone);
 }
 
@@ -5183,7 +5188,7 @@ export async function getBookingFinancialSummary(db: Db, bookingId: number) {
           .all(bookingId, currency.toUpperCase()) as Array<{ c: string }>
       ).map((r) => r.c)
     : [];
-  const bookingAmtExpr = `COALESCE(amount_booking_currency, CASE WHEN currency = ? THEN COALESCE(original_amount, amount) ELSE round(amount * ?, 2) END)`;
+  const bookingAmtExpr = `COALESCE(amount_booking_currency, CASE WHEN currency = ? THEN COALESCE(original_amount, amount) ELSE round(amount * (? * 1.0), 2) END)`;
   const paidRow = await db
     .prepare(
       `SELECT
@@ -5451,8 +5456,12 @@ export async function getBookingFinancialSummaries(
       rateByCurrency.set(cur, await storedRateOrNull(db, propertyId, baseCurrency, cur));
     }
     const rateCaseParams: Array<string | number | null> = [];
+    // THEN (? * 1.0), never bare THEN ?: Postgres infers the THEN
+    // param as text from the CASE operand (bk.currency), so
+    // amount * rateCase died with 42883 numeric * text on every
+    // board/bookings/dashboard read once a booking existed.
     const rateCase = currencies.length
-      ? `(CASE bk.currency ${currencies.map((c) => { rateCaseParams.push(c, rateByCurrency.get(c) ?? null); return 'WHEN ? THEN ?'; }).join(' ')} ELSE NULL END)`
+      ? `(CASE bk.currency ${currencies.map((c) => { rateCaseParams.push(c, rateByCurrency.get(c) ?? null); return 'WHEN ? THEN (? * 1.0)'; }).join(' ')} ELSE NULL END)`
       : 'NULL';
     const bookingAmtExpr = `COALESCE(p.amount_booking_currency, CASE WHEN p.currency = bk.currency THEN COALESCE(p.original_amount, p.amount) ELSE round(p.amount * ${rateCase}, 2) END)`;
 
@@ -5705,7 +5714,7 @@ export async function getReceivablesBase(
     rateByCurrency.set(cur, await storedRateOrNull(db, propertyId, base, cur));
   }
   const rateParams: Array<string | number | null> = [];
-  const rateCase = `(CASE bk.currency ${currencies.map((c) => { rateParams.push(c, rateByCurrency.get(c) ?? null); return 'WHEN ? THEN ?'; }).join(' ')} ELSE NULL END)`;
+  const rateCase = `(CASE bk.currency ${currencies.map((c) => { rateParams.push(c, rateByCurrency.get(c) ?? null); return 'WHEN ? THEN (? * 1.0)'; }).join(' ')} ELSE NULL END)`;
   const bookingAmtExpr = `COALESCE(p.amount_booking_currency, CASE WHEN p.currency = bk.currency THEN COALESCE(p.original_amount, p.amount) ELSE round(p.amount * ${rateCase}, 2) END)`;
 
   const rows = await db

@@ -91,7 +91,7 @@ export type ResolvedFx = {
   originalAmount: number;
   exchangeRate: number;
   exchangeRateSource: string;
-  exchangeRateAt: string;
+  exchangeRateAt: string | null;
   exchangeRateStale: boolean;
   manualRateOverride: boolean;
   accountingAmount: number;
@@ -161,7 +161,7 @@ export async function resolvePaymentFx(
       originalAmount,
       exchangeRate: 1,
       exchangeRateSource: '—',
-      exchangeRateAt: '',
+      exchangeRateAt: null, // NULL, never '': exchange_rate_at is timestamptz on Postgres (22007)
       exchangeRateStale: false,
       manualRateOverride: false,
       accountingAmount: originalAmount,
@@ -248,7 +248,7 @@ export async function resolvePaymentFx(
     originalAmount,
     exchangeRate: fx.rate,
     exchangeRateSource: fx.source,
-    exchangeRateAt: fx.fetchedAt || '',
+    exchangeRateAt: fx.fetchedAt || null,
     exchangeRateStale: fx.stale ? true : false,
     manualRateOverride: false,
     accountingAmount,
@@ -582,11 +582,11 @@ financeRouter.post('/payments/split', requireAuth, requirePermission('payments.r
   const b = req.body || {};
   const parts = Array.isArray(b.parts) ? b.parts : [];
   if (parts.length === 0) {
-    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'parts مطلوبة: قائمة أجزاء الدفعة فارغة' });
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'قائمة أجزاء الدفعة فارغة — أضف جزءًا واحدًا على الأقل' });
     return;
   }
   if (!b.bookingId) {
-    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'bookingId مطلوب للدفع المقسّم' });
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'الحجز مطلوب للدفع المقسّم — اختر الحجز أولًا' });
     return;
   }
   const staleRateConfirmed = Boolean(b.staleRateConfirmed);
@@ -602,7 +602,7 @@ financeRouter.post('/payments/split', requireAuth, requirePermission('payments.r
       bookingId: b.bookingId
     });
     const partTarget = await resolveCashTarget(db, pid, { containerId: part.containerId, cashBoxId: part.cashBoxId });
-    if (!partTarget) throw new AccountingError('CASH_BOX_NOT_FOUND', 'Cash box not found', 404);
+    if (!partTarget) throw new AccountingError('CASH_BOX_NOT_FOUND', 'اختر الحاوية التي سيُودع فيها المبلغ', 404);
     resolved.push({ part, fx });
   }
   await runIdempotent(req, res, async (txDb) => {
@@ -674,12 +674,15 @@ financeRouter.get('/fx/rates/all', requireAuth, async (req: AuthedRequest, res) 
   // not ask to refresh). Default (no flag) keeps the old behaviour:
   // live fetch first, stored fallback.
   const storedOnly = String(req.query.stored || '') === '1';
-  for (const from of await getActiveCurrencies(db, pid)) {
-    if (from === base) continue;
+  // Parallel per currency: sequential live fetches (up to 2 providers
+  // x 5s timeout each) made this endpoint — and every page whose
+  // layout pill read it — take ~41s live when rates were uncached.
+  const currencies = (await getActiveCurrencies(db, pid)).filter((c) => c !== base);
+  rates.push(...await Promise.all(currencies.map(async (from) => {
     if (storedOnly) {
       const s = await getStoredRateDetail(db, pid, from, base);
       const age = s ? rateAgeHours(s.fetchedAt) : null;
-      rates.push({
+      return {
         from,
         to: base,
         rate: s?.rate ?? null,
@@ -689,11 +692,10 @@ financeRouter.get('/fx/rates/all', requireAuth, async (req: AuthedRequest, res) 
         staleHours: age,
         unknown: !s,
         isManual: s?.isManual ?? false
-      });
-      continue;
+      };
     }
     const fx = await getExchangeRate(db, pid, from, base);
-    rates.push({
+    return {
       from,
       to: base,
       rate: fx.rate,
@@ -703,8 +705,8 @@ financeRouter.get('/fx/rates/all', requireAuth, async (req: AuthedRequest, res) 
       staleHours: fx.staleHours ?? null,
       unknown: Boolean(fx.unknown),
       isManual: false
-    });
-  }
+    };
+  })));
   res.json({ baseCurrency: base, rates });
 });
 
@@ -1476,7 +1478,7 @@ financeRouter.post('/invoices/generate', requireAuth, requirePermission('invoice
         .get(bookingId, String(bk.currency).toUpperCase()) as { cnt: number }).cnt > 0;
     const paidRow = await db
       .prepare(
-        `SELECT COALESCE(SUM(COALESCE(p.amount_booking_currency, CASE WHEN p.currency = bk.currency THEN COALESCE(p.original_amount, p.amount) ELSE round(p.amount * ?, 2) END)), 0) AS paid
+        `SELECT COALESCE(SUM(COALESCE(p.amount_booking_currency, CASE WHEN p.currency = bk.currency THEN COALESCE(p.original_amount, p.amount) ELSE round(p.amount * (? * 1.0), 2) END)), 0) AS paid
          FROM payments p JOIN bookings bk ON bk.id = p.booking_id
          WHERE p.booking_id = ? AND p.status = 'APPROVED' AND p.direction = 'INBOUND' AND p.gateway_status != 'PENDING_GATEWAY'`
       )

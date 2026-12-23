@@ -293,19 +293,20 @@ export async function getTentativeHoldSettings(
 
 /** Everything the Settings page needs, in one call. */
 export async function getEffectiveSettings(db: Db, propertyId: number) {
-  const property = await getPropertyRow(db, propertyId);
+  // Four independent reads in parallel (was sequential round-trips).
+  const [property, settingRows, approvalRules, cashBoxes] = await Promise.all([
+    getPropertyRow(db, propertyId),
+    db.prepare('SELECT setting_key, setting_value FROM hotel_settings WHERE property_id = ?')
+      .all(propertyId) as Promise<Array<{ setting_key: string; setting_value: string }>>,
+    db.prepare('SELECT * FROM approval_rules WHERE property_id = ? ORDER BY operation_type ASC')
+      .all(propertyId),
+    db.prepare('SELECT id, code, name_ar, name_en, box_type, currency, current_balance, is_active FROM cash_boxes WHERE property_id = ? ORDER BY id ASC')
+      .all(propertyId),
+  ]);
   const settings: Record<string, string> = {};
-  for (const row of await db
-    .prepare('SELECT setting_key, setting_value FROM hotel_settings WHERE property_id = ?')
-    .all(propertyId) as Array<{ setting_key: string; setting_value: string }>) {
+  for (const row of settingRows) {
     settings[row.setting_key] = row.setting_value;
   }
-  const approvalRules = await db
-    .prepare('SELECT * FROM approval_rules WHERE property_id = ? ORDER BY operation_type ASC')
-    .all(propertyId);
-  const cashBoxes = await db
-    .prepare('SELECT id, code, name_ar, name_en, box_type, currency, current_balance, is_active FROM cash_boxes WHERE property_id = ? ORDER BY id ASC')
-    .all(propertyId);
   return {
     property,
     settings: {
