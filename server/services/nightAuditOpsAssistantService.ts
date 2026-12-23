@@ -17,9 +17,9 @@ import { formatDateISO } from '../utils/crypto.ts';
  *   unreceived shifts, shifts with a nonzero envelope variance, folio
  *   charges awaiting approval (`folio_charges` PENDING_APPROVAL),
  *   today's arrivals not yet checked in and today's departures not
- *   yet checked out. There is NO night-audit page or close endpoint
- *   in the system, so the close itself is refused and pointed at the
- *   Shifts page + Approvals Center.
+ *   yet checked out. The close itself lives on the «إقفال اليوم»
+ *   page (migration 071, night_audit.close) — the assistant only
+ *   reports readiness and points there.
  * - Repeated (preventive) maintenance («إيه الصيانة المتكررة
  *   المستحقة؟») — `maintenance_requests` with `is_preventive = 1`,
  *   same source as the Housekeeping page «الصيانة» tab
@@ -416,7 +416,7 @@ export async function getNightAuditAnswer(
       lines.push(`⚠️ ${c.label}: ${c.detail}`);
     }
   }
-  lines.push('الإغلاق نفسه بيتم من صفحة الورديات (إغلاق الورديات) ومركز الموافقات — المساعد تقرير فقط، ما بيقفلش حاجة.');
+  lines.push('الإغلاق نفسه بيتم من صفحة «إقفال اليوم» بتوقيع المدير — المساعد تقرير فقط، ما بيقفلش حاجة.');
   return {
     answer: lines.join('\n'),
     rich,

@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Bell, Check, Monitor, Pencil, RefreshCw, Send, Smartphone, Trash2 } from 'lucide-react';
 import type { Lang, RouteKey, UserSession } from '../types';
 import { ModalShell, btnDanger, btnGhost, btnGold, btnNavy, errMessage, field, inputCls } from '../components/HrShared';
+import { HelpTip } from '../components/HelpTip';
+import { HELP } from '../lib/helpTexts';
 import { Pagination, paginate, usePagination } from '../components/Pagination';
 import { relativeTime } from '../lib/notifications';
 import {
@@ -9,11 +11,13 @@ import {
   defaultDeviceName,
   deleteDevice,
   detectDeviceType,
+  isInstalledPwa,
   isIosNotInstalled,
   isPushSupported,
   listDevices,
   pushPermission,
   subscribeCurrentDevice,
+  syncCurrentSubscription,
   testDevice,
   updateDevice,
   type PushDevice
@@ -67,7 +71,8 @@ export const MyDevicesPage: React.FC<{
   }, []);
 
   useEffect(() => {
-    load();
+    // Heal a rotated subscription first, then show the true list.
+    void syncCurrentSubscription().finally(() => void load());
   }, [load]);
 
   const flash = (msg: string) => {
@@ -147,6 +152,7 @@ export const MyDevicesPage: React.FC<{
       flash(ar ? `تم إرسال إشعار تجريبي إلى «${d.deviceName}» — سيصل خلال ثوانٍ إن كان الجهاز متصلًا.` : `Test notification sent to ${d.deviceName}.`);
     } catch (e) {
       setError(errMessage(e));
+      await load();
     } finally {
       setBusy(false);
     }
@@ -170,6 +176,7 @@ export const MyDevicesPage: React.FC<{
             <Smartphone className="w-4 h-4" />
           </span>
           <h1 className="text-base font-extrabold">{ar ? 'أجهزتي وإشعارات الهاتف' : 'My devices & phone notifications'}</h1>
+          <HelpTip text={HELP.myDevices} label="شرح: أجهزتي وإشعارات الهاتف" />
         </div>
         <div className="ms-auto flex items-center gap-1.5">
           <button
@@ -232,6 +239,53 @@ export const MyDevicesPage: React.FC<{
             : 'On iPhone, phone notifications do not work from a Safari tab — install the app on the home screen first (Share → Add to Home Screen), then enable notifications from the installed app.'}
         </div>
       )}
+
+      {/* Setup guidance — the exact steps, in Arabic, per platform. */}
+      <details
+        className="shrink-0 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 py-2"
+        open={iosBlocked || devices.length === 0}
+      >
+        <summary className="text-xs font-extrabold cursor-pointer">
+          {ar ? 'دليل التفعيل خطوة بخطوة (أندرويد / آيفون)' : 'Step-by-step setup guide (Android / iPhone)'}
+          {ar && (
+            <span className="ms-2 font-bold text-slate-500">
+              {isInstalledPwa() ? '— أنت الآن داخل التطبيق المثبّت ✓' : '— أنت الآن داخل متصفح، وليس التطبيق المثبّت'}
+            </span>
+          )}
+        </summary>
+        {ar ? (
+          <div className="mt-2 grid gap-2 text-[11px] leading-5 text-slate-600 dark:text-slate-300 md:grid-cols-2">
+            <div>
+              <p className="font-extrabold text-slate-800 dark:text-slate-100">أندرويد (Chrome)</p>
+              <ol className="list-decimal ps-4">
+                <li>افتح كيلاني في Chrome، ثم من قائمة ⋮ اختر «تثبيت التطبيق» أو «إضافة إلى الشاشة الرئيسية».</li>
+                <li>افتح التطبيق من أيقونته على الشاشة الرئيسية وسجّل الدخول.</li>
+                <li>من هذه الصفحة اضغط «تفعيل الإشعارات على هذا الجهاز» ثم «سماح» عندما يسأل الهاتف.</li>
+                <li>اضغط «تجريبي» بجانب جهازك: يجب أن يصلك إشعار خلال ثوانٍ حتى والصفحة مغلقة.</li>
+                <li>إن لم يصل: من إعدادات الهاتف ← التطبيقات ← كيلاني/Chrome ← الإشعارات: فعّلها، وأوقف «توفير البطارية» عن التطبيق (مهم خصوصًا في شاومي/أوبو/فيفو).</li>
+              </ol>
+            </div>
+            <div>
+              <p className="font-extrabold text-slate-800 dark:text-slate-100">آيفون (Safari — iOS 16.4 أو أحدث)</p>
+              <ol className="list-decimal ps-4">
+                <li>افتح كيلاني في Safari (ليس داخل واتساب/فيسبوك).</li>
+                <li>اضغط زر المشاركة ← «إضافة إلى الشاشة الرئيسية» ← «إضافة».</li>
+                <li>افتح التطبيق من أيقونته الجديدة — الإشعارات لا تعمل من تبويب Safari أبدًا.</li>
+                <li>سجّل الدخول، ثم من هذه الصفحة «تفعيل الإشعارات على هذا الجهاز» ← «سماح».</li>
+                <li>اضغط «تجريبي» للتأكد. إن رفضتَ الإذن بالخطأ: إعدادات الآيفون ← الإشعارات ← كيلاني ← فعّل «السماح بالإشعارات».</li>
+              </ol>
+            </div>
+            <p className="md:col-span-2">
+              ملحوظة: كل جهاز يُفعَّل مرة واحدة من الجهاز نفسه وبحساب صاحبه. إن غيّرت هاتفك أو حذفت التطبيق، فعّل الإشعارات من جديد — والجهاز القديم يُحذف تلقائيًا عند أول إرسال له.
+            </p>
+          </div>
+        ) : (
+          <p className="mt-2 text-[11px] text-slate-500">
+            Android: install the app from Chrome (⋮ → Install app), open it, enable notifications here, tap Allow, then use Test.
+            iPhone (iOS 16.4+): Safari → Share → Add to Home Screen, open the installed app (push never works from a Safari tab), enable here, then use Test.
+          </p>
+        )}
+      </details>
 
       {/* Devices list */}
       <div className="flex-1 min-h-0 flex flex-col gap-1.5">

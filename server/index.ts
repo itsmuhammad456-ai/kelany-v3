@@ -17,6 +17,7 @@ import { notificationPushRouter } from './routes/notificationPushRoutes.ts';
 import { myBoardRouter } from './routes/myBoardRoutes.ts';
 import { hrRouter } from './routes/hrRoutes.ts';
 import { pmsRouter } from './routes/pmsRoutes.ts';
+import { roomPhotosRouter } from './routes/roomPhotosRoutes.ts';
 import { financeRouter } from './routes/financeRoutes.ts';
 import { guestCreditRouter } from './routes/guestCreditRoutes.ts';
 import { profitDistributionRouter } from './routes/profitDistributionRoutes.ts';
@@ -26,10 +27,14 @@ import { expenseRouter } from './routes/expenseRoutes.ts';
 import { channelRouter } from './routes/channelRoutes.ts';
 import { opsRouter } from './routes/operationsRoutes.ts';
 import { shiftRouter } from './routes/shiftRoutes.ts';
+import { nightAuditRouter } from './routes/nightAuditRoutes.ts';
 import { assistantRouter } from './routes/assistantRoutes.ts';
 import { cronRouter } from './routes/cronRoutes.ts';
 import { liveRouter } from './routes/liveRoutes.ts';
 import { trainingRouter, trainingWriteGuard } from './routes/trainingRoutes.ts';
+import { whatsappRouter } from './routes/whatsappRoutes.ts';
+import { seasonalRouter } from './routes/seasonalRoutes.ts';
+import { reviewRouter } from './routes/reviewRoutes.ts';
 import { guestRegisterRouter } from './routes/guestRegisterRoutes.ts';
 import { ReservationError, startTentativeDeadlineScheduler } from './services/reservationService.ts';
 import { ApprovalError } from './services/approvalService.ts';
@@ -38,6 +43,8 @@ import { GuestCreditError } from './services/guestCreditService.ts';
 import { ProfitDistributionError } from './services/profitDistributionService.ts';
 import { InventoryError } from './services/inventoryService.ts';
 import { TourControlError } from './services/tourControlService.ts';
+import { SeasonalError } from './services/seasonalRateService.ts';
+import { MaintenanceError } from './services/maintenanceService.ts';
 import { APP_VERSION } from './version.ts';
 import { describeLangPath } from './services/ocrLanguages.ts';
 import { warmOcrEngines } from './services/ocrService.ts';
@@ -112,6 +119,7 @@ export function buildApp() {
   // that now delegates to the same service.
   app.use('/api', hrRouter);
   app.use('/api', pmsRouter);
+  app.use('/api', roomPhotosRouter);
   app.use('/api', financeRouter);
   app.use('/api', guestCreditRouter);
   app.use('/api', profitDistributionRouter);
@@ -122,6 +130,7 @@ export function buildApp() {
   app.use('/api', guestRegisterRouter);
   app.use('/api', opsRouter);
   app.use('/api', shiftRouter);
+  app.use('/api', nightAuditRouter);
   app.use('/api', assistantRouter);
   // Cron tick (Vercel batch 4): CRON_SECRET-gated, idempotent,
   // cadence-agnostic scheduled work. Harmless locally — refuses
@@ -130,6 +139,13 @@ export function buildApp() {
   // Live-update polling marker (Vercel batch 5): authenticated,
   // one PK lookup; the safety net when no WebSocket is healthy.
   app.use('/api', liveRouter);
+  // Guest WhatsApp queue (migration 072): auto-generated rows,
+  // manual wa.me send only — nothing is ever sent automatically.
+  app.use('/api', whatsappRouter);
+  // Seasonal rates & offers (migration 073).
+  app.use('/api', seasonalRouter);
+  // Guest reviews (migration 076): public token page + staff views.
+  app.use('/api', reviewRouter);
 
   // Serve built frontend in production if dist/ exists
   const distDir = path.resolve('./dist');
@@ -176,9 +192,11 @@ export function buildApp() {
       err instanceof GuestCreditError ||
       err instanceof ProfitDistributionError ||
       err instanceof InventoryError ||
-      err instanceof TourControlError
+      err instanceof TourControlError ||
+      err instanceof SeasonalError ||
+      err instanceof MaintenanceError
     ) {
-      res.status(err.statusCode).json({ error: err.code, message: err.message });
+      res.status(err.statusCode).json({ error: err.code, message: err.message, conflicts: (err as MaintenanceError).conflicts });
       return;
     }
     // DB unavailable (connection killed / pooler down / pool queue

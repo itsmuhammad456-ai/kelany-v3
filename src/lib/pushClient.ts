@@ -121,6 +121,15 @@ export function isIosNotInstalled(): boolean {
   return !standalone;
 }
 
+/** Running as the installed PWA (home-screen app), not a browser tab? */
+export function isInstalledPwa(): boolean {
+  if (typeof window === 'undefined') return false;
+  return (
+    (window.navigator as Navigator & { standalone?: boolean }).standalone === true ||
+    window.matchMedia('(display-mode: standalone)').matches
+  );
+}
+
 export function detectDeviceType(): PushDeviceType {
   if (typeof window === 'undefined') return 'unknown';
   return /Mobi|Android|iPhone|iPad|iPod/.test(navigator.userAgent) ? 'phone' : 'computer';
@@ -187,15 +196,49 @@ export async function subscribeCurrentDevice(deviceName: string): Promise<PushDe
         : 'لم تمنح إذن الإشعارات — اضغط «سماح» عندما يسألك المتصفح، ثم حاول مجددًا.'
     );
   }
-  const publicKey = await getVapidPublicKey();
+  let publicKey = '';
+  try {
+    publicKey = await getVapidPublicKey();
+  } catch (e) {
+    // Server Arabic config message passes through; anything else
+    // (network/offline) becomes a clear Arabic reason, never raw.
+    if (e instanceof ApiError && e.code === 'VAPID_CONFIG') throw e;
+    throw new Error('تعذر تحميل مفتاح الإشعارات من الخادم — تحقق من الإنترنت وحاول مجددًا.');
+  }
   if (!publicKey) throw new Error('تعذر تحميل مفتاح الإشعارات من الخادم — حاول مجددًا بعد قليل.');
-  const registration = await navigator.serviceWorker.ready;
+  const registration = await Promise.race([
+    navigator.serviceWorker.ready,
+    new Promise<never>((_resolve, reject) =>
+      setTimeout(
+        () => reject(new Error('خدمة الإشعارات في المتصفح لم تجهز بعد — أعد تحميل الصفحة وحاول مجددًا.')),
+        10000
+      )
+    )
+  ]);
   let subscription = await registration.pushManager.getSubscription();
+  if (subscription) {
+    // Stale subscription created under an OLD VAPID key pair can
+    // never receive pushes signed with the current key — replace it
+    // instead of re-registering a dead endpoint as "enabled".
+    const existingKey = subscription.options?.applicationServerKey;
+    const existingB64 = existingKey ? arrayBufferToBase64(existingKey as ArrayBuffer) : '';
+    if (existingB64 && existingB64 !== publicKey.replace(/=+$/, '')) {
+      await subscription.unsubscribe().catch(() => false);
+      subscription = null;
+    }
+  }
   if (!subscription) {
-    subscription = await registration.pushManager.subscribe({
-      userVisibleOnly: true,
-      applicationServerKey: urlBase64ToUint8Array(publicKey)
-    });
+    try {
+      subscription = await registration.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(publicKey)
+      });
+    } catch (e) {
+      console.error('[push] subscribe failed', e);
+      throw new Error(
+        'رفض المتصفح إنشاء اشتراك الإشعارات — تأكد أن إذن الإشعارات «سماح» لهذا الموقع، وأن الهاتف متصل بالإنترنت، ثم حاول مجددًا.'
+      );
+    }
   }
   const key = subscription.getKey('p256dh');
   const auth = subscription.getKey('auth');
@@ -278,13 +321,65 @@ export async function testDevice(id: number): Promise<void> {
   try {
     await apiFetch(`/api/notifications/push/devices/${id}/test`, { method: 'POST', body: '{}' });
   } catch (e) {
-    // The raw network error (e.g. a proxy/connection message in
-    // English) is kept in the console for debugging only — the user
-    // sees a friendly Arabic message instead. The server's own
-    // Arabic DEVICE_DISABLED message is passed through unchanged.
     console.error('[push] test notification failed for device', id, e);
-    if (e instanceof ApiError && e.code === 'DEVICE_DISABLED') throw e;
+    // The server's Arabic reasons (device off / subscription expired
+    // and removed / push-service failure) reach the user as-is —
+    // an expired device must never read as "sent successfully".
+    if (
+      e instanceof ApiError &&
+      (e.code === 'DEVICE_DISABLED' || e.code === 'DEVICE_GONE' || e.code === 'PUSH_FAILED')
+    ) {
+      throw e;
+    }
     throw new Error('تعذّر إرسال الإشعار التجريبي — تحقق من اتصال الجهاز بالإنترنت وحاول مجددًا');
+  }
+}
+
+/**
+ * Self-heal on app open: if this browser already granted permission
+ * and holds a subscription, quietly re-register it (syncOnly) so a
+ * rotated endpoint / user switch on a shared reception browser never
+ * leaves the server pointing at a dead endpoint. No permission
+ * prompt, no UI, never flips a device the user switched off.
+ * Returns true when a sync was sent.
+ */
+export async function syncCurrentSubscription(): Promise<boolean> {
+  try {
+    if (!isPushSupported() || pushPermission() !== 'granted') return false;
+    const registration = await navigator.serviceWorker.ready;
+    const subscription = await registration.pushManager.getSubscription();
+    if (!subscription) return false;
+    const deviceType = detectDeviceType();
+    const data = await apiFetch<{ subscription?: RawDevice }>(
+      '/api/notifications/push/subscribe',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          endpoint: subscription.endpoint,
+          keys: {
+            p256dh: arrayBufferToBase64(subscription.getKey('p256dh')),
+            auth: arrayBufferToBase64(subscription.getKey('auth'))
+          },
+          deviceName: '',
+          deviceType,
+          browser: detectBrowser(),
+          syncOnly: true
+        })
+      }
+    );
+    const device = data.subscription ? asDevice(data.subscription) : null;
+    if (device?.id) {
+      try {
+        localStorage.setItem('kelany_push_device_id', String(device.id));
+      } catch {
+        // ignore
+      }
+    }
+    return true;
+  } catch (e) {
+    // Background heal must never break app open; next open retries.
+    console.error('[push] subscription sync failed', e);
+    return false;
   }
 }
 

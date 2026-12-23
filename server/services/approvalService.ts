@@ -27,6 +27,7 @@ import {
   rejectWithdrawal
 } from './profitDistributionService.ts';
 import { getBaseCurrency } from './fxService.ts';
+import { assertDayOpen } from './dayLockService.ts';
 import { broadcastEvent } from '../ws.ts';
 
 export class ApprovalError extends Error {
@@ -269,6 +270,19 @@ export async function decideApprovalRequest(
       reqRow.operation_type === 'RATE_OVERRIDE' ? 'اعتماد تعديل السعر للمدير فقط — لا يمكنك البت في هذا الطلب' : 'ليس لديك صلاحية للبت في هذا الطلب — التحكم للمدير أو من له صلاحية',
       403
     );
+  }
+
+  // Night-audit lock (migration 071): approving a payment/expense
+  // whose business date sits in a closed day would rewrite the
+  // frozen snapshot — refused. Rejecting stays open (cleaning the
+  // pending list), and reversing an approved operation stays open
+  // (that is the correction path for closed days).
+  if (params.decision === 'APPROVED' && (reqRow.entity_type === 'PAYMENT' || reqRow.entity_type === 'EXPENSE')) {
+    const entityDate =
+      reqRow.entity_type === 'PAYMENT'
+        ? ((await db.prepare('SELECT date(created_at) AS d FROM payments WHERE id = ? AND property_id = ?').get(Number(reqRow.entity_id), params.propertyId)) as { d: string } | undefined)?.d
+        : ((await db.prepare('SELECT expense_date AS d FROM expenses WHERE id = ? AND property_id = ?').get(Number(reqRow.entity_id), params.propertyId)) as { d: string } | undefined)?.d;
+    if (entityDate) await assertDayOpen(db, params.propertyId, String(entityDate).slice(0, 10));
   }
 
   if (params.decision === 'REJECTED') {

@@ -3,7 +3,7 @@ import { HelpTip } from '../components/HelpTip';
 import { HELP } from '../lib/helpTexts';
 import { Sparkles, Wrench, Trophy, Users, Package, ClipboardList, Plus, UserCheck, Search, X, Check, AlertTriangle, Clock, BedDouble, Star, Eye, Medal } from 'lucide-react';
 import type { Lang, RouteKey, UserSession } from '../types';
-import { apiFetch } from '../lib/api';
+import { apiFetch, ApiError, apiUrl, getStoredToken } from '../lib/api';
 import { usePagination, paginate, useViewportPerPage } from '../components/Pagination';
 import { errMessage } from '../lib/errors';
 import { statusLabel } from '../lib/statusAr';
@@ -85,7 +85,33 @@ interface LostItem {
   item_name: string; description: string; found_by_name: string | null; found_at: string; status: string;
   claimed_by_name: string; claimed_at: string | null; handed_to: string; notes: string;
 }
-interface Ticket { id: number; ticket_number: string; room_number?: string; priority: string; title: string; status: string; stop_sale_room: number; }
+interface Ticket {
+  id: number; ticket_number: string; room_id?: number | null; room_number?: string;
+  category?: string; priority: string; title: string; description?: string; status: string;
+  stop_sale_room: number | boolean; photo_path?: string | null;
+  assigned_employee_id?: number | null; assigned_employee_name?: string | null;
+  assigned_name?: string | null; reported_by_name?: string | null;
+  ooo_from?: string | null; ooo_until?: string | null;
+  resolution_notes?: string; created_at?: string; completed_at?: string | null;
+}
+interface MaintStaff { id: number; full_name: string; department: string; job_title: string; }
+interface MaintSummary { open: number; urgent: number; unassigned: number; outOfOrderRooms: number; inProgress: number; }
+interface RoomHistory { room: { id: number; room_number: string; status: string }; tickets: Ticket[]; events: Array<{ id: number; ticket_number: string; event_type: string; from_status?: string | null; to_status?: string | null; actor_name?: string | null; notes?: string; created_at: string }>; }
+export const FAULT_CATEGORY_AR: Record<string, string> = {
+  PLUMBING: 'سباكة', ELECTRICAL: 'كهرباء', AC: 'تكييف', FURNITURE: 'أثاث',
+  APPLIANCE: 'أجهزة', PAINT: 'دهان وحوائط', DOOR_LOCK: 'باب وقفل', GENERAL: 'عام', OTHER: 'أخرى'
+};
+export const FAULT_STATUS_AR: Record<string, string> = {
+  OPEN: 'جديد', IN_PROGRESS: 'قيد الإصلاح', COMPLETED: 'تم الإصلاح', CANCELLED: 'ملغي'
+};
+export const FAULT_PRIORITY_AR: Record<string, string> = {
+  LOW: 'منخفضة', MEDIUM: 'متوسطة', HIGH: 'عالية', URGENT: 'عاجلة'
+};
+const FAULT_EVENT_AR: Record<string, string> = {
+  CREATED: 'تم الإبلاغ', ASSIGNED: 'تم التعيين', STATUS_CHANGED: 'تغيّرت الحالة',
+  RESOLVED: 'تم الإصلاح', CANCELLED: 'أُلغي البلاغ', OUT_OF_ORDER: 'أُخرجت الغرفة من الخدمة',
+  ROOM_RETURNED: 'رجعت الغرفة للخدمة', ROOM_STILL_OUT: 'الغرفة ما زالت خارج الخدمة'
+};
 interface RoomOpt { id: number; room_number: string; hk_status: string; status: string; floor_id: number; }
 
 export const TASK_TYPE_AR: Record<string, string> = {
@@ -156,6 +182,12 @@ export const HousekeepingPage: React.FC<{ lang: Lang; refreshSignal: number; onN
   const [pointsEnabled, setPointsEnabled] = useState(true);
   const [lostItems, setLostItems] = useState<LostItem[]>([]);
   const [tickets, setTickets] = useState<Ticket[]>([]);
+  const [maintStaff, setMaintStaff] = useState<MaintStaff[]>([]);
+  const [maintSummary, setMaintSummary] = useState<MaintSummary | null>(null);
+  const [faultOpen, setFaultOpen] = useState(false);
+  const [faultHelpOpen, setFaultHelpOpen] = useState(false);
+  const [historyRoomId, setHistoryRoomId] = useState<number | null>(null);
+  const [ticketFilter, setTicketFilter] = useState('OPEN_ALL');
   const [rooms, setRooms] = useState<RoomOpt[]>([]);
   const [msg, setMsg] = useState('');
   const [workDate] = useState(() => cairoToday());
@@ -183,12 +215,14 @@ export const HousekeepingPage: React.FC<{ lang: Lang; refreshSignal: number; onN
   const isCleaner = (me?.permissions || []).includes('housekeeping.operate') && !canAssign;
 
   const load = async () => {
-    const [t, b, tm, lf, tk, rm, m] = await Promise.all([
+    const [t, b, tm, lf, tk, staff, summ, rm, m] = await Promise.all([
       apiFetch<{ tasks: HkTask[] }>(`/api/housekeeping/tasks?workDate=${workDate}`).catch(() => ({ tasks: [] })),
       apiFetch<BoardData>(`/api/housekeeping/board?workDate=${workDate}`).catch(() => null),
       apiFetch<{ team: TeamMember[] }>(`/api/housekeeping/team?workDate=${workDate}`).catch(() => ({ team: [] })),
       apiFetch<{ items: LostItem[] }>('/api/housekeeping/lost-found').catch(() => ({ items: [] })),
       apiFetch<{ tickets: Ticket[] }>('/api/maintenance/tickets').catch(() => ({ tickets: [] })),
+      apiFetch<{ staff: MaintStaff[] }>('/api/maintenance/staff').catch(() => ({ staff: [] })),
+      apiFetch<{ summary: MaintSummary }>('/api/maintenance/summary').catch(() => ({ summary: null as unknown as MaintSummary })),
       apiFetch<{ rooms: RoomOpt[] }>('/api/rooms').catch(() => ({ rooms: [] })),
       apiFetch<{ user: UserSession }>('/api/auth/me').catch(() => ({ user: null as unknown as UserSession }))
     ]);
@@ -197,6 +231,8 @@ export const HousekeepingPage: React.FC<{ lang: Lang; refreshSignal: number; onN
     setTeam(tm.team);
     setLostItems(lf.items);
     setTickets(tk.tickets);
+    setMaintStaff(staff.staff);
+    setMaintSummary(summ.summary);
     setRooms(rm.rooms);
     if (m.user) setMe(m.user);
   };
@@ -247,8 +283,14 @@ export const HousekeepingPage: React.FC<{ lang: Lang; refreshSignal: number; onN
   const lostFiltered = useMemo(() => (lostFilter ? lostItems.filter((i) => i.status === lostFilter) : lostItems), [lostItems, lostFilter]);
   const { page: lostPage, setPage: setLostPage, totalPages: lostTotal } = usePagination(lostFiltered.length, perPage, lostFilter);
   const lostPageItems = paginate(lostFiltered, lostPage, perPage);
-  const { page: tkPage, setPage: setTkPage, totalPages: tkTotal } = usePagination(tickets.length, perPage, 'tk');
-  const tkPageItems = paginate(tickets, tkPage, perPage);
+  const ticketsFiltered = ticketFilter === 'ALL' ? tickets
+    : ticketFilter === 'OPEN_ALL' ? tickets.filter((t) => ['OPEN', 'IN_PROGRESS'].includes(t.status))
+    : tickets.filter((t) => t.status === ticketFilter);
+  const { page: tkPage, setPage: setTkPage, totalPages: tkTotal } = usePagination(ticketsFiltered.length, perPage, `tk|${ticketFilter}`);
+  const tkPageItems = paginate(ticketsFiltered, tkPage, perPage);
+  const canReportFault = (me?.permissions || []).some((x) => ['maintenance.report', 'maintenance.operate'].includes(x));
+  const canOperateFault = (me?.permissions || []).includes('maintenance.operate');
+  const canAssignFault = (me?.permissions || []).some((x) => ['maintenance.assign', 'maintenance.operate'].includes(x));
   // Points-ranking tab (HR track): ranked list, medals for top 3,
   // breakdown by event type, period day/week/month/all-time.
   const { page: ptsPage, setPage: setPtsPage, totalPages: ptsTotal } = usePagination(leader.length, perPage, leaderPeriod);
@@ -662,26 +704,116 @@ export const HousekeepingPage: React.FC<{ lang: Lang; refreshSignal: number; onN
         </div>
       )}
 
-      {/* ===== TAB 5 — MAINTENANCE ===== */}
+      {/* ===== TAB 5 — MAINTENANCE (صيانة وأعطال الغرف) ===== */}
       {tab === 'maintenance' && (
         <div className="flex-1 min-h-0 flex flex-col gap-2">
           <div className="rounded-xl border bg-white dark:bg-slate-900 p-3 shrink-0">
-            <div className="font-extrabold text-sm flex items-center gap-2 mb-2"><Wrench className="w-4 h-4 text-rose-500" />{ar ? 'طلبات الصيانة والأعطال' : 'Maintenance Tickets'}</div>
-            <MaintenanceForm lang={lang} rooms={rooms} onDone={load} />
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="font-extrabold text-sm flex items-center gap-2">
+                <Wrench className="w-4 h-4 text-rose-500" />{ar ? 'صيانة وأعطال الغرف' : 'Room Maintenance & Faults'}
+                <button
+                  onClick={() => setFaultHelpOpen(true)}
+                  title={ar ? 'إيه دي؟ شرح الصيانة والأعطال' : 'What is this?'}
+                  aria-label={ar ? 'شرح الصيانة والأعطال' : 'Maintenance help'}
+                  className="w-5 h-5 rounded-full bg-amber-400 text-slate-950 text-[11px] font-extrabold leading-none hover:bg-amber-300"
+                >!</button>
+              </div>
+              {maintSummary && (
+                <div className="flex flex-wrap gap-1.5 text-[11px] font-bold">
+                  <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-800">{ar ? 'أعطال مفتوحة' : 'Open'}: {maintSummary.open}</span>
+                  <span className="px-2 py-0.5 rounded-full bg-red-600 text-white">{ar ? 'عاجلة' : 'Urgent'}: {maintSummary.urgent}</span>
+                  <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800">{ar ? 'بدون تعيين' : 'Unassigned'}: {maintSummary.unassigned}</span>
+                  <span className="px-2 py-0.5 rounded-full bg-slate-700 text-white">{ar ? 'غرف خارج الخدمة' : 'Out of order'}: {maintSummary.outOfOrderRooms}</span>
+                </div>
+              )}
+              <div className="ms-auto flex items-center gap-2">
+                <select value={ticketFilter} onChange={(e) => setTicketFilter(e.target.value)} className="px-2 py-1.5 rounded-lg border bg-white dark:bg-slate-800 text-xs font-bold">
+                  <option value="OPEN_ALL">{ar ? 'المفتوحة' : 'Open'}</option>
+                  <option value="ALL">{ar ? 'الكل' : 'All'}</option>
+                  {Object.entries(FAULT_STATUS_AR).map(([k, v]) => <option key={k} value={k}>{ar ? v : k}</option>)}
+                </select>
+                {canReportFault && (
+                  <button onClick={() => setFaultOpen(true)} className="px-3 py-1.5 rounded-lg bg-rose-600 text-white text-xs font-bold hover:bg-rose-700">
+                    {ar ? '+ الإبلاغ عن عطل' : '+ Report Fault'}
+                  </button>
+                )}
+              </div>
+            </div>
           </div>
           <div className="flex-1 min-h-0 flex flex-col gap-1.5">
-            {tkPageItems.map((tk) => (
-              <div key={tk.id} className="flex-1 min-h-0 flex items-center gap-2 px-3 rounded-xl border bg-white dark:bg-slate-900">
-                <div className="min-w-0 flex-1">
-                  <div className="text-xs font-bold truncate">{tk.ticket_number}{tk.room_number ? ` (#${tk.room_number})` : ''} — {tk.priority}</div>
-                  <div className="text-[11px] text-slate-500 truncate">{tk.title}{tk.stop_sale_room ? ` • ${ar ? 'إيقاف بيع' : 'Stop-sale'}` : ''}</div>
+            {tkPageItems.map((tk) => {
+              const terminal = ['COMPLETED', 'CANCELLED'].includes(tk.status);
+              const ooo = tk.stop_sale_room === true || Number(tk.stop_sale_room) === 1;
+              return (
+                <div key={tk.id} className="flex-1 min-h-0 flex items-center gap-2 px-3 rounded-xl border bg-white dark:bg-slate-900">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-bold truncate">
+                      {tk.ticket_number}{tk.room_number ? ` • ${ar ? 'غرفة' : 'Room'} ${tk.room_number}` : ` • ${ar ? 'مرافق عامة' : 'General'}`}
+                      {' • '}{ar ? (FAULT_CATEGORY_AR[tk.category || 'GENERAL'] || tk.category) : tk.category}
+                      {' • '}<span className={tk.priority === 'URGENT' ? 'text-red-600' : tk.priority === 'HIGH' ? 'text-rose-500' : 'text-slate-500'}>{ar ? (FAULT_PRIORITY_AR[tk.priority] || tk.priority) : tk.priority}</span>
+                      {ooo && !terminal && <span className="ms-1 px-1.5 py-0.5 rounded-full bg-slate-700 text-white text-[10px]">{ar ? 'خارج الخدمة — محظورة من الحجز' : 'Out of order'}</span>}
+                    </div>
+                    <div className="text-[11px] text-slate-500 truncate">
+                      {tk.title}
+                      {tk.assigned_employee_name || tk.assigned_name
+                        ? ` • ${ar ? 'المسؤول' : 'Assigned'}: ${tk.assigned_employee_name || tk.assigned_name}`
+                        : ` • ${ar ? 'بدون تعيين' : 'Unassigned'}`}
+                      {tk.reported_by_name ? ` • ${ar ? 'بلّغ' : 'By'}: ${tk.reported_by_name}` : ''}
+                      {tk.resolution_notes ? ` • ${tk.resolution_notes}` : ''}
+                    </div>
+                  </div>
+                  {tk.photo_path && (
+                    <button
+                      className="text-[11px] font-bold text-sky-700 underline shrink-0"
+                      onClick={async () => {
+                        const r = await fetch(apiUrl(`/api/maintenance/tickets/${tk.id}/photo`), { headers: { Authorization: `Bearer ${getStoredToken() || ''}` } });
+                        if (r.ok) window.open(URL.createObjectURL(await r.blob()), '_blank');
+                      }}
+                    >{ar ? 'الصورة' : 'Photo'}</button>
+                  )}
+                  {tk.room_id && (
+                    <button onClick={() => setHistoryRoomId(Number(tk.room_id))} className={btnGhost + ' shrink-0'}>
+                      {ar ? 'تاريخ الغرفة' : 'Room History'}
+                    </button>
+                  )}
+                  {canAssignFault && !terminal && (
+                    <select
+                      value={tk.assigned_employee_id || ''}
+                      title={ar ? 'تعيين لموظف' : 'Assign to staff'}
+                      onChange={(e) => act(
+                        () => apiFetch(`/api/maintenance/tickets/${tk.id}`, { method: 'PATCH', body: JSON.stringify({ assignedEmployeeId: e.target.value ? Number(e.target.value) : null }) }),
+                        ar ? 'تم تعيين البلاغ' : 'Fault assigned'
+                      )}
+                      className="px-2 py-1 rounded-lg border bg-white dark:bg-slate-800 text-xs max-w-[150px]"
+                    >
+                      <option value="">{ar ? 'تعيين لموظف…' : 'Assign…'}</option>
+                      {maintStaff.map((m) => <option key={m.id} value={m.id}>{m.full_name}</option>)}
+                    </select>
+                  )}
+                  {canOperateFault && !terminal ? (
+                    <select
+                      value={tk.status}
+                      onChange={(e) => {
+                        const st = e.target.value;
+                        const notes = st === 'COMPLETED' ? (window.prompt(ar ? 'ملاحظات الإصلاح (اختياري):' : 'Resolution notes (optional):') || '') : '';
+                        act(
+                          () => apiFetch(`/api/maintenance/tickets/${tk.id}`, { method: 'PATCH', body: JSON.stringify({ status: st, resolutionNotes: notes }) }),
+                          st === 'COMPLETED' ? (ar ? 'تم الإصلاح — لو ده آخر بلاغ إيقاف، الغرفة رجعت للخدمة (تحتاج تنظيف)' : 'Resolved') : (ar ? 'تم تحديث حالة البلاغ' : 'Status updated')
+                        );
+                      }}
+                      className="px-2 py-1 rounded-lg border bg-white dark:bg-slate-800 text-xs font-bold"
+                    >
+                      {Object.entries(FAULT_STATUS_AR).map(([k2, v]) => <option key={k2} value={k2}>{ar ? v : k2}</option>)}
+                    </select>
+                  ) : (
+                    <span className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs font-bold shrink-0">
+                      {ar ? (FAULT_STATUS_AR[tk.status] || tk.status) : tk.status}
+                    </span>
+                  )}
                 </div>
-                <select value={tk.status} onChange={(e) => act(() => apiFetch(`/api/maintenance/tickets/${tk.id}`, { method: 'PATCH', body: JSON.stringify({ status: e.target.value }) }))} className="px-2 py-1 rounded-lg border bg-white dark:bg-slate-800 text-xs">
-                  {['OPEN', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED'].map((s) => <option key={s} value={s}>{s}</option>)}
-                </select>
-              </div>
-            ))}
-            {tkPageItems.length === 0 && <div className="flex-1 flex items-center justify-center rounded-xl border bg-white dark:bg-slate-900 text-sm text-slate-500">{ar ? 'لا توجد طلبات صيانة' : 'No maintenance tickets'}</div>}
+              );
+            })}
+            {tkPageItems.length === 0 && <div className="flex-1 flex items-center justify-center rounded-xl border bg-white dark:bg-slate-900 text-sm text-slate-500">{ar ? 'لا توجد أعطال في هذا العرض — الغرف سليمة' : 'No faults in this view'}</div>}
             {tkPageItems.length > 0 && tkPageItems.length < perPage && <div className="flex-1" />}
           </div>
           <div className="shrink-0 flex items-center justify-center gap-1 text-xs">
@@ -692,6 +824,27 @@ export const HousekeepingPage: React.FC<{ lang: Lang; refreshSignal: number; onN
             <button disabled={tkPage >= tkTotal} onClick={() => setTkPage(tkPage + 1)} className={btnGhost}>›</button>
           </div>
         </div>
+      )}
+
+      {faultOpen && (
+        <FaultReportModal
+          lang={lang} rooms={rooms} staff={maintStaff}
+          onClose={() => setFaultOpen(false)}
+          onDone={async () => { setFaultOpen(false); setMsg(ar ? 'تم تسجيل بلاغ العطل' : 'Fault reported'); await load(); }}
+        />
+      )}
+      {faultHelpOpen && (
+        <ModalShell title={ar ? 'إيه دي؟ — صيانة وأعطال الغرف' : 'What is this? — Room faults'} onClose={() => setFaultHelpOpen(false)}>
+          <div className="space-y-2 text-sm leading-relaxed">
+            <p>{ar ? 'هنا بتبلّغ عن أي عطل في غرفة (سباكة، كهرباء، تكييف…) وتعيّنه لموظف مسؤول، وتتابع حالته: جديد ← قيد الإصلاح ← تم الإصلاح.' : 'Report a room fault, assign it to a staff member, and track it: New → In progress → Resolved.'}</p>
+            <p>{ar ? 'لو العطل يمنع بيع الغرفة، فعّل «إخراج الغرفة من الخدمة»: الغرفة هتتحظر فورًا من الحجز ومن معالج الحجز وتظهر «خارج الخدمة» في كروكي الغرف، ومش هترجع للبيع غير لما آخر بلاغ إيقاف عليها يتقفل (وبعدها تحتاج تنظيف).' : 'Out-of-order rooms are blocked from booking and the wizard, and badged on the room map, until the last blocking fault is resolved.'}</p>
+            <p>{ar ? 'لو الغرفة عليها حجز حالي أو قادم، السيستم هيحذّرك ويوريك الحجوزات قبل ما يخرجها من الخدمة — الحجوزات الحالية مش بتتلغي لوحدها.' : 'If the room has current/future bookings you get a warning listing them first; existing bookings are never auto-cancelled.'}</p>
+            <p>{ar ? 'الصورة اختيارية. «تاريخ الغرفة» بيوريك كل أعطال الغرفة دي قبل كده ومين صلّحها وإمتى.' : 'Photo is optional. Room History shows every past fault for that room.'}</p>
+          </div>
+        </ModalShell>
+      )}
+      {historyRoomId && (
+        <RoomFaultHistoryModal lang={lang} roomId={historyRoomId} onClose={() => setHistoryRoomId(null)} />
       )}
 
       {createOpen && <CreateTaskModal lang={lang} rooms={rooms} team={team} workDate={workDate} onClose={() => setCreateOpen(false)} onDone={async () => { setCreateOpen(false); await load(); }} />}
@@ -706,34 +859,174 @@ export const HousekeepingPage: React.FC<{ lang: Lang; refreshSignal: number; onN
   );
 };
 
-// ===== Maintenance create form (moved from the old shared card) =====
-function MaintenanceForm({ lang, rooms, onDone }: { lang: Lang; rooms: RoomOpt[]; onDone: () => void }) {
+// ===== Fault report popup (بلاغ عطل) =====
+function FaultReportModal({ lang, rooms, staff, onClose, onDone }: {
+  lang: Lang; rooms: RoomOpt[]; staff: MaintStaff[]; onClose: () => void; onDone: () => void;
+}) {
   const ar = lang === 'ar';
   const [roomId, setRoomId] = useState('');
+  const [category, setCategory] = useState('GENERAL');
+  const [priority, setPriority] = useState('MEDIUM');
   const [title, setTitle] = useState('');
-  const [priority, setPriority] = useState('HIGH');
+  const [description, setDescription] = useState('');
+  const [assignedEmployeeId, setAssignedEmployeeId] = useState('');
   const [stopSale, setStopSale] = useState(false);
-  const submit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    await apiFetch('/api/maintenance/tickets', { method: 'POST', body: JSON.stringify({ roomId: roomId ? Number(roomId) : null, title, priority, stopSaleRoom: stopSale }) });
-    setTitle('');
-    onDone();
+  const [oooFrom, setOooFrom] = useState('');
+  const [oooUntil, setOooUntil] = useState('');
+  const [photoDataUrl, setPhotoDataUrl] = useState('');
+  const [err, setErr] = useState('');
+  const [conflicts, setConflicts] = useState<Array<{ bookingNumber: string; guestName: string; checkInDate: string; checkOutDate: string }> | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const onPhoto = (f: File | undefined) => {
+    if (!f) { setPhotoDataUrl(''); return; }
+    if (f.size > 3 * 1024 * 1024) { setErr(ar ? 'حجم الصورة أكبر من 3 ميجا — صغّرها وحاول تاني' : 'Photo over 3 MB'); return; }
+    const reader = new FileReader();
+    reader.onload = () => setPhotoDataUrl(String(reader.result || ''));
+    reader.readAsDataURL(f);
   };
+
+  const submit = async (confirmOutOfOrder: boolean) => {
+    setBusy(true); setErr('');
+    try {
+      await apiFetch('/api/maintenance/tickets', {
+        method: 'POST',
+        body: JSON.stringify({
+          roomId: roomId ? Number(roomId) : null, category, priority, title, description,
+          assignedEmployeeId: assignedEmployeeId ? Number(assignedEmployeeId) : null,
+          stopSaleRoom: stopSale, confirmOutOfOrder,
+          oooFrom: oooFrom || null, oooUntil: oooUntil || null,
+          photoDataUrl: photoDataUrl || undefined
+        })
+      });
+      onDone();
+    } catch (e) {
+      const ae = e as ApiError;
+      const data = ae.data as { conflicts?: typeof conflicts } | undefined;
+      if (ae.code === 'OOO_CONFLICT' && data?.conflicts) {
+        setConflicts(data.conflicts);
+        setErr(ae.message);
+      } else {
+        setErr(ae.message || (ar ? 'تعذر تسجيل البلاغ' : 'Could not report fault'));
+      }
+    } finally { setBusy(false); }
+  };
+
   return (
-    <form onSubmit={submit} className="grid grid-cols-2 md:grid-cols-4 gap-2 text-xs">
-      <select value={roomId} onChange={(e) => setRoomId(e.target.value)} className={inputCls}>
-        <option value="">{ar ? 'مرافق عامة' : 'General Facility'}</option>
-        {rooms.map((r) => <option key={r.id} value={r.id}>#{r.room_number}</option>)}
-      </select>
-      <select value={priority} onChange={(e) => setPriority(e.target.value)} className={inputCls}>
-        {['LOW', 'MEDIUM', 'HIGH', 'URGENT'].map((p) => <option key={p} value={p}>{p}</option>)}
-      </select>
-      <input type="text" value={title} onChange={(e) => setTitle(e.target.value)} placeholder={ar ? 'وصف العطل...' : 'Issue title...'} className={inputCls + ' col-span-2 md:col-span-1'} required />
-      <div className="flex items-center gap-2">
-        <label className="flex items-center gap-1.5"><input type="checkbox" checked={stopSale} onChange={(e) => setStopSale(e.target.checked)} /><span>{ar ? 'إيقاف الغرفة عن البيع' : 'Stop-Sale Room'}</span></label>
-        <button className="px-3 py-1.5 rounded-lg bg-rose-600 text-white font-bold">{ar ? 'إنشاء بلاغ' : 'Report Issue'}</button>
+    <ModalShell title={ar ? 'الإبلاغ عن عطل' : 'Report a Fault'} onClose={onClose} wide>
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+        {err && <div className="md:col-span-2 p-2 rounded bg-rose-50 text-rose-700 text-xs font-bold">{err}</div>}
+        {conflicts && conflicts.length > 0 && (
+          <div className="md:col-span-2 p-2 rounded bg-amber-50 border border-amber-300 text-amber-900 text-xs space-y-1">
+            <div className="font-extrabold">{ar ? 'حجوزات حالية/قادمة على الغرفة:' : 'Current/future bookings on this room:'}</div>
+            {conflicts.map((c, i) => (
+              <div key={i}>{c.bookingNumber} — {c.guestName} ({c.checkInDate} ← {c.checkOutDate})</div>
+            ))}
+            <div>{ar ? 'الحجوزات دي مش هتتلغي لوحدها — رتّب نقل النزلاء الأول لو لازم.' : 'These bookings are not auto-cancelled.'}</div>
+          </div>
+        )}
+        <div><label className="text-xs font-bold">{ar ? 'الغرفة' : 'Room'}</label>
+          <select value={roomId} onChange={(e) => { setRoomId(e.target.value); setConflicts(null); }} className={inputCls}>
+            <option value="">{ar ? 'مرافق عامة (بدون غرفة)' : 'General facility'}</option>
+            {rooms.map((r) => <option key={r.id} value={r.id}>{ar ? 'غرفة' : 'Room'} {r.room_number}</option>)}
+          </select></div>
+        <div><label className="text-xs font-bold">{ar ? 'تصنيف العطل' : 'Category'}</label>
+          <select value={category} onChange={(e) => setCategory(e.target.value)} className={inputCls}>
+            {Object.entries(FAULT_CATEGORY_AR).map(([k, v]) => <option key={k} value={k}>{ar ? v : k}</option>)}
+          </select></div>
+        <div><label className="text-xs font-bold">{ar ? 'الأولوية' : 'Priority'}</label>
+          <select value={priority} onChange={(e) => setPriority(e.target.value)} className={inputCls}>
+            {Object.entries(FAULT_PRIORITY_AR).map(([k, v]) => <option key={k} value={k}>{ar ? v : k}</option>)}
+          </select></div>
+        <div><label className="text-xs font-bold">{ar ? 'تعيين لموظف (اختياري)' : 'Assign to staff (optional)'}</label>
+          <select value={assignedEmployeeId} onChange={(e) => setAssignedEmployeeId(e.target.value)} className={inputCls}>
+            <option value="">{ar ? 'بدون تعيين دلوقتي' : 'Unassigned for now'}</option>
+            {staff.map((m) => <option key={m.id} value={m.id}>{m.full_name}{m.department ? ` — ${m.department}` : ''}</option>)}
+          </select></div>
+        <div className="md:col-span-2"><label className="text-xs font-bold">{ar ? 'وصف العطل *' : 'Fault title *'}</label>
+          <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder={ar ? 'مثال: التكييف مش بيبرّد' : 'e.g. AC not cooling'} className={inputCls} /></div>
+        <div className="md:col-span-2"><label className="text-xs font-bold">{ar ? 'تفاصيل إضافية' : 'Details'}</label>
+          <textarea value={description} onChange={(e) => setDescription(e.target.value)} rows={2} className={inputCls} /></div>
+        <div><label className="text-xs font-bold">{ar ? 'صورة العطل (اختياري)' : 'Photo (optional)'}</label>
+          <input type="file" accept="image/jpeg,image/png,image/webp" onChange={(e) => onPhoto(e.target.files?.[0])} className={inputCls} />
+          {photoDataUrl && <img src={photoDataUrl} alt="" className="mt-1 h-20 rounded-lg border object-cover" />}</div>
+        <div className="space-y-2">
+          <label className="flex items-center gap-2 text-xs font-bold">
+            <input type="checkbox" checked={stopSale} onChange={(e) => { setStopSale(e.target.checked); setConflicts(null); }} />
+            <span>{ar ? 'إخراج الغرفة من الخدمة (حظرها من الحجز)' : 'Out of order (block from booking)'}</span>
+          </label>
+          {stopSale && (
+            <div className="grid grid-cols-2 gap-2">
+              <div><label className="text-[11px] font-bold">{ar ? 'من' : 'From'}</label>
+                <input type="date" value={oooFrom} onChange={(e) => setOooFrom(e.target.value)} className={inputCls} /></div>
+              <div><label className="text-[11px] font-bold">{ar ? 'حتى (متوقع)' : 'Until (expected)'}</label>
+                <input type="date" value={oooUntil} onChange={(e) => setOooUntil(e.target.value)} className={inputCls} /></div>
+            </div>
+          )}
+        </div>
       </div>
-    </form>
+      <div className="flex gap-2 pt-1">
+        {conflicts ? (
+          <button disabled={busy} onClick={() => submit(true)} className="flex-1 px-3 py-2 rounded-lg bg-amber-500 text-slate-950 text-xs font-extrabold disabled:opacity-40">
+            {ar ? 'أكّد: أخرج الغرفة من الخدمة رغم الحجوزات' : 'Confirm out of order despite bookings'}
+          </button>
+        ) : (
+          <button disabled={busy || !title.trim()} onClick={() => submit(false)} className="flex-1 px-3 py-2 rounded-lg bg-rose-600 text-white text-xs font-extrabold disabled:opacity-40">
+            {busy ? (ar ? 'جاري التسجيل…' : 'Saving…') : (ar ? 'تسجيل البلاغ' : 'Report Fault')}
+          </button>
+        )}
+        <button onClick={onClose} className={btnGhost}>{ar ? 'إلغاء' : 'Cancel'}</button>
+      </div>
+    </ModalShell>
+  );
+}
+
+// ===== Room fault history popup (تاريخ أعطال الغرفة) =====
+function RoomFaultHistoryModal({ lang, roomId, onClose }: { lang: Lang; roomId: number; onClose: () => void }) {
+  const ar = lang === 'ar';
+  const [data, setData] = useState<RoomHistory | null>(null);
+  const [err, setErr] = useState('');
+  useEffect(() => {
+    apiFetch<RoomHistory>(`/api/maintenance/rooms/${roomId}/history`)
+      .then(setData)
+      .catch((e) => setErr((e as Error).message));
+  }, [roomId]);
+  return (
+    <ModalShell title={ar ? `تاريخ أعطال غرفة ${data?.room.room_number || ''}` : `Room ${data?.room.room_number || ''} fault history`} onClose={onClose} wide>
+      {err && <div className="p-2 rounded bg-rose-50 text-rose-700 text-xs font-bold">{err}</div>}
+      {!data && !err && <div className="text-xs text-slate-500">{ar ? 'جاري التحميل…' : 'Loading…'}</div>}
+      {data && data.tickets.length === 0 && <div className="text-sm text-slate-500">{ar ? 'لا أعطال مسجلة على الغرفة دي قبل كده.' : 'No faults recorded for this room.'}</div>}
+      {data && data.tickets.length > 0 && (
+        <div className="space-y-2">
+          {data.tickets.map((tk) => (
+            <div key={tk.id} className="p-2 rounded-lg border text-xs">
+              <div className="font-bold">
+                {tk.ticket_number} • {ar ? (FAULT_CATEGORY_AR[tk.category || 'GENERAL'] || tk.category) : tk.category}
+                {' • '}{ar ? (FAULT_STATUS_AR[tk.status] || tk.status) : tk.status}
+                {' • '}{ar ? (FAULT_PRIORITY_AR[tk.priority] || tk.priority) : tk.priority}
+              </div>
+              <div>{tk.title}{tk.assigned_employee_name ? ` — ${ar ? 'المسؤول' : 'Assigned'}: ${tk.assigned_employee_name}` : ''}</div>
+              <div className="text-slate-500">
+                {String(tk.created_at || '').slice(0, 16)}
+                {tk.completed_at ? ` ← ${String(tk.completed_at).slice(0, 16)}` : ''}
+                {tk.resolution_notes ? ` • ${tk.resolution_notes}` : ''}
+              </div>
+            </div>
+          ))}
+          {data.events.length > 0 && (
+            <>
+              <div className="font-extrabold text-xs pt-1">{ar ? 'سجل الأحداث' : 'Event trail'}</div>
+              {data.events.map((ev) => (
+                <div key={ev.id} className="text-[11px] text-slate-600 dark:text-slate-300">
+                  {String(ev.created_at).slice(0, 16)} — {ev.ticket_number}: {ar ? (FAULT_EVENT_AR[ev.event_type] || ev.event_type) : ev.event_type}
+                  {ev.actor_name ? ` (${ev.actor_name})` : ''}{ev.notes ? ` — ${ev.notes}` : ''}
+                </div>
+              ))}
+            </>
+          )}
+        </div>
+      )}
+    </ModalShell>
   );
 }
 

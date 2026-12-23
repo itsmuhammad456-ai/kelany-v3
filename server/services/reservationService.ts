@@ -7,7 +7,10 @@ import { getDb, withTransaction } from '../db/database.ts';
 import { computeChannelMoney, findBlockingBlock, getChannelById, getChannelNightlyRate } from './channelService.ts';
 import { getActiveCurrencies, getBaseCurrency, getHalfDayPercent, getSetting, halfDayAmount, storedRateOrNull, sumInBaseCurrency } from './fxService.ts';
 import { getBookingPolicy, getExtraBedPrice, getTaxPolicy, getTentativeHoldSettings } from './settingsService.ts';
+import { listSeasonalRules, priceSeasonalNights, type SeasonalPricing } from './seasonalRateService.ts';
 import { broadcastEvent } from '../ws.ts';
+import { enqueueWhatsAppSafe } from './whatsappQueueService.ts';
+import { ensureReviewInvitesAfterCheckout } from './guestReviewService.ts';
 
 /** SQLite 'YYYY-MM-DD HH:MM:SS' (UTC, same as datetime('now')). */
 function nowSql(): string {
@@ -1164,11 +1167,11 @@ export async function calculateStayPricing(
 
   const roomRow = await db
     .prepare(
-      `SELECT r.base_rate_override, rt.base_rate
+      `SELECT r.base_rate_override, r.room_type_id, rt.base_rate
        FROM rooms r JOIN room_types rt ON rt.id = r.room_type_id
        WHERE r.id = ? AND r.property_id = ?`
     )
-    .get(roomId, propertyId) as { base_rate_override: number | null; base_rate: number } | undefined;
+    .get(roomId, propertyId) as { base_rate_override: number | null; room_type_id: number; base_rate: number } | undefined;
 
   if (!roomRow) throw new ReservationError('ROOM_NOT_FOUND', 'الغرفة غير موجودة — حدّث القائمة واختر غرفة تانية.', 404);
 
@@ -1185,14 +1188,47 @@ export async function calculateStayPricing(
     }
   }
 
+  // Seasonal rates & offers (migration 073): the standard rate is
+  // adjusted PER NIGHT (a stay crossing a season boundary prices each
+  // night at its own rate) in base currency, then converted night by
+  // night. An explicit override — typed price, channel rate, or a
+  // stored rate reused on edit — is a deliberate price and is never
+  // seasonally adjusted, which is also what keeps existing bookings
+  // unchanged when rules are edited later.
+  const hasOverride = nightlyRateOverride !== undefined && nightlyRateOverride > 0;
+  let seasonal: SeasonalPricing;
+  if (hasOverride) {
+    seasonal = { applied: false, reason: 'OVERRIDE', nights: [], subtotal: 0, baseSubtotal: 0, adjustmentTotal: 0, appliedRules: [] };
+  } else {
+    const rules = await listSeasonalRules(db, propertyId, {
+      activeOnly: true,
+      overlapping: { from: checkInDate, to: addDaysISO(checkOutDate, -1) }
+    });
+    seasonal = priceSeasonalNights({
+      baseNightlyBaseCurrency: roundMoney(baseNightly),
+      checkInDate,
+      checkOutDate,
+      roomTypeId: Number(roomRow.room_type_id),
+      rules,
+      currencyRate
+    });
+  }
+
   // Convert the base-currency nightly rate into the booking currency
   // BEFORE any per-night math; everything downstream (subtotal, tax,
   // service) is then in the booking currency. An override skips the
   // conversion — it is already in the booking currency.
   if (currencyRate !== 1) baseNightly = roundMoney(baseNightly * currencyRate);
 
-  const nightlyRate = nightlyRateOverride !== undefined && nightlyRateOverride > 0 ? roundMoney(nightlyRateOverride) : roundMoney(baseNightly);
-  const subtotalRoom = roundMoney(nightlyRate * nights);
+  // With a seasonal rule in play the stored nightly_rate is the
+  // per-night AVERAGE and subtotal_room is the exact per-night sum
+  // (authoritative; average x nights can differ by a piastre).
+  const nightlyRate = hasOverride
+    ? roundMoney(nightlyRateOverride as number)
+    : seasonal.applied
+      ? roundMoney(seasonal.subtotal / nights)
+      : roundMoney(baseNightly);
+  const subtotalRoom = !hasOverride && seasonal.applied ? seasonal.subtotal : roundMoney(nightlyRate * nights);
   const serviceCharge = taxExempt || !taxPolicy.serviceEnabled ? 0 : roundMoney((subtotalRoom * taxPolicy.serviceRate) / 100);
   const taxAmount = taxExempt || !taxPolicy.taxEnabled ? 0 : roundMoney((subtotalRoom * taxPolicy.taxRate) / 100);
   // City tax (migration 014): same opt-in gates as VAT/service — the
@@ -1200,7 +1236,23 @@ export async function calculateStayPricing(
   const cityTaxAmount = taxExempt || !taxPolicy.cityTaxEnabled ? 0 : roundMoney((subtotalRoom * taxPolicy.cityTaxRate) / 100);
   const totalRoomAmount = roundMoney(subtotalRoom + serviceCharge + taxAmount + cityTaxAmount);
 
-  return { nights, mealPlan, nightlyRate, subtotalRoom, serviceCharge, taxAmount, cityTaxAmount, totalRoomAmount };
+  return { nights, mealPlan, nightlyRate, subtotalRoom, serviceCharge, taxAmount, cityTaxAmount, totalRoomAmount, seasonal };
+}
+
+/**
+ * Frozen seasonal audit trail for a stay insert (migration 073): the
+ * per-night breakdown exactly as priced, or NULL/0 when no rule
+ * applied. Rule edits afterwards never touch the stay.
+ */
+export function seasonalFreezeValues(pricing: { seasonal?: SeasonalPricing }): {
+  breakdownJson: string | null;
+  adjustmentAmount: number;
+} {
+  if (!pricing.seasonal?.applied) return { breakdownJson: null, adjustmentAmount: 0 };
+  return {
+    breakdownJson: JSON.stringify(pricing.seasonal),
+    adjustmentAmount: pricing.seasonal.adjustmentTotal
+  };
 }
 
 export interface StayInput {
@@ -1612,7 +1664,9 @@ export async function createBooking(
           serviceCharge: suitePerRoom.serviceChargeAmount,
           taxAmount: suitePerRoom.taxAmount,
           cityTaxAmount: suitePerRoom.cityTaxAmount,
-          totalRoomAmount: suitePerRoom.totalRoomAmount
+          totalRoomAmount: suitePerRoom.totalRoomAmount,
+          // Whole-suite price is deliberate — never seasonally adjusted.
+          seasonal: { applied: false, reason: 'OVERRIDE' as const, nights: [], subtotal: 0, baseSubtotal: 0, adjustmentTotal: 0, appliedRules: [] }
         }
       : await calculateStayPricing(
           db,
@@ -1697,8 +1751,8 @@ export async function createBooking(
           tax_amount, service_charge_amount, city_tax_amount, total_room_amount, half_day_before, half_day_after,
           half_day_amount, extra_beds, extra_bed_price, extra_bed_amount, status, notes, suite_id,
           collection_mode, extension_of_stay_id, channel_gross, channel_commission,
-          channel_commission_rate, channel_net_receivable
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          channel_commission_rate, channel_net_receivable, seasonal_breakdown_json, seasonal_adjustment_amount
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         params.propertyId,
@@ -1733,7 +1787,9 @@ export async function createBooking(
         channelMoney.gross,
         channelMoney.commission,
         isChannelStay && bookingChannel ? bookingChannel.commission_rate : 0,
-        channelMoney.net
+        channelMoney.net,
+        seasonalFreezeValues(pricing).breakdownJson,
+        seasonalFreezeValues(pricing).adjustmentAmount
       );
 
     const stayId = Number(stayRes.lastInsertRowid);
@@ -1950,6 +2006,18 @@ export async function createBooking(
         dedupKey: `DEPOSIT_UNPAID:${bookingId}`
       });
     }
+  }
+
+  // Guest WhatsApp (migration 072): a CONFIRMED booking queues its
+  // confirmation message for the desk to send manually (wa.me).
+  // Tentative bookings queue nothing until conversion. Never throws.
+  if (bookingStatus === 'CONFIRMED') {
+    await enqueueWhatsAppSafe(db, {
+      propertyId: params.propertyId,
+      bookingId,
+      templateCode: 'BOOKING_CONFIRMATION',
+      userId: params.user.id
+    });
   }
 
   broadcastEvent(params.propertyId, 'RESERVATION_CHANGED', { bookingId, bookingNumber });
@@ -2586,7 +2654,9 @@ async function updateStayCore(db: Db, params: StayUpdateInput) {
       serviceCharge: per.serviceChargeAmount,
       taxAmount: per.taxAmount,
       cityTaxAmount: per.cityTaxAmount,
-      totalRoomAmount: per.totalRoomAmount
+      totalRoomAmount: per.totalRoomAmount,
+      // Whole-suite price is deliberate — never seasonally adjusted.
+      seasonal: { applied: false, reason: 'OVERRIDE', nights: [], subtotal: 0, baseSubtotal: 0, adjustmentTotal: 0, appliedRules: [] }
     };
   } else {
     pricing = await calculateStayPricing(
@@ -3902,8 +3972,42 @@ export async function checkOutStay(
     });
   }
 
+  // Guest WhatsApp (migration 072): thank-you queues only once the
+  // WHOLE booking is checked out — a multi-room booking's first room
+  // leaving must not thank a guest who is still in house.
+  const bookingAfterCheckout = await db
+    .prepare('SELECT status FROM bookings WHERE id = ?')
+    .get(stay.booking_id) as { status: string } | undefined;
+  if (bookingAfterCheckout?.status === 'CHECKED_OUT') {
+    await enqueueWhatsAppSafe(db, {
+      propertyId,
+      bookingId: stay.booking_id,
+      templateCode: 'THANK_YOU',
+      userId: user.id
+    });
+  }
+
+  // Guest-review invite (migration 076): auto-created at departure,
+  // best-effort — a review failure must never block or roll back a
+  // check-out. Only the token HASH is stored and no token rides this
+  // response (the check-out route is idempotency-wrapped and persists
+  // its response; a token in it would sit in clear text). Reception
+  // reveals the live link/QR/WhatsApp share from the reviews page,
+  // which rotates the token.
+  let reviewInviteStayIds: number[] = [];
+  try {
+    reviewInviteStayIds = await ensureReviewInvitesAfterCheckout(
+      db,
+      propertyId,
+      staysToCheckOut.map((s) => s.id),
+      user
+    );
+  } catch {
+    reviewInviteStayIds = [];
+  }
+
   broadcastEvent(propertyId, 'FRONTDESK_CHANGED', { stayId: stay.id, action: 'CHECK_OUT', stayIds: staysToCheckOut.map((s) => s.id) });
-  return { stayId: stay.id, status: 'CHECKED_OUT', roomStatus: 'DIRTY', checkedOutStayIds: staysToCheckOut.map((s) => s.id), ...(pendingWarning ? { pendingWarning } : {}) };
+  return { stayId: stay.id, status: 'CHECKED_OUT', roomStatus: 'DIRTY', checkedOutStayIds: staysToCheckOut.map((s) => s.id), reviewInviteStayIds, ...(pendingWarning ? { pendingWarning } : {}) };
 }
 
 /**
@@ -4597,6 +4701,16 @@ export async function convertBookingStatus(
     before: { status: booking.status, tentativeDeadlineAt: booking.tentative_deadline_at },
     after: { status: after.status, staysChanged: changed.length, tentativeDeadlineAt }
   });
+  // Guest WhatsApp (migration 072): confirmation message queues when
+  // a tentative booking becomes confirmed (dedup makes repeats safe).
+  if (after.status === 'CONFIRMED' && booking.status !== 'CONFIRMED') {
+    await enqueueWhatsAppSafe(db, {
+      propertyId: params.propertyId,
+      bookingId: params.bookingId,
+      templateCode: 'BOOKING_CONFIRMATION',
+      userId: params.user.id
+    });
+  }
   broadcastEvent(params.propertyId, 'RESERVATION_CHANGED', { bookingId: params.bookingId, bookingNumber: booking.booking_number, status: after.status });
   return { bookingId: params.bookingId, bookingNumber: booking.booking_number, status: after.status, staysChanged: changed.length, tentativeDeadlineAt };
 }
@@ -6886,8 +7000,9 @@ export async function updateBooking(
               check_in_date, check_out_date, adults, children, nightly_rate, base_nightly_rate, subtotal_room,
               tax_amount, service_charge_amount, city_tax_amount, total_room_amount, half_day_before, half_day_after,
               half_day_amount, extra_beds, extra_bed_price, extra_bed_amount, status, notes, collection_mode, extension_of_stay_id,
-              channel_gross, channel_commission, channel_commission_rate, channel_net_receivable
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+              channel_gross, channel_commission, channel_commission_rate, channel_net_receivable,
+              seasonal_breakdown_json, seasonal_adjustment_amount
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           )
           .run(
             pid,
@@ -6923,7 +7038,9 @@ export async function updateBooking(
             newStayMoney.gross,
             newStayMoney.commission,
             newStayIsChannel && newStayChannel ? newStayChannel.commission_rate : 0,
-            newStayMoney.net
+            newStayMoney.net,
+            seasonalFreezeValues(pricing).breakdownJson,
+            seasonalFreezeValues(pricing).adjustmentAmount
           );
         const newStayId = Number(stayRes.lastInsertRowid);
         const assignedGuests = entry.guestIds && entry.guestIds.length > 0 ? entry.guestIds : [booking.primary_guest_id];
@@ -7205,7 +7322,9 @@ export async function previewBookingEdit(
           taxAmount: suitePerRoom.taxAmount,
           serviceCharge: suitePerRoom.serviceChargeAmount,
           cityTaxAmount: suitePerRoom.cityTaxAmount,
-          totalRoomAmount: suitePerRoom.totalRoomAmount
+          totalRoomAmount: suitePerRoom.totalRoomAmount,
+          // Whole-suite price is deliberate — never seasonally adjusted.
+          seasonal: { applied: false, reason: 'OVERRIDE' as const, nights: [], subtotal: 0, baseSubtotal: 0, adjustmentTotal: 0, appliedRules: [] }
         }
       : // Same override rule as updateStayCore: unchanged room + no override
         // keeps the stored nightly rate; a changed room reprices from the

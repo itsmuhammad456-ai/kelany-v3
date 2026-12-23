@@ -59,6 +59,7 @@ export type RouteKey =
   | 'reservations'
   | 'frontdesk'
   | 'shifts'
+  | 'night_audit'
   | 'rooming'
   | 'rooms'
   | 'guests'
@@ -89,4 +90,6 @@ export type RouteKey =
   | 'notifications'
   | 'my_devices'
   | 'myboard'
-  | 'training';
+  | 'training'
+  | 'whatsapp'
+  | 'reviews';

@@ -22,6 +22,7 @@ import {
 
 import { AccountingError } from '../services/accountingService.ts';
 import { createApprovalRequest } from '../services/approvalService.ts';
+import { assertDayOpen } from '../services/dayLockService.ts';
 import {
   canPostDirectly,
   executeExpensePosting,
@@ -187,6 +188,9 @@ async function insertExpenseRecord(
   if (!isValidDate(input.date)) {
     throw new AccountingError('INVALID_DATE', 'تاريخ المصروف غير صحيح — الصيغة YYYY-MM-DD', 400);
   }
+  // Night-audit lock (migration 071): no expense may be backdated
+  // into a closed day.
+  await assertDayOpen(db, propertyId, input.date);
   const payee = String(input.payee || '').trim();
   if (!payee) {
     throw new AccountingError('PAYEE_REQUIRED', 'اسم المستفيد (الجهة المدفوع لها) مطلوب', 400);

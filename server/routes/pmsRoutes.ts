@@ -651,7 +651,14 @@ pmsRouter.get('/rooms', requireAuth, requirePermission('rooms.view'), async (req
                FROM stays s
                JOIN bookings bk ON bk.id = s.booking_id
                JOIN guests g ON g.id = bk.primary_guest_id
-               WHERE s.room_id = r.id AND s.status = 'CHECKED_IN' LIMIT 1) AS current_guest_info
+               WHERE s.room_id = r.id AND s.status = 'CHECKED_IN' LIMIT 1) AS current_guest_info,
+              (SELECT COUNT(*) FROM maintenance_requests mr
+               WHERE mr.room_id = r.id AND mr.property_id = r.property_id
+                 AND mr.status IN ('OPEN','IN_PROGRESS')) AS open_maintenance_count,
+              (SELECT COUNT(*) FROM maintenance_requests mr
+               WHERE mr.room_id = r.id AND mr.property_id = r.property_id
+                 AND mr.stop_sale_room = true
+                 AND mr.status IN ('OPEN','IN_PROGRESS')) AS out_of_order_count
        FROM rooms r
        JOIN room_types rt ON rt.id = r.room_type_id
        JOIN buildings b ON b.id = r.building_id

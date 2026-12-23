@@ -51,7 +51,7 @@ const STATUS_META: Record<StatusKey, { ar: string; en: string; card: string; chi
   OCCUPIED: { ar: 'مشغولة', en: 'Occupied', card: 'border-[#0d2a45] bg-[#0d2a45] text-white hover:bg-[#123a5e]', chip: 'bg-[#c9a227] text-[#0d2a45]' },
   DIRTY: { ar: 'متسخة', en: 'Dirty', card: 'border-rose-300 bg-rose-50 dark:bg-rose-950/30 hover:bg-rose-100', chip: 'bg-rose-600 text-white' },
   CLEANING: { ar: 'تنظيف', en: 'Cleaning', card: 'border-sky-300 bg-sky-50 dark:bg-sky-950/30 hover:bg-sky-100', chip: 'bg-sky-500 text-white' },
-  OUT_OF_SERVICE: { ar: 'خارج الخدمة', en: 'Out of service', card: 'border-slate-300 bg-slate-100 dark:bg-slate-800/60 hover:bg-slate-200', chip: 'bg-slate-500 text-white' },
+  OUT_OF_SERVICE: { ar: 'خارج الخدمة — صيانة', en: 'Out of service', card: 'border-slate-300 bg-slate-100 dark:bg-slate-800/60 hover:bg-slate-200', chip: 'bg-slate-500 text-white' },
   BLOCKED: { ar: 'محظورة', en: 'Blocked', card: 'border-violet-300 bg-violet-50 dark:bg-violet-950/30 hover:bg-violet-100', chip: 'bg-violet-600 text-white' }
 };
 
@@ -63,6 +63,8 @@ interface RoomRow {
   building_name_ar: string; building_name_en: string;
   floor_name_ar: string; floor_name_en: string;
   current_guest_info?: string | null;
+  open_maintenance_count?: number;
+  out_of_order_count?: number;
 }
 
 interface Meta { buildings: Array<{ id: number; name_ar: string; name_en: string }>; floors: Array<{ id: number; building_id: number; floor_number: number; name_ar: string; name_en: string }>; roomTypes: Array<{ id: number; name_ar: string; name_en: string }>; ratePlans: Array<{ id: number; name_ar: string; name_en: string; meal_plan: string }>; bookingSources: Array<{ id: number; name_ar: string; name_en: string }>; corporateAccounts: Array<{ id: number; name: string }>; }
@@ -233,9 +235,9 @@ export const RoomingPage: React.FC<RoomingPageProps> = ({ lang, user, property, 
   const statusOf = (room: RoomRow): StatusKey => {
     const st = staysByRoom.get(room.id);
     if (st?.inHouse) return 'OCCUPIED';
+    if (room.status === 'MAINTENANCE' || room.status === 'OUT_OF_SERVICE' || Number(room.out_of_order_count || 0) > 0) return 'OUT_OF_SERVICE';
     if (room.hk_status === 'DIRTY' || room.status === 'DIRTY') return 'DIRTY';
     if (room.hk_status === 'CLEANING' || room.status === 'CLEANING') return 'CLEANING';
-    if (room.status === 'MAINTENANCE' || room.status === 'OUT_OF_SERVICE') return 'OUT_OF_SERVICE';
     if (blockedRoomNumbers.has(room.room_number) && !st?.confirmed) return 'BLOCKED';
     if (st?.confirmed || room.status === 'RESERVED') return 'RESERVED';
     return 'AVAILABLE';
@@ -415,6 +417,11 @@ export const RoomingPage: React.FC<RoomingPageProps> = ({ lang, user, property, 
           <span className="text-lg font-extrabold leading-none">{ar ? 'غرفة' : 'Room'} {room.room_number}</span>
           <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full ${meta.chip}`}>{meta.ar}</span>
         </div>
+        {Number(room.open_maintenance_count || 0) > 0 && (
+          <div className="mt-1 inline-flex items-center gap-1 text-[10px] font-extrabold px-1.5 py-0.5 rounded-full bg-rose-600 text-white">
+            <Wrench className="w-3 h-3" />{ar ? `أعطال مفتوحة: ${room.open_maintenance_count}` : `Open faults: ${room.open_maintenance_count}`}
+          </div>
+        )}
         <div className={`text-[11px] mt-1 ${occupied ? 'text-slate-200' : 'text-slate-500'}`}>{ar ? room.room_type_name_ar : room.room_type_name_en} • {fmtMoney(room.effective_rate, baseCurrency)} / {ar ? 'ليلة' : 'night'}</div>
         {guest ? (
           <div className="mt-1.5 text-[11px] font-bold leading-tight">
@@ -432,7 +439,7 @@ export const RoomingPage: React.FC<RoomingPageProps> = ({ lang, user, property, 
           </div>
         ) : (
           <div className={`mt-1.5 text-[11px] ${occupied ? 'text-slate-200' : 'text-slate-400'}`}>
-            {st === 'BLOCKED' ? (ar ? 'محظورة — جناح محجوز كاملاً' : 'Blocked — suite booked whole') : st === 'DIRTY' ? (ar ? 'تحتاج تنظيف' : 'Needs cleaning') : st === 'OUT_OF_SERVICE' ? (ar ? 'خارج الخدمة' : 'Out of service') : (ar ? 'جاهزة للحجز' : 'Ready to book')}
+            {st === 'BLOCKED' ? (ar ? 'محظورة — جناح محجوز كاملاً' : 'Blocked — suite booked whole') : st === 'DIRTY' ? (ar ? 'تحتاج تنظيف' : 'Needs cleaning') : st === 'OUT_OF_SERVICE' ? (ar ? 'خارج الخدمة — محظورة من الحجز حتى إصلاح العطل' : 'Out of order — blocked from booking') : (ar ? 'جاهزة للحجز' : 'Ready to book')}
           </div>
         )}
       </button>

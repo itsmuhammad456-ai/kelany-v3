@@ -68,6 +68,12 @@ import { migration067 } from './067_shift_handover_snapshots.ts';
 import { migration068 } from './068_backup_restore.ts';
 import { migration069 } from './069_role_team_scoping.ts';
 import { migration070 } from './070_doc_sequences.ts';
+import { migration071 } from './071_night_audit.ts';
+import { migration072 } from './072_whatsapp_queue.ts';
+import { migration073 } from './073_seasonal_rates.ts';
+import { migration074 } from './074_maintenance_faults.ts';
+import { migration075 } from './075_room_photos_permission.ts';
+import { migration076 } from './076_guest_reviews.ts';
 
 export const ALL_MIGRATIONS = [
   migration001,
@@ -139,5 +145,11 @@ export const ALL_MIGRATIONS = [
   migration067,
   migration068,
   migration069,
-  migration070
+  migration070,
+  migration071,
+  migration072,
+  migration073,
+  migration074,
+  migration075,
+  migration076
 ];

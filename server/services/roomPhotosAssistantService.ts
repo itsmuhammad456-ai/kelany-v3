@@ -10,14 +10,11 @@
  *
  * What EXISTS (verified from the code, not assumed):
  * - `rooms.images_json` TEXT NOT NULL DEFAULT '[]' (migration 002;
- *   Postgres: jsonb, schema-a). NOTHING in the app reads or writes
- *   it today — no Rooms-page UI, no upload endpoint, no seed value
- *   (every room starts with '[]'). The format defined here is the
- *   contract a future uploader must follow (see below); until one
- *   exists, photos reach a room only by a direct DB update, and the
- *   assistant answers «لسه مفيش صور مسجلة» honestly for rooms
- *   without any. That missing uploader is the follow-up, not this
- *   track.
+ *   Postgres: jsonb, schema-a). The Rooms-page uploader (feature 8,
+ *   server/routes/roomPhotosRoutes.ts) writes it: ordered storage
+ *   keys `room-photos/<name>`, index 0 = cover, max 12. Legacy
+ *   relative paths (direct DB update) keep resolving. The assistant
+ *   answers «لسه مفيش صور مسجلة» honestly for rooms without any.
  * - `GET /api/rooms` returns `r.*`, so images_json already flows
  *   with the room rows the availability code reads
  *   (getAvailableRooms selects `r.*`).
@@ -53,7 +50,8 @@
  *   carries photo thumbnails.
  *
  * What is NOT built here:
- * - A room-photo UPLOAD (no endpoint, no Rooms-page UI) — follow-up.
+ * - The room-photo UPLOAD itself — feature 8 (roomPhotosRoutes.ts +
+ *   RoomPhotosModal); this service stays read-only.
  * - Guest / document photos («صورة بطاقة غرفة 101») — document
  *   words (مستند/بطاقة/هوية/جواز/إثبات) and guest words (ضيف/نزيل/
  *   عميل) exclude a question from this detector; 0c18 owns them.

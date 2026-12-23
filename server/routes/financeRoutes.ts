@@ -29,6 +29,8 @@ import {
   reverseJournalEntry
 } from '../services/accountingService.ts';
 import { createApprovalRequest, decideApprovalRequest } from '../services/approvalService.ts';
+import { assertDayOpen } from '../services/dayLockService.ts';
+import { todayInPropertyTimezone } from '../services/collectionService.ts';
 import {
   APPROVAL_DIRECTION_SQL,
   APPROVAL_SOURCE_SQL,
@@ -292,6 +294,10 @@ export type CreatePaymentInput = {
  */
 export async function createPaymentRecord(db: Db, input: CreatePaymentInput) {
   const { propertyId: pid, user, body: b, fx } = input;
+  // Night-audit lock (migration 071): a payment recorded today may
+  // not land in a closed day. Corrections to closed days go through
+  // reversal only, or the manager reopens the day with a reason.
+  await assertDayOpen(db, pid, await todayInPropertyTimezone(db, pid));
   const amount = fx.accountingAmount;
   if (!Number.isFinite(amount) || amount <= 0 || amount > 10_000_000 || !Number.isFinite(fx.bookingAmount)) {
     throw new AccountingError('INVALID_AMOUNT', 'قيمة الدفعة بعد التحويل غير منطقية — راجع المبلغ وسعر الصرف');

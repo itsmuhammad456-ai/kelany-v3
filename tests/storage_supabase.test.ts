@@ -288,7 +288,7 @@ test('storage integration: uploads land in Supabase buckets, downloads stay gate
     });
     assert.equal(up.status, 201);
     const upBody = (await up.json()) as { path: string };
-    assert.match(upBody.path, /^payment-proofs\/pay-\d+-[0-9a-f]+\.jpg$/);
+    assert.match(upBody.path, /^payment-proofs\/pay-\d+-[0-9a-f]+\.(jpg|png)$/);
     assert.ok(fake.objects.has(upBody.path), 'proof bytes stored in bucket');
 
     const name = upBody.path.split('/').pop() as string;

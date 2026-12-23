@@ -77,7 +77,7 @@ test('e-invoice: issue, detail, ETA JSON, credit note cap, search', async () => 
 
     const gen = await api('/api/invoices/generate', {
       method: 'POST', token,
-      body: { bookingNumber: row.booking_number, receiverType: 'B', receiverName: 'شركة اختبار', receiverTaxId: '123-456-789' }
+      body: { bookingNumber: row!.booking_number, receiverType: 'B', receiverName: 'شركة اختبار', receiverTaxId: '123-456-789' }
     });
     assert.equal(gen.status, 201, JSON.stringify(gen.json));
     assert.match(gen.json.invoiceNumber, /^INV-\d{4}-\d{4}$/);

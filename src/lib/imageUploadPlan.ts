@@ -47,6 +47,16 @@ export const OCR_PROFILE: ImageUploadProfile = { maxEdge: 2000, quality: 0.85 };
  */
 export const RECEIPT_PROFILE: ImageUploadProfile = { maxEdge: 1280, quality: 0.7 };
 
+/**
+ * Room photos: 1600 px at q0.82 — sharp enough to sell the room in
+ * the assistant gallery / booking screens, small enough (~300–600 KB
+ * typical) that the weak reception PC compresses and uploads several
+ * in a row without stalling. The uploader sends them one request at
+ * a time with a 1.5 MB target, far under the platform body cap.
+ */
+export const ROOM_PHOTO_PROFILE: ImageUploadProfile = { maxEdge: 1600, quality: 0.82 };
+export const ROOM_PHOTO_TARGET_BYTES = 1.5 * 1024 * 1024;
+
 export interface EncodeAttempt {
   maxEdge: number;
   quality: number;

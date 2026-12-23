@@ -43,6 +43,13 @@ import { canViewSalaries, createEmployee, stripSalaryFields } from '../services/
 import { todayBoard } from '../services/attendanceService.ts';
 import { pointsLeaderboard } from '../services/payrollRunService.ts';
 import { getSetting } from '../services/fxService.ts';
+import {
+  createFault, listFaults, maintenanceStaff, maintenanceSummary,
+  MaintenanceError, outOfOrderConflicts, parsePhotoDataUrl,
+  roomFaultHistory, updateFault
+} from '../services/maintenanceService.ts';
+import { getStoredObject, putObject, STORAGE_BUCKETS, StorageError } from '../db/storage.ts';
+import crypto from 'node:crypto';
 
 
 export const opsRouter = Router();
@@ -4887,74 +4894,175 @@ opsRouter.post('/inventory/purchase-requests/:id/receive', requireAuth, requireP
 opsRouter.post('/inventory/pos/:id/receive', requireAuth, requirePermission('inventory.operate'), receivePurchaseHandler);
 
 // ===== MAINTENANCE & HOUSEKEEPING =====
-opsRouter.get('/maintenance/tickets', requireAuth, requirePermission('maintenance.view'), async (req: AuthedRequest, res) => {
+// صيانة وأعطال الغرف (migration 074): report a fault (room, category,
+// priority, optional photo), assign to staff, out-of-order blocks the
+// room from booking (status MAINTENANCE — refused by checkRoomOverlap
+// and excluded by getAvailableRooms/wizard), resolve returns the room.
+// Permissions: maintenance.report (reception/HK report), .view (list /
+// history / summary), .assign (assignment only), .operate (status /
+// resolve / spare parts).
+opsRouter.get('/maintenance/tickets', requireAuth, requirePermission('maintenance.view', 'maintenance.report'), async (req: AuthedRequest, res) => {
   const db = getDb();
+  // Role scoping (069): without maintenance.costs / rooms.manage a
+  // technician sees only tickets assigned to or reported by them,
+  // and labor/parts costs are hidden without maintenance.costs.
   const canCosts = req.user!.permissions.includes('maintenance.costs') || isManagerRole(req.user!);
   const seeAll = canCosts || req.user!.permissions.includes('rooms.manage');
-  const tickets = await db
-    .prepare(
-      `SELECT mr.*, r.room_number, u.full_name AS assigned_name
-       FROM maintenance_requests mr
-       LEFT JOIN rooms r ON r.id = mr.room_id
-       LEFT JOIN users u ON u.id = mr.assigned_to
-       WHERE mr.property_id = ? ${seeAll ? '' : 'AND (mr.assigned_to = ? OR mr.reported_by = ?)'} ORDER BY mr.id DESC LIMIT 100`
-    )
-    .all(...(seeAll ? [req.user!.propertyId] : [req.user!.propertyId, req.user!.id, req.user!.id])) as Array<Record<string, unknown>>;
-  res.json({ tickets: canCosts ? tickets : tickets.map((t)=>{ const c={...t}; delete c.labor_cost; delete c.parts_cost; return c; }) });
+  const all = await listFaults(db, req.user!.propertyId, {
+    status: String(req.query.status || '') || undefined,
+    priority: String(req.query.priority || '') || undefined,
+    roomId: req.query.roomId ? Number(req.query.roomId) : undefined,
+    openOnly: String(req.query.open || '') === '1'
+  });
+  const scoped = seeAll ? all : all.filter((tk) => Number(tk.assigned_to || 0) === req.user!.id || Number(tk.reported_by || 0) === req.user!.id);
+  const tickets = canCosts ? scoped : scoped.map((tk) => { const c = { ...tk }; delete c.labor_cost; delete c.parts_cost; return c; });
+  res.json({ tickets });
 });
 
-opsRouter.post('/maintenance/tickets', requireAuth, requirePermission('maintenance.operate'), async (req: AuthedRequest, res) => {
+opsRouter.get('/maintenance/summary', requireAuth, requirePermission('maintenance.view', 'dashboard.view'), async (req: AuthedRequest, res) => {
+  res.json({ summary: await maintenanceSummary(getDb(), req.user!.propertyId) });
+});
+
+opsRouter.get('/maintenance/staff', requireAuth, requirePermission('maintenance.view', 'maintenance.report', 'maintenance.operate'), async (req: AuthedRequest, res) => {
+  res.json({ staff: await maintenanceStaff(getDb(), req.user!.propertyId) });
+});
+
+opsRouter.get('/maintenance/rooms/:roomId/history', requireAuth, requirePermission('maintenance.view'), async (req: AuthedRequest, res) => {
+  res.json(await roomFaultHistory(getDb(), req.user!.propertyId, Number(req.params.roomId)));
+});
+
+opsRouter.get('/maintenance/tickets/:id/photo', requireAuth, requirePermission('maintenance.view'), async (req: AuthedRequest, res) => {
+  const db = getDb();
+  const tk = await db
+    .prepare('SELECT photo_path FROM maintenance_requests WHERE id = ? AND property_id = ?')
+    .get(Number(req.params.id), req.user!.propertyId) as { photo_path: string | null } | undefined;
+  if (!tk?.photo_path) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'لا توجد صورة لهذا البلاغ' });
+    return;
+  }
+  try {
+    const obj = await getStoredObject(tk.photo_path);
+    if (!obj) {
+      res.status(404).json({ error: 'NOT_FOUND', message: 'صورة البلاغ غير موجودة في التخزين' });
+      return;
+    }
+    res.set('Content-Type', obj.contentType || 'image/jpeg');
+    res.set('Content-Disposition', `inline; filename="fault-${req.params.id}"`);
+    res.send(obj.buffer);
+  } catch (err) {
+    if (err instanceof StorageError) {
+      res.status(err.status).json({ error: err.code, message: err.message });
+      return;
+    }
+    throw err;
+  }
+});
+
+opsRouter.post('/maintenance/tickets', requireAuth, requirePermission('maintenance.report', 'maintenance.operate'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const { roomId, category, priority, title, description, stopSaleRoom, isPreventive, scheduledDate } = req.body || {};
-  const out = await withTransaction(async () => {
-    const num = await nextSequenceNumber(db, 'maintenance_requests', 'ticket_number', 'MNT', pid);
-    const ins = await db
-      .prepare(
-        `INSERT INTO maintenance_requests (
-          property_id, ticket_number, room_id, category, priority, title, description, stop_sale_room, is_preventive, scheduled_date, reported_by
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(pid, num, roomId ? Number(roomId) : null, category || 'GENERAL', priority || 'MEDIUM', title, description || '', stopSaleRoom ? true : false, isPreventive ? true : false, scheduledDate || null, req.user!.id);
-    if (roomId && stopSaleRoom) {
-      await db.prepare("UPDATE rooms SET status = 'MAINTENANCE' WHERE id = ? AND property_id = ?").run(Number(roomId), pid);
+  const b = req.body || {};
+  // Conflict warning BEFORE uploading the photo / writing anything:
+  // out-of-order on a room with current/future stays needs explicit
+  // confirmation; the UI shows the bookings and re-sends confirmed.
+  if (b.stopSaleRoom && b.roomId && !b.confirmOutOfOrder) {
+    const conflicts = await outOfOrderConflicts(db, pid, Number(b.roomId));
+    if (conflicts.length > 0) {
+      res.status(409).json({
+        error: 'OOO_CONFLICT',
+        message: `تنبيه: الغرفة عليها ${conflicts.length} حجز حالي/قادم — إخراجها من الخدمة سيمنع أي حجز جديد ولن يلغي الحجوزات الحالية. أكّد لو عايز تكمل.`,
+        conflicts
+      });
+      return;
     }
-    return { id: Number(ins.lastInsertRowid), ticketNumber: num };
-  });
+  }
+  let photoPath: string | null = null;
+  const photo = parsePhotoDataUrl(b.photoDataUrl);
+  if (photo) {
+    try {
+      // Reuse the existing private room-photos bucket (no new bucket to
+      // create on Supabase); fault photos live under maintenance-*.
+      photoPath = await putObject(
+        STORAGE_BUCKETS.roomPhotos,
+        `maintenance-${Date.now()}-${crypto.randomBytes(6).toString('hex')}.${photo.ext}`,
+        photo.buffer,
+        photo.mime
+      );
+    } catch (err) {
+      if (err instanceof StorageError) {
+        res.status(err.status).json({ error: err.code, message: err.message });
+        return;
+      }
+      throw err;
+    }
+  }
+  const out = await withTransaction(async () =>
+    createFault(db, pid, req.user!.id, {
+      roomId: b.roomId ? Number(b.roomId) : null,
+      category: b.category,
+      priority: b.priority,
+      title: b.title,
+      description: b.description,
+      assignedEmployeeId: b.assignedEmployeeId ? Number(b.assignedEmployeeId) : null,
+      assignedTo: b.assignedTo ? Number(b.assignedTo) : null,
+      stopSaleRoom: Boolean(b.stopSaleRoom),
+      confirmOutOfOrder: Boolean(b.confirmOutOfOrder),
+      oooFrom: b.oooFrom || null,
+      oooUntil: b.oooUntil || null,
+      isPreventive: Boolean(b.isPreventive),
+      scheduledDate: b.scheduledDate || null,
+      photoPath
+    })
+  );
   broadcastEvent(pid, 'MAINTENANCE_CHANGED', out);
   res.status(201).json(out);
 });
 
-opsRouter.patch('/maintenance/tickets/:id', requireAuth, requirePermission('maintenance.operate'), async (req: AuthedRequest, res) => {
+opsRouter.patch('/maintenance/tickets/:id', requireAuth, requirePermission('maintenance.operate', 'maintenance.assign'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const tid = Number(req.params.id);
-  const { status, laborCost, sparePartItemId, sparePartWarehouseId, sparePartQty, assignedTo } = req.body || {};
-  await withTransaction(async () => {
+  const b = req.body || {};
+  const perms = req.user!.permissions || [];
+  const assignOnly = b.status === undefined && b.laborCost === undefined && !b.sparePartItemId;
+  if (!assignOnly && !perms.includes('maintenance.operate')) {
+    res.status(403).json({ error: 'FORBIDDEN', message: 'تغيير حالة البلاغ أو إغلاقه يحتاج صلاحية تشغيل الصيانة' });
+    return;
+  }
+  const out = await withTransaction(async () => {
+    // Terminal check BEFORE any stock movement: a double resolve must
+    // not consume spare parts a second time.
     const tk = await db.prepare('SELECT * FROM maintenance_requests WHERE id = ? AND property_id = ?').get(tid, pid) as
-      | { id: number; room_id: number | null; stop_sale_room: number; parts_cost: number }
+      | { status: string; assigned_to: number | null; reported_by: number | null }
       | undefined;
-    if (!tk) throw new ReservationError('VALIDATION_ERROR', 'تذكرة الصيانة غير موجودة — حدّث الصفحة', 400);
-    const canCosts = req.user!.permissions.includes('maintenance.costs') || isManagerRole(req.user!);
-    const tkAny = tk as unknown as { assigned_to?: number|null; reported_by?: number|null };
-    if (!canCosts && !req.user!.permissions.includes('rooms.manage') && Number(tkAny.assigned_to||0) !== req.user!.id && Number(tkAny.reported_by||0) !== req.user!.id) {
-      throw new ReservationError('FORBIDDEN', 'لا يمكنك تعديل تذكرة صيانة ليست مسندة إليك', 403);
+    if (!tk) throw new MaintenanceError('TICKET_NOT_FOUND', 'بلاغ الصيانة غير موجود', 404);
+    // Role scoping (069): own tickets only unless costs/rooms.manage;
+    // recording labor/parts costs needs maintenance.costs (or manager).
+    const canCosts = perms.includes('maintenance.costs') || isManagerRole(req.user!);
+    if (!canCosts && !perms.includes('rooms.manage') && Number(tk.assigned_to || 0) !== req.user!.id && Number(tk.reported_by || 0) !== req.user!.id) {
+      throw new MaintenanceError('FORBIDDEN', 'لا يمكنك تعديل تذكرة صيانة ليست مسندة إليك', 403);
     }
-    if ((laborCost !== undefined || sparePartItemId) && !canCosts) {
-      throw new ReservationError('COSTS_FORBIDDEN', 'تسجيل تكاليف العمالة وقطع الغيار بصلاحية تكاليف الصيانة فقط', 403);
+    if ((b.laborCost !== undefined || b.sparePartItemId) && !canCosts) {
+      throw new MaintenanceError('COSTS_FORBIDDEN', 'تسجيل تكاليف العمالة وقطع الغيار بصلاحية تكاليف الصيانة فقط', 403);
     }
-    if (status && !['OPEN','IN_PROGRESS','COMPLETED','CANCELLED','ON_HOLD'].includes(String(status))) {
-      throw new ReservationError('INVALID_STATUS', 'حالة تذكرة الصيانة غير صالحة', 400);
+    if (b.status && !['OPEN', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED'].includes(String(b.status))) {
+      throw new MaintenanceError('INVALID_STATUS', 'حالة تذكرة الصيانة غير صالحة', 400);
     }
-
+    if (tk.status === 'COMPLETED' || tk.status === 'CANCELLED') {
+      throw new MaintenanceError(
+        tk.status === 'COMPLETED' ? 'ALREADY_RESOLVED' : 'ALREADY_CANCELLED',
+        tk.status === 'COMPLETED' ? 'البلاغ ده اتقفل خلاص (تم الإصلاح)' : 'البلاغ ده ملغي خلاص',
+        409
+      );
+    }
     let addedPartsCost = 0;
-    if (sparePartItemId && sparePartWarehouseId && sparePartQty) {
+    if (b.sparePartItemId && b.sparePartWarehouseId && b.sparePartQty) {
       const mov = await recordStockMovement(db, {
         propertyId: pid,
-        warehouseId: Number(sparePartWarehouseId),
-        itemId: Number(sparePartItemId),
+        warehouseId: Number(b.sparePartWarehouseId),
+        itemId: Number(b.sparePartItemId),
         movementType: 'ISSUE',
-        quantity: Number(sparePartQty),
+        quantity: Number(b.sparePartQty),
         sourceModule: 'MAINTENANCE',
         sourceId: String(tid),
         notes: `قطع غيار تذكرة صيانة #${tid}`,
@@ -4963,27 +5071,18 @@ opsRouter.patch('/maintenance/tickets/:id', requireAuth, requirePermission('main
       });
       addedPartsCost = mov.totalCost;
     }
-
-    await db.prepare(
-      `UPDATE maintenance_requests SET
-         status = COALESCE(?, status),
-         labor_cost = COALESCE(?, labor_cost),
-         assigned_to = COALESCE(?, assigned_to),
-         parts_cost = parts_cost + ?,
-         completed_at = CASE WHEN ? = 'COMPLETED' THEN ? ELSE completed_at END
-       WHERE id = ?`
-    ).run(status ?? null, laborCost !== undefined ? Number(laborCost) : null, assignedTo ? Number(assignedTo) : null, addedPartsCost, status || '', new Date().toISOString(), tid);
-
-    if (status === 'COMPLETED' && tk.room_id && tk.stop_sale_room) {
-      await db.prepare("UPDATE rooms SET status = 'DIRTY', hk_status = 'DIRTY' WHERE id = ? AND status = 'MAINTENANCE'").run(tk.room_id);
-      // Resume housekeeping tasks the maintenance block had put ON_HOLD.
-      await db.prepare(
-        `UPDATE housekeeping_tasks SET status = 'PENDING' WHERE room_id = ? AND status = 'ON_HOLD'`
-      ).run(tk.room_id);
-    }
+    return updateFault(db, pid, req.user!.id, tid, {
+      status: b.status,
+      priority: b.priority,
+      assignedEmployeeId: b.assignedEmployeeId !== undefined ? (b.assignedEmployeeId ? Number(b.assignedEmployeeId) : null) : undefined,
+      assignedTo: b.assignedTo !== undefined ? (b.assignedTo ? Number(b.assignedTo) : null) : undefined,
+      resolutionNotes: b.resolutionNotes,
+      laborCost: b.laborCost !== undefined ? Number(b.laborCost) : undefined,
+      addedPartsCost
+    });
   });
-  broadcastEvent(pid, 'MAINTENANCE_CHANGED', { ticketId: tid, status });
-  res.json({ ok: true });
+  broadcastEvent(pid, 'MAINTENANCE_CHANGED', out);
+  res.json({ ok: true, ...out });
 });
 
 // ===== HOUSEKEEPING SYSTEM (migration 029) =====

@@ -66,6 +66,7 @@ export const NOTIFICATION_TYPES: NotificationType[] = [
   'PENDING_AGING_TIER2',
   'TENTATIVE_DEADLINE_WARNING',
   'TENTATIVE_EXPIRED',
+  'GUEST_REVIEW_LOW',
   'SYSTEM',
   'APPROVAL',
   'INVENTORY',
@@ -106,11 +107,15 @@ const MANAGER_BOTH: NotificationType[] = [
   // phone in time to confirm, and an auto-release / payment-blocked
   // expiry is never a silent event.
   'TENTATIVE_DEADLINE_WARNING',
-  'TENTATIVE_EXPIRED'
+  'TENTATIVE_EXPIRED',
+  // A low guest rating must reach the manager's phone while the guest
+  // can still be called back — bell-only would bury it.
+  'GUEST_REVIEW_LOW'
 ];
 
 /** Types that push to the front-desk manager's phone. */
 const FRONT_DESK_MANAGER_BOTH: NotificationType[] = [
+  'GUEST_REVIEW_LOW',
   'TENTATIVE_DEADLINE_WARNING',
   'TENTATIVE_EXPIRED',
   'COLLECTION_DUE_TODAY',

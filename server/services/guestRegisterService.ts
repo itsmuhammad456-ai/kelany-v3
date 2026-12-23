@@ -1,5 +1,5 @@
 import type { Db } from '../db/database.ts';
-import { canViewFullNationalId, maskNationalId } from './guestMergeService.ts';
+import { maskNationalId } from './guestMergeService.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 
 /**
@@ -255,7 +255,10 @@ export async function getGuestRegister(
     }
   }
 
-  const fullId = canViewFullNationalId(permissions);
+  // Official register: full document number for guests.manage holders
+  // (manager/reception — the route gate). The stricter ocr.view_pii
+  // masking rule governs guest files/search, not this paper register.
+  const fullId = Array.isArray(permissions) && permissions.includes('guests.manage');
   const rows: GuestRegisterRow[] = rawRows.map((r) => {
     const adults = Number(r.adults || 1);
     const children = Number(r.children || 0);

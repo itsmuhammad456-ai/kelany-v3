@@ -89,7 +89,47 @@ interface PricingPreview {
   extraBedDisabled?: boolean;
   suiteMode?: string;
   suiteRate?: number;
+  /** Seasonal rates (migration 073): per-night breakdown from the
+   * server — the same numbers createBooking freezes on the stay. */
+  seasonal?: {
+    applied: boolean;
+    reason: 'APPLIED' | 'OVERRIDE' | 'NO_RULE';
+    nights: Array<{
+      date: string;
+      baseRate: number;
+      rate: number;
+      adjustmentAmount: number;
+      ruleId: number | null;
+      ruleNameAr: string | null;
+      adjustmentType: 'PERCENT' | 'FIXED' | null;
+      adjustmentValue: number | null;
+      clamped: boolean;
+    }>;
+    subtotal: number;
+    baseSubtotal: number;
+    adjustmentTotal: number;
+    appliedRules: Array<{ id: number; nameAr: string; nights: number }>;
+  };
   perRoom?: Array<{ roomId: number; nightlyRate: number; subtotalRoom: number; taxAmount: number; serviceChargeAmount: number; totalRoomAmount: number }>;
+}
+
+type SeasonalNightPreview = NonNullable<PricingPreview['seasonal']>['nights'][number];
+
+/** Group consecutive nights sharing rule + rate, so a boundary-crossing
+ * stay reads as 2-3 clear lines instead of one row per night. */
+function groupSeasonalNights(nights: SeasonalNightPreview[]) {
+  const groups: Array<{ from: string; to: string; count: number; rate: number; baseRate: number; ruleNameAr: string | null; adjustmentType: string | null; adjustmentValue: number | null; sum: number }> = [];
+  for (const n of nights) {
+    const last = groups[groups.length - 1];
+    if (last && last.ruleNameAr === n.ruleNameAr && last.rate === n.rate) {
+      last.to = n.date;
+      last.count += 1;
+      last.sum = Math.round((last.sum + n.rate) * 100) / 100;
+    } else {
+      groups.push({ from: n.date, to: n.date, count: 1, rate: n.rate, baseRate: n.baseRate, ruleNameAr: n.ruleNameAr, adjustmentType: n.adjustmentType, adjustmentValue: n.adjustmentValue, sum: n.rate });
+    }
+  }
+  return groups;
 }
 
 interface StayDraft {
@@ -1739,7 +1779,9 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                 const std = stayStandard(s);
                 const eff = effectiveNightly(s);
                 const cut = stayIsCut(s);
-                const totalText = roomTotalInput[s.roomId] ?? String(round2(eff * n));
+                const seasonal = previews[s.roomId]?.seasonal;
+                const seasonalApplied = Boolean(seasonal?.applied) && s.nightlyRateOverride === undefined;
+                const totalText = roomTotalInput[s.roomId] ?? String(seasonalApplied ? previews[s.roomId].subtotalRoom : round2(eff * n));
                 if (isWholeSuite) {
                   const per = suitePreview?.perRoom?.find(pr => pr.roomId === s.roomId);
                   return (
@@ -1762,9 +1804,32 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                         {eff !== std && (<span> • {ar ? 'سعر الحجز:' : 'Booking rate:'} <strong className="text-slate-700 dark:text-slate-200">{fmtMoney(eff, currency)}{ar ? ' /ليلة' : ' /night'}</strong></span>)}
                       </div>
                     )}
+                    {seasonalApplied && seasonal && (
+                      <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 space-y-1">
+                        <div className="font-extrabold text-amber-800 dark:text-amber-200">
+                          {ar ? 'أسعار موسمية مطبقة تلقائيًا — ليلة بليلة:' : 'Seasonal rates applied automatically — night by night:'}
+                        </div>
+                        {groupSeasonalNights(seasonal.nights).map((g, gi) => (
+                          <div key={gi} className="flex flex-wrap items-center justify-between gap-2">
+                            <span>
+                              {g.from === g.to ? g.from : `${g.from} ← ${g.to}`} ({g.count} {ar ? 'ليلة' : 'night(s)'})
+                              {g.ruleNameAr
+                                ? <strong> • {g.ruleNameAr} ({g.adjustmentType === 'PERCENT' ? `${(g.adjustmentValue ?? 0) > 0 ? '+' : ''}${g.adjustmentValue}٪` : `${(g.adjustmentValue ?? 0) > 0 ? '+' : ''}${fmtMoney(g.adjustmentValue ?? 0, baseCurrency)}`})</strong>
+                                : <span className="text-slate-500"> • {ar ? 'السعر القياسي' : 'standard rate'}</span>}
+                            </span>
+                            <span>{fmtMoney(g.rate, currency)} × {g.count} = <strong>{fmtMoney(g.sum, currency)}</strong></span>
+                          </div>
+                        ))}
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-amber-200 dark:border-amber-800 pt-1 font-bold">
+                          <span>{ar ? `إجمالي الليالي (القياسي ${fmtMoney(seasonal.baseSubtotal, currency)} ${seasonal.adjustmentTotal >= 0 ? '+' : '−'} موسمي ${fmtMoney(Math.abs(seasonal.adjustmentTotal), currency)})` : `Nights total (standard ${fmtMoney(seasonal.baseSubtotal, currency)} ${seasonal.adjustmentTotal >= 0 ? '+' : '−'} seasonal ${fmtMoney(Math.abs(seasonal.adjustmentTotal), currency)})`}</span>
+                          <span>{fmtMoney(seasonal.subtotal, currency)}</span>
+                        </div>
+                        <div className="text-[11px] text-slate-500">{ar ? 'سعر الليلة بالأسفل هو المتوسط. تعديله يدويًا يلغي الموسمي لهذا الحجز.' : 'The nightly rate below is the average. Editing it manually overrides the seasonal price for this booking.'}</div>
+                      </div>
+                    )}
                     <div className="grid grid-cols-2 gap-3">
                       <div>
-                        <label className="label">{ar ? `سعر الليلة (${currency})` : `Nightly rate (${currency})`}</label>
+                        <label className="label">{seasonalApplied ? (ar ? `متوسط سعر الليلة (${currency})` : `Average nightly rate (${currency})`) : (ar ? `سعر الليلة (${currency})` : `Nightly rate (${currency})`)}</label>
                         <input type="number" step="0.01" min={0} value={eff} onChange={e => setNightly(s.roomId, Number(e.target.value))} className="input" />
                       </div>
                       <div>
@@ -2118,6 +2183,9 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                   <div><span className="text-slate-500">{ar ? 'العملة:' : 'Currency:'}</span> <strong>{currency}</strong></div>
                   <div><span className="text-slate-500">{ar ? 'عدد الغرف:' : 'Rooms:'}</span> <strong>{stays.length}</strong></div>
                   <div><span className="text-slate-500">{(taxTotal + serviceTotal + cityTaxTotal) > 0 ? (isWholeSuite ? (ar ? 'سعر السويت قبل الضريبة:' : 'Suite subtotal (before tax):') : (ar ? 'الإقامة قبل الضريبة:' : 'Rooms subtotal (before tax):')) : (isWholeSuite ? (ar ? 'سعر السويت:' : 'Suite price:') : (ar ? 'الإقامة:' : 'Rooms:'))}</span> <strong>{fmtMoney(roomsSubtotal, currency)}</strong></div>
+                  {!isWholeSuite && stays.some(st => previews[st.roomId]?.seasonal?.applied && st.nightlyRateOverride === undefined) && (
+                    <div><span className="text-slate-500">{ar ? 'منها تعديل موسمي:' : 'Of which seasonal:'}</span> <strong className="text-amber-600">{fmtMoney(stays.reduce((acc, st) => acc + (st.nightlyRateOverride === undefined ? (previews[st.roomId]?.seasonal?.adjustmentTotal || 0) : 0), 0), currency)}</strong></div>
+                  )}
                   {taxTotal > 0 && <div><span className="text-slate-500">{ar ? 'الضريبة:' : 'Tax:'}</span> <strong>{fmtMoney(taxTotal, currency)}</strong></div>}
                   {serviceTotal > 0 && <div><span className="text-slate-500">{ar ? 'رسم الخدمة:' : 'Service charge:'}</span> <strong>{fmtMoney(serviceTotal, currency)}</strong></div>}
                   {cityTaxTotal > 0 && <div><span className="text-slate-500">{ar ? 'ضريبة المدينة:' : 'City tax:'}</span> <strong>{fmtMoney(cityTaxTotal, currency)}</strong></div>}

@@ -1,12 +1,14 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { HelpTip } from '../components/HelpTip';
 import { HELP } from '../lib/helpTexts';
-import { BedDouble, Plus, Pencil, Building2, Layers, Tag, X, AlertTriangle, Trash2, RotateCcw, Home } from 'lucide-react';
+import { BedDouble, Plus, Pencil, Building2, Layers, Tag, X, AlertTriangle, Trash2, RotateCcw, Home, Camera } from 'lucide-react';
 import type { HotelProperty, Lang, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
 import { Pagination, paginate, usePagination, useViewportPerPage } from '../components/Pagination';
 import { errMessage } from '../lib/errors';
+import { RoomPhotosModal } from '../components/RoomPhotosModal';
+import { roomPhotoCount } from '../lib/roomPhotos';
 
 const ROOM_STATUSES = ['AVAILABLE', 'RESERVED', 'OCCUPIED', 'DIRTY', 'CLEANING', 'MAINTENANCE', 'OUT_OF_SERVICE'] as const;
 
@@ -46,6 +48,7 @@ interface RoomRow {
   effective_rate: number;
   base_rate_override: number | null;
   notes?: string;
+  images_json?: unknown;
   is_active: number;
   current_guest_info?: string;
 }
@@ -152,6 +155,7 @@ export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; u
   const ar = lang === 'ar';
   const cur = property?.currency || 'EGP';
   const canManage = new Set(user.permissions).has('rooms.manage');
+  const canEditPhotos = canManage || new Set(user.permissions).has('rooms.photos');
   const [rooms, setRooms] = useState<RoomRow[]>([]);
   const [meta, setMeta] = useState<Meta>({ buildings: [], floors: [], roomTypes: [], ratePlans: [] });
   const [suites, setSuites] = useState<SuiteRow[]>([]);
@@ -175,6 +179,7 @@ export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; u
   const [statusModal, setStatusModal] = useState<{ room: RoomRow; status: string; reason: string } | null>(null);
   const [suiteModal, setSuiteModal] = useState<{ id?: number; name_ar: string; name_en: string; building_id: number; floor_id: number; whole_rate: string; max_adults: number; max_children: number; description_ar: string; description_en: string; roomIds: number[] } | null>(null);
   const [addChildModal, setAddChildModal] = useState<{ suite: SuiteRow; roomId: string } | null>(null);
+  const [photosRoom, setPhotosRoom] = useState<RoomRow | null>(null);
 
   // Bulk selection (program item 20, GAP §20): checkboxes on the room
   // cards + «select all» for the visible page. Selection is page- and
@@ -659,6 +664,14 @@ export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; u
                     className="flex-1 px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 font-bold cursor-pointer"
                   >
                     {ar ? 'تغيير الحالة' : 'Status'}
+                  </button>
+                  <button
+                    onClick={() => setPhotosRoom(r)}
+                    title={ar ? 'صور الغرفة — رفع وترتيب وحذف (أول صورة هي الغلاف)' : 'Room photos — upload, reorder, delete (first is the cover)'}
+                    className="px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 font-bold flex items-center gap-1 cursor-pointer"
+                  >
+                    <Camera className="w-3.5 h-3.5" />
+                    <span>{ar ? 'صور' : 'Photos'}{roomPhotoCount(r.images_json) > 0 ? ` (${roomPhotoCount(r.images_json)})` : ''}</span>
                   </button>
                   {r.is_active ? (
                     <button onClick={() => deactivateRoom(r)} title={ar ? 'إيقاف الغرفة' : 'Deactivate room'} className="px-2 py-1.5 rounded-lg border border-rose-200 text-rose-600 cursor-pointer">
@@ -1215,6 +1228,17 @@ export const RoomsPage: React.FC<{ lang: Lang; property: HotelProperty | null; u
             <button onClick={applyStatus} disabled={saving} className="btn-primary">{saving ? (ar ? 'جاري الحفظ...' : 'Saving...') : (ar ? 'حفظ الحالة' : 'Save Status')}</button>
           </div>
         </ModalShell>
+      )}
+
+      {photosRoom && (
+        <RoomPhotosModal
+          roomId={photosRoom.id}
+          roomNumber={photosRoom.room_number}
+          lang={lang}
+          canEdit={canEditPhotos}
+          onClose={() => setPhotosRoom(null)}
+          onChanged={load}
+        />
       )}
     </div>
   );

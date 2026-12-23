@@ -330,11 +330,33 @@ authRouter.get('/dashboard', requireAuth, requirePermission('dashboard.view'), a
       .get(pid, pid) as { cnt: number }
   ).cnt;
 
-  const openMaintenance = (
-    await db
-      .prepare("SELECT COUNT(*) AS cnt FROM maintenance_requests WHERE property_id = ? AND status IN ('OPEN','IN_PROGRESS')")
-      .get(pid) as { cnt: number }
-  ).cnt;
+  const maintenanceSummaryRow = await db
+    .prepare(
+      `SELECT
+         SUM(CASE WHEN status IN ('OPEN','IN_PROGRESS') THEN 1 ELSE 0 END) AS open_count,
+         SUM(CASE WHEN status IN ('OPEN','IN_PROGRESS') AND priority = 'URGENT' THEN 1 ELSE 0 END) AS urgent,
+         SUM(CASE WHEN status IN ('OPEN','IN_PROGRESS')
+                   AND assigned_employee_id IS NULL AND assigned_to IS NULL THEN 1 ELSE 0 END) AS unassigned
+       FROM maintenance_requests WHERE property_id = ?`
+    )
+    .get(pid) as { open_count: number; urgent: number; unassigned: number };
+  const openMaintenance = Number(maintenanceSummaryRow?.open_count || 0);
+  const maintenanceSummary = {
+    open: openMaintenance,
+    urgent: Number(maintenanceSummaryRow?.urgent || 0),
+    unassigned: Number(maintenanceSummaryRow?.unassigned || 0),
+    outOfOrderRooms: Number(
+      (
+        await db
+          .prepare(
+            `SELECT COUNT(DISTINCT room_id) AS c FROM maintenance_requests
+             WHERE property_id = ? AND stop_sale_room = true
+               AND status IN ('OPEN','IN_PROGRESS') AND room_id IS NOT NULL`
+          )
+          .get(pid) as { c: number }
+      )?.c || 0
+    )
+  };
 
   const totalRooms = roomStats.total || 1;
   const occupancyRate = roundMoney(((roomStats.occupied || 0) / totalRooms) * 100);
@@ -519,6 +541,7 @@ authRouter.get('/dashboard', requireAuth, requirePermission('dashboard.view'), a
     inventoryValue: canMoney || hasPerm('inventory.view') ? roundMoney(inventoryValue) : null,
     lowStockCount: hasPerm('inventory.view') ? lowStockCount : null,
     openMaintenance: hasPerm('maintenance.view') ? openMaintenance : null,
+    maintenanceSummary: hasPerm('maintenance.view') ? maintenanceSummary : null,
     recentApprovals: hasPerm('approvals.view') ? recentApprovals : [],
     cashBoxes: hasPerm('cash.view') ? cashBoxes : [],
     homeBadges

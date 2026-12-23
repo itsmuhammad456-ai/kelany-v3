@@ -119,18 +119,77 @@ function toVapidKeys(row: { public_key: string; private_key: string; subject: st
  * mailto fallback. Never expose the private key outside this module's
  * server-side callers.
  */
+export class VapidConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'VapidConfigError';
+  }
+}
+
+/**
+ * Optional VAPID keys from the environment
+ * (KELANY_VAPID_PUBLIC_KEY + KELANY_VAPID_PRIVATE_KEY). Both or
+ * neither: a half-set pair is a config error, never silently ignored
+ * (the public key handed to browsers MUST match the private key used
+ * to sign, or every push fails). When set they win over push_config
+ * for every property — use this to pin one key pair across deploys /
+ * DB restores. WARNING: changing the key pair invalidates existing
+ * subscriptions; they are cleaned up automatically (VapidPkHashMismatch
+ * -> gone) and each device re-subscribes on its next enable / app open.
+ */
+export function vapidKeysFromEnv(): VapidKeys | null {
+  const publicKey = (process.env.KELANY_VAPID_PUBLIC_KEY || '').trim();
+  const privateKey = (process.env.KELANY_VAPID_PRIVATE_KEY || '').trim();
+  if (!publicKey && !privateKey) return null;
+  if (!publicKey || !privateKey) {
+    throw new VapidConfigError(
+      'إعدادات إشعارات الهاتف ناقصة على الخادم: يجب ضبط مفتاحَي VAPID معًا (العام والخاص) أو تركهما معًا.'
+    );
+  }
+  const subject = (process.env.KELANY_VAPID_SUBJECT || '').trim() || VAPID_SUBJECT_DEFAULT;
+  try {
+    // Validates key shapes + subject format; throws on garbage.
+    webpush.setVapidDetails(subject, publicKey, privateKey);
+  } catch {
+    throw new VapidConfigError(
+      'مفاتيح إشعارات الهاتف (VAPID) المضبوطة على الخادم غير صالحة — راجع قيمها في إعدادات الاستضافة.'
+    );
+  }
+  return { publicKey, privateKey, subject };
+}
+
 export async function getOrCreateVapidKeys(db: Db, propertyId: number): Promise<VapidKeys> {
+  const fromEnv = vapidKeysFromEnv();
+  if (fromEnv) return fromEnv;
+
+  const subjectOverride = (process.env.KELANY_VAPID_SUBJECT || '').trim();
   const existing = await db
     .prepare('SELECT public_key, private_key, subject FROM push_config WHERE property_id = ?')
     .get(propertyId) as { public_key: string; private_key: string; subject: string } | undefined;
-  if (existing) return toVapidKeys(existing);
+  if (existing) {
+    const keys = toVapidKeys(existing);
+    // Env subject wins even for a stored pair (e.g. replacing the
+    // placeholder mailto with a real contact Apple/FCM accept).
+    if (subjectOverride) keys.subject = subjectOverride;
+    return keys;
+  }
 
   const keys = webpush.generateVAPIDKeys();
-  const subject = process.env.KELANY_VAPID_SUBJECT || VAPID_SUBJECT_DEFAULT;
+  const subject = subjectOverride || VAPID_SUBJECT_DEFAULT;
+  // Race-safe first creation: two concurrent first calls (serverless)
+  // must not crash on the PK — the loser re-reads the winner's pair,
+  // so every browser gets ONE stable public key.
   await db.prepare(
-    `INSERT INTO push_config (property_id, public_key, private_key, subject) VALUES (?, ?, ?, ?) RETURNING property_id`
+    `INSERT INTO push_config (property_id, public_key, private_key, subject) VALUES (?, ?, ?, ?)
+     ON CONFLICT(property_id) DO NOTHING`
   ).run(propertyId, keys.publicKey, keys.privateKey, subject);
-  return { publicKey: keys.publicKey, privateKey: keys.privateKey, subject };
+  const stored = await db
+    .prepare('SELECT public_key, private_key, subject FROM push_config WHERE property_id = ?')
+    .get(propertyId) as { public_key: string; private_key: string; subject: string } | undefined;
+  if (!stored) throw new VapidConfigError('تعذّر إنشاء مفاتيح إشعارات الهاتف على الخادم — حاول مجددًا.');
+  const out = toVapidKeys(stored);
+  if (subjectOverride) out.subject = subjectOverride;
+  return out;
 }
 
 /** Configure the module-level web-push VAPID details for a property. */
@@ -255,7 +314,42 @@ export function toWebPushSubscription(sub: PushSubscriptionRow): {
 }
 
 const defaultSender: PushSender = async (subscription, payload) =>
-  await webpush.sendNotification(subscription, payload);
+  await webpush.sendNotification(subscription, payload, {
+    // Urgent-only channel: deliver now or drop after 4 hours — a
+    // stale approval alert arriving days later (default TTL is 4
+    // weeks) is worse than none; the bell still holds the record.
+    TTL: 4 * 60 * 60,
+    urgency: 'high'
+  });
+
+/**
+ * Is this push-service error proof the subscription itself is dead?
+ * 410/404: endpoint expired/unsubscribed. 403 VapidPkHashMismatch:
+ * the subscription was created under a DIFFERENT VAPID key pair and
+ * can never accept pushes signed with the current one. A plain
+ * 401/403 is NOT proof (could be our own config) — deleting every
+ * device on a config mistake would be destructive, so those retry.
+ */
+export function isSubscriptionGoneError(err: unknown): boolean {
+  const e = err as { statusCode?: number; body?: string; message?: string } | null;
+  if (!e) return false;
+  if (e.statusCode === 410 || e.statusCode === 404) return true;
+  const text = `${e.body || ''} ${e.message || ''}`;
+  return /VapidPkHashMismatch/i.test(text);
+}
+
+/** Arabic, user-facing reason for a failed push send (never raw English). */
+export function arabicPushFailure(err: unknown): string {
+  if (err instanceof VapidConfigError) return err.message;
+  const status = (err as { statusCode?: number })?.statusCode;
+  if (status === 401 || status === 403) {
+    return 'رفضت خدمة الإشعارات الإرسال بسبب إعدادات المفاتيح على الخادم — أعد تفعيل الإشعارات على الجهاز، وإن تكرر الأمر راجع إعدادات VAPID في الاستضافة.';
+  }
+  if (status === 413) return 'الإشعار أكبر من الحد المسموح لدى خدمة الإشعارات.';
+  if (status === 429) return 'خدمة الإشعارات مشغولة الآن (حد الإرسال) — حاول مجددًا بعد دقائق.';
+  if (status && status >= 500) return 'خدمة إشعارات الهاتف (جوجل/آبل) غير متاحة مؤقتًا — حاول مجددًا بعد قليل.';
+  return 'تعذّر إرسال الإشعار إلى هذا الجهاز — تأكد أن الجهاز متصل بالإنترنت وأن الإشعارات مفعّلة له في إعدادات الهاتف، ثم حاول مجددًا.';
+}
 
 /**
  * Send one push. Returns { gone: true } when the push service says
@@ -272,8 +366,7 @@ export async function sendPushToSubscription(
     await sender(toWebPushSubscription(sub), payload);
     return { gone: false };
   } catch (err) {
-    const status = (err as { statusCode?: number })?.statusCode;
-    if (status === 410 || status === 404) return { gone: true };
+    if (isSubscriptionGoneError(err)) return { gone: true };
     throw err;
   }
 }

@@ -5,6 +5,8 @@ import {
   isHeicLike,
   OCR_PROFILE,
   RECEIPT_PROFILE,
+  ROOM_PHOTO_PROFILE,
+  ROOM_PHOTO_TARGET_BYTES,
   scaledDimensions,
   UPLOAD_TARGET_BYTES,
   uploadDecision,
@@ -12,7 +14,7 @@ import {
   type ImageUploadProfile
 } from './imageUploadPlan';
 
-export { OCR_PROFILE, RECEIPT_PROFILE, UPLOAD_TARGET_BYTES };
+export { OCR_PROFILE, RECEIPT_PROFILE, ROOM_PHOTO_PROFILE, ROOM_PHOTO_TARGET_BYTES, UPLOAD_TARGET_BYTES };
 export type { ImageUploadErrorCode, ImageUploadProfile };
 
 /** Typed upload-preparation failure; message is Arabic (house
@@ -154,6 +156,14 @@ export async function prepareImageForUpload(
  */
 export async function compressImage(file: File): Promise<Blob> {
   const { blob } = await prepareImageForUpload(file, RECEIPT_PROFILE);
+  return blob;
+}
+
+/** Compress one room photo (1600px, JPEG q0.82, ≤1.5 MB target).
+ *  Callers compress sequentially — one decode at a time keeps the
+ *  weak reception device responsive. */
+export async function compressRoomPhoto(file: File): Promise<Blob> {
+  const { blob } = await prepareImageForUpload(file, ROOM_PHOTO_PROFILE, ROOM_PHOTO_TARGET_BYTES);
   return blob;
 }
 

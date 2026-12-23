@@ -83,6 +83,27 @@ self.addEventListener('push', (event) => {
   );
 });
 
+// The browser rotated/expired the subscription: re-subscribe at
+// once with the same key so a live endpoint exists. The server row
+// is refreshed by syncCurrentSubscription() on the next app open
+// (the SW has no auth token — it lives in localStorage).
+self.addEventListener('pushsubscriptionchange', (event) => {
+  const oldKey = event.oldSubscription?.options?.applicationServerKey;
+  event.waitUntil(
+    (async () => {
+      try {
+        await self.registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          ...(oldKey ? { applicationServerKey: oldKey } : {})
+        });
+      } catch {
+        // Permission revoked: nothing to heal; the devices page
+        // shows the denied state with Arabic recovery steps.
+      }
+    })()
+  );
+});
+
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   const url = ((event.notification.data as { url?: string } | undefined)?.url || '/notifications');
@@ -90,14 +111,18 @@ self.addEventListener('notificationclick', (event) => {
   event.waitUntil(
     (async () => {
       const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-      // Focus the tab already open on that page, if there is one…
-      for (const client of clients) {
-        if (client.url === target) {
-          await client.focus();
-          return;
+      // Reuse an open Kelany window: focus it and navigate to the
+      // notification's page (exact-match tab first).
+      const client =
+        clients.find((c) => c.url === target) ||
+        clients.find((c) => new URL(c.url).origin === self.location.origin);
+      if (client) {
+        await client.focus();
+        if (client.url !== target && 'navigate' in client) {
+          await client.navigate(target).catch(() => undefined);
         }
+        return;
       }
-      // …otherwise open a new window on it.
       await self.clients.openWindow(target);
     })()
   );

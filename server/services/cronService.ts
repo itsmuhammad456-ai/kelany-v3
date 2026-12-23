@@ -4,6 +4,7 @@ import { autoCheckoutOpenSessions } from './attendanceService.ts';
 import { processPushOutbox, type PushSender } from './pushService.ts';
 import { processTentativeDeadlines } from './reservationService.ts';
 import { ensureScheduledMonthlyOwnerReport } from './ownerReportService.ts';
+import { generatePreArrivalReminders } from './whatsappQueueService.ts';
 import { runDailyAutoBackup } from './backupService.ts';
 
 /**
@@ -75,6 +76,8 @@ export interface CronTickPropertyResult {
   /** Scheduled owner monthly summary (migration 068): month ensured + created now. */
   ownerReportMonth?: string;
   ownerReportCreated?: boolean;
+  /** Guest WhatsApp pre-arrival reminders generated (migration 072). */
+  whatsappPreArrivalGenerated: number;
   /** Daily automatic backup outcome (migration 068). */
   backupCreated: boolean;
   backupId?: number;
@@ -166,6 +169,7 @@ export async function runCronTick(db: Db, options: CronTickOptions = {}): Promis
       tentativeWarned: [],
       tentativeReleased: [],
       tentativeBlockedByPayment: [],
+      whatsappPreArrivalGenerated: 0,
       backupCreated: false
     };
     try {
@@ -197,6 +201,16 @@ export async function runCronTick(db: Db, options: CronTickOptions = {}): Promis
       } catch (err) {
         // Pre-065 DB (table missing) must not fail the whole tick.
         console.error(`[cron] owner monthly report failed for property ${p.id}:`, err instanceof Error ? err.message : err);
+      }
+      // Guest WhatsApp (migration 072): queue pre-arrival reminders
+      // for today/tomorrow arrivals. Dedup-keyed, so repeated ticks
+      // generate nothing twice; sending stays manual (wa.me).
+      try {
+        const wa = await generatePreArrivalReminders(db, p.id, cairoDate);
+        result.whatsappPreArrivalGenerated = wa.generated;
+        await recordRun(db, p.id, 'whatsapp-pre-arrival', cairoDate, `generated:${wa.generated}`, now);
+      } catch (err) {
+        console.error('[cron] whatsapp pre-arrival failed:', err instanceof Error ? err.message : err);
       }
 
       const auto = await autoCheckoutOpenSessions(db, p.id, null, now);

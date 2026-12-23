@@ -4,6 +4,7 @@ import type { Db } from '../db/database.ts';
 import { type AuthedRequest, requireAuth, requirePermission } from '../middleware/auth.ts';
 import { nowSql } from '../services/hrService.ts';
 import {
+  arabicPushFailure,
   ensureVapidConfigured,
   getEffectiveRoutingRules,
   getOrCreateVapidKeys,
@@ -12,6 +13,7 @@ import {
   RoutingValidationError,
   sendPushToSubscription,
   setRoutingRules,
+  VapidConfigError,
   type PushSubscriptionRow
 } from '../services/pushService.ts';
 import { DEFAULT_ROUTING, NOTIFICATION_TYPES, ROUTING_CHANNELS } from '../services/notificationRouting.ts';
@@ -22,7 +24,6 @@ function sanitizeSubscription(row: PushSubscriptionRow) {
   return {
     id: row.id,
     userId: row.user_id,
-    endpoint: row.endpoint,
     deviceName: row.device_name,
     deviceType: row.device_type,
     browser: row.browser,
@@ -45,41 +46,78 @@ async function loadOwnedSubscription(
 
 // ---- VAPID public key (the private key NEVER leaves the server) ----
 notificationPushRouter.get('/push/vapid-public-key', requireAuth, async (req: AuthedRequest, res) => {
-  const db = getDb();
-  const keys = await getOrCreateVapidKeys(db, req.user!.propertyId);
-  res.json({ publicKey: keys.publicKey });
+  try {
+    const db = getDb();
+    const keys = await getOrCreateVapidKeys(db, req.user!.propertyId);
+    res.json({ publicKey: keys.publicKey });
+  } catch (err) {
+    if (err instanceof VapidConfigError) {
+      res.status(500).json({ error: 'VAPID_CONFIG', message: err.message });
+      return;
+    }
+    throw err;
+  }
 });
 
 // ---- subscribe this browser (upsert on (property_id, endpoint)) ----
 notificationPushRouter.post('/push/subscribe', requireAuth, async (req: AuthedRequest, res) => {
   const db = getDb();
   const user = req.user!;
-  const { endpoint, keys, deviceName, deviceType, browser } = req.body || {};
+  const { endpoint, keys, deviceName, deviceType, browser, syncOnly } = req.body || {};
   if (!endpoint || !keys || typeof keys.p256dh !== 'string' || !keys.p256dh || typeof keys.auth !== 'string' || !keys.auth) {
-    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'endpoint and keys.p256dh / keys.auth are required' });
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'بيانات اشتراك الإشعارات ناقصة — أعد تفعيل الإشعارات على هذا الجهاز.' });
+    return;
+  }
+  let endpointUrl: URL;
+  try {
+    endpointUrl = new URL(String(endpoint));
+  } catch {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'رابط اشتراك الإشعارات غير صالح — أعد تفعيل الإشعارات على هذا الجهاز.' });
+    return;
+  }
+  if (endpointUrl.protocol !== 'https:') {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'رابط اشتراك الإشعارات غير آمن — أعد تفعيل الإشعارات على هذا الجهاز.' });
     return;
   }
   const type = deviceType === 'phone' || deviceType === 'computer' ? deviceType : 'unknown';
   const row = await withTransaction(async () => {
     const db = getDb();
-    await db.prepare(
-      `INSERT INTO push_subscriptions (property_id, user_id, endpoint, p256dh, auth, device_name, device_type, browser, enabled, last_used_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, true, ?)
-       ON CONFLICT(property_id, endpoint) DO UPDATE SET
-         user_id = excluded.user_id, p256dh = excluded.p256dh, auth = excluded.auth,
-         device_name = excluded.device_name, device_type = excluded.device_type,
-         browser = excluded.browser, enabled = excluded.enabled, last_used_at = excluded.last_used_at`
-    ).run(
-      user.propertyId,
-      user.id,
-      String(endpoint),
-      keys.p256dh,
-      keys.auth,
-      String(deviceName || ''),
-      type,
-      String(browser || ''),
-      nowSql()
-    );
+    const existing = await db
+      .prepare('SELECT * FROM push_subscriptions WHERE property_id = ? AND endpoint = ?')
+      .get(user.propertyId, String(endpoint)) as unknown as PushSubscriptionRow | undefined;
+    if (existing && syncOnly === true) {
+      // Self-heal re-register on app open (subscription rotation /
+      // user switch on a shared browser): refresh keys + owner +
+      // last activity ONLY. Never flip `enabled` or the device name
+      // the user chose — a device they switched off stays off.
+      await db.prepare(
+        `UPDATE push_subscriptions SET user_id = ?, p256dh = ?, auth = ?, browser = ?, last_used_at = ?
+         WHERE id = ?`
+      ).run(user.id, keys.p256dh, keys.auth, String(browser || existing.browser || ''), nowSql(), existing.id);
+    } else {
+      // Explicit enable (or first subscribe): upsert on endpoint, so
+      // duplicate subscribes from the same browser stay ONE row.
+      // An empty incoming name keeps the name already stored.
+      await db.prepare(
+        `INSERT INTO push_subscriptions (property_id, user_id, endpoint, p256dh, auth, device_name, device_type, browser, enabled, last_used_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, true, ?)
+         ON CONFLICT(property_id, endpoint) DO UPDATE SET
+           user_id = excluded.user_id, p256dh = excluded.p256dh, auth = excluded.auth,
+           device_name = CASE WHEN excluded.device_name = '' THEN push_subscriptions.device_name ELSE excluded.device_name END,
+           device_type = excluded.device_type,
+           browser = excluded.browser, enabled = excluded.enabled, last_used_at = excluded.last_used_at`
+      ).run(
+        user.propertyId,
+        user.id,
+        String(endpoint),
+        keys.p256dh,
+        keys.auth,
+        String(deviceName || ''),
+        type,
+        String(browser || ''),
+        nowSql()
+      );
+    }
     return await db
       .prepare('SELECT * FROM push_subscriptions WHERE property_id = ? AND endpoint = ?')
       .get(user.propertyId, String(endpoint)) as unknown as PushSubscriptionRow;
@@ -104,12 +142,12 @@ notificationPushRouter.patch('/push/devices/:id', requireAuth, async (req: Authe
   const id = Number(req.params.id);
   const sub = await loadOwnedSubscription(db, user.propertyId, user.id, id);
   if (!sub) {
-    res.status(403).json({ error: 'FORBIDDEN', message: 'This device is not yours' });
+    res.status(403).json({ error: 'FORBIDDEN', message: 'هذا الجهاز ليس من أجهزتك.' });
     return;
   }
   const { deviceName, enabled } = req.body || {};
   if (enabled !== undefined && typeof enabled !== 'boolean' && enabled !== 0 && enabled !== 1) {
-    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'enabled must be a boolean' });
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'قيمة التفعيل غير صالحة.' });
     return;
   }
   await db.prepare(
@@ -132,7 +170,7 @@ notificationPushRouter.delete('/push/devices/:id', requireAuth, async (req: Auth
   const id = Number(req.params.id);
   const sub = await loadOwnedSubscription(db, user.propertyId, user.id, id);
   if (!sub) {
-    res.status(403).json({ error: 'FORBIDDEN', message: 'This device is not yours' });
+    res.status(403).json({ error: 'FORBIDDEN', message: 'هذا الجهاز ليس من أجهزتك.' });
     return;
   }
   // Defensive null-out: push_delivery_log rows reference this
@@ -150,7 +188,7 @@ notificationPushRouter.post('/push/devices/:id/test', requireAuth, async (req: A
   const id = Number(req.params.id);
   const sub = await loadOwnedSubscription(db, user.propertyId, user.id, id);
   if (!sub) {
-    res.status(403).json({ error: 'FORBIDDEN', message: 'This device is not yours' });
+    res.status(403).json({ error: 'FORBIDDEN', message: 'هذا الجهاز ليس من أجهزتك.' });
     return;
   }
   if (!sub.enabled) {
@@ -169,16 +207,19 @@ notificationPushRouter.post('/push/devices/:id/test', requireAuth, async (req: A
       // Null out delivery-log rows first (same FK guard as DELETE).
       await db.prepare('UPDATE push_delivery_log SET subscription_id = NULL WHERE subscription_id = ?').run(id);
       await db.prepare('DELETE FROM push_subscriptions WHERE id = ?').run(id);
-      res.json({ gone: true });
+      // NOT a success: the phone's subscription expired/was revoked.
+      // Say so plainly (410 + Arabic) instead of a false "sent".
+      res.status(410).json({
+        error: 'DEVICE_GONE',
+        message: 'اشتراك هذا الجهاز انتهى أو أُلغي من الهاتف، فحذفناه من القائمة — فعّل الإشعارات مجددًا من الجهاز نفسه.'
+      });
       return;
     }
     await db.prepare(`UPDATE push_subscriptions SET last_used_at = ? WHERE id = ?`).run(nowSql(), id);
     res.json({ sent: true });
   } catch (err) {
-    res.status(502).json({
-      error: 'PUSH_FAILED',
-      message: err instanceof Error ? err.message : 'Push delivery failed'
-    });
+    console.error('[push] test send failed:', err instanceof Error ? err.message : err);
+    res.status(502).json({ error: 'PUSH_FAILED', message: arabicPushFailure(err) });
   }
 });
 

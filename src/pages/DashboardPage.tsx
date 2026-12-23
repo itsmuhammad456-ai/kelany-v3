@@ -50,6 +50,7 @@ interface DashboardData {
   inventoryValue: number | null;
   lowStockCount: number | null;
   openMaintenance: number | null;
+  maintenanceSummary?: { open: number; urgent: number; unassigned: number; outOfOrderRooms: number } | null;
   recentApprovals: Array<{
     id: number;
     request_number: string;
@@ -122,8 +123,12 @@ export const DashboardPage: React.FC<{
       labelAr: 'متسخة / تنظيف / صيانة',
       labelEn: 'Dirty / Cleaning / Maint.',
       value: `${data.rooms.dirty} / ${data.rooms.cleaning} / ${data.rooms.maintenance}`,
-      subAr: `أعطال مفتوحة: ${data.openMaintenance}`,
-      subEn: `Open Tickets: ${data.openMaintenance}`,
+      subAr: data.maintenanceSummary
+        ? `أعطال مفتوحة: ${data.maintenanceSummary.open} • عاجلة: ${data.maintenanceSummary.urgent} • بدون تعيين: ${data.maintenanceSummary.unassigned} • غرف خارج الخدمة: ${data.maintenanceSummary.outOfOrderRooms}`
+        : `أعطال مفتوحة: ${data.openMaintenance}`,
+      subEn: data.maintenanceSummary
+        ? `Open faults: ${data.maintenanceSummary.open} • Urgent: ${data.maintenanceSummary.urgent} • Unassigned: ${data.maintenanceSummary.unassigned} • Out of order: ${data.maintenanceSummary.outOfOrderRooms}`
+        : `Open Tickets: ${data.openMaintenance}`,
       route: 'housekeeping',
       icon: Wrench,
       tone: 'text-amber-600 bg-amber-50 dark:bg-amber-950/40'

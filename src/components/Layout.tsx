@@ -41,11 +41,14 @@ import {
   GraduationCap,
   ClipboardList,
   PieChart,
+  MoonStar,
+  Star,
   ScrollText
 } from 'lucide-react';
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { t } from '../i18n';
 import { apiFetch } from '../lib/api';
+import { syncCurrentSubscription } from '../lib/pushClient';
 import { OfflineQueueBanner } from './OfflineQueueBanner';
 import {
   markAllNotificationsRead,
@@ -92,6 +95,7 @@ const ROUTE_ICONS: Record<RouteKey, React.ComponentType<{ className?: string }>>
   reservations: BookOpen,
   frontdesk: DoorOpen,
   shifts: Clock3,
+  night_audit: MoonStar,
   rooming: LayoutGrid,
   rooms: BedDouble,
   guests: Users,
@@ -122,7 +126,9 @@ const ROUTE_ICONS: Record<RouteKey, React.ComponentType<{ className?: string }>>
   notifications: Bell,
   my_devices: Smartphone,
   myboard: ClipboardList,
-  training: GraduationCap
+  training: GraduationCap,
+  whatsapp: MessageCircle,
+  reviews: Star
 };
 
 const routeLabel = (lang: Lang, key: RouteKey) =>
@@ -237,6 +243,10 @@ export const Layout: React.FC<LayoutProps> = ({
   // live (App prepends NOTIFICATION_CREATED and resyncs on reconnect).
   useEffect(() => {
     notificationsStore.resync();
+    // Push self-heal: re-register this browser's subscription once
+    // per app open (rotated endpoint / shared reception browser).
+    // Silent, no prompt, never re-enables a switched-off device.
+    void syncCurrentSubscription();
   }, []);
 
   // Gold dot on the assistant button only when something is

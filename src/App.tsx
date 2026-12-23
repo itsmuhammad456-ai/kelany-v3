@@ -16,6 +16,7 @@ const pageLoaders: Record<string, () => Promise<unknown>> = {
   calendar: () => import('./pages/CalendarPage'),
   frontdesk: () => import('./pages/FrontDeskPage'),
   shifts: () => import('./pages/ShiftsPage'),
+  night_audit: () => import('./pages/NightAuditPage'),
   rooming: () => import('./pages/RoomingPage'),
   rooms: () => import('./pages/RoomsPage'),
   guests: () => import('./pages/GuestsPage'),
@@ -47,6 +48,8 @@ const pageLoaders: Record<string, () => Promise<unknown>> = {
   my_devices: () => import('./pages/MyDevicesPage'),
   myboard: () => import('./pages/MyBoardPage'),
   training: () => import('./pages/TrainingPage'),
+  whatsapp: () => import('./pages/WhatsAppPage'),
+  reviews: () => import('./pages/ReviewsPage'),
 };
 export function prefetchRoute(route: string): void {
   pageLoaders[route]?.().catch(() => { /* prefetch is best-effort */ });
@@ -56,6 +59,7 @@ const ReservationsPage = lazy(() => import('./pages/ReservationsPage').then((m) 
 const CalendarPage = lazy(() => import('./pages/CalendarPage').then((m) => ({ default: m.CalendarPage })));
 const FrontDeskPage = lazy(() => import('./pages/FrontDeskPage').then((m) => ({ default: m.FrontDeskPage })));
 const ShiftsPage = lazy(() => import('./pages/ShiftsPage').then((m) => ({ default: m.ShiftsPage })));
+const NightAuditPage = lazy(() => import('./pages/NightAuditPage').then((m) => ({ default: m.NightAuditPage })));
 const RoomingPage = lazy(() => import('./pages/RoomingPage').then((m) => ({ default: m.RoomingPage })));
 const RoomsPage = lazy(() => import('./pages/RoomsPage').then((m) => ({ default: m.RoomsPage })));
 const GuestsPage = lazy(() => import('./pages/GuestsPage').then((m) => ({ default: m.GuestsPage })));
@@ -87,6 +91,9 @@ const NotificationsPage = lazy(() => import('./pages/NotificationsPage').then((m
 const MyDevicesPage = lazy(() => import('./pages/MyDevicesPage').then((m) => ({ default: m.MyDevicesPage })));
 const MyBoardPage = lazy(() => import('./pages/MyBoardPage').then((m) => ({ default: m.MyBoardPage })));
 const TrainingPage = lazy(() => import('./pages/TrainingPage').then((m) => ({ default: m.TrainingPage })));
+const WhatsAppPage = lazy(() => import('./pages/WhatsAppPage').then((m) => ({ default: m.WhatsAppPage })));
+const GuestReviewPage = lazy(() => import('./pages/GuestReviewPage').then((m) => ({ default: m.GuestReviewPage })));
+const ReviewsPage = lazy(() => import('./pages/ReviewsPage').then((m) => ({ default: m.ReviewsPage })));
 import { notificationsStore, runNotificationDigests, type NotificationItem } from './lib/notifications';
 import { LiveSyncController, type LiveState } from './lib/liveSync';
 
@@ -117,7 +124,7 @@ export default function App() {
       const parsed = JSON.parse(raw) as string[];
       // 'myboard' is deliberately in the valid list with NO entry in
       // ROUTE_PERMS below: every logged-in employee may open it.
-      const valid: RouteKey[] = ['myboard', 'calendar', 'reservations', 'frontdesk', 'shifts', 'rooming', 'rooms', 'guests', 'guest_register', 'ocr', 'approvals', 'profit_distribution', 'fb', 'laundry', 'tours', 'accounting', 'cash', 'expenses', 'containers', 'inventory', 'housekeeping', 'hr', 'hr_employees', 'hr_attendance', 'hr_advances', 'hr_payroll', 'users', 'roles', 'reports', 'settings', 'admin', 'channels', 'notifications', 'my_devices', 'training'];
+      const valid: RouteKey[] = ['myboard', 'calendar', 'reservations', 'frontdesk', 'shifts', 'night_audit', 'rooming', 'rooms', 'guests', 'guest_register', 'ocr', 'approvals', 'profit_distribution', 'fb', 'laundry', 'tours', 'accounting', 'cash', 'expenses', 'containers', 'inventory', 'housekeeping', 'hr', 'hr_employees', 'hr_attendance', 'hr_advances', 'hr_payroll', 'users', 'roles', 'reports', 'settings', 'admin', 'channels', 'notifications', 'my_devices', 'training', 'whatsapp', 'reviews'];
       return parsed.filter((r): r is RouteKey => valid.includes(r as RouteKey));
     } catch {
       return [];
@@ -190,6 +197,7 @@ export default function App() {
     channels: ['reservations.view'],
     frontdesk: ['frontdesk.operate'],
     shifts: ['shifts.view'],
+    night_audit: ['night_audit.view', 'night_audit.close'],
     rooming: ['rooms.view'],
     rooms: ['rooms.view'],
     guests: ['guests.view'],
@@ -216,7 +224,9 @@ export default function App() {
     reports: ['reports.view'],
     settings: ['admin.settings'],
     admin: ['admin.users', 'admin.settings', 'admin.audit'],
-    training: ['users.manage']
+    training: ['users.manage'],
+    whatsapp: ['whatsapp.view'],
+    reviews: ['reviews.view', 'reviews.invite']
   };
   const routeAllowed = (r: RouteKey, perms: string[]): boolean => {
     if (r === 'dashboard' || r === 'notifications') return true;
@@ -413,6 +423,18 @@ export default function App() {
     }
   };
 
+  // Public guest review route (/review?token=…) — no login, the
+  // expiring single-use token is the credential (migration 076).
+  const isReviewRoute =
+    typeof window !== 'undefined' &&
+    window.location.pathname.replace(/\/$/, '') === '/review';
+  if (isReviewRoute) {
+    return (
+      <Suspense fallback={<PageLoading />}>
+        <GuestReviewPage lang={lang} setLang={setLang} />
+      </Suspense>
+    );
+  }
   if (booting) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-950 text-white text-sm font-bold">
@@ -473,6 +495,7 @@ export default function App() {
       {route === 'calendar' && <CalendarPage lang={lang} property={property} refreshSignal={signal} onOpenBooking={(bid) => { setFocusBookingId(bid); navigate('reservations'); }} />}
       {route === 'frontdesk' && <FrontDeskPage lang={lang} user={user} property={property} refreshSignal={signal} onNavigate={navigate} />}
       {route === 'shifts' && <ShiftsPage lang={lang} user={user} property={property} refreshSignal={signal} onNavigate={navigate} />}
+      {route === 'night_audit' && <NightAuditPage user={user} property={property} refreshSignal={signal} />}
       {route === 'rooming' && <RoomingPage lang={lang} user={user} property={property} refreshSignal={signal} focusRoomId={isActive ? focusRoomId : null} onClearFocusRoom={() => setFocusRoomId(null)} onNavigate={navigate} onOpenBuffetCard={(bid) => { setFocusBookingId(bid); navigate('fb'); }} onOpenBooking={(bid) => { setFocusBookingId(bid); navigate('reservations'); }} />}
       {route === 'rooms' && <RoomsPage lang={lang} property={property} user={user} refreshSignal={signal} initialAction={isActive && pageAction?.route === 'rooms' ? pageAction.action : null} onActionConsumed={() => setPageAction(null)} />}
       {route === 'guests' && <GuestsPage lang={lang} user={user} refreshSignal={signal} focusGuestId={isActive ? focusGuestId : null} onClearFocusGuest={() => setFocusGuestId(null)} initialAction={isActive && pageAction?.route === 'guests' ? pageAction.action : null} onActionConsumed={() => setPageAction(null)} onNavigate={navigate} />}
@@ -504,6 +527,8 @@ export default function App() {
       {route === 'myboard' && <MyBoardPage lang={lang} user={user} property={property} refreshSignal={signal} onNavigate={navigate} />}
       {route === 'my_devices' && <MyDevicesPage lang={lang} user={user} onNavigate={navigate} />}
       {route === 'training' && <TrainingPage lang={lang} user={user} onTrainingActivated={() => setTrainingActive(true)} />}
+      {route === 'whatsapp' && <WhatsAppPage lang={lang} user={user} refreshSignal={signal} />}
+      {route === 'reviews' && <ReviewsPage lang={lang} user={user} refreshSignal={signal} />}
             </Suspense>
           </div>
         );

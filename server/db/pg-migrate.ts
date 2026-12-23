@@ -179,6 +179,49 @@ const FILES: PgMigrationFile[] = [
     name: 'schema-x.sql',
     ids: ['070'],
   },
+  {
+    // Migration 071 (night audit / day close) ships separately:
+    // the live cloud ledger holds 001-070, so 071 must apply alone.
+    file: 'schema-y.sql',
+    name: 'schema-y.sql',
+    ids: ['071'],
+  },
+  {
+    // Migration 072 (guest WhatsApp queue) ships separately:
+    // the live cloud ledger holds 001-071, so 072 must apply alone.
+    file: 'schema-z.sql',
+    name: 'schema-z.sql',
+    ids: ['072'],
+  },
+  {
+    // Migration 073 (seasonal rates & offers) ships separately:
+    // the live cloud ledger holds 001-072, so 073 must apply alone.
+    file: 'schema-aa.sql',
+    name: 'schema-aa.sql',
+    ids: ['073'],
+  },
+  {
+    // Migration 074 (maintenance faults) ships separately:
+    // the live cloud ledger holds 001-073, so 074 must apply alone.
+    file: 'schema-ab.sql',
+    name: 'schema-ab.sql',
+    ids: ['074'],
+  },
+  {
+    // Migration 075 (room photos permission) ships separately:
+    // the live cloud ledger holds 001-074, so 075 must apply alone.
+    file: 'schema-ac.sql',
+    name: 'schema-ac.sql',
+    ids: ['075'],
+  },
+  {
+    // Migration 076 (guest reviews after checkout) ships separately:
+    // the live cloud ledger holds 001-075, so 076 must apply alone.
+    // (Letter sequence: schema-y..schema-ac, then schema-ad.)
+    file: 'schema-ad.sql',
+    name: 'schema-ad.sql',
+    ids: ['076'],
+  },
 ];
 
 export async function runPgMigrations(): Promise<string[]> {

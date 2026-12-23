@@ -1,9 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import {
+  MessageCircle,
   BedDouble, BookOpen, Sparkles, Calculator, UtensilsCrossed, Shirt, Compass,
   BarChart3, UserCog, Shield, Settings, ScanText, DoorOpen, Wifi, WifiOff,
   Fingerprint, Download, X, ArrowLeft, CalendarDays, Users, CheckCircle2,
-  Wallet, Boxes, Receipt, Bell, Globe, LayoutGrid, Clock3, HandCoins, KeyRound, PieChart, UserPlus, Zap, GraduationCap, ScrollText
+  Wallet, Boxes, Receipt, Bell, Globe, LayoutGrid, Clock3, HandCoins, KeyRound, PieChart, UserPlus, Zap, GraduationCap, MoonStar, Star, ScrollText
 } from 'lucide-react';
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
@@ -113,6 +114,7 @@ export const HomePage: React.FC<{
   // Daily collections (migration 034): quiet badge count for the card.
   const isManager = ['HOTEL_MANAGER', 'SYSTEM_ADMIN', 'FRONT_DESK_MANAGER'].includes(user.roleCode);
   const [collections, setCollections] = useState<{ rows: number; overdueRows: number } | null>(null);
+  const [whatsappPending, setWhatsappPending] = useState<number | null>(null);
   const [listOpen, setListOpen] = useState(false);
 
   // Speed batch B: ONE dashboard request carries every home badge
@@ -143,6 +145,12 @@ export const HomePage: React.FC<{
   useEffect(() => {
     loadDashboard();
     // eslint-disable-next-line react-hooks/exhaustive-deps
+    // Guest WhatsApp queue (migration 072): ready-to-send count.
+    if (user.permissions?.includes('whatsapp.view')) {
+      apiFetch<{ pendingDue: number }>('/api/whatsapp/queue?status=PENDING&dueOnly=1&limit=1')
+        .then((r) => setWhatsappPending(r.pendingDue ?? 0))
+        .catch(() => setWhatsappPending(null));
+    }
   }, [refreshSignal]);
 
   const perms = new Set(user.permissions);
@@ -182,7 +190,9 @@ export const HomePage: React.FC<{
         { key: 'guests', route: 'guests', icon: Users, tone: 'text-cyan-600 bg-cyan-50 dark:bg-cyan-950/50', perm: 'guests.view', titleAr: 'الضيوف', titleEn: 'Guests', value: guestsCount === null ? '—' : guestsCount >= 100 ? '100+' : String(guestsCount), subAr: 'نزيل مسجل', subEn: 'Registered guests' },
         { key: 'guest_register', route: 'guest_register', icon: ScrollText, tone: 'text-[#0d2a45] bg-amber-50 dark:bg-amber-950/50', perm: 'guests.manage', titleAr: 'كشف النزلاء', titleEn: 'Guest Register', value: String(d?.arrivalsToday ?? 0), subAr: 'كشف رسمي يومي — طباعة وتصدير', subEn: 'Official daily register — print & export' },
         { key: 'housekeeping', route: 'housekeeping', icon: Sparkles, tone: 'text-violet-600 bg-violet-50 dark:bg-violet-950/50', titleAr: 'النظافة', titleEn: 'Housekeeping', value: String(needCare), subAr: 'غرف تحتاج عناية', subEn: 'Rooms need attention' },
+        { key: 'whatsapp', route: 'whatsapp', icon: MessageCircle, tone: 'text-emerald-600 bg-emerald-50 dark:bg-emerald-950/50', perm: 'whatsapp.view', titleAr: 'رسائل واتساب', titleEn: 'Guest WhatsApp', value: whatsappPending === null ? '—' : String(whatsappPending), subAr: 'رسالة جاهزة للإرسال بضغطة', subEn: 'Ready to send, one tap' },
         { key: 'notifications', route: 'notifications', icon: Bell, tone: 'text-rose-600 bg-rose-50 dark:bg-rose-950/50', titleAr: 'الإشعارات', titleEn: 'Notifications', value: String(unreadCount), subAr: 'غير مقروء', subEn: 'Unread' },
+        { key: 'reviews', route: 'reviews', icon: Star, tone: 'text-amber-600 bg-amber-50 dark:bg-amber-950/50', perm: ['reviews.view', 'reviews.invite'], titleAr: 'تقييمات النزلاء', titleEn: 'Guest Reviews', value: '★', subAr: 'رابط تقييم بعد المغادرة وتنبيه فوري عند التقييم المنخفض', subEn: 'Post-checkout review link, instant low-rating alert' },
         { key: 'collections', route: 'frontdesk', icon: HandCoins, tone: 'text-amber-600 bg-amber-50 dark:bg-amber-950/50', perm: 'frontdesk.operate', titleAr: 'التحصيل اليومي', titleEn: 'Daily Collections', value: collections ? String(collections.rows) : '—', subAr: collections ? `غرف عليها تحصيل${collections.overdueRows > 0 ? ` • ${collections.overdueRows} متأخرة` : ''}` : 'تحصيل يومي للنزلاء', subEn: collections ? `Rooms due${collections.overdueRows > 0 ? ` • ${collections.overdueRows} overdue` : ''}` : 'Daily guest collections' }
       ].filter((c) => c.key === 'housekeeping' ? canHousekeeping : can(c.perm)) as HomeCard[]
     },
@@ -196,6 +206,7 @@ export const HomePage: React.FC<{
         { key: 'approvals', route: 'approvals', icon: CheckCircle2, tone: 'text-amber-600 bg-amber-50 dark:bg-amber-950/50', perm: 'approvals.view', titleAr: 'الاعتمادات', titleEn: 'Approvals', value: String(d?.pendingApprovalsCount ?? 0), subAr: 'بانتظار القرار', subEn: 'Pending decision' },
         { key: 'profit_distribution', route: 'profit_distribution', icon: PieChart, tone: 'text-sky-600 bg-sky-50 dark:bg-sky-950/50', perm: 'profit_distribution.manage', titleAr: 'توزيع الأرباح', titleEn: 'Profit Distribution', value: partnerPayable === null ? '—' : fmtMoney(partnerPayable, cur), subAr: 'مستحقات شركاء (2305)', subEn: 'Partner payables (2305)' },
         { key: 'shifts', route: 'shifts', icon: Clock3, tone: 'text-teal-600 bg-teal-50 dark:bg-teal-950/50', perm: 'shifts.view', titleAr: 'الورديات', titleEn: 'Shifts', value: fdShift ? (fdShift.status === 'OPEN' ? `${fdShift.pendingCount}` : fdShift.status === 'CLOSED' ? '!' : '✓') : '—', subAr: fdShift ? (fdShift.status === 'OPEN' ? `${fdShift.name === 'MORNING' ? 'صباحية' : fdShift.name === 'EVENING' ? 'مسائية' : 'ليلية'} مفتوحة • ${fdShift.pendingCount} معلّقة • ${fmtMoney(fdShift.pendingTotal, cur)}` : fdShift.status === 'CLOSED' ? 'وردية مغلقة بانتظار الاستلام' : 'آخر وردية مُستلَمة') : 'لا توجد وردية', subEn: fdShift ? (fdShift.status === 'OPEN' ? `${fdShift.pendingCount} pending • ${fmtMoney(fdShift.pendingTotal, cur)}` : fdShift.status === 'CLOSED' ? 'Closed shift awaiting receive' : 'Last shift received') : 'No shift' },
+        { key: 'night_audit', route: 'night_audit', icon: MoonStar, tone: 'text-indigo-600 bg-indigo-50 dark:bg-indigo-950/50', perm: ['night_audit.view', 'night_audit.close'], titleAr: 'إقفال اليوم', titleEn: 'Night Audit', value: '🌙', subAr: 'مراجعة اليوم وتوقيع المدير', subEn: 'Day review & manager sign-off' },
         { key: 'inventory', route: 'inventory', icon: Boxes, tone: 'text-orange-600 bg-orange-50 dark:bg-orange-950/50', perm: 'inventory.view', titleAr: 'المخزون', titleEn: 'Inventory', value: fmtMoney(d?.inventoryValue || 0, cur), subAr: (d?.lowStockCount || 0) > 0 ? `قيمة المخزون • ⚠ ${d?.lowStockCount} صنف ناقص` : 'قيمة المخزون', subEn: (d?.lowStockCount || 0) > 0 ? `Stock value • ⚠ ${d?.lowStockCount} low` : 'Stock value' }
       ].filter((c) => can(c.perm)) as HomeCard[]
     },

@@ -1,12 +1,15 @@
 import React, { useEffect, useState } from 'react';
 import { HelpTip } from '../components/HelpTip';
 import { HELP } from '../lib/helpTexts';
-import { Settings as SettingsIcon, Building2, Calculator, CalendarClock, Coins, Wallet, ShieldCheck, Sparkles, X, Check, UserCog, Bell, DatabaseBackup } from 'lucide-react';
+import { Settings as SettingsIcon, Building2, Calculator, CalendarClock, Coins, Wallet, ShieldCheck, Sparkles, X, Check, UserCog, Bell, CalendarRange, DatabaseBackup } from 'lucide-react';
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
 import { NotificationRoutingPanel } from '../components/NotificationRoutingPanel';
 import { BackupPanel } from '../components/BackupPanel';
 import { errMessage } from '../components/HrShared';
+import { WhatsAppTemplatesPanel } from '../components/WhatsAppPanel';
+import { MessageCircle } from 'lucide-react';
+import { SeasonalRatesPanel } from '../components/SeasonalRatesPanel';
 
 /**
  * Settings Center — the page that makes Kelany fit ANY hotel.
@@ -59,12 +62,14 @@ const TABS = [
   { id: 'hotel', ar: 'الفندق', en: 'Hotel', icon: Building2 },
   { id: 'finance', ar: 'المالية والضرائب', en: 'Finance & Tax', icon: Calculator },
   { id: 'booking', ar: 'الحجز والإلغاء', en: 'Booking', icon: CalendarClock },
+  { id: 'seasonal', ar: 'الأسعار الموسمية والعروض', en: 'Seasonal rates & offers', icon: CalendarRange },
   { id: 'fx', ar: 'العملات والصرف', en: 'Currencies & FX', icon: Coins },
   { id: 'payments', ar: 'الدفع والموافقات', en: 'Payments', icon: Wallet },
   { id: 'ops', ar: 'التشغيل', en: 'Operations', icon: Sparkles },
   { id: 'hr', ar: 'الموارد البشرية', en: 'Human Resources', icon: UserCog },
   { id: 'roles', ar: 'الأدوار والصلاحيات', en: 'Roles', icon: ShieldCheck },
   { id: 'notifications', ar: 'الإشعارات', en: 'Notifications', icon: Bell },
+  { id: 'whatsapp', ar: 'واتساب النزلاء', en: 'Guest WhatsApp', icon: MessageCircle },
   { id: 'backup', ar: 'النسخة الاحتياطية', en: 'Backup', icon: DatabaseBackup }
 ] as const;
 
@@ -570,7 +575,24 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
         </div>
       )}
 
-      {tab === 'notifications' && canManageNotifications && <NotificationRoutingPanel lang={lang} />}
+      {tab === 'seasonal' && <SeasonalRatesPanel lang={lang} canEdit={Boolean(canEdit)} baseCurrency={data.fxPolicy.baseCurrency} />}
+
+      {tab === 'notifications' && canManageNotifications && (
+        <div className="flex flex-col gap-2">
+          <div className="flex items-center gap-2">
+            <h2 className="font-extrabold text-sm">{ar ? 'إشعارات الهاتف وتوجيهها' : 'Phone notifications & routing'}</h2>
+            <HelpTip text={HELP.notificationsRouting} label="شرح: إشعارات الهاتف وتوجيهها" />
+          </div>
+          <NotificationRoutingPanel lang={lang} />
+        </div>
+      )}
+
+      {tab === 'whatsapp' && (
+        <WhatsAppTemplatesPanel
+          lang={lang}
+          canEdit={Boolean(user.permissions?.includes('whatsapp.templates.manage') || canEdit)}
+        />
+      )}
 
       {tab === 'backup' && <BackupPanel lang={lang} />}
 
