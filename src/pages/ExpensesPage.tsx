@@ -249,7 +249,7 @@ export const ExpensesPage: React.FC<{ lang: Lang; property: HotelProperty | null
 
   // One-time lookups: containers (picker) + rules from settings.
   useEffect(() => {
-    apiFetch<{ containers: ContainerLite[] }>('/api/cash/containers')
+    apiFetch<{ containers: ContainerLite[] }>('/api/cash/containers/picker')
       .then((r) => setContainers((r.containers || []).filter((c) => c.is_active === 1)))
       .catch(() => undefined);
     apiFetch<Record<string, unknown>>('/api/settings')
