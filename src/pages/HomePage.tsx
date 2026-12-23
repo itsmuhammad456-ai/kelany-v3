@@ -32,22 +32,22 @@ interface DashboardData {
   occupancyRate: number;
   arrivalsToday: number;
   departuresToday: number;
-  revenueToday: number;
-  revenueMonth: number;
-  expensesMonth: number;
-  netOperatingMonth: number;
-  receivables: number;
+  revenueToday: number | null;
+  revenueMonth: number | null;
+  expensesMonth: number | null;
+  netOperatingMonth: number | null;
+  receivables: number | null;
   receivablesFxUnconvertedCurrencies?: string[];
-  pendingPaymentsAmount: number;
-  pendingPaymentsCount: number;
-  pendingApprovalsCount: number;
-  fbSalesMonth: number;
-  laundrySalesMonth: number;
-  toursSalesMonth: number;
-  cashTotal: number;
-  inventoryValue: number;
-  lowStockCount: number;
-  openMaintenance: number;
+  pendingPaymentsAmount: number | null;
+  pendingPaymentsCount: number | null;
+  pendingApprovalsCount: number | null;
+  fbSalesMonth: number | null;
+  laundrySalesMonth: number | null;
+  toursSalesMonth: number | null;
+  cashTotal: number | null;
+  inventoryValue: number | null;
+  lowStockCount: number | null;
+  openMaintenance: number | null;
   // Speed batch B: home badge counters merged into /api/dashboard
   // (was ~11 separate requests). Null = no permission for that card.
   homeBadges?: {
