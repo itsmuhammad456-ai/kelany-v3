@@ -282,7 +282,7 @@ export async function createPaymentRecord(db: Db, input: CreatePaymentInput) {
   // field. Migration 020 dropped the change_amount column 019 added.
   const direction = String(b.direction || 'INBOUND');
   if (!['INBOUND', 'OUTBOUND', 'REFUND'].includes(direction)) {
-    throw new AccountingError('INVALID_DIRECTION', 'Invalid payment direction');
+    throw new AccountingError('INVALID_DIRECTION', 'اتجاه الدفعة غير صالح');
   }
   // The user picks a CONTAINER, never a cash box: the box is derived
   // from the container (primary_box_id) — except booking payments,
@@ -371,7 +371,15 @@ export async function createPaymentRecord(db: Db, input: CreatePaymentInput) {
   // guest) and is refused in Arabic before any row is written.
   // Per-order buffet payments (posOrderId) are capped by their own
   // order remaining in operationsRoutes and are not room collection.
-  if (direction === 'INBOUND' && bookingId && bookingRow?.channel_id && !b.posOrderId) {
+  if (direction === 'INBOUND' && bookingId && b.stayId && !b.posOrderId) {
+    const st = await db.prepare('SELECT collection_mode, extension_of_stay_id FROM stays WHERE id=? AND booking_id=? AND property_id=?').get(Number(b.stayId), bookingId, pid) as {collection_mode:string;extension_of_stay_id:number|null}|undefined;
+    if (!st) throw new AccountingError('STAY_MISMATCH', 'الإقامة المختارة لا تخص هذا الحجز', 409);
+    if (st.collection_mode === 'CHANNEL_COLLECTED' && !st.extension_of_stay_id) {
+      const fin0 = await getBookingFinancialSummary(db, bookingId);
+      if (fx.bookingAmount > fin0.guestDue + 0.01) throw new AccountingError('CHANNEL_COLLECTED_DOUBLE_COLLECT', 'هذه الإقامة مدفوعة من القناة — لا تُحصّل قيمة الغرفة من النزيل مرة أخرى؛ التمديد المباشر والخدمات فقط', 409);
+    }
+  }
+  if (direction === 'INBOUND' && bookingId && (bookingRow?.channel_id || bookingRow?.collection_mode === 'CHANNEL_COLLECTED') && !b.posOrderId) {
     const channelStay = await db
       .prepare(
         `SELECT id FROM stays
@@ -394,6 +402,10 @@ export async function createPaymentRecord(db: Db, input: CreatePaymentInput) {
     }
   }
 
+  if (b.posOrderId && bookingId) {
+    const po = await db.prepare('SELECT booking_id FROM pos_orders WHERE id=? AND property_id=?').get(Number(b.posOrderId), pid) as {booking_id:number|null}|undefined;
+    if (!po || Number(po.booking_id||0) !== Number(bookingId)) throw new AccountingError('ORDER_BOOKING_MISMATCH', 'طلب البوفيه المختار لا يخص هذا الحجز', 409);
+  }
   const paymentNumber = await nextSequenceNumber(db, 'payments', 'payment_number', 'PAY', pid);
   const opType =
     direction === 'REFUND' ? 'REFUND' : direction === 'OUTBOUND' ? 'EXPENSE_PAYMENT' : 'PAYMENT_RECEIPT';
@@ -2029,9 +2041,21 @@ financeRouter.post('/accounting/journals', requireAuth, requirePermission('accou
 });
 
 financeRouter.post('/accounting/journals/:id/reverse', requireAuth, requirePermission('accounting.post_manual'), async (req: AuthedRequest, res) => {
-  const db = getDb();
+  const db = getDb(); const pid = req.user!.propertyId; const reason = String(req.body?.reason || '').trim();
+  if (reason.length < 3) throw new AccountingError('REASON_REQUIRED', 'سبب عكس القيد مطلوب — اكتب السبب أولاً', 400);
+  if (!['HOTEL_MANAGER','SYSTEM_ADMIN'].includes(req.user!.roleCode)) {
+    const je = await db.prepare('SELECT entry_number, status FROM journal_entries WHERE id=? AND property_id=?').get(Number(req.params.id), pid) as {entry_number:string;status:string}|undefined;
+    if (!je) throw new AccountingError('NOT_FOUND', 'القيد غير موجود', 404);
+    if (je.status === 'REVERSED') throw new AccountingError('ALREADY_REVERSED', 'تم عكس هذا القيد بالفعل', 409);
+    const amt = await db.prepare('SELECT COALESCE(SUM(debit),0) AS t FROM journal_lines WHERE journal_entry_id=?').get(Number(req.params.id)) as {t:number};
+    const dup = await db.prepare(`SELECT id FROM approval_requests WHERE property_id=? AND operation_type='JOURNAL_REVERSAL' AND entity_id=? AND status='PENDING_APPROVAL'`).get(pid, String(req.params.id));
+    if (dup) throw new AccountingError('APPROVAL_PENDING', 'يوجد طلب اعتماد معلّق لعكس هذا القيد — انتظر قرار المدير', 409);
+    const approval = await createApprovalRequest(db, { propertyId: pid, operationType:'JOURNAL_REVERSAL', entityType:'JOURNAL_ENTRY', entityId:Number(req.params.id), amount:Number(amt.t||0), currency: await getBaseCurrency(db,pid), reason:`عكس قيد ${je.entry_number} — ${reason}`, payload:{ journalEntryId:Number(req.params.id), entryNumber:je.entry_number, reason }, requestedBy:req.user!.id });
+    res.status(202).json({ ok:true, pendingApproval:true, approvalRequestId:approval.id, requestNumber:approval.requestNumber, message:'أُرسل طلب عكس القيد لاعتماد المدير — لم يُعكس شيء بعد' });
+    return;
+  }
   const out = await withTransaction(async () =>
-    await reverseJournalEntry(db, req.user!.propertyId, Number(req.params.id), req.user!.id, req.user!.username, String(req.body?.reason || ''))
+    await reverseJournalEntry(db, pid, Number(req.params.id), req.user!.id, req.user!.username, reason)
   );
   res.json(out);
 });
@@ -2191,6 +2215,15 @@ financeRouter.post('/accounting/commission-payable/settle', requireAuth, require
   }
   if (!containerId) throw new AccountingError('VALIDATION_ERROR', 'اختر الحاوية التي ستُدفع منها العمولة', 400);
   if (!reference) throw new AccountingError('VALIDATION_ERROR', 'المرجع (رقم كشف القناة / التحويل) مطلوب', 400);
+  const dupRef = await db.prepare(`SELECT id FROM journal_entries WHERE property_id=? AND source_module='CHANNELS' AND reference_number=? AND status IN ('POSTED','REVERSED')`).get(pid, reference);
+  if (dupRef) throw new AccountingError('DUPLICATE_REFERENCE', 'هذا المرجع مسجل بالفعل لتسوية عمولة — لا تكرر التسوية', 409);
+  if (!['HOTEL_MANAGER','SYSTEM_ADMIN','ACCOUNTING_MANAGER'].includes(req.user!.roleCode)) {
+    const dup = await db.prepare(`SELECT id FROM approval_requests WHERE property_id=? AND operation_type='CHANNEL_COMMISSION_SETTLE' AND status='PENDING_APPROVAL' AND payload_json LIKE ?`).get(pid, `%"reference":"${reference.replace(/"/g,'')}"%`);
+    if (dup) throw new AccountingError('APPROVAL_PENDING', 'يوجد طلب اعتماد معلّق لتسوية عمولة بهذا المرجع', 409);
+    const approval = await createApprovalRequest(db, { propertyId:pid, operationType:'CHANNEL_COMMISSION_SETTLE', entityType:'CHANNEL_COMMISSION', entityId:reference, amount, currency:base, reason:`تسوية عمولات قناة ${amount} ${base} — مرجع ${reference}`, payload:{ amount, containerId, channelId, reference, notes }, requestedBy:req.user!.id });
+    res.status(202).json({ ok:true, pendingApproval:true, approvalRequestId:approval.id, requestNumber:approval.requestNumber, message:'أُرسل طلب تسوية العمولة لاعتماد المدير — لم يُدفع شيء بعد' });
+    return;
+  }
   const out = await withTransaction(async () => {
     const payableId = await getAccountIdByRole(db, pid, 'CHANNEL_COMMISSION_PAYABLE');
     const payableRow = await db
@@ -3119,7 +3152,14 @@ async function nextContainerCode(db: Db, propertyId: number): Promise<string> {
 // user with payments.record may list containers (names / currencies /
 // balances to pick from) even without cash.view. Cash management itself
 // (boxes, transfers, per-container transactions) stays cash.view-only.
-financeRouter.get('/cash/containers', requireAuth, requirePermission('cash.view', 'payments.record'), async (req: AuthedRequest, res) => {
+// Scoped picker (069): payment/operate roles pick a container without
+// seeing balances, transactions or totals.
+financeRouter.get('/cash/containers/picker', requireAuth, requirePermission('cash.view', 'payments.record', 'fb.operate', 'laundry.operate', 'tours.operate', 'expenses.record', 'hr.payroll.prepare'), async (req: AuthedRequest, res) => {
+  const db = getDb(); const pid = req.user!.propertyId;
+  const containers = await enrichContainers(db, pid);
+  res.json({ containers: containers.filter((c:any)=>c.is_active!==0).map((c:any)=>({ id:c.id, code:c.code, name_ar:c.name_ar, name_en:c.name_en, kind:c.kind, currency:c.currency, is_shared:c.is_shared, is_mirror:c.is_mirror, is_active:c.is_active, boxes:c.boxes })) });
+});
+financeRouter.get('/cash/containers', requireAuth, requirePermission('cash.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const containers = await enrichContainers(db, pid);
