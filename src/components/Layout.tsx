@@ -44,6 +44,7 @@ import {
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { t } from '../i18n';
 import { apiFetch } from '../lib/api';
+import { OfflineQueueBanner } from './OfflineQueueBanner';
 import {
   markAllNotificationsRead,
   markNotificationRead,
@@ -310,13 +311,8 @@ export const Layout: React.FC<LayoutProps> = ({
 
   return (
     <div className="h-screen flex flex-col overflow-hidden bg-[#eef4f3] dark:bg-slate-950 text-slate-900 dark:text-slate-100">
-      {/* Offline Warning Banner */}
-      {!online && (
-        <div className="no-print shrink-0 bg-rose-600 text-white px-4 py-2 text-xs font-semibold flex items-center justify-center gap-2">
-          <WifiOff className="w-4 h-4 shrink-0" />
-          <span>{t(lang, 'offline')}</span>
-        </div>
-      )}
+      {/* Offline mode: banner + saved-operations queue (booking/payment) */}
+      <OfflineQueueBanner online={online} lang={lang} />
 
       {/* ===== Top bar (no sidebar anywhere in the system) ===== */}
       <header className="no-print shrink-0 h-14 bg-[#0d2a45] dark:bg-[#0a1e32] text-white border-b border-[#0d2a45] dark:border-[#0a1e32] px-3 sm:px-4 flex items-center gap-3">

@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { X, CalendarDays, BedDouble, Users, Percent, CheckCircle2, Search, AlertTriangle, ChevronLeft, ChevronRight, ChevronDown, ScanText, Minus, Plus, LogIn, Printer, MessageCircle, Clock } from 'lucide-react';
 import type { Lang, UserSession } from '../../types';
-import { apiFetch } from '../../lib/api';
+import { apiFetch, isQueuedOffline } from '../../lib/api';
 import { rankRoomsForGuests, roomCapacity, roomFit, suggestionSummary } from '../../lib/roomSuggestions';
 import { fmtMoney } from '../../i18n';
 import { OcrScanModal, type OcrConfirmedGuest } from '../OcrScanModal';
@@ -1140,6 +1140,8 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
         approvalRequired?: boolean;
         rateApprovals?: Array<{ approvalRequestNumber?: string }>;
         message?: string;
+        queuedOffline?: boolean;
+        offlineOpId?: string;
       }>('/api/reservations/bookings', {
         method: 'POST',
         idempotent: true,
@@ -1181,6 +1183,17 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
           }))
         })
       });
+      if (isQueuedOffline(res)) {
+        // Offline: saved on this device, NOT server-confirmed. Clear
+        // the draft (the queue owns it now) and say so plainly.
+        const ds = bookingWizardDraftStorage();
+        if (ds) clearBookingWizardDraft(ds);
+        window.alert(ar
+          ? 'غير متصل — الحجز اتحفظ على الجهاز ده وهتتزامن تلقائيًا أول ما الاتصال يرجع. لسه ما اتأكدش من الخادم، ولو الغرفة اتحجزت في النص هيظهر تعارض محتاج قرارك في الشريط اللي فوق.'
+          : 'Offline — booking saved on this device and will sync automatically. Not server-confirmed yet.');
+        onClose();
+        return;
+      }
       // Booking first, payment after: land on the success screen
       // (collect now / open booking / later) instead of closing.
       const approvalNumbers = (res.rateApprovals || []).map(a => a.approvalRequestNumber || '').filter(Boolean);

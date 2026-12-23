@@ -31,6 +31,7 @@ export const FrontDeskPage: React.FC<{ lang: Lang; user: UserSession; property: 
   const ar = lang === 'ar';
   const [board, setBoard] = useState<BoardData | null>(null);
   const [loadError, setLoadError] = useState('');
+  const [cachedAt, setCachedAt] = useState<number | null>(null);
   const [msg, setMsg] = useState('');
   const [search, setSearch] = useState('');
   const [activeTab, setActiveTab] = useState<SectionKind | 'collections'>('arrival');
@@ -54,7 +55,8 @@ export const FrontDeskPage: React.FC<{ lang: Lang; user: UserSession; property: 
     setLoadError('');
     let b: BoardData;
     try {
-      b = await apiFetch<BoardData>('/api/frontdesk/board');
+      b = await apiFetch<BoardData & { __cachedAt?: number }>('/api/frontdesk/board');
+      setCachedAt(b.__cachedAt ?? null);
     } catch (e) {
       // Never a stuck «Loading...»: Arabic error + retry.
       setLoadError(errMessage(e));
@@ -169,6 +171,11 @@ export const FrontDeskPage: React.FC<{ lang: Lang; user: UserSession; property: 
 
   return (
     <div className="relative h-full flex flex-col gap-2 overflow-x-hidden overflow-y-auto lg:overflow-hidden">
+      {cachedAt && (
+        <div className="shrink-0 rounded-lg bg-amber-100 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 px-3 py-1.5 text-xs font-bold">
+          {ar ? `غير متصل — دي آخر نسخة محفوظة من اللوحة (${new Date(cachedAt).toLocaleString('ar-EG')})، للاطّلاع بس ومش أرقام حية.` : `Offline — last saved board (${new Date(cachedAt).toLocaleString('en-GB')}), read-only, not live.`}
+        </div>
+      )}
       {/* Row 1 — header */}
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-3">
         <h2 className="text-lg font-extrabold">{ar ? `لوحة الاستقبال (${board.today})` : `Front Desk Operations (${board.today})`}</h2>

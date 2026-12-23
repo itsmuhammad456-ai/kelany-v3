@@ -377,8 +377,8 @@ export const HomePage: React.FC<{
             </div>
             <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
               {online
-                ? (ar ? 'أنت متصل الآن. النظام تطبيق ويب تقدّمي (PWA): بعد تحميل الصفحات مرة واحدة، تبقى نسخة محفوظة تعمل حتى بدون إنترنت، وتتزامن تلقائياً عند عودة الاتصال.' : 'You are online now. The system is a PWA: once pages are loaded, a cached copy keeps working offline and syncs automatically when the connection returns.')
-                : (ar ? 'أنت غير متصل الآن. الصفحات المحفوظة مسبقاً تظل تعمل، وستتزامن التغييرات تلقائياً عند عودة الاتصال.' : 'You are offline now. Previously loaded pages keep working, and changes sync automatically when the connection returns.')}
+                ? (ar ? 'أنت متصل الآن. لو الاتصال قطع، الحجز والدفع بيتحفظوا على الجهاز ويتزامنوا تلقائيًا عند عودة الاتصال من غير تكرار، ولوحة الاستقبال بتظهر كآخر نسخة محفوظة للاطّلاع.' : 'You are online now. The system is a PWA: once pages are loaded, a cached copy keeps working offline and syncs automatically when the connection returns.')
+                : (ar ? 'أنت غير متصل الآن. الحجز والدفع بيتحفظوا على الجهاز دلوقتي وهيتزامنوا تلقائيًا عند عودة الاتصال — شوف الشريط اللي فوق لقائمة العمليات المحفوظة.' : 'You are offline now. Previously loaded pages keep working, and changes sync automatically when the connection returns.')}
             </p>
             <div className="flex items-center gap-2">
               <span className={`px-2.5 py-1.5 rounded-full font-bold ${online ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-200' : 'bg-rose-100 text-rose-800 dark:bg-rose-900/40 dark:text-rose-200'}`}>

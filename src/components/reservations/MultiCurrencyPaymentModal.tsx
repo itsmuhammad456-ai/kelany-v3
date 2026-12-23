@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { CreditCard, Plus, Trash2, X, Banknote, AlertTriangle, RefreshCw } from 'lucide-react';
 import type { Lang } from '../../types';
-import { apiFetch } from '../../lib/api';
+import { apiFetch, isQueuedOffline } from '../../lib/api';
 import { guestDueOf } from '../../lib/guestDue';
 import { containerLabel, containersForCurrency, type ContainerOption } from '../../lib/containers';
 import { resolveCashContainer, methodAvailableForCurrency, CASH_CONTEXTS, type CashContext } from '../../lib/cashResolve';
@@ -516,7 +516,7 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
       // the override permission — the server treats any supplied rate as a
       // manual override (403 without the permission) and otherwise resolves
       // the rate itself from its stored/live rates.
-      const res = await apiFetch<{ payments: unknown[]; totalAccounting: number; dueAfter: number; overpayment: number }>('/api/payments/split', {
+      const res = await apiFetch<{ payments: unknown[]; totalAccounting: number; dueAfter: number; overpayment: number; queuedOffline?: boolean }>('/api/payments/split', {
         method: 'POST',
         idempotent: true,
         body: JSON.stringify({
@@ -544,6 +544,13 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
           })
         })
       });
+      if (isQueuedOffline(res)) {
+        window.alert(ar
+          ? 'غير متصل — الدفعة اتحفظت على الجهاز ده وهتتزامن تلقائيًا أول ما الاتصال يرجع. لسه ما اتسجلتش على الخادم، ومش هتتكرر عند المزامنة.'
+          : 'Offline — payment saved on this device and will sync automatically, exactly once.');
+        onClose();
+        return;
+      }
       setResult({ dueAfter: res.dueAfter ?? 0, overpayment: res.overpayment ?? 0 });
       onSuccess();
       onClose();

@@ -1,4 +1,57 @@
+import {
+  cacheReadonlyBoard,
+  offlineKindFor,
+  offlineQueue,
+  readCachedBoard,
+  type OfflineOp
+} from './offlineQueue';
+
 const TOKEN_STORAGE_KEY = 'kelany_hms_token';
+
+/** Returned (never faked as server success) when a booking/payment was queued offline. */
+export interface QueuedOfflineResult {
+  queuedOffline: true;
+  offlineOpId: string;
+  message: string;
+}
+
+export function isQueuedOffline(v: unknown): v is QueuedOfflineResult {
+  return Boolean(v && typeof v === 'object' && (v as QueuedOfflineResult).queuedOffline === true);
+}
+
+export const OFFLINE_QUEUED_MESSAGE =
+  'غير متصل — العملية اتحفظت على الجهاز ده وهتتزامن تلقائيًا أول ما الاتصال يرجع. لسه ما اتأكدتش من الخادم.';
+
+/**
+ * Sync the offline queue now (online event / timer / «مزامنة الآن»).
+ * Each op replays with its ORIGINAL Idempotency-Key, so a request
+ * that reached the server before the drop replays the stored
+ * response instead of creating a second booking/payment.
+ */
+export async function syncOfflineQueueNow() {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return { synced: 0, conflicts: 0, failed: 0, remaining: (await offlineQueue.list()).length, stoppedForRetry: true };
+  }
+  return offlineQueue.sync(async (op: OfflineOp) => {
+    const headers = new Headers({ 'Content-Type': 'application/json', 'Idempotency-Key': op.id });
+    const token = getStoredToken();
+    if (token) headers.set('Authorization', `Bearer ${token}`);
+    let res: Response;
+    try {
+      res = await fetch(apiUrl(op.path), { method: op.method, headers, body: op.body });
+    } catch {
+      throw new ApiError(0, 'NETWORK_ERROR', 'تعذّر الوصول للخادم — هتتعاد المحاولة تلقائيًا');
+    }
+    const text = await res.text();
+    let json: Record<string, unknown> = {};
+    try { json = text ? JSON.parse(text) : {}; } catch { json = { message: text }; }
+    if (!res.ok) {
+      throw new ApiError(res.status, String(json.error || 'HTTP_ERROR'),
+        String(json.message || 'رفض الخادم العملية'), json);
+    }
+    return json;
+  });
+}
 
 /**
  * Base URL of the Kelany backend API.
@@ -88,16 +141,33 @@ async function apiFetchInner<T = unknown>(
   options: RequestInit & { idempotent?: boolean } = {}
 ): Promise<T> {
   const method = (options.method || 'GET').toUpperCase();
-  // Offline safety rule: NEVER confirm or fake financial/booking writes while offline!
+  // وضع عدم الاتصال: booking + payment writes queue locally with a
+  // stable idempotency key and sync on reconnect (never faked as
+  // confirmed). Every other write stays blocked offline — no silent
+  // queueing of operations the server cannot replay safely.
+  const kind = offlineKindFor(method, path);
+  const bodyStr = typeof options.body === 'string' ? options.body : null;
+  const headers = new Headers(options.headers || {});
+  // Generate the key BEFORE the first attempt so the queued replay
+  // reuses it even if this attempt reached the server before dropping.
+  if ((options.idempotent || kind) && !headers.has('Idempotency-Key')) {
+    headers.set('Idempotency-Key', generateIdempotencyKey());
+  }
+  const queueOffline = async (): Promise<T> => {
+    const op = await offlineQueue.enqueue({
+      id: headers.get('Idempotency-Key')!, kind: kind!, method, path, body: bodyStr!
+    });
+    return { queuedOffline: true, offlineOpId: op.id, message: OFFLINE_QUEUED_MESSAGE } as T;
+  };
   if (method !== 'GET' && typeof navigator !== 'undefined' && !navigator.onLine) {
+    if (kind && bodyStr) return queueOffline();
     throw new ApiError(
       0,
       'OFFLINE_BLOCKED',
-      'لا يمكن تنفيذ أو تأكيد أي عملية مالية أو حجز أثناء انقطاع الإنترنت. يرجى إعادة الاتصال بالخادم.'
+      'غير متصل — العملية دي ما بتتحفظش دون اتصال. الحجز والدفع بس بيتحفظوا ويتزامنوا، والباقي يستنى رجوع الاتصال.'
     );
   }
 
-  const headers = new Headers(options.headers || {});
   const token = getStoredToken();
   if (token && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${token}`);
@@ -105,11 +175,20 @@ async function apiFetchInner<T = unknown>(
   if (!(options.body instanceof FormData) && options.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-  if (options.idempotent && !headers.has('Idempotency-Key')) {
-    headers.set('Idempotency-Key', generateIdempotencyKey());
-  }
 
-  const res = await fetch(apiUrl(path), { ...options, headers });
+  let res: Response;
+  try {
+    res = await fetch(apiUrl(path), { ...options, headers });
+  } catch {
+    // Connection dropped mid-request: queue with the SAME key — if
+    // the server already processed it, sync replays its response.
+    if (kind && bodyStr) return queueOffline();
+    if (method === 'GET' && path.split('?')[0] === '/api/frontdesk/board') {
+      const cached = readCachedBoard<Record<string, unknown>>();
+      if (cached) return { ...cached.data, __cachedAt: cached.cachedAt } as T;
+    }
+    throw new ApiError(0, 'NETWORK_ERROR', 'تعذّر الوصول للخادم — تحقق من الاتصال وحاول تاني');
+  }
   const text = await res.text();
   let json: Record<string, unknown> = {};
   try {
@@ -125,6 +204,11 @@ async function apiFetchInner<T = unknown>(
       String(json.message || res.statusText || 'Request failed'),
       json
     );
+  }
+  // Read-only cached board: last good front-desk board, shown offline
+  // with its timestamp — never presented as live.
+  if (method === 'GET' && path.split('?')[0] === '/api/frontdesk/board') {
+    cacheReadonlyBoard(json);
   }
   return json as T;
 }
