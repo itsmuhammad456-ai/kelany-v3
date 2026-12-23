@@ -65,6 +65,7 @@ import { migration064 } from './064_einvoice_eta_format.ts';
 import { migration065 } from './065_owner_reports.ts';
 import { migration066 } from './066_inventory_purchase_requests.ts';
 import { migration067 } from './067_shift_handover_snapshots.ts';
+import { migration068 } from './068_backup_restore.ts';
 
 export const ALL_MIGRATIONS = [
   migration001,
@@ -133,5 +134,6 @@ export const ALL_MIGRATIONS = [
   migration064,
   migration065,
   migration066,
-  migration067
+  migration067,
+  migration068
 ];

@@ -11,6 +11,8 @@ import { runPgMigrations } from './db/pg-migrate.ts';
 import { ensurePgSeeded } from './db/bootSeed.ts';
 import { setupWebSocket } from './ws.ts';
 import { authRouter } from './routes/authRoutes.ts';
+import { backupRouter } from './routes/backupRoutes.ts';
+import { startBackupScheduler } from './services/backupService.ts';
 import { notificationPushRouter } from './routes/notificationPushRoutes.ts';
 import { myBoardRouter } from './routes/myBoardRoutes.ts';
 import { hrRouter } from './routes/hrRoutes.ts';
@@ -100,6 +102,7 @@ export function buildApp() {
   app.use('/api', trainingWriteGuard);
   app.use('/api', authRouter);
   app.use('/api', trainingRouter);
+  app.use('/api', backupRouter);
   app.use('/api', myBoardRouter);
   app.use('/api/notifications', notificationPushRouter);
   // HR routes mount BEFORE opsRouter: both define POST /hr/employees
@@ -239,6 +242,11 @@ if (isMainModule) {
       // serverless cron tick — warning once, auto-release past the
       // deadline (never when money was collected). Main block only.
       await startTentativeDeadlineScheduler(getDb());
+      // Automatic daily backup (migration 068): hourly local check
+      // running the same idempotent job as the serverless cron tick
+      // (one auto snapshot per Africa/Cairo day, retention-pruned,
+      // restore-drilled at creation). Main block only.
+      await startBackupScheduler(getDb());
       // OCR fingerprint at startup: proves which build is running AND
       // whether the bundled language packs are present and intact — the
       // two facts needed when a scan reads 0% on some machine.

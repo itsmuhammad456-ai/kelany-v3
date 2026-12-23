@@ -433,7 +433,12 @@ export async function getEffectiveSettings(db: Db, propertyId: number) {
       show_void_button: settings.show_void_button ?? '0',
       show_hard_delete_button: settings.show_hard_delete_button ?? '0',
       show_correct_payment_method_button: settings.show_correct_payment_method_button ?? '0',
-      show_laundry_delete_button: settings.show_laundry_delete_button ?? '0'
+      show_laundry_delete_button: settings.show_laundry_delete_button ?? '0',
+      // Automatic backup (migration 068): daily snapshot switch,
+      // retention (keep newest N auto backups), Cairo hour.
+      backup_auto_enabled: settings.backup_auto_enabled ?? '1',
+      backup_retention_count: settings.backup_retention_count ?? '14',
+      backup_daily_hour: settings.backup_daily_hour ?? '3'
     },
     taxPolicy: await getTaxPolicy(db, propertyId),
     bookingPolicy: await getBookingPolicy(db, propertyId),
@@ -491,7 +496,9 @@ const KV_FIELDS = ['tax_default_on', 'half_day_percent', 'extra_bed_price', 'ten
   'hr_employee_sees_own_salary',
   // Sensitive-button policy (GAP §8, item 8) — display-only switches,
   // all off by default; without these, PUT drops them the same way.
-  'show_void_button', 'show_hard_delete_button', 'show_correct_payment_method_button', 'show_laundry_delete_button'] as const;
+  'show_void_button', 'show_hard_delete_button', 'show_correct_payment_method_button', 'show_laundry_delete_button',
+  // Automatic backup (migration 068).
+  'backup_auto_enabled', 'backup_retention_count', 'backup_daily_hour'] as const;
 
 function clamp(n: number, min: number, max: number, field: string): number {
   if (!Number.isFinite(n) || n < min || n > max) throw new Error(`INVALID_SETTING_${field}`);
@@ -608,6 +615,16 @@ export async function updateEffectiveSettings(
     const t2 = Number(kv.pending_aging_tier2_days ?? await getSetting(db, propertyId, 'pending_aging_tier2_days', '5'));
     if (t1 > 0 && t2 > 0 && t2 <= t1) throw new Error('INVALID_SETTING_pending_aging_tier2_days');
   }
+  // Automatic backup (migration 068): switch strictly '0'/'1',
+  // retention 1..365 whole backups, Cairo hour 0..23.
+  if (kv.backup_auto_enabled !== undefined) {
+    const v = String(kv.backup_auto_enabled).trim().toLowerCase();
+    if (['1', 'true'].includes(v)) kv.backup_auto_enabled = '1';
+    else if (['0', 'false'].includes(v)) kv.backup_auto_enabled = '0';
+    else throw new Error('INVALID_SETTING_backup_auto_enabled');
+  }
+  if (kv.backup_retention_count !== undefined) kv.backup_retention_count = String(clamp(Math.round(Number(kv.backup_retention_count)), 1, 365, 'backup_retention_count'));
+  if (kv.backup_daily_hour !== undefined) kv.backup_daily_hour = String(clamp(Math.round(Number(kv.backup_daily_hour)), 0, 23, 'backup_daily_hour'));
   if (kv.expense_receipt_threshold !== undefined) kv.expense_receipt_threshold = String(clamp(Number(kv.expense_receipt_threshold), 0, 1000000000, 'expense_receipt_threshold'));
   if (kv.expense_receptionist_cap !== undefined) kv.expense_receptionist_cap = String(clamp(Number(kv.expense_receptionist_cap), 0, 1000000000, 'expense_receptionist_cap'));
   // Housekeeping points & flow (migration 029): points are settings, not

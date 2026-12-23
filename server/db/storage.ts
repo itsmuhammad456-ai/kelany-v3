@@ -34,6 +34,11 @@ export const STORAGE_BUCKETS = {
   expenseReceipts: 'expense-receipts',
   paymentProofs: 'payment-proofs',
   roomPhotos: 'room-photos',
+  // Private bucket for JSON backup snapshots (migration 068).
+  // Must be created once in Supabase Storage (Private); until then
+  // backupService falls back to the backup_payloads table and the
+  // UI says so — a backup is never silently lost.
+  backups: 'backups',
 } as const;
 
 const KNOWN_BUCKETS: string[] = Object.values(STORAGE_BUCKETS);

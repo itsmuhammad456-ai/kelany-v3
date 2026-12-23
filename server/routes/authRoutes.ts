@@ -1,8 +1,5 @@
 import { Router } from 'express';
-import path from 'node:path';
-import fs from 'node:fs';
-import { createDatabaseBackup } from '../db/connection.ts';
-import { getDb, isPostgres, withTransaction } from '../db/database.ts';
+import { getDb, withTransaction } from '../db/database.ts';
 import type { Db } from '../db/database.ts';
 import { formatDateISO, addDaysISO, generateToken, hashPassword, roundMoney, verifyPassword } from '../utils/crypto.ts';
 import { type AuthedRequest, requireAuth, requirePermission, writeAuditLog } from '../middleware/auth.ts';
@@ -1275,29 +1272,4 @@ authRouter.get('/admin/audit-logs', requireAuth, requirePermission('admin.audit'
     await db.prepare('SELECT DISTINCT action AS v FROM audit_logs WHERE property_id = ? ORDER BY v').all(pid) as Array<{ v: string }>
   ).map((r) => r.v);
   res.json({ logs, total, page, pageSize, totalPages: Math.max(1, Math.ceil(total / pageSize)), entityTypes, actions });
-});
-
-authRouter.get('/admin/backups', requireAuth, requirePermission('admin.settings'), async (req: AuthedRequest, res) => {
-  const db = getDb();
-  const backups = await db.prepare('SELECT * FROM backups WHERE property_id = ? ORDER BY id DESC LIMIT 50').all(req.user!.propertyId);
-  res.json({ backups });
-});
-
-authRouter.post('/admin/backups', requireAuth, requirePermission('admin.settings'), async (req: AuthedRequest, res) => {
-  // SQLite VACUUM INTO backup — not available on Postgres yet.
-  if (isPostgres()) {
-    res.status(501).json({ error: 'NOT_SUPPORTED', message: 'Database backup is not available for Postgres yet (pg_dump implementation pending)' });
-    return;
-  }
-  const db = getDb();
-  const pid = req.user!.propertyId;
-  const dir = path.resolve(process.env.KELANY_BACKUP_DIR || './data/backups');
-  const fileName = `kelany-backup-${new Date().toISOString().replace(/[:.]/g, '-')}.db`;
-  const fullPath = path.join(dir, fileName);
-  createDatabaseBackup(fullPath);
-  const stat = fs.statSync(fullPath);
-  const resIns = await db
-    .prepare('INSERT INTO backups (property_id, file_name, file_path, size_bytes, created_by, notes) VALUES (?, ?, ?, ?, ?, ?)')
-    .run(pid, fileName, fullPath, stat.size, req.user!.id, req.body?.notes || 'Manual backup');
-  res.status(201).json({ id: Number(resIns.lastInsertRowid), fileName, sizeBytes: stat.size });
 });

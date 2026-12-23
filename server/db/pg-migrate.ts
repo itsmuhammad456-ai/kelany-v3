@@ -157,6 +157,14 @@ const FILES: PgMigrationFile[] = [
     name: 'schema-u.sql',
     ids: ['067'],
   },
+  {
+    // Migration 068 (automatic backup + tested restore) ships
+    // separately: the live cloud ledger holds 001-067, so 068 must
+    // apply alone (see schema-v.sql header).
+    file: 'schema-v.sql',
+    name: 'schema-v.sql',
+    ids: ['068'],
+  },
 ];
 
 export async function runPgMigrations(): Promise<string[]> {

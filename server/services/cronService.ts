@@ -4,6 +4,7 @@ import { autoCheckoutOpenSessions } from './attendanceService.ts';
 import { processPushOutbox, type PushSender } from './pushService.ts';
 import { processTentativeDeadlines } from './reservationService.ts';
 import { ensureScheduledMonthlyOwnerReport } from './ownerReportService.ts';
+import { runDailyAutoBackup } from './backupService.ts';
 
 /**
  * Cron tick (Vercel batch 4) — the scheduled-work dispatcher for
@@ -36,6 +37,11 @@ import { ensureScheduledMonthlyOwnerReport } from './ownerReportService.ts';
  *   when money was collected). Runs BEFORE digests/push so its
  *   notifications push in the same invocation. Local mode runs the
  *   same shared function on a 60s timer (server main block).
+ * - daily-backup: runDailyAutoBackup (migration 068) — one automatic
+ *   JSON snapshot per Africa/Cairo day at/after the configured Cairo
+ *   hour, restore-drilled at creation, retention-pruned. Idempotent
+ *   by cairo_date; a failure is reported in the tick result and
+ *   cron_runs, never silently swallowed.
  * - push-drain: processPushOutbox with its atomic per-row claim —
  *   concurrent or repeated drains never double-send, and urgent-
  *   only routing is unchanged. Runs AFTER digests so notifications
@@ -66,9 +72,14 @@ export interface CronTickPropertyResult {
   tentativeWarned: number[];
   tentativeReleased: number[];
   tentativeBlockedByPayment: number[];
-  /** Scheduled owner monthly summary (migration 065): month ensured + created now. */
+  /** Scheduled owner monthly summary (migration 068): month ensured + created now. */
   ownerReportMonth?: string;
   ownerReportCreated?: boolean;
+  /** Daily automatic backup outcome (migration 068). */
+  backupCreated: boolean;
+  backupId?: number;
+  backupReason?: string;
+  backupError?: string;
   error?: string;
 }
 
@@ -154,7 +165,8 @@ export async function runCronTick(db: Db, options: CronTickOptions = {}): Promis
       autoCheckoutClosed: 0,
       tentativeWarned: [],
       tentativeReleased: [],
-      tentativeBlockedByPayment: []
+      tentativeBlockedByPayment: [],
+      backupCreated: false
     };
     try {
       const tentative = await processTentativeDeadlines(db, p.id, now);
@@ -190,6 +202,27 @@ export async function runCronTick(db: Db, options: CronTickOptions = {}): Promis
       const auto = await autoCheckoutOpenSessions(db, p.id, null, now);
       result.autoCheckoutClosed = auto.closed;
       await recordRun(db, p.id, 'attendance-auto-checkout', cairoDate, `closed:${auto.closed}`, now);
+
+      // Daily automatic backup — isolated try/catch so a backup
+      // failure is loud in the result/log but never starves digests
+      // or the push drain.
+      try {
+        const backup = await runDailyAutoBackup(db, p.id, now);
+        result.backupCreated = backup.created;
+        result.backupId = backup.backupId;
+        result.backupReason = backup.reason;
+        await recordRun(
+          db, p.id, 'daily-backup', cairoDate,
+          backup.created
+            ? `created:${backup.backupId} pruned:${backup.prunedIds.length}${backup.storageWarningAr ? ' storage:db-fallback' : ''}`
+            : `skipped:${backup.reason}`,
+          now
+        );
+      } catch (err) {
+        result.backupError = err instanceof Error ? err.message : String(err);
+        console.error(`[cron] daily backup failed for property ${p.id}:`, result.backupError);
+        await recordRun(db, p.id, 'daily-backup', cairoDate, `failed:${result.backupError}`, now);
+      }
     } catch (err) {
       // One property failing must not starve the others or the drain.
       result.error = err instanceof Error ? err.message : String(err);
@@ -217,7 +250,7 @@ export async function runCronTick(db: Db, options: CronTickOptions = {}): Promis
   }
 
   return {
-    ok: properties.every((r) => !r.error),
+    ok: properties.every((r) => !r.error && !r.backupError),
     at: now.toISOString(),
     properties,
     pushPendingAfter

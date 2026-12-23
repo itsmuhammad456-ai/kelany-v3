@@ -1,10 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import { HelpTip } from '../components/HelpTip';
 import { HELP } from '../lib/helpTexts';
-import { Settings as SettingsIcon, Building2, Calculator, CalendarClock, Coins, Wallet, ShieldCheck, Sparkles, X, Check, UserCog, Bell } from 'lucide-react';
+import { Settings as SettingsIcon, Building2, Calculator, CalendarClock, Coins, Wallet, ShieldCheck, Sparkles, X, Check, UserCog, Bell, DatabaseBackup } from 'lucide-react';
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
 import { NotificationRoutingPanel } from '../components/NotificationRoutingPanel';
+import { BackupPanel } from '../components/BackupPanel';
 import { errMessage } from '../components/HrShared';
 
 /**
@@ -63,7 +64,8 @@ const TABS = [
   { id: 'ops', ar: 'التشغيل', en: 'Operations', icon: Sparkles },
   { id: 'hr', ar: 'الموارد البشرية', en: 'Human Resources', icon: UserCog },
   { id: 'roles', ar: 'الأدوار والصلاحيات', en: 'Roles', icon: ShieldCheck },
-  { id: 'notifications', ar: 'الإشعارات', en: 'Notifications', icon: Bell }
+  { id: 'notifications', ar: 'الإشعارات', en: 'Notifications', icon: Bell },
+  { id: 'backup', ar: 'النسخة الاحتياطية', en: 'Backup', icon: DatabaseBackup }
 ] as const;
 
 export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null; refreshSignal: number; user: UserSession; onNavigate?: (r: RouteKey) => void }> = ({ lang, property, refreshSignal, user, onNavigate }) => {
@@ -569,6 +571,8 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
       )}
 
       {tab === 'notifications' && canManageNotifications && <NotificationRoutingPanel lang={lang} />}
+
+      {tab === 'backup' && <BackupPanel lang={lang} />}
 
       {/* ===== Edit popup modal ===== */}
       {modal && modal !== 'rule' && (
