@@ -123,6 +123,13 @@ const FILES: PgMigrationFile[] = [
     name: 'schema-p.sql',
     ids: ['062'],
   },
+  {
+    // Migration 063 (training mode) ships separately:
+    // the live cloud ledger holds 001-062, so 063 must apply alone.
+    file: 'schema-q.sql',
+    name: 'schema-q.sql',
+    ids: ['063'],
+  },
 ];
 
 export async function runPgMigrations(): Promise<string[]> {

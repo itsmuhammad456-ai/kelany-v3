@@ -60,6 +60,7 @@ import { migration059 } from './059_attendance_control_permissions.ts';
 import { migration060 } from './060_advance_earned_cap_late_waiver.ts';
 import { migration061 } from './061_remove_qr_attendance.ts';
 import { migration062 } from './062_speed_indexes.ts';
+import { migration063 } from './063_training_mode.ts';
 
 export const ALL_MIGRATIONS = [
   migration001,
@@ -123,5 +124,6 @@ export const ALL_MIGRATIONS = [
   migration059,
   migration060,
   migration061,
-  migration062
+  migration062,
+  migration063
 ];

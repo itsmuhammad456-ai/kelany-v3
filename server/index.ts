@@ -26,6 +26,7 @@ import { shiftRouter } from './routes/shiftRoutes.ts';
 import { assistantRouter } from './routes/assistantRoutes.ts';
 import { cronRouter } from './routes/cronRoutes.ts';
 import { liveRouter } from './routes/liveRoutes.ts';
+import { trainingRouter, trainingWriteGuard } from './routes/trainingRoutes.ts';
 import { ReservationError, startTentativeDeadlineScheduler } from './services/reservationService.ts';
 import { ApprovalError } from './services/approvalService.ts';
 import { AccountingError } from './services/accountingService.ts';
@@ -92,7 +93,11 @@ export function buildApp() {
     res.json({ status: 'ok', service: 'Kelany Hotel Management System', version: APP_VERSION, time: new Date().toISOString() });
   });
 
+  // Training write-guard first: a trainee inside وضع التدريب cannot
+  // write to the real system at all (reads + /training + /auth pass).
+  app.use('/api', trainingWriteGuard);
   app.use('/api', authRouter);
+  app.use('/api', trainingRouter);
   app.use('/api', myBoardRouter);
   app.use('/api/notifications', notificationPushRouter);
   // HR routes mount BEFORE opsRouter: both define POST /hr/employees

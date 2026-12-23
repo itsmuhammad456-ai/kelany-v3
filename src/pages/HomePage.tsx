@@ -3,7 +3,7 @@ import {
   BedDouble, BookOpen, Sparkles, Calculator, UtensilsCrossed, Shirt, Compass,
   BarChart3, UserCog, Shield, Settings, ScanText, DoorOpen, Wifi, WifiOff,
   Fingerprint, Download, X, ArrowLeft, CalendarDays, Users, CheckCircle2,
-  Wallet, Boxes, Receipt, Bell, Globe, LayoutGrid, Clock3, HandCoins, KeyRound, PieChart, UserPlus, Zap
+  Wallet, Boxes, Receipt, Bell, Globe, LayoutGrid, Clock3, HandCoins, KeyRound, PieChart, UserPlus, Zap, GraduationCap
 } from 'lucide-react';
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
@@ -216,6 +216,7 @@ export const HomePage: React.FC<{
         { key: 'roles', route: 'roles', icon: KeyRound, tone: 'text-violet-600 bg-violet-50 dark:bg-violet-950/50', perm: ['roles.view', 'roles.manage', 'admin.users'], titleAr: 'الأدوار والصلاحيات', titleEn: 'Roles & Permissions', value: rolesCount === null ? '—' : String(rolesCount), subAr: 'دور • صلاحيات • سجل تغييرات', subEn: 'Roles • permissions • change log' },
         { key: 'admin', route: 'admin', icon: Shield, tone: 'text-slate-600 bg-slate-100 dark:bg-slate-800', titleAr: 'الإدارة والأمان', titleEn: 'Admin & Security', value: usersCount === null ? '—' : String(usersCount), subAr: 'تدقيق ونسخ احتياطي', subEn: 'Audit & backups' },
         { key: 'settings', route: 'settings', icon: Settings, tone: 'text-slate-600 bg-slate-100 dark:bg-slate-800', perm: 'admin.settings', titleAr: 'الإعدادات', titleEn: 'Settings', value: cur, subAr: 'العملة الأساسية', subEn: 'Base currency' },
+        { key: 'training', route: 'training', icon: GraduationCap, tone: 'text-amber-600 bg-amber-50 dark:bg-amber-950/50', perm: 'users.manage', titleAr: 'وضع التدريب', titleEn: 'Training Mode', value: 'وهمي', subAr: 'تمرين الموظف الجديد ببيانات وهمية معزولة', subEn: 'Train new staff on isolated fake data' },
         { key: 'ocr', route: 'ocr', icon: ScanText, tone: 'text-cyan-600 bg-cyan-50 dark:bg-cyan-950/50', perm: 'ocr.scan', titleAr: 'الذكاء المساعد', titleEn: 'AI Assistant', value: 'OCR', subAr: 'مسح بطاقة / جواز', subEn: 'Scan ID / passport' },
         { key: 'frontdesk', route: 'frontdesk', icon: DoorOpen, tone: 'text-emerald-600 bg-emerald-50 dark:bg-emerald-950/50', perm: 'frontdesk.operate', titleAr: 'مركز الوردية', titleEn: 'Shift Center', value: `${d?.arrivalsToday ?? 0} / ${d?.departuresToday ?? 0}`, subAr: 'وصول / مغادرة اليوم', subEn: 'Arrivals / departures' }
       ].filter((c) => {

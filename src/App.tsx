@@ -45,6 +45,7 @@ const pageLoaders: Record<string, () => Promise<unknown>> = {
   notifications: () => import('./pages/NotificationsPage'),
   my_devices: () => import('./pages/MyDevicesPage'),
   myboard: () => import('./pages/MyBoardPage'),
+  training: () => import('./pages/TrainingPage'),
 };
 export function prefetchRoute(route: string): void {
   pageLoaders[route]?.().catch(() => { /* prefetch is best-effort */ });
@@ -83,6 +84,7 @@ const ChannelsPage = lazy(() => import('./pages/ChannelsPage').then((m) => ({ de
 const NotificationsPage = lazy(() => import('./pages/NotificationsPage').then((m) => ({ default: m.NotificationsPage })));
 const MyDevicesPage = lazy(() => import('./pages/MyDevicesPage').then((m) => ({ default: m.MyDevicesPage })));
 const MyBoardPage = lazy(() => import('./pages/MyBoardPage').then((m) => ({ default: m.MyBoardPage })));
+const TrainingPage = lazy(() => import('./pages/TrainingPage').then((m) => ({ default: m.TrainingPage })));
 import { notificationsStore, runNotificationDigests, type NotificationItem } from './lib/notifications';
 import { LiveSyncController, type LiveState } from './lib/liveSync';
 
@@ -97,6 +99,10 @@ export default function App() {
   const [lang, setLang] = useState<Lang>(() => (localStorage.getItem('kelany_lang') as Lang) || 'ar');
   const [dark, setDark] = useState<boolean>(() => localStorage.getItem('kelany_dark') === '1');
   const [user, setUser] = useState<UserSession | null>(null);
+  // Training mode (وضع التدريب): when active for me, the whole app is
+  // replaced by the fake-data training screen under a permanent banner
+  // — the real system is unreachable until exit (server also blocks writes).
+  const [trainingActive, setTrainingActive] = useState(false);
   const [property, setProperty] = useState<HotelProperty | null>(null);
   const [booting, setBooting] = useState(true);
   const [activeRoute, setActiveRoute] = useState<RouteKey>('dashboard');
@@ -109,7 +115,7 @@ export default function App() {
       const parsed = JSON.parse(raw) as string[];
       // 'myboard' is deliberately in the valid list with NO entry in
       // ROUTE_PERMS below: every logged-in employee may open it.
-      const valid: RouteKey[] = ['myboard', 'calendar', 'reservations', 'frontdesk', 'shifts', 'rooming', 'rooms', 'guests', 'ocr', 'approvals', 'profit_distribution', 'fb', 'laundry', 'tours', 'accounting', 'cash', 'expenses', 'containers', 'inventory', 'housekeeping', 'hr', 'hr_employees', 'hr_attendance', 'hr_advances', 'hr_payroll', 'users', 'roles', 'reports', 'settings', 'admin', 'channels', 'notifications', 'my_devices'];
+      const valid: RouteKey[] = ['myboard', 'calendar', 'reservations', 'frontdesk', 'shifts', 'rooming', 'rooms', 'guests', 'ocr', 'approvals', 'profit_distribution', 'fb', 'laundry', 'tours', 'accounting', 'cash', 'expenses', 'containers', 'inventory', 'housekeeping', 'hr', 'hr_employees', 'hr_attendance', 'hr_advances', 'hr_payroll', 'users', 'roles', 'reports', 'settings', 'admin', 'channels', 'notifications', 'my_devices', 'training'];
       return parsed.filter((r): r is RouteKey => valid.includes(r as RouteKey));
     } catch {
       return [];
@@ -206,7 +212,8 @@ export default function App() {
     roles: ['roles.view', 'roles.manage', 'admin.users'],
     reports: ['reports.view'],
     settings: ['admin.settings'],
-    admin: ['admin.users', 'admin.settings', 'admin.audit']
+    admin: ['admin.users', 'admin.settings', 'admin.audit'],
+    training: ['users.manage']
   };
   const routeAllowed = (r: RouteKey, perms: string[]): boolean => {
     if (r === 'dashboard' || r === 'notifications') return true;
@@ -289,6 +296,23 @@ export default function App() {
       .catch(() => setStoredToken(null))
       .finally(() => setBooting(false));
   }, []);
+
+  // Training status: checked on login, on window focus, and every 30s
+  // (one tiny request) so a manager enabling training for a logged-in
+  // trainee takes effect without a manual refresh.
+  useEffect(() => {
+    if (!user) { setTrainingActive(false); return; }
+    let cancelled = false;
+    const check = () => {
+      apiFetch<{ active: boolean }>('/api/training/me')
+        .then((r) => { if (!cancelled) setTrainingActive(!!r.active); })
+        .catch(() => undefined);
+    };
+    check();
+    const timer = window.setInterval(check, 30000);
+    window.addEventListener('focus', check);
+    return () => { cancelled = true; window.clearInterval(timer); window.removeEventListener('focus', check); };
+  }, [user]);
 
   // Real-time live sync across devices & browser tabs (Vercel batch 5).
   // Local mode: WebSocket pushes instantly; reconnect uses capped
@@ -398,6 +422,22 @@ export default function App() {
     return <LoginPage lang={lang} setLang={setLang} onLogin={handleLogin} />;
   }
 
+  if (trainingActive) {
+    return (
+      <div className="min-h-screen flex flex-col bg-amber-50 dark:bg-slate-950" dir="rtl">
+        <div className="sticky top-0 z-50 bg-amber-500 text-white text-center font-extrabold text-sm sm:text-base px-3 py-2.5 shadow"
+          style={{ backgroundImage: 'repeating-linear-gradient(45deg, rgba(0,0,0,0.12) 0 12px, transparent 12px 24px)' }}>
+          وضع التدريب — بيانات وهمية • كل اللي بتعمله هنا تمرين بس ومش بيأثر على النظام الحقيقي
+        </div>
+        <div className="flex-1 min-h-0">
+          <Suspense fallback={<PageLoading />}>
+            <TrainingPage lang={lang} user={user} forced onExitTraining={() => setTrainingActive(false)} />
+          </Suspense>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <Layout
       lang={lang}
@@ -459,6 +499,7 @@ export default function App() {
       {route === 'notifications' && <NotificationsPage lang={lang} user={user} onNavigate={navigate} />}
       {route === 'myboard' && <MyBoardPage lang={lang} user={user} property={property} refreshSignal={signal} onNavigate={navigate} />}
       {route === 'my_devices' && <MyDevicesPage lang={lang} user={user} onNavigate={navigate} />}
+      {route === 'training' && <TrainingPage lang={lang} user={user} onTrainingActivated={() => setTrainingActive(true)} />}
             </Suspense>
           </div>
         );

@@ -38,6 +38,7 @@ import {
   KeyRound,
   HandCoins,
   Smartphone,
+  GraduationCap,
   ClipboardList,
   PieChart
 } from 'lucide-react';
@@ -118,7 +119,8 @@ const ROUTE_ICONS: Record<RouteKey, React.ComponentType<{ className?: string }>>
   channels: Globe,
   notifications: Bell,
   my_devices: Smartphone,
-  myboard: ClipboardList
+  myboard: ClipboardList,
+  training: GraduationCap
 };
 
 const routeLabel = (lang: Lang, key: RouteKey) =>
