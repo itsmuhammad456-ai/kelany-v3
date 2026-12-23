@@ -82,7 +82,7 @@ test('scan of a clean fixture returns diagnostics with real text', async () => {
   assert.ok(r.diagnostics.preprocessed.mean < 250, `preprocessed mean ${r.diagnostics.preprocessed.mean} — image looks blank`);
 });
 
-test('scan of a blank image retries on the near-original and stays honest (0%)', async () => {
+test('scan of a blank image fast-paths honestly (0%, no engine burn)', async () => {
   const blank = await sharp({ create: { width: 1600, height: 1200, channels: 3, background: '#ffffff' } })
     .png()
     .toBuffer();
@@ -91,19 +91,16 @@ test('scan of a blank image retries on the near-original and stays honest (0%)',
   try {
     const r = await runDocumentOcr(tmp, { documentType: 'NATIONAL_ID', side: 'front', mode: 'fast' });
     assert.ok(r.diagnostics, 'diagnostics missing');
-    // First pass reads ~nothing from a blank page, so the retry must fire.
-    assert.equal(r.diagnostics.retry, 'raw-resize');
-    assert.ok(r.diagnostics.firstPassChars < 20, `firstPassChars ${r.diagnostics.firstPassChars}`);
-    // The retry also reads ~nothing (the page really is blank) — the
-    // scan stays honest at 0% instead of inventing fields.
-    assert.equal(r.diagnostics.retryChars, 0);
+    // Blank fast path (2026-12-23): a solid frame used to burn ~17 s
+    // of engine time to return 0%. Now no engine runs (retry 'none'),
+    // and the result stays honest at 0% instead of inventing fields.
+    assert.equal(r.diagnostics.retry, 'none');
+    assert.equal(r.diagnostics.firstPassChars, 0);
     assert.equal(r.overallConfidence, 0);
     assert.equal(r.diagnostics.fieldsFilled, 0);
-    // The blank preprocessed image is visible in the stats (mean 255).
     assert.equal(r.diagnostics.preprocessed.mean, 255);
     assert.equal(r.diagnostics.preprocessed.stddev, 0);
-    // The retry is logged as a warning, not hidden.
-    assert.ok(r.warnings.some((w) => w.includes('also read almost nothing')));
+    assert.ok(r.warnings.some((w) => w.includes('فارغة')));
   } finally {
     fs.rmSync(tmp, { force: true });
   }

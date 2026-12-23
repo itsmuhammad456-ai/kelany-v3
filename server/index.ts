@@ -40,6 +40,7 @@ import { InventoryError } from './services/inventoryService.ts';
 import { TourControlError } from './services/tourControlService.ts';
 import { APP_VERSION } from './version.ts';
 import { describeLangPath } from './services/ocrLanguages.ts';
+import { warmOcrEngines } from './services/ocrService.ts';
 
 /**
  * Builds the Express app (CORS, routes, static frontend, error
@@ -283,6 +284,11 @@ if (isMainModule) {
       // OCR fingerprint at startup: proves which build is running AND
       // whether the bundled language packs are present and intact — the
       // two facts needed when a scan reads 0% on some machine.
+      // OCR warm-up (2026-12-23): load Paddle sessions + spawn the
+      // first Tesseract worker + parse the digit bank in the
+      // background so the first reception scan does not pay cold
+      // start inside its wait. Main-module only (tests stay cold).
+      warmOcrEngines();
       const coreLangs = describeLangPath(['eng', 'ara'], 'fast');
       console.log(
         `[Kelany HMS] OCR langs: ${coreLangs.source} ${coreLangs.langPath ?? '(CDN default)'} ` +

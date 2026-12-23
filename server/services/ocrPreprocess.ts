@@ -67,6 +67,187 @@ export class PreprocessError extends Error {
 
 export const MIN_LONG_EDGE = 600; // 2026-12-20: 650px real card read fine flagged; attempt beats reject
 
+/**
+ * Input-size bound (speed/DoS track 2026-12-23). A 634 KB white JPEG at
+ * 12000x9000 (108 MP) took 61.7 s and 737 MB peak RSS through the full
+ * pipeline (measured locally, synthetic); a 20000x200 strip took 71.9 s.
+ * Nothing downstream reads more than a 2400 px long edge (accurate mode;
+ * fast mode 1600, classification 1600, sharpness caps at 4000), so an
+ * oversized upload is downscaled ONCE, up front, instead of being
+ * decoded at full size by sharpness + card detection + Paddle's raw
+ * decode. Above MAX_INPUT_PIXELS the image is rejected outright with a
+ * clear Arabic message: the client crop sends ~2000 px, and a >64 MP
+ * original is a decompression bomb or a scanner dump, never a reception
+ * photo. libvips shrink-on-load makes the JPEG downscale cheap; the
+ * pixel cap is what bounds the PNG case.
+ */
+export const MAX_INPUT_PIXELS = 64_000_000;
+export const BOUND_LONG_EDGE = 4000;
+
+/**
+ * Dimensions from the file header alone (PNG IHDR / JPEG SOF / WebP
+ * VP8*), without decoding a single pixel. A 45-byte PNG header claiming
+ * 20000x20000 must be rejected as too large before sharp is asked to
+ * touch it — sharp's own metadata() refuses such a file as merely
+ * "unreadable", which hides the real reason. Returns null when the
+ * header shape is not recognised (sharp metadata then decides).
+ */
+export function sniffImageDimensions(buf: Buffer): { width: number; height: number } | null {
+  if (!buf || buf.length < 24) return null;
+  // PNG: 8-byte signature, IHDR length+type, then width/height BE.
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    const width = buf.readUInt32BE(16);
+    const height = buf.readUInt32BE(20);
+    return width && height ? { width, height } : null;
+  }
+  // JPEG: walk markers to a start-of-frame (C0-CF except C4/C8/CC).
+  if (buf[0] === 0xff && buf[1] === 0xd8) {
+    let i = 2;
+    while (i + 9 < buf.length) {
+      if (buf[i] !== 0xff) return null;
+      const marker = buf[i + 1];
+      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+        const height = buf.readUInt16BE(i + 5);
+        const width = buf.readUInt16BE(i + 7);
+        return width && height ? { width, height } : null;
+      }
+      const segLen = buf.readUInt16BE(i + 2);
+      if (segLen < 2) return null;
+      i += 2 + segLen;
+    }
+    return null;
+  }
+  // WebP: RIFF....WEBP + VP8X (24-bit LE dims-1 at 24/27) or VP8L/VP8.
+  if (buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') {
+    const kind = buf.toString('ascii', 12, 16);
+    if (kind === 'VP8X' && buf.length >= 30) {
+      const width = 1 + (buf[24] | (buf[25] << 8) | (buf[26] << 16));
+      const height = 1 + (buf[27] | (buf[28] << 8) | (buf[29] << 16));
+      return { width, height };
+    }
+    if (kind === 'VP8L' && buf.length >= 25) {
+      const b0 = buf[21], b1 = buf[22], b2 = buf[23], b3 = buf[24];
+      const width = 1 + (((b1 & 0x3f) << 8) | b0);
+      const height = 1 + (((b3 & 0x0f) << 10) | (b2 << 2) | ((b1 & 0xc0) >> 6));
+      return { width, height };
+    }
+    if (kind === 'VP8 ' && buf.length >= 30) {
+      const width = buf.readUInt16LE(26) & 0x3fff;
+      const height = buf.readUInt16LE(28) & 0x3fff;
+      return width && height ? { width, height } : null;
+    }
+  }
+  return null;
+}
+
+export interface BoundedInput {
+  buffer: Buffer;
+  width: number;
+  height: number;
+  /** True when the upload was downscaled to BOUND_LONG_EDGE. */
+  resized: boolean;
+}
+
+/**
+ * Validate dimensions and downscale an oversized upload before any
+ * engine or JS pixel loop touches it. Throws PreprocessError with an
+ * Arabic message for a too-small / too-thin / absurdly large image.
+ * A metadata failure is UNREADABLE_IMAGE (same contract as the rest of
+ * this module) — a header-garbage file must fail here, fast, not inside
+ * an engine worker.
+ */
+export async function boundOcrInputSize(input: Buffer): Promise<BoundedInput> {
+  const sniffed = sniffImageDimensions(input);
+  if (sniffed && sniffed.width * sniffed.height > MAX_INPUT_PIXELS) {
+    throw new PreprocessError(
+      'IMAGE_TOO_LARGE',
+      `الصورة ضخمة جدًا (${sniffed.width}x${sniffed.height}) — صوّر البطاقة بالكاميرا أو قصّها قبل الرفع.`
+    );
+  }
+  let meta;
+  try {
+    // Header-only read (no pixel decode), so no limitInputPixels here:
+    // with the limit set, metadata() itself throws on a >64 MP header
+    // and the caller would see UNREADABLE instead of IMAGE_TOO_LARGE.
+    meta = await sharp(input).metadata();
+  } catch {
+    throw new PreprocessError(
+      'UNREADABLE_IMAGE',
+      'تعذّرت قراءة ملف الصورة — قد يكون تالفًا. صوّر البطاقة من جديد.'
+    );
+  }
+  const width = meta.width || 0;
+  const height = meta.height || 0;
+  if (!width || !height) {
+    throw new PreprocessError('UNREADABLE_IMAGE', 'تعذّرت قراءة أبعاد الصورة — صوّر البطاقة من جديد.');
+  }
+  if (width * height > MAX_INPUT_PIXELS) {
+    throw new PreprocessError(
+      'IMAGE_TOO_LARGE',
+      `الصورة ضخمة جدًا (${width}x${height}) — صوّر البطاقة بالكاميرا أو قصّها قبل الرفع.`
+    );
+  }
+  const longEdge = Math.max(width, height);
+  const shortEdge = Math.min(width, height);
+  if (longEdge < MIN_LONG_EDGE) {
+    throw new PreprocessError(
+      'LOW_RESOLUTION_IMAGE',
+      `الصورة صغيرة جدًا (${width}x${height}) — قرّب الكاميرا من البطاقة وصوّر من جديد.`
+    );
+  }
+  if (shortEdge < 40) {
+    throw new PreprocessError(
+      'LOW_RESOLUTION_IMAGE',
+      `أبعاد الصورة غير صالحة (${width}x${height}) — صوّر البطاقة كاملة داخل الإطار.`
+    );
+  }
+  if (longEdge <= BOUND_LONG_EDGE) return { buffer: input, width, height, resized: false };
+  try {
+    const buffer = await sharp(input, { limitInputPixels: MAX_INPUT_PIXELS })
+      .rotate()
+      .resize({ width: BOUND_LONG_EDGE, height: BOUND_LONG_EDGE, fit: 'inside', kernel: 'lanczos3' })
+      .jpeg({ quality: 90 })
+      .toBuffer();
+    const outMeta = await sharp(buffer).metadata();
+    return { buffer, width: outMeta.width || BOUND_LONG_EDGE, height: outMeta.height || height, resized: true };
+  } catch {
+    throw new PreprocessError('UNREADABLE_IMAGE', 'تعذّرت قراءة ملف الصورة — قد يكون تالفًا. صوّر البطاقة من جديد.');
+  }
+}
+
+/**
+ * Blank-image probe (2026-12-23): a solid white/black frame burned
+ * 16.7-17.7 s of full pipeline locally to return 0% — every engine
+ * dutifully read nothing. A 400 px greyscale probe with stddev < 2.5
+ * is a blank/solid frame by construction (a real card, even dark or
+ * washed out, probes at stddev >= ~19 — see NORMALISE calibration
+ * above); the caller returns an honest empty result immediately
+ * instead of running five recognitions on nothing. Never throws: a
+ * probe failure means "not proven blank", the full pipeline decides.
+ */
+export async function probeBlankImage(
+  input: Buffer
+): Promise<{ blank: boolean; mean: number; stddev: number }> {
+  try {
+    const { data } = await sharp(input)
+      .rotate()
+      .resize({ width: 400, height: 400, fit: 'inside', withoutEnlargement: true })
+      .greyscale()
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    if (!data.length) return { blank: false, mean: 0, stddev: 0 };
+    let sum = 0;
+    for (let i = 0; i < data.length; i++) sum += data[i];
+    const mean = sum / data.length;
+    let va = 0;
+    for (let i = 0; i < data.length; i++) va += (data[i] - mean) * (data[i] - mean);
+    const stddev = Math.sqrt(va / data.length);
+    return { blank: stddev < 2.5, mean: Math.round(mean * 10) / 10, stddev: Math.round(stddev * 10) / 10 };
+  } catch {
+    return { blank: false, mean: 0, stddev: 0 };
+  }
+}
+
 /** Estimate text-line skew (degrees, + = lines slope down to the right).
  * Returns the full evidence, not just the argmax: the caller must decide
  * whether the peak is real (see the guard in preprocessImageInner).
@@ -188,7 +369,7 @@ export async function preprocessImage(
     if (err instanceof PreprocessError) throw err;
     throw new PreprocessError(
       'UNREADABLE_IMAGE',
-      'Could not read this image file — it may be corrupt. Please retake the photo.'
+      'تعذّرت قراءة ملف الصورة — قد يكون تالفًا. صوّر البطاقة من جديد.'
     );
   }
 }
@@ -202,13 +383,13 @@ async function preprocessImageInner(
   const originalWidth = meta.width || 0;
   const originalHeight = meta.height || 0;
   if (!originalWidth || !originalHeight) {
-    throw new PreprocessError('UNREADABLE_IMAGE', 'Could not read image dimensions');
+    throw new PreprocessError('UNREADABLE_IMAGE', 'تعذّرت قراءة أبعاد الصورة — صوّر البطاقة من جديد.');
   }
   const longEdge = Math.max(originalWidth, originalHeight);
   if (longEdge < MIN_LONG_EDGE) {
     throw new PreprocessError(
       'LOW_RESOLUTION_IMAGE',
-      `Image is ${originalWidth}x${originalHeight} — too small to read reliably. Please retake the photo closer to the document.`
+      `الصورة صغيرة جدًا (${originalWidth}x${originalHeight}) — قرّب الكاميرا من البطاقة وصوّر من جديد.`
     );
   }
   const steps: string[] = [];
@@ -285,11 +466,21 @@ async function preprocessImageInner(
     pipeline = pipeline.sharpen();
     steps.push('sharpen');
   }
+  // 3. White border so edge-touching text is not clipped. Fast mode
+  // folds the extend into the main pipeline (2026-12-23): the old shape
+  // PNG-encoded the full image, decoded it again, extended, and
+  // PNG-encoded a second time — a full extra encode/decode round-trip
+  // per scan for identical pixels. Accurate mode still borders AFTER
+  // the adaptive threshold (the threshold must not see the border),
+  // but in the same encode as the threshold output.
+  if (mode !== 'accurate') {
+    pipeline = pipeline.extend({ top: 20, bottom: 20, left: 20, right: 20, background: '#ffffff' });
+  }
 
   let out = await pipeline.png().toBuffer();
   const outMeta = await sharp(out).metadata();
 
-  // 3. Adaptive threshold (accurate mode): pixel > local background - 15.
+  // 4. Adaptive threshold (accurate mode): pixel > local background - 15.
   // Background estimated with a wide blur; computed in JS over raw pixels.
   if (mode === 'accurate') {
     const { data: grey, info } = await sharp(out).greyscale().raw().toBuffer({ resolveWithObject: true });
@@ -297,16 +488,11 @@ async function preprocessImageInner(
     const bin = Buffer.alloc(grey.length);
     for (let i = 0; i < grey.length; i++) bin[i] = grey[i] > bg[i] - 15 ? 255 : 0;
     out = await sharp(bin, { raw: { width: info.width, height: info.height, channels: 1 } })
+      .extend({ top: 20, bottom: 20, left: 20, right: 20, background: '#ffffff' })
       .png()
       .toBuffer();
     steps.push('adaptive-threshold(blur12,C15)');
   }
-
-  // 4. White border so edge-touching text is not clipped.
-  out = await sharp(out)
-    .extend({ top: 20, bottom: 20, left: 20, right: 20, background: '#ffffff' })
-    .png()
-    .toBuffer();
   steps.push('border(20px)');
   const finalMeta = await sharp(out).metadata();
   const { channels } = await sharp(out).stats();
@@ -350,7 +536,7 @@ export async function preprocessMinimal(input: Buffer, mode: PreprocessMode = 'f
       .toBuffer();
   } catch (err) {
     if (err instanceof PreprocessError) throw err;
-    throw new PreprocessError('UNREADABLE_IMAGE', 'Could not read this image file — it may be corrupt. Please retake the photo.');
+    throw new PreprocessError('UNREADABLE_IMAGE', 'تعذّرت قراءة ملف الصورة — قد يكون تالفًا. صوّر البطاقة من جديد.');
   }
 }
 
@@ -379,7 +565,7 @@ export async function resizeOnlyImage(input: Buffer, mode: PreprocessMode = 'fas
       .toBuffer();
   } catch (err) {
     if (err instanceof PreprocessError) throw err;
-    throw new PreprocessError('UNREADABLE_IMAGE', 'Could not read this image file — it may be corrupt. Please retake the photo.');
+    throw new PreprocessError('UNREADABLE_IMAGE', 'تعذّرت قراءة ملف الصورة — قد يكون تالفًا. صوّر البطاقة من جديد.');
   }
 }
 
@@ -397,7 +583,7 @@ export async function cropMrzBand(input: Buffer): Promise<Buffer> {
     if (err instanceof PreprocessError) throw err;
     throw new PreprocessError(
       'UNREADABLE_IMAGE',
-      'Could not read this image file — it may be corrupt. Please retake the photo.'
+      'تعذّرت قراءة ملف الصورة — قد يكون تالفًا. صوّر البطاقة من جديد.'
     );
   }
 }
@@ -406,7 +592,7 @@ async function cropMrzBandInner(input: Buffer): Promise<Buffer> {
   const meta = await sharp(input).metadata();
   const w = meta.width || 0;
   const h = meta.height || 0;
-  if (!w || !h) throw new PreprocessError('UNREADABLE_IMAGE', 'Could not read image dimensions');
+  if (!w || !h) throw new PreprocessError('UNREADABLE_IMAGE', 'تعذّرت قراءة أبعاد الصورة — صوّر البطاقة من جديد.');
   const bandTop = Math.floor(h * 0.65);
   return await sharp(input)
     .rotate()
@@ -438,7 +624,7 @@ export async function cropIdStripBand(input: Buffer): Promise<Buffer> {
     const meta = await sharp(input).metadata();
     const w = meta.width || 0;
     const h = meta.height || 0;
-    if (!w || !h) throw new PreprocessError('UNREADABLE_IMAGE', 'Could not read image dimensions');
+    if (!w || !h) throw new PreprocessError('UNREADABLE_IMAGE', 'تعذّرت قراءة أبعاد الصورة — صوّر البطاقة من جديد.');
     const bandTop = Math.floor(h * 0.55);
     // NOTE: no .normalise() here, unlike cropMrzBand. The v9 evaluation
     // ran on raw grey crops; normalising darkens the card's guilloche
@@ -456,7 +642,7 @@ export async function cropIdStripBand(input: Buffer): Promise<Buffer> {
     if (err instanceof PreprocessError) throw err;
     throw new PreprocessError(
       'UNREADABLE_IMAGE',
-      'Could not read this image file — it may be corrupt. Please retake the photo.'
+      'تعذّرت قراءة ملف الصورة — قد يكون تالفًا. صوّر البطاقة من جديد.'
     );
   }
 }

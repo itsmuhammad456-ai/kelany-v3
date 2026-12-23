@@ -162,9 +162,25 @@ export async function checkFrame(image: Buffer): Promise<FrameCheckResult> {
   });
   try {
     const meta = await sharp(image).metadata();
-    const W = meta.width || 0;
-    const H = meta.height || 0;
+    let W = meta.width || 0;
+    let H = meta.height || 0;
     if (!W || !H) return fail('NO_CARD');
+    // Size bound (2026-12-23): a 12000x9000 snapshot took 11.2 s and
+    // 511 MB here (synthetic measurement) — the route's 8 s timeout
+    // fires but the work keeps burning behind it. Detection geometry
+    // is relative, so downscale oversized snapshots once; absurd pixel
+    // counts are NO_CARD, never a decode bomb.
+    if (W * H > 64_000_000) return fail('NO_CARD');
+    if (Math.max(W, H) > 2000) {
+      image = await sharp(image)
+        .rotate()
+        .resize({ width: 2000, height: 2000, fit: 'inside', kernel: 'lanczos3' })
+        .jpeg({ quality: 90 })
+        .toBuffer();
+      const m2 = await sharp(image).metadata();
+      W = m2.width || W;
+      H = m2.height || H;
+    }
     const quads = await detectDocumentQuads(image);
     const quad = quads[0] ?? null;
     let cardBrightness: number | null = null;

@@ -30,12 +30,12 @@ import {
   looksLikeMarriageCertificate,
   type MarriageCertificateFields
 } from './marriageCertificate.ts';
-import { preprocessImage, cropMrzBand, cropIdStripBand, resizeOnlyImage, preprocessMinimal, preprocessedLooksBlank, PreprocessError } from './ocrPreprocess.ts';
+import { preprocessImage, cropMrzBand, cropIdStripBand, resizeOnlyImage, preprocessMinimal, preprocessedLooksBlank, boundOcrInputSize, probeBlankImage, PreprocessError } from './ocrPreprocess.ts';
 import { detectAndFlatten, type DetectedQuad } from './cardDetect.ts';
 import { cropUnwarpedStrip, pickBetterDigitRead } from './unwarpedStrip.ts';
 import { locateMrzBand } from './mrzBand.ts';
 import { imageSharpnessScore, type ImageSharpness } from './imageSharpness.ts';
-import { readIdStrip, digitReadConfidence, dobPrefixFromDob, dobPrefixMatches, type DigitReadResult } from './digitReader.ts';
+import { readIdStrip, digitReadConfidence, dobPrefixFromDob, dobPrefixMatches, loadTemplateBank, type DigitReadResult } from './digitReader.ts';
 import {
   compoundPartsOf,
   isExactDictionaryWord,
@@ -1675,8 +1675,13 @@ export async function collectFrontZoneData(
   opts: { unwarpedStrip?: Buffer | null; ladderStrip?: Buffer | null; ladderStrip1x?: Buffer | null; lazyPhoto?: Buffer | null; multiCard?: boolean } = {}
 ): Promise<FrontZoneData> {
   const t0 = Date.now();
-  const strip = await cropIdStripBand(original);
-  const nameCrop = await cropZone(original, EGY_ID_FRONT_ZONES.name);
+  // Independent crops in parallel (speed track 2026-12-23): each crop is
+  // a full sharp decode of the card; serialising them paid that decode
+  // once per zone for no reason.
+  const [strip, nameCrop] = await Promise.all([
+    cropIdStripBand(original),
+    cropZone(original, EGY_ID_FRONT_ZONES.name)
+  ]);
   // Name-track (2026-12-05): on a multi-card photo also crop the top
   // card's name band — the standard zone lands on the address there.
   // Runs in parallel with the other recognitions; null on single cards.
@@ -1690,16 +1695,6 @@ export async function collectFrontZoneData(
   const isPortraitUnion = (flatMeta.height || 0) > (flatMeta.width || 0);
   const topNameCrop =
     opts.multiCard && isPortraitUnion ? await cropZone(original, EGY_ID_FRONT_TOP_NAME_ZONE) : null;
-  const [nameEngines, stripEngines, topNameEngines] = await Promise.all([
-    recognizeZoneWithBothEngines(nameCrop, 'name'),
-    recognizeZoneWithBothEngines(strip, 'strip'),
-    topNameCrop ? recognizeZoneWithBothEngines(topNameCrop, 'top-name') : Promise.resolve(null)
-  ]);
-  const engineFailures: string[] = [
-    ...nameEngines.failures,
-    ...stripEngines.failures,
-    ...(topNameEngines?.failures ?? [])
-  ];
   const summarize = (r: DigitReadResult): DigitReadSummary => ({
     number: r.number,
     confidence: digitReadConfidence(r),
@@ -1711,27 +1706,43 @@ export async function collectFrontZoneData(
     agree: r.agree,
     gateReason: r.gateReason
   });
-  let digitReadFlat: DigitReadSummary | null = null;
-  try {
-    digitReadFlat = summarize(await readIdStrip(strip));
-  } catch (err) {
-    const reason = (err as Error)?.message || String(err);
-    engineFailures.push(`digit-reader:strip: ${reason}`);
-    console.log(`[ocr] digit reader failed strip=flat reason=${reason}`);
-    digitReadFlat = null;
-  }
-  let digitReadUnwarped: DigitReadSummary | null = null;
-  const unwarpedAttempted = Boolean(opts.unwarpedStrip);
-  if (opts.unwarpedStrip) {
+  const readStripSafe = async (
+    buf: Buffer,
+    label: string
+  ): Promise<{ read: DigitReadSummary | null; failure: string | null }> => {
     try {
-      digitReadUnwarped = summarize(await readIdStrip(opts.unwarpedStrip));
+      return { read: summarize(await readIdStrip(buf)), failure: null };
     } catch (err) {
       const reason = (err as Error)?.message || String(err);
-      engineFailures.push(`digit-reader:unwarped: ${reason}`);
-      console.log(`[ocr] digit reader failed strip=unwarped reason=${reason}`);
-      digitReadUnwarped = null;
+      console.log(`[ocr] digit reader failed strip=${label} reason=${reason}`);
+      return { read: null, failure: `digit-reader:${label}: ${reason}` };
     }
-  }
+  };
+  // The template digit reader is independent of both zone engines (it
+  // reads the same strip pixels, no engine output feeds it), so it runs
+  // CONCURRENTLY with them instead of after them (speed track
+  // 2026-12-23): its ~0.2 s of JS/sharp work hides inside the engines'
+  // seconds. Same inputs, same gates, same result — only the wait
+  // changes. Flat + unwarped reads likewise overlap each other.
+  const unwarpedAttempted = Boolean(opts.unwarpedStrip);
+  const [nameEngines, stripEngines, topNameEngines, flatRead, unwarpedRead] = await Promise.all([
+    recognizeZoneWithBothEngines(nameCrop, 'name'),
+    recognizeZoneWithBothEngines(strip, 'strip'),
+    topNameCrop ? recognizeZoneWithBothEngines(topNameCrop, 'top-name') : Promise.resolve(null),
+    readStripSafe(strip, 'strip'),
+    opts.unwarpedStrip
+      ? readStripSafe(opts.unwarpedStrip, 'unwarped')
+      : Promise.resolve({ read: null, failure: null })
+  ]);
+  const engineFailures: string[] = [
+    ...nameEngines.failures,
+    ...stripEngines.failures,
+    ...(topNameEngines?.failures ?? []),
+    ...(flatRead.failure ? [flatRead.failure] : []),
+    ...(unwarpedRead.failure ? [unwarpedRead.failure] : [])
+  ];
+  const digitReadFlat = flatRead.read;
+  const digitReadUnwarped = unwarpedRead.read;
   const picked = pickBetterDigitRead(digitReadFlat, digitReadUnwarped);
   // Port track (2026-12-04): the Tesseract digit ladder runs ONLY when
   // the digit reader abstained — the merge ignores a ladder number
@@ -1740,7 +1751,15 @@ export async function collectFrontZoneData(
   // null and never changes the result.
   let digitLadder: DigitLadderResult | null = null;
   const ladderBuf = opts.ladderStrip ?? null;
-  const ladderAttempted = Boolean(ladderBuf) && !picked.read?.number;
+  // Rescue-stage budget (2026-12-23): the ladder is up to 8 sequential
+  // Tesseract recognitions and the lazy path more — on a pathological
+  // image (noise burned 29.8 s locally before this) they stack past any
+  // platform function timeout and the receptionist gets a dead request
+  // instead of an honest flagged result. Past the budget the number
+  // stays blank for manual entry; every gate is unchanged.
+  const rescueBudgetMs = Number(process.env.OCR_RESCUE_BUDGET_MS || 30_000);
+  const ladderAttempted =
+    Boolean(ladderBuf) && !picked.read?.number && Date.now() - t0 < rescueBudgetMs;
   if (ladderAttempted && ladderBuf) {
     try {
       digitLadder = await runDigitLadder(ladderBuf, opts.ladderStrip1x ?? null);
@@ -1759,7 +1778,8 @@ export async function collectFrontZoneData(
   // as null and never changes the result.
   let lazyNid: LazyNidResult | null = null;
   const lazyPhoto = opts.lazyPhoto ?? null;
-  const lazyNidAttempted = Boolean(lazyPhoto) && !picked.read?.number && !digitLadder?.number;
+  const lazyNidAttempted =
+    Boolean(lazyPhoto) && !picked.read?.number && !digitLadder?.number && Date.now() - t0 < rescueBudgetMs;
   if (lazyNidAttempted && lazyPhoto) {
     try {
       lazyNid = await runLazyNidPath(lazyPhoto);
@@ -3032,6 +3052,14 @@ export async function refocusOcrField(
   });
 
   const isBack = field === 'husbandName';
+  // Same input bound as the scan path (2026-12-23): a giant stored or
+  // uploaded image must not decode at full size inside detect/flatten.
+  try {
+    image = (await boundOcrInputSize(image)).buffer;
+  } catch (err) {
+    warnings.push(err instanceof PreprocessError ? err.message : 'تعذّرت قراءة الصورة — صوّر البطاقة من جديد.');
+    return emptyResult('none');
+  }
   const oriented = await orientedBuffer(image).catch(() => image);
   let base: Buffer = oriented;
   let zone: UserZone | null = null;
@@ -3231,7 +3259,82 @@ export function croppedFlattenApplies(quad: DetectedQuad | null): boolean {
   return !!quad && quad.areaFrac < CROPPED_FLATTEN_MAX_AREA_FRAC;
 }
 
+/**
+ * Scan-level concurrency bound (2026-12-23 adversarial track): the
+ * engine queues are bounded per job, but nothing bounded how many
+ * SCANS ran at once — each holds several full-size buffers and sharp
+ * pipelines, so a burst of uploads multiplies memory until the process
+ * dies (a single 200x20000 image already OOM-killed locally). At most
+ * OCR_MAX_CONCURRENT_SCANS (default 2) scans run; the rest wait in a
+ * bounded queue (OCR_SCAN_QUEUE_MAX, default 10) with a wait timeout,
+ * then fail as OCR_BUSY (route: 503, clear Arabic) instead of piling
+ * up. On Vercel this is per instance, which is exactly the memory
+ * domain that needs bounding.
+ */
+const MAX_CONCURRENT_SCANS = Math.max(1, Number(process.env.OCR_MAX_CONCURRENT_SCANS || 2));
+const SCAN_QUEUE_MAX = Math.max(0, Number(process.env.OCR_SCAN_QUEUE_MAX ?? 10));
+const SCAN_QUEUE_TIMEOUT_MS = Number(process.env.OCR_SCAN_QUEUE_TIMEOUT_MS || 90_000);
+let activeScans = 0;
+const scanWaiters: Array<() => void> = [];
+
+async function acquireScanSlot(): Promise<void> {
+  if (activeScans < MAX_CONCURRENT_SCANS) {
+    activeScans++;
+    return;
+  }
+  if (scanWaiters.length >= SCAN_QUEUE_MAX) {
+    throw new OcrEngineError('OCR_BUSY', 'Too many scans in progress — please retry in a moment');
+  }
+  await new Promise<void>((resolve, reject) => {
+    const waiter = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      const i = scanWaiters.indexOf(waiter);
+      if (i >= 0) scanWaiters.splice(i, 1);
+      reject(new OcrEngineError('OCR_BUSY', 'Scan queue wait timed out — please retry in a moment'));
+    }, SCAN_QUEUE_TIMEOUT_MS);
+    (timer as unknown as { unref?: () => void }).unref?.();
+    scanWaiters.push(waiter);
+  });
+  activeScans++;
+}
+
+function releaseScanSlot(): void {
+  activeScans = Math.max(0, activeScans - 1);
+  const next = scanWaiters.shift();
+  if (next) next();
+}
+
 export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}): Promise<OcrExtractionResult> {
+  await acquireScanSlot();
+  try {
+    return await runDocumentOcrInner(imagePath, opts);
+  } finally {
+    releaseScanSlot();
+  }
+}
+
+/**
+ * Warm every engine + the digit template bank in the background
+ * (2026-12-23): a cold instance's first scan otherwise pays Paddle
+ * session load + Tesseract worker spawn + bank parse inside the
+ * receptionist's wait (cold first scan measured 21.9 s vs ~13 s warm
+ * locally, synthetic). Fire-and-forget from server startup; each leg
+ * already swallows its own failure.
+ */
+export function warmOcrEngines(): void {
+  void getPaddleEngine().warmUp();
+  void getOcrPool().warmUp();
+  try {
+    loadTemplateBank();
+  } catch (err) {
+    console.warn(`[ocr] digit bank warm-up failed: ${(err as Error).message}`);
+  }
+}
+
+async function runDocumentOcrInner(imagePath: string, opts: ScanOptions = {}): Promise<OcrExtractionResult> {
   if (!fs.existsSync(imagePath)) {
     throw new Error(`OCR image file not found: ${imagePath}`);
   }
@@ -3246,7 +3349,7 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   // header — the header evidence for classification lives in the
   // whole photo. `fullPhoto` is a reference to the same buffer, never
   // mutated (reassignment does not mutate).
-  const fullPhoto: Buffer = original;
+  let fullPhoto: Buffer = original;
   // Every whole-page text the pipeline produces, for the classifier's
   // signal pool (first pass + retry candidates + CJK re-run). Free
   // evidence — these recognitions already ran.
@@ -3266,18 +3369,75 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
     );
   }
 
+  // Input-size bound + blank fast path (2026-12-23 adversarial track,
+  // synthetic measurements): a 12000x9000 white JPEG (634 KB) took
+  // 61.7 s / 737 MB peak, a 20000x200 strip 71.9 s, a 200x20000 strip
+  // OOM-KILLED the process, and a plain white/black 1600x1000 frame
+  // burned 16.7-17.7 s of engine time to return 0%. Bound the
+  // dimensions before any pixel loop or engine decode (downscale once
+  // to a 4000 px long edge — nothing downstream reads more; reject
+  // >64 MP / <600 px / <40 px short edge with clear Arabic), and
+  // return an honest empty result immediately for a solid frame.
+  const bounded = await boundOcrInputSize(original);
+  if (bounded.resized) {
+    original = bounded.buffer;
+    fullPhoto = bounded.buffer;
+    console.log(`[ocr] oversized upload downscaled to ${bounded.width}x${bounded.height} before scan`);
+  }
+  const blankProbe = await probeBlankImage(original);
+  if (blankProbe.blank) {
+    const parsed = parseArabicOrEnglishIdText('', [], 0, { side: opts.side, templateId: opts.templateId });
+    parsed.warnings.push('الصورة فارغة أو بلون واحد — صوّر البطاقة داخل الإطار بإضاءة جيدة وحاول تاني.');
+    parsed.requiresHumanReview = true;
+    parsed.processingMs = Date.now() - started;
+    parsed.preprocessingSteps = ['blank-fast-path'];
+    parsed.diagnostics = {
+      version: APP_VERSION,
+      langPathSource: 'bundled',
+      langPath: null,
+      langFiles: [],
+      preprocessed: {
+        width: bounded.width,
+        height: bounded.height,
+        mean: blankProbe.mean,
+        stddev: blankProbe.stddev,
+        angleCorrected: 0,
+        steps: ['blank-fast-path']
+      },
+      firstPassChars: 0,
+      retry: 'none',
+      retryChars: null,
+      retryVariants: [],
+      retryWinner: 'first',
+      cardDetect: { applied: false, quads: 0, quadAreaFrac: null, multiCard: false },
+      cropped,
+      mrzBandMethod: null,
+      digitStrip: undefined,
+      union: undefined,
+      engineFailures: undefined,
+      templateClassification: parsed.templateClassification,
+      templateClassMs: null,
+      preprocessedBlank: true,
+      rawTextLen: 0,
+      fieldsFilled: 0,
+      overallConfidence: 0,
+      processingMs: parsed.processingMs
+    };
+    console.log(`[ocr] blank image fast path ${parsed.processingMs}ms mean=${blankProbe.mean} stddev=${blankProbe.stddev}`);
+    return parsed;
+  }
+
   // Sharpness diagnostic (track 3): Laplacian variance of the original
   // photo. Never blocks the scan — a soft photo only earns a
   // 'retake the photo' hint in the response (warning push near the end
   // of this function). Computed once, up front, on the unflattened
   // original (flattening would resample it). A diagnostic failure is
-  // never a scan failure.
-  let sharpness: ImageSharpness | null = null;
-  try {
-    sharpness = await imageSharpnessScore(original);
-  } catch {
-    sharpness = null;
-  }
+  // never a scan failure. Started as a promise and awaited near the
+  // end (2026-12-23): it is pure diagnostic, so its decode + JS loop
+  // overlaps card detection instead of serialising in front of it.
+  const sharpnessPromise: Promise<ImageSharpness | null> = opts.zones
+    ? Promise.resolve(null)
+    : imageSharpnessScore(original).catch(() => null);
 
   // Manual-zones mode (zones track, 2026-12-06): the receptionist drew
   // the name + number boxes (or the husband-name box on the back) — read
@@ -3444,8 +3604,11 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   // card itself (collectFrontZoneData).
   if (!cropped) {
     try {
-      ladderStripBuf = await cropBottomStripOriginal(photoBeforeFlatten);
-      ladderStrip1xBuf = await cropBottomStripOriginal(photoBeforeFlatten, null);
+      // Independent crops of the same photo — parallel (2026-12-23).
+      [ladderStripBuf, ladderStrip1xBuf] = await Promise.all([
+        cropBottomStripOriginal(photoBeforeFlatten),
+        cropBottomStripOriginal(photoBeforeFlatten, null)
+      ]);
     } catch (err) {
       console.log(`[ocr] ladder strip crop failed, ladder skipped: ${(err as Error).message}`);
       ladderStripBuf = null;
@@ -3710,7 +3873,18 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   // when a confident page simply never read its MRZ (the Paddle
   // blind spot), so the gate is "already proven", not "low conf".
   const mrzAlreadyProven = parsed.mrz?.allChecksOk === true && parsed.overallConfidence >= 90;
-  if ((looksLikePassport || mrzNeedsRetry || paddleMrzBlindSpot) && !mrzAlreadyProven) {
+  // Egyptian ID / marriage templates have no MRZ by construction
+  // (2026-12-23): a spurious pseudo-MRZ line from the digit strip used
+  // to trigger the whole band-locate + Tesseract crop pass on plain ID
+  // scans (measured on the synthetic guide-crop and back fixtures —
+  // mrzBand=det on both, seconds burned, nothing mergeable). Only an
+  // explicit passport request overrides the template evidence.
+  const mrzFreeTemplate =
+    (parsed.template === 'EGY_ID_FRONT' ||
+      parsed.template === 'EGY_ID_BACK' ||
+      parsed.template === 'MARRIAGE_CERT') &&
+    opts.documentType !== 'PASSPORT';
+  if ((looksLikePassport || mrzNeedsRetry || paddleMrzBlindSpot) && !mrzAlreadyProven && !mrzFreeTemplate) {
     try {
       // MRZ band detection (structural fix 2026-12-04): on tilted
       // phone photos the MRZ strip was found in 1/11 only — the
@@ -3928,6 +4102,7 @@ export async function runDocumentOcr(imagePath: string, opts: ScanOptions = {}):
   // Sharpness hint (track 3): diagnostic only — never a failure, never
   // a block. The receptionist sees it in the modal's warnings and can
   // retake the photo when the fields came back thin.
+  const sharpness = await sharpnessPromise;
   if (sharpness?.ok && sharpness.tooSoft) {
     parsed.warnings.push(
       `الصورة غير حادة (حدة Laplacian ${sharpness.laplacianVar}، الحد 25) — أعد التصوير بإضاءة أفضل وثبّت الهاتف إن أمكن؛ الحقول قد تكون ناقصة.`

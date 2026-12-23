@@ -871,8 +871,29 @@ export class PaddleOcrEngine {
     }
     let dw = Math.round(img.width * ratio);
     let dh = Math.round(img.height * ratio);
-    dw = Math.round(dw / 32) * 32;
-    dh = Math.round(dh / 32) * 32;
+    // Det-input cap (speed track 2026-12-23): limit_type 'min' only ever
+    // UPSCALES, so a wide zone crop explodes the det tensor — the number
+    // strip (1600x450) became 2624x736 and a 1600x300 name crop 3920x736
+    // (measured 5.2 s for that one recognition locally, slower than the
+    // whole card). DBNet boxes are scaled back to image coordinates in
+    // dbPostProcess, and zone text is tens of pixels tall, so capping
+    // the det long side at 1600 keeps glyphs far above the model's
+    // working size while bounding tensor area. OCR_PADDLE_DET_MAX_SIDE=0
+    // restores the uncapped RapidOCR shape exactly.
+    const detMaxSide = Number(process.env.OCR_PADDLE_DET_MAX_SIDE ?? 1600);
+    // Aspect gate: only wide/tall zone crops get capped. Whole-card and
+    // whole-photo detection keep the exact RapidOCR tensor shape — a
+    // capped photo detection fragmented one synthetic card into 3 quads
+    // (false multi-card warning), while zone crops (aspect >= ~2.9)
+    // are where the tensor actually explodes.
+    const detAspect = Math.max(dw, dh) / Math.max(1, Math.min(dw, dh));
+    if (detMaxSide > 0 && detAspect > 2.2 && Math.max(dw, dh) > detMaxSide) {
+      const capRatio = detMaxSide / Math.max(dw, dh);
+      dw = Math.round(dw * capRatio);
+      dh = Math.round(dh * capRatio);
+    }
+    dw = Math.max(32, Math.round(dw / 32) * 32);
+    dh = Math.max(32, Math.round(dh / 32) * 32);
     if (dw <= 0 || dh <= 0) return [];
     const resized = bilinearResize(img, dw, dh);
     const input = new Float32Array(3 * dh * dw);
@@ -1055,6 +1076,19 @@ export class PaddleOcrEngine {
     // Keep the chain alive for the next job even if this one rejects.
     this.tail = run.catch(() => undefined);
     return run;
+  }
+
+  /**
+   * Load the ONNX sessions now (warm-up): the first scan on a cold
+   * instance otherwise pays model load inside the receptionist's wait.
+   * Fire-and-forget from server startup; never throws to the caller.
+   */
+  async warmUp(): Promise<void> {
+    try {
+      await this.loadSessions();
+    } catch (err) {
+      console.warn(`[ocr] paddle warm-up failed (first scan will retry): ${(err as Error).message}`);
+    }
   }
 
   async shutdown(): Promise<void> {

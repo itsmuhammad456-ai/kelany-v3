@@ -240,6 +240,27 @@ export class OcrWorkerPool {
     return run;
   }
 
+  /**
+   * Spawn the first worker now (warm-up) so the first scan on a cold
+   * instance does not pay worker + language-data load inside the
+   * receptionist's wait. Serialised on the slot's own tail so a real
+   * job queued behind it simply waits for the same worker. Never
+   * throws to the caller.
+   */
+  async warmUp(): Promise<void> {
+    const slot = this.slots[0];
+    if (!slot || slot.worker) return;
+    const run = slot.tail.then(async () => {
+      try {
+        await this.ensureWorker(slot, LANGUAGE_SETS.core.langs, 'core');
+      } catch (err) {
+        console.warn(`[ocr] tesseract warm-up failed (first scan will retry): ${(err as Error).message}`);
+      }
+    });
+    slot.tail = run.catch(() => undefined);
+    await run;
+  }
+
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
     if (this.idleTimer) {

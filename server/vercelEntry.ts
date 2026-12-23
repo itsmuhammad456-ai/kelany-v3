@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Express } from 'express';
 import { createApp, createAppAsync } from './index.ts';
+import { warmOcrEngines } from './services/ocrService.ts';
 
 /**
  * Vercel serverless entry (batch 1 of the Vercel adaptation).
@@ -40,6 +41,11 @@ let appPromise: Promise<Express> | null = null;
 
 function getApp(): Promise<Express> {
   if (!appPromise) {
+    // OCR warm-up (2026-12-23): on a cold instance, load the OCR
+    // engines in the background alongside DB init so the first scan
+    // does not pay model/worker load inside its wait. Fire-and-forget;
+    // a warm-up failure is logged and the first scan retries lazily.
+    warmOcrEngines();
     appPromise = (async () => {
       if (process.env.DATABASE_URL) {
         return createAppAsync();
