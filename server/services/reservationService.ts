@@ -27,11 +27,11 @@ export class ReservationError extends Error {
 
 export function validateDateRange(checkInDate: string, checkOutDate: string): number {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(checkInDate) || !/^\d{4}-\d{2}-\d{2}$/.test(checkOutDate)) {
-    throw new ReservationError('INVALID_DATES', 'Dates must be in YYYY-MM-DD format');
+    throw new ReservationError('INVALID_DATES', 'التواريخ يجب أن تكون بصيغة سنة-شهر-يوم');
   }
   const nights = diffDaysISO(checkInDate, checkOutDate);
   if (nights <= 0) {
-    throw new ReservationError('INVALID_DATE_RANGE', 'Check-out date must be after check-in date');
+    throw new ReservationError('INVALID_DATE_RANGE', 'تاريخ المغادرة يجب أن يكون بعد تاريخ الوصول');
   }
   return nights;
 }
@@ -1291,7 +1291,7 @@ export async function createBooking(
   }
 ) {
   if (!params.stays || params.stays.length === 0) {
-    throw new ReservationError('STAYS_REQUIRED', 'At least one room stay is required');
+    throw new ReservationError('STAYS_REQUIRED', 'يلزم اختيار غرفة واحدة على الأقل');
   }
   const bookingStatus = normalizeBookingStatusInput(params.status);
 
@@ -1430,7 +1430,7 @@ export async function createBooking(
   // (the field is hidden for direct bookings — design §7.7).
   const bookingChannel = params.channelId ? await getChannelById(db, params.propertyId, params.channelId) : undefined;
   if (params.channelId && !bookingChannel) {
-    throw new ReservationError('CHANNEL_NOT_FOUND', 'Channel not found', 404);
+    throw new ReservationError('CHANNEL_NOT_FOUND', 'القناة غير موجودة', 404);
   }
   const bookingCollectionMode: 'CHANNEL_COLLECTED' | 'PROPERTY_COLLECTED' = bookingChannel
     ? params.collectionMode || bookingChannel.default_collection_mode
@@ -1600,8 +1600,9 @@ export async function createBooking(
     // × channel nightly rate (ex-tax room rate); commission at the channel's
     // settings rate, snapshotted so a later settings change never rewrites
     // history. Extension stays are DIRECT (channel null, property-collected).
-    const stayCollectionMode: 'CHANNEL_COLLECTED' | 'PROPERTY_COLLECTED' = st.collectionMode
-      || (stayChannelId ? bookingCollectionMode : 'PROPERTY_COLLECTED');
+    const extensionPre = st.extensionOfStayId || (st.extensionOfStayIndex !== undefined && st.extensionOfStayIndex !== null);
+    const stayCollectionMode: 'CHANNEL_COLLECTED' | 'PROPERTY_COLLECTED' = extensionPre ? 'PROPERTY_COLLECTED' : (st.collectionMode
+      || (stayChannelId ? bookingCollectionMode : 'PROPERTY_COLLECTED'));
     const extensionOfStayId = st.extensionOfStayId
       ? Number(st.extensionOfStayId)
       : st.extensionOfStayIndex !== undefined && st.extensionOfStayIndex !== null
@@ -2376,7 +2377,7 @@ async function updateStayCore(db: Db, params: StayUpdateInput) {
     )
     .get(params.stayId, params.propertyId) as StayRow | undefined;
 
-  if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'Stay not found', 404);
+  if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'الإقامة غير موجودة — حدّث الصفحة', 404);
   if (stay.status === 'CANCELLED' || stay.status === 'CHECKED_OUT') {
     throw new ReservationError('STAY_CLOSED', `Cannot modify stay in ${stay.status} status`, 409);
   }
@@ -2897,7 +2898,7 @@ export async function applyApprovedRateChange(
         booking_suite_mode: string;
       }
     | undefined;
-  if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'Stay not found', 404);
+  if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'الإقامة غير موجودة — حدّث الصفحة', 404);
   if (stay.status === 'CANCELLED' || stay.status === 'CHECKED_OUT' || stay.status === 'NO_SHOW') {
     throw new ReservationError('STAY_CLOSED', `Cannot change the rate of a stay in ${stay.status} status`, 409);
   }
@@ -3370,7 +3371,7 @@ export async function checkInStay(
     )
     .get(stayId, propertyId) as CheckInStayRow | undefined;
 
-  if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'Stay not found', 404);
+  if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'الإقامة غير موجودة — حدّث الصفحة', 404);
   if (stay.status === 'TENTATIVE') {
     throw new ReservationError(
       'BOOKING_TENTATIVE',
@@ -3426,7 +3427,7 @@ export async function checkInStay(
     if (opts?.forceClean) {
       const perms = user.permissions || [];
       if (!perms.includes('housekeeping.operate') || !perms.includes('reservations.edit')) {
-        throw new ReservationError('CLEAN_OVERRIDE_DENIED', 'Only a manager (housekeeping.operate + reservations.edit) can force check-in into a dirty room', 403);
+        throw new ReservationError('CLEAN_OVERRIDE_DENIED', 'تسجيل الوصول في غرفة غير نظيفة للمدير فقط', 403);
       }
       await writeArabicAuditLog(db, {
         propertyId,
@@ -3627,9 +3628,9 @@ export async function checkOutStay(
     )
     .get(stayId, propertyId) as CheckOutStayRow | undefined;
 
-  if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'Stay not found', 404);
+  if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'الإقامة غير موجودة — حدّث الصفحة', 404);
   if (stay.status !== 'CHECKED_IN') {
-    throw new ReservationError('INVALID_CHECKOUT', `Cannot check out stay with status ${stay.status}`, 409);
+    throw new ReservationError('INVALID_CHECKOUT', 'لا يمكن تسجيل مغادرة إقامة ليست مقيمة حاليًا', 409);
   }
 
   // P0 (Track 1): a guest must never leave with a REAL balance due.
@@ -3647,7 +3648,7 @@ export async function checkOutStay(
     if (!opts?.forceWithBalance) {
       throw new ReservationError(
         'CHECKOUT_BALANCE_DUE',
-        `Cannot check out ${stay.booking_number} (room ${stay.room_number}) with balance due ${roundMoney(checkoutFinPre.guestDue)} ${checkoutFinPre.currency} of total ${roundMoney(checkoutFinPre.totalAmount || 0)} ${checkoutFinPre.currency} — collect the payment first`,
+        `لا يمكن مغادرة الحجز ${stay.booking_number} (غرفة ${stay.room_number}) وعليه متبقٍ ${roundMoney(checkoutFinPre.guestDue)} ${checkoutFinPre.currency} — حصّل المتبقي أولاً`,
         409
       );
     }
@@ -3655,13 +3656,13 @@ export async function checkOutStay(
     if (!managerRoles.has(user.roleCode)) {
       throw new ReservationError(
         'CHECKOUT_OVERRIDE_DENIED',
-        'Only a manager (Hotel Manager / Front Desk Manager) can check out a guest with a balance due',
+        'المغادرة برصيد مستحق للمدير فقط',
         403
       );
     }
     const overrideReason = (opts.overrideReason || '').trim();
     if (!overrideReason) {
-      throw new ReservationError('CHECKOUT_OVERRIDE_REASON_REQUIRED', 'A reason is required to check out with a balance due', 400);
+      throw new ReservationError('CHECKOUT_OVERRIDE_REASON_REQUIRED', 'سبب المغادرة برصيد مستحق مطلوب', 400);
     }
     await writeArabicAuditLog(db, {
       propertyId,
@@ -3829,12 +3830,12 @@ export async function getPolicyCancellationFee(db: Db, propertyId: number, stayI
       }
     | undefined;
 
-  if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'Stay not found', 404);
+  if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'الإقامة غير موجودة — حدّث الصفحة', 404);
   if (stay.status === 'CHECKED_IN' || stay.status === 'CHECKED_OUT') {
     throw new ReservationError('CANNOT_CANCEL', `Cannot cancel stay in ${stay.status} status`, 409);
   }
   if (stay.status === 'CANCELLED') {
-    throw new ReservationError('ALREADY_CANCELLED', 'Stay is already cancelled', 409);
+    throw new ReservationError('ALREADY_CANCELLED', 'الإقامة ملغاة بالفعل', 409);
   }
 
   const suiteSiblings =
@@ -3904,12 +3905,12 @@ export async function cancelStay(
       }
     | undefined;
 
-  if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'Stay not found', 404);
+  if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'الإقامة غير موجودة — حدّث الصفحة', 404);
   if (stay.status === 'CHECKED_IN' || stay.status === 'CHECKED_OUT') {
     throw new ReservationError('CANNOT_CANCEL', `Cannot cancel stay in ${stay.status} status`, 409);
   }
   if (stay.status === 'CANCELLED') {
-    throw new ReservationError('ALREADY_CANCELLED', 'Stay is already cancelled', 409);
+    throw new ReservationError('ALREADY_CANCELLED', 'الإقامة ملغاة بالفعل', 409);
   }
 
   // Channel cancellation commission (design §7.4 rule 4): the treatment is
@@ -4153,9 +4154,9 @@ export async function markStayNoShow(
       }
     | undefined;
 
-  if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'Stay not found', 404);
+  if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'الإقامة غير موجودة — حدّث الصفحة', 404);
   if (stay.status === 'NO_SHOW') {
-    throw new ReservationError('ALREADY_NO_SHOW', 'Stay is already marked as no-show', 409);
+    throw new ReservationError('ALREADY_NO_SHOW', 'الإقامة مسجلة عدم حضور بالفعل', 409);
   }
   // TENTATIVE no-shows exactly like CONFIRMED (same fee policy).
   if (stay.status !== 'CONFIRMED' && stay.status !== 'TENTATIVE') {
@@ -4533,7 +4534,7 @@ export async function getGroupFinancialSummary(db: Db, propertyId: number, group
   const group = await db
     .prepare('SELECT id, group_code, group_name, status FROM booking_groups WHERE id = ? AND property_id = ?')
     .get(groupId, propertyId) as { id: number; group_code: string; group_name: string; status: string } | undefined;
-  if (!group) throw new ReservationError('GROUP_NOT_FOUND', 'Group not found', 404);
+  if (!group) throw new ReservationError('GROUP_NOT_FOUND', 'المجموعة غير موجودة', 404);
   const base = await getBaseCurrency(db, propertyId);
 
   const bookingRows = await db
@@ -4647,7 +4648,7 @@ export interface BulkStayResult {
  */
 export async function bulkGroupCheckIn(db: Db, propertyId: number, groupId: number, user: AuthUser): Promise<{ results: BulkStayResult[]; checkedIn: number; failed: number }> {
   const group = await db.prepare('SELECT id FROM booking_groups WHERE id = ? AND property_id = ?').get(groupId, propertyId);
-  if (!group) throw new ReservationError('GROUP_NOT_FOUND', 'Group not found', 404);
+  if (!group) throw new ReservationError('GROUP_NOT_FOUND', 'المجموعة غير موجودة', 404);
   const stays = await db
     .prepare(
       `SELECT s.id AS stay_id, s.booking_id, bk.booking_number, r.room_number
@@ -4686,7 +4687,7 @@ export async function bulkGroupCheckIn(db: Db, propertyId: number, groupId: numb
  */
 export async function bulkGroupCheckOut(db: Db, propertyId: number, groupId: number, user: AuthUser): Promise<{ results: BulkStayResult[]; checkedOut: number; failed: number }> {
   const group = await db.prepare('SELECT id FROM booking_groups WHERE id = ? AND property_id = ?').get(groupId, propertyId);
-  if (!group) throw new ReservationError('GROUP_NOT_FOUND', 'Group not found', 404);
+  if (!group) throw new ReservationError('GROUP_NOT_FOUND', 'المجموعة غير موجودة', 404);
   const stays = await db
     .prepare(
       `SELECT s.id AS stay_id, s.booking_id, bk.booking_number, r.room_number
@@ -4724,7 +4725,7 @@ export async function bulkGroupCheckOut(db: Db, propertyId: number, groupId: num
  */
 export async function cancelGroup(db: Db, propertyId: number, groupId: number, user: AuthUser, reason?: string): Promise<{ results: BulkStayResult[]; cancelled: number; skipped: number }> {
   const group = await db.prepare('SELECT id FROM booking_groups WHERE id = ? AND property_id = ?').get(groupId, propertyId);
-  if (!group) throw new ReservationError('GROUP_NOT_FOUND', 'Group not found', 404);
+  if (!group) throw new ReservationError('GROUP_NOT_FOUND', 'المجموعة غير موجودة', 404);
   const stays = await db
     .prepare(
       `SELECT s.id AS stay_id, s.booking_id, bk.booking_number, r.room_number, s.status
@@ -6129,7 +6130,7 @@ export async function updateBooking(
         pay_later_note: string;
       }
     | undefined;
-  if (!booking) throw new ReservationError('BOOKING_NOT_FOUND', 'Booking not found', 404);
+  if (!booking) throw new ReservationError('BOOKING_NOT_FOUND', 'الحجز غير موجود — حدّث الصفحة', 404);
 
   const currency = params.currency ? params.currency.toUpperCase() : booking.currency;
   // A currency change re-prices every stay from base rates at the new
@@ -6155,7 +6156,7 @@ export async function updateBooking(
     for (const entry of params.stays) {
       if (entry.id) {
         const old = staysById.get(entry.id);
-        if (!old) throw new ReservationError('STAY_NOT_FOUND', 'Stay not found', 404);
+        if (!old) throw new ReservationError('STAY_NOT_FOUND', 'الإقامة غير موجودة — حدّث الصفحة', 404);
         const hdBefore = entry.halfDayBefore ?? modeFlags?.before;
         const hdAfter = entry.halfDayAfter ?? modeFlags?.after;
         if (
@@ -6713,8 +6714,12 @@ export async function updateBooking(
         // on a channel booking — its nights never enter the channel
         // statement and carry no commission.
         const newStayChannelId = entry.channelId !== undefined ? entry.channelId : (booking as { channel_id?: number | null }).channel_id ?? null;
-        const newStayMode: 'CHANNEL_COLLECTED' | 'PROPERTY_COLLECTED' = entry.collectionMode
-          || (newStayChannelId ? ((booking as { collection_mode?: string }).collection_mode as 'CHANNEL_COLLECTED' | 'PROPERTY_COLLECTED' || 'CHANNEL_COLLECTED') : 'PROPERTY_COLLECTED');
+        if (entry.extensionOfStayId) {
+          const parent = await db.prepare('SELECT id FROM stays WHERE id=? AND booking_id=? AND property_id=?').get(Number(entry.extensionOfStayId), params.bookingId, pid);
+          if (!parent) throw new ReservationError('EXTENSION_PARENT_MISMATCH', 'إقامة التمديد الأصلية لا تخص هذا الحجز', 409);
+        }
+        const newStayMode: 'CHANNEL_COLLECTED' | 'PROPERTY_COLLECTED' = entry.extensionOfStayId ? 'PROPERTY_COLLECTED' : (entry.collectionMode
+          || (newStayChannelId ? ((booking as { collection_mode?: string }).collection_mode as 'CHANNEL_COLLECTED' | 'PROPERTY_COLLECTED' || 'CHANNEL_COLLECTED') : 'PROPERTY_COLLECTED'));
         const newStayIsChannel = Boolean(newStayChannelId) && newStayMode === 'CHANNEL_COLLECTED' && !entry.extensionOfStayId;
         const newStayChannel = newStayChannelId ? await getChannelById(db, pid, newStayChannelId) : undefined;
         const newStayMoney = newStayIsChannel && newStayChannel
@@ -6929,7 +6934,7 @@ export async function previewBookingEdit(
         half_day_mode: string;
       }
     | undefined;
-  if (!booking) throw new ReservationError('BOOKING_NOT_FOUND', 'Booking not found', 404);
+  if (!booking) throw new ReservationError('BOOKING_NOT_FOUND', 'الحجز غير موجود — حدّث الصفحة', 404);
 
   const oldFinancials = await getBookingFinancialSummary(db, params.bookingId);
   const currency = params.currency ? params.currency.toUpperCase() : booking.currency;
@@ -7033,7 +7038,7 @@ export async function previewBookingEdit(
 
   for (const entry of targetEntries) {
     const old = entry.id ? staysById.get(entry.id) : undefined;
-    if (entry.id && !old) throw new ReservationError('STAY_NOT_FOUND', 'Stay not found', 404);
+    if (entry.id && !old) throw new ReservationError('STAY_NOT_FOUND', 'الإقامة غير موجودة — حدّث الصفحة', 404);
     const roomId = entry.roomId ?? old?.room_id;
     const checkIn = entry.checkInDate ?? old?.check_in_date;
     const checkOut = entry.checkOutDate ?? old?.check_out_date;
