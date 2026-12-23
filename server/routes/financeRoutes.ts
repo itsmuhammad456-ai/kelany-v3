@@ -121,10 +121,29 @@ export async function resolvePaymentFx(
 ): Promise<ResolvedFx> {
   const base = await getBaseCurrency(db, propertyId);
   const currency = String(body.currency || base).toUpperCase();
-  const originalAmount = roundMoney(Number(body.originalAmount ?? body.amount ?? 0));
-  if (!(originalAmount > 0)) {
+  // Strict amount parsing (track B 2026-12-23): Number(true)=1 and
+  // Number([100])=100 used to record payments; 1e308 overflowed to
+  // Infinity and stored NULL. Only a plain decimal number/string,
+  // at most 2 decimals (piastre), within a sane hotel bound.
+  const rawAmount = body.originalAmount ?? body.amount;
+  const amountText = typeof rawAmount === 'string'
+    ? rawAmount.trim().replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d))).replace('٫', '.')
+    : rawAmount;
+  if ((typeof amountText !== 'number' && typeof amountText !== 'string') ||
+      (typeof amountText === 'string' && !/^[+-]?\d+(\.\d+)?$/.test(amountText))) {
+    throw new AccountingError('INVALID_AMOUNT', 'مبلغ الدفعة يجب أن يكون رقمًا صحيحًا أكبر من صفر — راجع المبلغ');
+  }
+  const parsedAmount = Number(amountText);
+  if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
     throw new AccountingError('INVALID_AMOUNT', 'مبلغ الدفعة يجب أن يكون أكبر من صفر');
   }
+  if (parsedAmount > 10_000_000) {
+    throw new AccountingError('INVALID_AMOUNT', 'مبلغ الدفعة أكبر من الحد المنطقي (10,000,000) — راجع الأصفار، ولو المبلغ صحيح فعلًا قسّمه أو راجع الإدارة');
+  }
+  if (Math.abs(parsedAmount * 100 - Math.round(parsedAmount * 100)) > 1e-6) {
+    throw new AccountingError('INVALID_AMOUNT', 'المبلغ لا يقبل كسورًا أصغر من قرش — اكتبه بمنزلتين عشريتين كحد أقصى (مثال: 100.50)');
+  }
+  const originalAmount = roundMoney(parsedAmount);
 
   // The booking's currency decides what the payment is worth against the
   // due: a payment is NEVER subtracted 1:1 from a due in another currency.
@@ -274,6 +293,9 @@ export type CreatePaymentInput = {
 export async function createPaymentRecord(db: Db, input: CreatePaymentInput) {
   const { propertyId: pid, user, body: b, fx } = input;
   const amount = fx.accountingAmount;
+  if (!Number.isFinite(amount) || amount <= 0 || amount > 10_000_000 || !Number.isFinite(fx.bookingAmount)) {
+    throw new AccountingError('INVALID_AMOUNT', 'قيمة الدفعة بعد التحويل غير منطقية — راجع المبلغ وسعر الصرف');
+  }
   // NOTE: the customer change (tendered above the due, e.g. 200 on a
   // 190 bill = 10) is NEVER stored: it is a momentary hint for the
   // cashier inside the payment window only (and on the printed
@@ -282,7 +304,7 @@ export async function createPaymentRecord(db: Db, input: CreatePaymentInput) {
   // field. Migration 020 dropped the change_amount column 019 added.
   const direction = String(b.direction || 'INBOUND');
   if (!['INBOUND', 'OUTBOUND', 'REFUND'].includes(direction)) {
-    throw new AccountingError('INVALID_DIRECTION', 'اتجاه الدفعة غير صالح');
+    throw new AccountingError('INVALID_DIRECTION', 'اتجاه الدفعة غير صحيح');
   }
   // The user picks a CONTAINER, never a cash box: the box is derived
   // from the container (primary_box_id) — except booking payments,
@@ -439,7 +461,10 @@ export async function createPaymentRecord(db: Db, input: CreatePaymentInput) {
       fx.originalAmount,
       fx.exchangeRate,
       fx.exchangeRateSource,
-      fx.exchangeRateAt,
+      // '' is not a timestamptz: base-currency payments carry no FX
+      // timestamp and Postgres rejects '' (22007) — every EGP
+      // payment 500'd on PG (track E stress 2026-12-23). NULL it.
+      fx.exchangeRateAt || null,
       fx.exchangeRateStale,
       fx.manualRateOverride,
       fx.bookingAmount,
@@ -1102,7 +1127,10 @@ financeRouter.get('/approvals', requireAuth, requirePermission('approvals.view')
        LEFT JOIN guests g ON g.id = ar.guest_id
        LEFT JOIN bookings bk ON bk.id = ar.booking_id
        LEFT JOIN cash_boxes cb ON cb.id = ar.cash_box_id
-       LEFT JOIN payments p ON CAST(p.id AS TEXT) = ar.entity_id AND ar.entity_type = 'PAYMENT'
+       -- CAST(p.id AS TEXT) forced a full payments scan per row
+       -- (785ms at 5.3k payments, track E); cast the text side
+       -- to the PK type instead so the join uses the PK index.
+       LEFT JOIN payments p ON p.id = CASE WHEN ar.entity_type = 'PAYMENT' THEN CAST(ar.entity_id AS INTEGER) END
        LEFT JOIN cash_containers cc ON cc.id = p.container_id
        WHERE ${where.join(' AND ')}
        ORDER BY CASE WHEN ar.status = 'PENDING_APPROVAL' THEN 0 ELSE 1 END, ar.requested_at DESC LIMIT 150`
@@ -1140,20 +1168,34 @@ financeRouter.get('/approvals', requireAuth, requirePermission('approvals.view')
     }
   }
 
-  const enriched = await Promise.all(rows.map(async (r) => ({
+  // Decisions for the whole page in ONE query (was one query per
+  // row — 150 round trips; track E big-data: 0.4-1.6s at only 354
+  // approvals on SQLite, worse over the PG pool).
+  const decisionsByApproval = new Map<number, unknown[]>();
+  if (rows.length > 0) {
+    const decRows = await db
+      .prepare(
+        `SELECT ad.*, u.full_name AS decider_name FROM approval_decisions ad
+         JOIN users u ON u.id = ad.decided_by
+         WHERE ad.approval_request_id IN (${rows.map(() => '?').join(',')})
+         ORDER BY ad.approval_request_id ASC, ad.level ASC`
+      )
+      .all(...rows.map((r) => r.id)) as Array<{ approval_request_id: number }>;
+    for (const d of decRows) {
+      const list = decisionsByApproval.get(Number(d.approval_request_id)) || [];
+      list.push(d);
+      decisionsByApproval.set(Number(d.approval_request_id), list);
+    }
+  }
+  const enriched = rows.map((r) => ({
     ...r,
     // §8: reversed_amount is the request amount once it is REVERSED;
     // method_display resolves WALLET + INSTAPAY-kind to INSTAPAY.
     reversed_amount: r.status === 'REVERSED' ? r.amount : undefined,
     method_display: displayKeyFor(r.payment_method, r.container_kind ?? null),
     last_correction: corrections.get(r.id),
-    decisions: await db
-      .prepare(
-        `SELECT ad.*, u.full_name AS decider_name FROM approval_decisions ad
-         JOIN users u ON u.id = ad.decided_by WHERE ad.approval_request_id = ? ORDER BY ad.level ASC`
-      )
-      .all(r.id)
-  })));
+    decisions: decisionsByApproval.get(r.id) || []
+  }));
   res.json({ approvals: enriched });
 });
 
@@ -1200,7 +1242,7 @@ financeRouter.post('/approvals/:id/decide', requireAuth, requirePermission('appr
   await runIdempotent(req, res, async (db) => {
     const { decision, reason } = req.body || {};
     if (!['APPROVED', 'REJECTED'].includes(decision)) {
-      throw new AccountingError('INVALID_DECISION', 'decision must be APPROVED or REJECTED');
+      throw new AccountingError('INVALID_DECISION', 'اختر «اعتماد» أو «رفض» أولاً');
     }
     const out = await decideApprovalRequest(db, {
       propertyId: req.user!.propertyId,

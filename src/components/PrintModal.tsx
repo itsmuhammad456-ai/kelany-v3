@@ -16,7 +16,7 @@ export const PrintModal: React.FC<PrintModalProps> = ({ open, onClose, title, la
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
-      <div className="bg-white text-slate-900 rounded-2xl shadow-2xl max-w-3xl w-full max-h-[90vh] flex flex-col overflow-hidden">
+      <div className="bg-white text-slate-900 rounded-2xl shadow-2xl max-w-3xl w-full max-h-[90dvh] flex flex-col overflow-hidden">
         <div className="no-print px-5 py-3 border-b border-slate-200 flex items-center justify-between bg-slate-50">
           <h3 className="font-bold text-sm">{title}</h3>
           <div className="flex items-center gap-2">

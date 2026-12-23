@@ -124,7 +124,7 @@ const PRIO_CLS: Record<string, string> = {
 function ModalShell({ title, onClose, children, wide }: { title: string; onClose: () => void; children: React.ReactNode; wide?: boolean }) {
   return (
     <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4" onClick={onClose}>
-      <div className={`bg-white dark:bg-slate-900 rounded-2xl shadow-2xl ${wide ? 'max-w-3xl' : 'max-w-lg'} w-full max-h-[88vh] flex flex-col overflow-hidden`} onClick={(e) => e.stopPropagation()}>
+      <div className={`bg-white dark:bg-slate-900 rounded-2xl shadow-2xl ${wide ? 'max-w-3xl' : 'max-w-lg'} w-full max-h-[88dvh] flex flex-col overflow-hidden`} onClick={(e) => e.stopPropagation()}>
         <div className="px-4 py-3 border-b flex items-center justify-between bg-[#0d2a45] text-white">
           <span className="font-extrabold text-sm">{title}</span>
           <button onClick={onClose} className="p-1 rounded hover:bg-white/20"><X className="w-4 h-4" /></button>

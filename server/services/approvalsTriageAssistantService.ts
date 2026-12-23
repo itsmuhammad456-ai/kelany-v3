@@ -478,7 +478,7 @@ export async function getVisiblePending(db: Db, user: AuthUser): Promise<Pending
        JOIN users u1 ON u1.id = ar.requested_by
        LEFT JOIN bookings bk ON bk.id = ar.booking_id
        LEFT JOIN guests g ON g.id = ar.guest_id
-       LEFT JOIN payments pay ON CAST(pay.id AS TEXT) = ar.entity_id AND ar.entity_type = 'PAYMENT'
+       LEFT JOIN payments pay ON pay.id = CASE WHEN ar.entity_type = 'PAYMENT' THEN CAST(ar.entity_id AS INTEGER) END
        LEFT JOIN cash_containers cc ON cc.id = pay.container_id
        WHERE ar.property_id = ? AND ar.status = 'PENDING_APPROVAL'
        ${scopeAll ? '' : 'AND ar.requested_by = ?'}

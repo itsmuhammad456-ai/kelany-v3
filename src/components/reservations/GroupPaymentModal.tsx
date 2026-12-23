@@ -111,7 +111,7 @@ export const GroupPaymentModal: React.FC<GroupPaymentModalProps> = ({
 
   return (
     <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
-      <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700 w-full max-w-md p-5 space-y-4 shadow-xl text-xs max-h-[92vh] overflow-y-auto">
+      <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700 w-full max-w-md p-5 space-y-4 shadow-xl text-xs max-h-[92dvh] overflow-y-auto">
         <div className="flex items-center justify-between">
           <h3 className="font-bold text-sm">
             {ar ? `دفعة جماعية — ${groupName}` : `Group Payment — ${groupName}`}

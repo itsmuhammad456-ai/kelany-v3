@@ -73,6 +73,7 @@ test('e-invoice: issue, detail, ETA JSON, credit note cap, search', async () => 
       ins.run(bk.property_id, bk.id, bk.primary_guest_id);
       row = bk;
     }
+    assert.ok(row);
 
     const gen = await api('/api/invoices/generate', {
       method: 'POST', token,

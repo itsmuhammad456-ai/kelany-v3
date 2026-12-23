@@ -270,7 +270,7 @@ export async function receivePurchaseOrder(
     }>;
 
   // No lines in the body = receive everything remaining (legacy flow).
-  const requested = Array.isArray(input.lines) && input.lines.length > 0
+  const requested: Array<{ lineId: number; quantity: number; unitCost?: number }> = Array.isArray(input.lines) && input.lines.length > 0
     ? input.lines
     : allLines
         .filter((l) => Number(l.quantity) - Number(l.received_qty || 0) > 0)

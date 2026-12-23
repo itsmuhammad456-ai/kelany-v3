@@ -33,7 +33,7 @@ export const OcrImageLightbox: React.FC<{
       onClick={onClose}
     >
       <div
-        className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700 max-w-4xl w-full max-h-[92vh] flex flex-col overflow-hidden"
+        className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700 max-w-4xl w-full max-h-[92dvh] flex flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-slate-200 dark:border-slate-700 shrink-0">
@@ -48,7 +48,7 @@ export const OcrImageLightbox: React.FC<{
         </div>
         <div className="p-3 flex items-center justify-center overflow-hidden">
           {src ? (
-            <img src={src} alt={title} className="max-w-full max-h-[78vh] w-auto h-auto object-contain rounded-lg" />
+            <img src={src} alt={title} className="max-w-full max-h-[78dvh] w-auto h-auto object-contain rounded-lg" />
           ) : (
             <div className="py-10 text-sm font-semibold text-slate-500">
               {ar ? 'جارٍ تحميل الصورة…' : 'Loading image…'}

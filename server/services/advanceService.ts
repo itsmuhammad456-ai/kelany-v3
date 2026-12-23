@@ -1,5 +1,5 @@
 import { formatDateISO, roundMoney } from '../utils/crypto.ts';
-import type { Db } from '../db/database.ts';
+import { isPostgres, type Db } from '../db/database.ts';
 import { type AuthUser } from '../middleware/auth.ts';
 import { AccountingError, getAccountIdByRole, postJournalEntry } from './accountingService.ts';
 import {
@@ -151,14 +151,23 @@ export async function advanceEligibility(
   const earnedCap = settings.advanceEarnedCapEnabled
     ? roundMoney((baseSalary / divisor) * attendedDays)
     : roundMoney(settings.advanceMaxMonths * baseSalary);
+  // Month match as a half-open range, not substr(timestamp):
+  // substr(timestamptz,1,7) does not exist on Postgres (42883 —
+  // advance eligibility 500'd on PG, track E). Text bounds compare
+  // correctly on both backends.
+  const [py, pm] = periodMonth.split('-').map(Number);
+  const nextMonth = pm === 12 ? `${py + 1}-01` : `${py}-${String(pm + 1).padStart(2, '0')}`;
   const takenRow = await db
     .prepare(
       `SELECT COALESCE(SUM(amount), 0) AS total FROM employee_advances
        WHERE property_id = ? AND employee_id = ?
          AND status IN ('PENDING_APPROVAL','APPROVED','DISBURSED','RECOVERING','SETTLED')
-         AND COALESCE(NULLIF(earned_period_month, ''), substr(COALESCE(disbursed_at, created_at), 1, 7)) = ?`
+         AND (earned_period_month = ?
+              OR ((earned_period_month IS NULL OR earned_period_month = '')
+                  AND COALESCE(disbursed_at, created_at) >= ?
+                  AND COALESCE(disbursed_at, created_at) < ?))`
     )
-    .get(propertyId, employeeId, periodMonth) as { total: number };
+    .get(propertyId, employeeId, periodMonth, `${periodMonth}-01`, `${nextMonth}-01`) as { total: number };
   const takenThisMonth = roundMoney(Number(takenRow.total || 0));
   return {
     employeeId,
@@ -227,6 +236,17 @@ export async function requestAdvance(
   if (emp.employment_status !== 'ACTIVE' || !emp.is_active) {
     throw hrError('EMPLOYEE_INACTIVE', 'الموظف غير نشط', 409);
   }
+  // Postgres (live): two simultaneous requests for the same employee
+  // would both read takenThisMonth before either inserts and both pass
+  // the earned cap. Lock the employee row for this transaction so the
+  // cap check + insert serialize. SQLite already serializes writers.
+  if (isPostgres()) {
+    await db.prepare('SELECT id FROM employees WHERE id = ? AND property_id = ? FOR UPDATE').get(emp.id, propertyId);
+  }
+  const rawInstallments = input.installments === undefined || input.installments === null ? 1 : Number(input.installments);
+  if (!Number.isInteger(rawInstallments) || rawInstallments < 1) {
+    throw hrError('VALIDATION_ERROR', 'عدد الأقساط يجب أن يكون رقمًا صحيحًا أكبر من صفر');
+  }
   const settings = await getHrSettings(db, propertyId);
   const amount = roundMoney(Number(input.amount));
   if (!Number.isFinite(amount) || amount <= 0) throw hrError('VALIDATION_ERROR', 'مبلغ السلفة يجب أن يكون أكبر من صفر');
@@ -252,11 +272,11 @@ export async function requestAdvance(
     throw hrError('ADVANCE_CAP_OVERRIDE_REASON_REQUIRED', 'تجاوز حد السلفة المستحقة يحتاج سببًا مسجلًا', 400);
   }
   const capOverride = exceedsEarnedCap && eligibility.canExceedCap;
-  if (settings.advanceEarnedCapEnabled && !capOverride && Number(input.installments || 1) > 1) {
+  if (settings.advanceEarnedCapEnabled && !capOverride && rawInstallments > 1) {
     throw hrError('ADVANCE_EARNED_SINGLE_INSTALLMENT', 'سلفة الراتب المستحق تُخصم كاملة من مرتب آخر الشهر — قسط واحد فقط', 409);
   }
-  const installments = Math.max(1, Math.min(Number(input.installments || 1), settings.advanceMaxInstallments));
-  if (Number(input.installments || 1) > settings.advanceMaxInstallments) {
+  const installments = Math.min(rawInstallments, settings.advanceMaxInstallments);
+  if (rawInstallments > settings.advanceMaxInstallments) {
     throw hrError(
       'ADVANCE_TOO_MANY_INSTALLMENTS',
       `عدد الأقساط يتجاوز الحد المسموح (${settings.advanceMaxInstallments})`,

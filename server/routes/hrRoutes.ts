@@ -552,8 +552,14 @@ hrRouter.get('/hr/advances', requireAuth, requirePermission('hr.view'), async (r
       `SELECT a.*, e.full_name, e.employee_code FROM employee_advances a JOIN employees e ON e.id = a.employee_id
        WHERE ${where.join(' AND ')} ORDER BY a.id DESC LIMIT 200`
     )
-    .all(...params);
-  res.json({ advances: rows });
+    .all(...params) as Array<Record<string, unknown>>;
+  // hr.view-only callers (reception) must not read everyone's advance
+  // amounts/reasons — same rule as salaries (canViewSalaries).
+  const advances = canViewSalaries(req.user!) ? rows : rows.map((a) => ({
+    ...a, amount: null, installment_amount: null, remaining: null,
+    earned_cap_amount: null, taken_before_amount: null, reason: '', cap_override_reason: ''
+  }));
+  res.json({ advances });
 });
 
 hrRouter.get('/hr/advances/eligibility', requireAuth, requirePermission('hr.advances.request'), async (req: AuthedRequest, res) => {
@@ -591,12 +597,21 @@ hrRouter.post('/hr/advances', requireAuth, requirePermission('hr.advances.reques
 
 hrRouter.get('/hr/advances/:id', requireAuth, requirePermission('hr.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  const adv = await getAdvanceOrThrow(db, req.user!.propertyId, Number(req.params.id));
-  const emp = await getEmployeeOrThrow(db, req.user!.propertyId, adv.employee_id);
+  const advRow = await getAdvanceOrThrow(db, req.user!.propertyId, Number(req.params.id));
+  const emp = await getEmployeeOrThrow(db, req.user!.propertyId, advRow.employee_id);
   const recoveries = await db
     .prepare(`SELECT * FROM employee_advance_recoveries WHERE advance_id = ? ORDER BY id ASC`)
-    .all(adv.id);
-  res.json({ advance: adv, employee: { id: emp.id, fullName: emp.full_name, employeeCode: emp.employee_code }, recoveries });
+    .all(advRow.id);
+  const canSee = canViewSalaries(req.user!);
+  const adv = canSee ? advRow : {
+    ...advRow, amount: null, installment_amount: null, remaining: null,
+    earned_cap_amount: null, taken_before_amount: null, reason: '', cap_override_reason: ''
+  };
+  res.json({
+    advance: adv,
+    employee: { id: emp.id, fullName: emp.full_name, employeeCode: emp.employee_code },
+    recoveries: canSee ? recoveries : []
+  });
 });
 
 hrRouter.post('/hr/advances/:id/disburse', requireAuth, requirePermission('hr.advances.disburse'), async (req: AuthedRequest, res) => {

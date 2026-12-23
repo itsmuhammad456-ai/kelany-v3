@@ -573,7 +573,7 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
 
   return (
     <div className="fixed inset-0 bg-black/55 backdrop-blur-xs z-50 flex items-center justify-center p-4">
-      <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700 w-full max-w-3xl max-h-[90vh] flex flex-col shadow-2xl">
+      <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700 w-full max-w-3xl max-h-[90dvh] flex flex-col shadow-2xl">
         {/* Header */}
         <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
           <div className="flex items-center gap-2.5">
@@ -865,8 +865,8 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
             </div>
           </div>
 
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] text-slate-500">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[11px] text-slate-500 min-w-0 flex-1">
               {ar ? 'تُرسل الدفعات إلى قائمة الموافقات المالية قبل الترحيل للخزينة' : 'Payments are submitted for financial approval before posting'}
             </span>
             <div className="flex items-center gap-2">

@@ -145,11 +145,27 @@ export function buildApp() {
     // ~3.5 MB first, so this is a backstop) — clear Arabic message,
     // never multer's raw English "File too large".
     const multerCode = (err as { code?: string }).code;
+    if (err.name === 'PayloadTooLargeError' || (err as { type?: string }).type === 'entity.too.large') {
+      res.status(413).json({ error: 'PAYLOAD_TOO_LARGE', message: 'البيانات المرسلة كبيرة جدًا — لم يتم الحفظ. قلّل حجم النص أو الصورة وحاول تاني' });
+      return;
+    }
+    if (err instanceof SyntaxError && (err as { type?: string }).type === 'entity.parse.failed') {
+      res.status(400).json({ error: 'INVALID_JSON', message: 'البيانات المرسلة غير سليمة — لم يتم الحفظ. حدّث الصفحة وحاول تاني' });
+      return;
+    }
     if (err.name === 'MulterError' && multerCode === 'LIMIT_FILE_SIZE') {
       res.status(413).json({
         error: 'FILE_TOO_LARGE',
         message: 'حجم الصورة كبير جدًا — صوّر البطاقة من أقرب بحيث تملأ الشاشة، أو قلّل دقة الكاميرا، وحاول تاني'
       });
+      return;
+    }
+    if (/null byte|invalid filename|multipart:|malformed part/i.test(err.message || '')) {
+      res.status(400).json({ error: 'UPLOAD_ERROR', message: 'اسم الملف أو صيغة الرفع غير سليمة — غيّر اسم الصورة وحاول تاني' });
+      return;
+    }
+    if (err.name === 'MulterError') {
+      res.status(400).json({ error: 'UPLOAD_ERROR', message: 'تعذّر رفع الملف — تأكد أنه صورة واحدة بحجم مقبول وحاول تاني' });
       return;
     }
     if (
@@ -162,6 +178,23 @@ export function buildApp() {
       err instanceof TourControlError
     ) {
       res.status(err.statusCode).json({ error: err.code, message: err.message });
+      return;
+    }
+    // DB unavailable (connection killed / pooler down / pool queue
+    // timeout — track E interruption tests) is a retryable 503 with
+    // an honest Arabic message, not a generic 500: reception should
+    // retry, not report a bug. Nothing was saved either way.
+    const dbErrCode = (err as { code?: string }).code || '';
+    const dbDown =
+      ['57P01', '57P02', '57P03', '53300', '08000', '08003', '08006', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EPIPE'].includes(dbErrCode) ||
+      /timeout (expired|exceeded) when trying to connect|terminating connection|Connection terminated|EMAXCONNSESSION|max clients reached/i.test(err.message || '');
+    if (dbDown) {
+      console.error('[Kelany HMS] database unavailable', JSON.stringify({ code: dbErrCode || err.name, path: _req.path, method: _req.method }));
+      res.status(503).json({
+        error: 'DB_UNAVAILABLE',
+        code: dbErrCode || err.name,
+        message: 'قاعدة البيانات غير متاحة لحظيًا — لم يتم الحفظ. انتظر ثواني وحاول تاني.'
+      });
       return;
     }
     const status = (err as { statusCode?: number }).statusCode || 500;

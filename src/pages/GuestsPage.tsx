@@ -765,7 +765,7 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
       {selected && (
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-2 sm:p-4" onClick={closeDetail}>
           <div
-            className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl w-full max-w-3xl max-h-[94vh] flex flex-col text-xs"
+            className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl w-full max-w-3xl max-h-[94dvh] flex flex-col text-xs"
             onClick={(e) => e.stopPropagation()}
             role="dialog"
             aria-label={ar ? 'ملف النزيل' : 'Guest file'}
@@ -1074,7 +1074,7 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
           explicit confirmation below is checked and pressed. */}
       {mergePreview && (
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4" onClick={() => setMergePreview(null)}>
-          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-xl max-w-lg w-full max-h-[85vh] flex flex-col text-xs" onClick={(e) => e.stopPropagation()}>
+          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-xl max-w-lg w-full max-h-[85dvh] flex flex-col text-xs" onClick={(e) => e.stopPropagation()}>
             <div className="flex items-center justify-between p-3 border-b border-slate-200 dark:border-slate-800">
               <div className="font-extrabold text-sm">{ar ? 'معاينة الدمج — راجع قبل التنفيذ' : 'Merge preview'}</div>
               <button onClick={() => setMergePreview(null)} className="px-2 py-1 rounded border font-bold cursor-pointer">✕</button>
@@ -1150,7 +1150,7 @@ export const GuestsPage: React.FC<{ lang: Lang; user: UserSession; refreshSignal
       {draftsOpen && (
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4" onClick={() => setDraftsOpen(false)}>
           <div
-            className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-xl max-w-lg w-full max-h-[80vh] flex flex-col text-xs"
+            className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-xl max-w-lg w-full max-h-[80dvh] flex flex-col text-xs"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between p-3 border-b border-slate-200 dark:border-slate-800">

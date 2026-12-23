@@ -74,7 +74,11 @@ function getPool(): Pool {
     connectionString,
     max: poolMax,
     idleTimeoutMillis: serverless ? 5000 : 30000,
-    connectionTimeoutMillis: 5000,
+    // 20s queue wait (track E stress): at 5s, a burst of ~50
+    // concurrent requests on a 10-client pool mostly died with
+    // pool-queue timeouts instead of queueing briefly. A dead DB
+    // still fails fast on connect-refused; only queueing waits.
+    connectionTimeoutMillis: 20000,
     // Let a frozen serverless instance release its sockets instead
     // of holding pooler sessions open between invocations.
     allowExitOnIdle: serverless,
@@ -88,6 +92,19 @@ function getPool(): Pool {
   // unhandled emission throws. Log and let the pool replace it.
   pool.on('error', (err) => {
     console.error('[Kelany HMS] pg pool idle client error:', err.message);
+  });
+  // Track E stress (2026-12-23): a checked-out client whose
+  // connection dies mid-transaction (pooler restart, DB failover,
+  // pg_terminate_backend) emits 'error' on the CLIENT. With no
+  // listener that is an unhandled 'error' event and the whole
+  // process crashes — one dropped connection took the server down
+  // with every in-flight request. Attach a listener to every
+  // client the pool creates; the failing query still rejects and
+  // its transaction rolls back, the process survives.
+  pool.on('connect', (client) => {
+    client.on('error', (err) => {
+      console.error('[Kelany HMS] pg client error (connection lost):', err.message);
+    });
   });
   return pool;
 }
@@ -106,8 +123,11 @@ export function isConnectRefusedError(err: unknown): boolean {
   return (
     e?.code === '53300' ||
     msg.includes('EMAXCONNSESSION') ||
-    msg.includes('max clients reached') ||
-    msg.includes('timeout expired when trying to connect')
+    msg.includes('max clients reached')
+    // NOTE: pool-queue timeout ('timeout exceeded when trying to
+    // connect') is deliberately NOT retried — retrying it only
+    // deepens the queue (retry storm, track E). It surfaces as a
+    // retryable 503 to the caller instead.
   );
 }
 
@@ -316,7 +336,10 @@ export function getDb(): PgAdapter {
   return {
     prepare: prepareStatement,
     exec: async (sql: string): Promise<void> => {
-      await withConnectRetry(() => getPool().query(sql));
+      // Must run on the transaction client when inside one —
+      // getPool() here silently executed OUTSIDE the transaction
+      // (autocommit on another connection), breaking atomicity.
+      await withConnectRetry(() => getExecutor().query(sql));
     },
   };
 }
@@ -345,6 +368,11 @@ export async function withTransaction<T>(
   }
 
   const client = await withConnectRetry(() => getPool().connect());
+  let clientBroken = false;
+  const markBroken = () => {
+    clientBroken = true;
+  };
+  client.once('error', markBroken);
   try {
     await client.query('BEGIN');
     const result = await txStore.run({ client, depth: 1 }, fn);
@@ -354,11 +382,16 @@ export async function withTransaction<T>(
     try {
       await client.query('ROLLBACK');
     } catch {
-      // already aborted; the original error is what matters
+      // already aborted / connection gone; original error matters
+      clientBroken = true;
     }
     throw err;
   } finally {
-    client.release();
+    client.removeListener('error', markBroken);
+    // A client whose connection died must be destroyed, never
+    // handed to the next request from the pool.
+    if (clientBroken) client.release(new Error('connection lost during transaction'));
+    else client.release();
   }
 }
 

@@ -55,7 +55,7 @@ export const FrontDeskPage: React.FC<{ lang: Lang; user: UserSession; property: 
 
   const load = async () => {
     setLoadError('');
-    let b: BoardData;
+    let b: BoardData & { __cachedAt?: number };
     try {
       b = await apiFetch<BoardData & { __cachedAt?: number }>('/api/frontdesk/board');
       setCachedAt(b.__cachedAt ?? null);
@@ -98,7 +98,11 @@ export const FrontDeskPage: React.FC<{ lang: Lang; user: UserSession; property: 
     load();
   }, [refreshSignal]);
 
+  const [actingIds, setActingIds] = useState<Set<string>>(new Set());
   const act = async (stayId: number, action: 'check-in' | 'check-out') => {
+    const guardKey = `${stayId}:${action}`;
+    if (actingIds.has(guardKey)) return;
+    setActingIds((prev) => new Set(prev).add(guardKey));
     setMsg('');
     try {
       await apiFetch(`/api/reservations/stays/${stayId}/${action}`, { method: 'POST', idempotent: true, body: '{}' });
@@ -106,6 +110,8 @@ export const FrontDeskPage: React.FC<{ lang: Lang; user: UserSession; property: 
       load();
     } catch (e) {
       setMsg(errMessage(e));
+    } finally {
+      setActingIds((prev) => { const next = new Set(prev); next.delete(guardKey); return next; });
     }
   };
 

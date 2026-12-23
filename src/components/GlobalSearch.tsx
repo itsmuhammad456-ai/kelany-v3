@@ -163,7 +163,7 @@ export const GlobalSearch: React.FC<{
       </div>
 
       {open && q.trim().length >= 2 && (
-        <div className="absolute z-50 inset-x-0 top-full mt-1 max-h-[60vh] overflow-y-auto rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xl">
+        <div className="absolute z-50 inset-x-0 top-full mt-1 max-h-[60dvh] overflow-y-auto rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xl">
           {loading && !results && (
             <div className="px-3 py-3 text-xs text-slate-500">{ar ? 'جارٍ البحث…' : 'Searching…'}</div>
           )}

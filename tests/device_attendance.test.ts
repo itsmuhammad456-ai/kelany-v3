@@ -87,7 +87,7 @@ test('device attendance: token auth, dedup, IN/OUT, unmapped backfill, failed au
       method: 'POST', token: mgr,
       body: {
         employeeCode: 'TST-DEV-A', fullName: 'موظف اختبار أ', department: 'frontdesk',
-        jobTitle: 'اختبار', baseSalary: 1000, devicePersonId: '9001'
+        jobTitle: 'اختبار', baseSalary: 1000, devicePersonId: '9001', hireDate: '2026-11-01'
       }
     });
     assert.equal(empA.status, 201, JSON.stringify(empA.json));
@@ -99,7 +99,7 @@ test('device attendance: token auth, dedup, IN/OUT, unmapped backfill, failed au
       method: 'POST', token: mgr,
       body: {
         employeeCode: 'TST-DEV-DUP', fullName: 'موظف اختبار مكرر', department: 'frontdesk',
-        jobTitle: 'اختبار', baseSalary: 1000, devicePersonId: '9001'
+        jobTitle: 'اختبار', baseSalary: 1000, devicePersonId: '9001', hireDate: '2026-11-01'
       }
     });
     assert.equal(dupEmp.status, 409, JSON.stringify(dupEmp.json));
@@ -109,7 +109,7 @@ test('device attendance: token auth, dedup, IN/OUT, unmapped backfill, failed au
       method: 'POST', token: mgr,
       body: {
         employeeCode: 'TST-DEV-B', fullName: 'موظف اختبار ب', department: 'frontdesk',
-        jobTitle: 'اختبار', baseSalary: 1000
+        jobTitle: 'اختبار', baseSalary: 1000, hireDate: '2026-11-01'
       }
     });
     assert.equal(empB.status, 201, JSON.stringify(empB.json));
@@ -306,7 +306,7 @@ test('payroll from fingerprint punches: present/absent/late feed the salary line
       method: 'POST', token: mgr,
       body: {
         employeeCode: 'TST-DEV-PAY', fullName: 'موظف اختبار مرتب', department: 'frontdesk',
-        jobTitle: 'اختبار', baseSalary: 3000, shiftName: 'MORNING', devicePersonId: '9100', leavePolicy: 'NONE' // no leave system: 4 non-attendance days deduct
+        jobTitle: 'اختبار', baseSalary: 3000, shiftName: 'MORNING', devicePersonId: '9100', hireDate: '2026-11-01', leavePolicy: 'NONE' // no leave system: 4 non-attendance days deduct
       }
     });
     assert.equal(emp.status, 201, JSON.stringify(emp.json));

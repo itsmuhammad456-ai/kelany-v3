@@ -52,23 +52,43 @@ export async function assertOpenFiscalPeriod(db: Db, propertyId: number, entryDa
 }
 
 export async function nextSequenceNumber(db: Db, table: string, col: string, prefix: string, propertyId: number): Promise<string> {
-  // P2-5: sequence from MAX, not COUNT — COUNT(*)+1 reuses a number
-  // (UNIQUE violation) when a row was ever deleted. Numbers are
-  // `${prefix}-${year}-${NNNN}` zero-padded, so the numeric suffix is
-  // the last 4 characters; take the max over this year's numbers.
+  // Atomic counter (migration 063, track E stress 2026-12-23).
+  // The old SELECT-all + MAX+1 in JS had no lock: on Postgres
+  // concurrent transactions cannot see each other's uncommitted
+  // rows, so concurrent bookings/payments/approvals all computed
+  // the SAME number and died on the UNIQUE constraint (23505) —
+  // 46 of 50 concurrent bookings failed. Now one counter row per
+  // (property, table.column.prefix.year) is incremented with a
+  // single atomic upsert on both backends. The counter initialises
+  // lazily from the existing MAX on first use (two racers on first
+  // use: one inserts base+1, the other conflicts and increments —
+  // still distinct). Inside a transaction the increment rolls back
+  // with it, so a failed document never burns its number.
   const year = new Date().getFullYear();
-  const like = `${prefix}-${year}-%`;
-  // Max numeric suffix in JS (substr/CAST is SQLite-only). Codes are
-  // `${prefix}-${year}-${NNNN}`, so the suffix is the last 4 chars.
-  const rows = await db
-    .prepare(`SELECT ${col} AS c FROM ${table} WHERE property_id = ? AND ${col} LIKE ?`)
-    .all(propertyId, like) as Array<{ c: string }>;
-  let mx = 0;
-  for (const r of rows) {
-    const n = parseInt(String(r.c || '').slice(-4), 10);
-    if (Number.isFinite(n) && n > mx) mx = n;
+  const seqKey = `${table}.${col}.${prefix}.${year}`;
+  const existing = await db
+    .prepare('SELECT last_seq FROM doc_sequences WHERE property_id = ? AND seq_key = ?')
+    .get(propertyId, seqKey) as { last_seq: number } | undefined;
+  let base = 0;
+  if (!existing) {
+    const like = `${prefix}-${year}-%`;
+    const rows = await db
+      .prepare(`SELECT ${col} AS c FROM ${table} WHERE property_id = ? AND ${col} LIKE ?`)
+      .all(propertyId, like) as Array<{ c: string }>;
+    for (const r of rows) {
+      const tail = String(r.c || '').split('-').pop() || '';
+      const n = parseInt(tail, 10);
+      if (Number.isFinite(n) && n > base) base = n;
+    }
   }
-  const seq = mx + 1;
+  const row = await db
+    .prepare(
+      `INSERT INTO doc_sequences (property_id, seq_key, last_seq) VALUES (?, ?, ?)
+       ON CONFLICT(property_id, seq_key) DO UPDATE SET last_seq = doc_sequences.last_seq + 1
+       RETURNING last_seq`
+    )
+    .get(propertyId, seqKey, base + 1) as { last_seq: number };
+  const seq = Number(row.last_seq);
   return `${prefix}-${year}-${String(seq).padStart(4, '0')}`;
 }
 
@@ -215,7 +235,7 @@ export async function postDraftJournalEntry(
     .get(entryId, propertyId) as
     | { id: number; entry_number: string; entry_date: string; status: string; total_debit: number; total_credit: number }
     | undefined;
-  if (!entry) throw new AccountingError('NOT_FOUND', 'القيد غير موجود', 404);
+  if (!entry) throw new AccountingError('NOT_FOUND', 'القيد المحاسبي غير موجود', 404);
   if (entry.status !== 'DRAFT') {
     throw new AccountingError('NOT_DRAFT', `Journal entry ${entry.entry_number} is ${entry.status}, not DRAFT`, 409);
   }
@@ -282,7 +302,7 @@ export async function reverseJournalEntry(
       }
     | undefined;
 
-  if (!orig) throw new AccountingError('NOT_FOUND', 'القيد غير موجود', 404);
+  if (!orig) throw new AccountingError('NOT_FOUND', 'القيد المحاسبي غير موجود', 404);
   if (orig.status === 'DRAFT') {
     throw new AccountingError('JOURNAL_DRAFT', 'القيد المسودة لم يُرحَّل — لا يمكن عكسه', 409);
   }

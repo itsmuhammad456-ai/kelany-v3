@@ -17,7 +17,7 @@ export const ModalShell: React.FC<{
 }> = ({ title, onClose, wide, children }) => (
   <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4" onClick={onClose}>
     <div
-      className={`bg-white dark:bg-slate-900 rounded-2xl shadow-2xl ${wide ? 'max-w-3xl' : 'max-w-lg'} w-full max-h-[88vh] flex flex-col overflow-hidden`}
+      className={`bg-white dark:bg-slate-900 rounded-2xl shadow-2xl ${wide ? 'max-w-3xl' : 'max-w-lg'} w-full max-h-[88dvh] flex flex-col overflow-hidden`}
       onClick={(e) => e.stopPropagation()}
     >
       <div className="px-4 py-3 border-b flex items-center justify-between bg-[#0d2a45] text-white shrink-0">

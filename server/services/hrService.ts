@@ -906,9 +906,15 @@ export function computeSalaryLine(input: SalaryLineInput): SalaryLineResult {
 export async function getEmployeeDetail(db: Db, propertyId: number, employeeId: number, viewer: AuthUser) {
   const emp = await getEmployeeOrThrow(db, propertyId, employeeId);
   const canSee = canViewSalaries(viewer);
-  const advances = await db
+  const rawAdvances = await db
     .prepare(`SELECT * FROM employee_advances WHERE property_id = ? AND employee_id = ? ORDER BY id DESC`)
-    .all(propertyId, employeeId);
+    .all(propertyId, employeeId) as Array<Record<string, unknown>>;
+  // Advance amounts are salary money: hr.view-only callers (e.g.
+  // reception) see that an advance exists, never how much.
+  const advances = canSee ? rawAdvances : rawAdvances.map((a) => ({
+    ...a, amount: null, installment_amount: null, remaining: null,
+    earned_cap_amount: null, taken_before_amount: null, reason: '', cap_override_reason: ''
+  }));
   const salaryHistory = canSee
     ? await db.prepare(`SELECT * FROM employee_salary_history WHERE property_id = ? AND employee_id = ? ORDER BY effective_from DESC, id DESC LIMIT 20`).all(propertyId, employeeId)
     : [];

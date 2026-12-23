@@ -781,7 +781,7 @@ authRouter.get('/admin/users', requireAuth, requirePermission('admin.users', 'us
 authRouter.post('/admin/users', requireAuth, requirePermission('users.manage', 'admin.users'), async (req: AuthedRequest, res) => {
   const { username, password, fullName, roleId, department, email, phone } = req.body || {};
   if (!username || !password || !fullName || !roleId) {
-    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'username, password, fullName, roleId are required' });
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'اسم المستخدم وكلمة السر والاسم الكامل والدور مطلوبون' });
     return;
   }
   const db = getDb();

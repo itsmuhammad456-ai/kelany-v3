@@ -317,7 +317,7 @@ export const SofPaymentModal: React.FC<SofPaymentModalProps> = ({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-2 sm:p-3" onClick={onClose}>
       <div
-        className="w-full max-w-3xl bg-white dark:bg-slate-900 rounded-2xl shadow-2xl overflow-hidden max-h-[97vh] md:max-h-[92vh] overflow-y-auto"
+        className="w-full max-w-3xl bg-white dark:bg-slate-900 rounded-2xl shadow-2xl overflow-hidden max-h-[97dvh] md:max-h-[92dvh] overflow-y-auto"
         onClick={(e) => e.stopPropagation()}
         dir={ar ? 'rtl' : 'ltr'}
       >

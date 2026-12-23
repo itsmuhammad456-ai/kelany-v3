@@ -116,11 +116,71 @@ export class ApiError extends Error {
 // they now share one network request instead of N identical ones.
 const inFlightGets = new Map<string, Promise<unknown>>();
 
+// Stable idempotency (track B 2026-12-23): a fresh key per call made
+// the server-side protection useless exactly when it matters — a
+// double-tap, or a retry after a timeout where the server had already
+// saved. Now: identical in-flight writes share one request; the key
+// is persisted BEFORE sending and only cleared on a definitive answer
+// (success or 4xx). A network drop / 5xx / page reload keeps the key,
+// so re-sending the identical operation replays the original result
+// instead of duplicating money. A legitimately repeated identical
+// payment after a confirmed success gets a fresh key (cleared above).
+const IDEM_STORAGE_KEY = 'kelany_pending_idempotency_v1';
+const IDEM_TTL_MS = 24 * 60 * 60 * 1000;
+const inFlightWrites = new Map<string, Promise<unknown>>();
+
+function idemFingerprint(path: string, options: RequestInit): string {
+  const body = typeof options.body === 'string' ? options.body : '';
+  return `${(options.method || 'POST').toUpperCase()} ${path} ${body}`;
+}
+function loadPendingKeys(): Record<string, { key: string; at: number }> {
+  try {
+    const raw = localStorage.getItem(IDEM_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) as Record<string, { key: string; at: number }> : {};
+    const now = Date.now();
+    for (const k of Object.keys(parsed)) if (now - parsed[k].at > IDEM_TTL_MS) delete parsed[k];
+    return parsed;
+  } catch { return {}; }
+}
+function savePendingKeys(map: Record<string, { key: string; at: number }>): void {
+  try { localStorage.setItem(IDEM_STORAGE_KEY, JSON.stringify(map)); } catch { /* private mode: in-memory dedupe still applies */ }
+}
+
 export async function apiFetch<T = unknown>(
   path: string,
   options: RequestInit & { idempotent?: boolean } = {}
 ): Promise<T> {
   const method0 = (options.method || 'GET').toUpperCase();
+  if (options.idempotent && method0 !== 'GET' && typeof options.body === 'string') {
+    const fp = idemFingerprint(path, options);
+    const inFlight = inFlightWrites.get(fp);
+    if (inFlight) return inFlight.then((v) => structuredClone(v)) as Promise<T>;
+    const pending = loadPendingKeys();
+    const key = pending[fp]?.key || generateIdempotencyKey();
+    pending[fp] = { key, at: Date.now() };
+    savePendingKeys(pending);
+    const headers = new Headers(options.headers || {});
+    if (!headers.has('Idempotency-Key')) headers.set('Idempotency-Key', key);
+    const promise = apiFetchInner<T>(path, { ...options, headers }).then(
+      (v) => {
+        const m = loadPendingKeys(); delete m[fp]; savePendingKeys(m);
+        return v;
+      },
+      (e: unknown) => {
+        const status = (e as { status?: number })?.status ?? 0;
+        if (status >= 400 && status < 500) {
+          const m = loadPendingKeys(); delete m[fp]; savePendingKeys(m);
+        }
+        throw e;
+      }
+    );
+    inFlightWrites.set(fp, promise as Promise<unknown>);
+    promise.then(
+      () => inFlightWrites.delete(fp),
+      () => inFlightWrites.delete(fp)
+    );
+    return promise.then((v) => structuredClone(v));
+  }
   if (method0 === 'GET' && !options.body) {
     const key = `${getStoredToken() || ''}|${path}`;
     const existing = inFlightGets.get(key);

@@ -5956,7 +5956,7 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
       <section
         role="dialog"
         aria-label={lang === 'ar' ? 'Astro — مساعد كيلاني' : 'Astro — Kelany Assistant'}
-        className="fixed z-50 top-[60px] end-3 sm:end-4 w-[min(420px,calc(100vw-1.5rem))] h-[min(560px,calc(100vh-84px))] flex flex-col rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden"
+        className="fixed z-50 top-[60px] end-3 sm:end-4 w-[min(420px,calc(100vw-1.5rem))] h-[min(560px,calc(100dvh-84px))] flex flex-col rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden"
       >
         {/* Header — fixed */}
         <header className="shrink-0 px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-start gap-2.5 bg-[#0d2a45] text-white">

@@ -208,7 +208,7 @@ export const HrEmployeesPage: React.FC<{
         <span className="text-xs text-slate-500">{filtered.length} موظف</span>
       </div>
 
-      <div className="flex-1 min-h-0 grid sm:grid-cols-2 xl:grid-cols-3 gap-2 content-start overflow-hidden">
+      <div className="flex-1 min-h-0 grid sm:grid-cols-2 xl:grid-cols-3 gap-2 content-start overflow-y-auto lg:overflow-hidden">
         {pageItems.length === 0 && (
           <div className="sm:col-span-2 xl:col-span-3 flex items-center justify-center rounded-2xl border bg-white dark:bg-slate-900 text-sm text-slate-500 py-10">
             لا يوجد موظفون مطابقون.
@@ -657,7 +657,7 @@ function EmployeeDetailModal({ lang, currency, employee, user, employees, summar
                 <input type="month" value={month} onChange={(e) => setMonth(e.target.value)} className={inputCls + ' !w-auto'} />
                 <span className="text-[11px] text-slate-500">{ar ? 'أيام الحضور في الشهر — تطابق لوحة الحضور' : 'Attendance days this month — matches the attendance board'}</span>
               </div>
-              <div className="grid grid-cols-7 gap-1 text-[11px]">
+              <div className="grid grid-cols-4 sm:grid-cols-7 gap-1 text-[11px]">
                 {monthDays.map((d) => (
                   <div key={d.date} className={`p-1.5 rounded-lg border text-center ${d.status === 'PRESENT' ? 'bg-emerald-50 border-emerald-200' : d.status === 'LATE' ? 'bg-amber-50 border-amber-200' : d.status === 'LEAVE' ? 'bg-sky-50 border-sky-200' : d.status === 'REST' ? 'bg-teal-50 border-teal-200' : 'bg-rose-50 border-rose-200'}`}>
                     <div className="font-bold">{d.date.slice(8)}</div>
@@ -665,7 +665,7 @@ function EmployeeDetailModal({ lang, currency, employee, user, employees, summar
                     <div className="text-slate-500" dir="ltr">{d.in_at ? fmtTime(d.in_at) : '—'}{d.out_at ? `–${fmtTime(d.out_at)}` : ''}</div>
                   </div>
                 ))}
-                {monthDays.length === 0 && <div className="col-span-7 text-slate-500">{ar ? 'لا توجد بيانات حضور لهذا الشهر بعد.' : 'No attendance data for this month yet.'}</div>}
+                {monthDays.length === 0 && <div className="col-span-4 sm:col-span-7 text-slate-500">{ar ? 'لا توجد بيانات حضور لهذا الشهر بعد.' : 'No attendance data for this month yet.'}</div>}
               </div>
             </div>
           )}
@@ -752,7 +752,7 @@ function QuickActionModal({ kind, employee, employees, currency, summaryRow, onC
           </>
         )}
         {kind === 'leave' && (
-          <div className="grid grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             {field('نوع الإجازة', (
               <select className={inputCls} value={leaveType} onChange={(e) => setLeaveType(e.target.value)}>
                 <option value="ANNUAL">سنوية</option><option value="SICK">مرضية</option>
@@ -764,7 +764,7 @@ function QuickActionModal({ kind, employee, employees, currency, summaryRow, onC
           </div>
         )}
         {kind === 'correct' && (
-          <div className="grid grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             {field('اليوم', <input type="date" required className={inputCls} value={startDate} onChange={(e) => setStartDate(e.target.value)} />)}
             {field('النوع', (
               <select className={inputCls} value={eventType} onChange={(e) => setEventType(e.target.value)}>
@@ -775,7 +775,7 @@ function QuickActionModal({ kind, employee, employees, currency, summaryRow, onC
           </div>
         )}
         {kind === 'extra' && (
-          <div className="grid grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             {field('اليوم', <input type="date" required className={inputCls} value={startDate} onChange={(e) => setStartDate(e.target.value)} />)}
             {field('الوردية المغطاة', (
               <select className={inputCls} value={shiftCode} onChange={(e) => setShiftCode(e.target.value)}>

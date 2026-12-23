@@ -25,15 +25,41 @@ export class ReservationError extends Error {
   }
 }
 
+function isRealCalendarDate(iso: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) return false;
+  const [y, m, d] = iso.split('-').map(Number);
+  if (y < 2000 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
+
 export function validateDateRange(checkInDate: string, checkOutDate: string): number {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(checkInDate) || !/^\d{4}-\d{2}-\d{2}$/.test(checkOutDate)) {
-    throw new ReservationError('INVALID_DATES', 'التواريخ يجب أن تكون بصيغة سنة-شهر-يوم');
+  if (!isRealCalendarDate(checkInDate) || !isRealCalendarDate(checkOutDate)) {
+    throw new ReservationError('INVALID_DATES', 'التاريخ غير صحيح — راجع اليوم والشهر والسنة (مثال: 2027-02-28)، ولا يوجد 29 فبراير إلا في السنة الكبيسة');
   }
   const nights = diffDaysISO(checkInDate, checkOutDate);
   if (nights <= 0) {
-    throw new ReservationError('INVALID_DATE_RANGE', 'تاريخ المغادرة يجب أن يكون بعد تاريخ الوصول');
+    throw new ReservationError('INVALID_DATE_RANGE', 'تاريخ المغادرة يجب أن يكون بعد تاريخ الوصول — راجع التواريخ');
+  }
+  if (nights > 730) {
+    throw new ReservationError('INVALID_DATE_RANGE', 'مدة الإقامة أطول من سنتين — راجع تاريخ المغادرة، غالبًا فيه خطأ في السنة');
   }
   return nights;
+}
+
+/** Money sanity bound shared by rate/fee overrides (per night / per fee). */
+export function assertSaneMoney(value: unknown, labelAr: string, max = 10_000_000): number {
+  if (typeof value !== 'number' && typeof value !== 'string') {
+    throw new ReservationError('INVALID_AMOUNT', `${labelAr} يجب أن يكون رقمًا صحيحًا`);
+  }
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0 || n > max) {
+    throw new ReservationError('INVALID_AMOUNT', `${labelAr}: الرقم غير منطقي — راجعه (الحد الأقصى ${max.toLocaleString('en-US')})`);
+  }
+  if (Math.abs(n * 100 - Math.round(n * 100)) > 1e-6) {
+    throw new ReservationError('INVALID_AMOUNT', `${labelAr} لا يقبل كسورًا أصغر من قرش — اكتبه بمنزلتين عشريتين كحد أقصى`);
+  }
+  return roundMoney(n);
 }
 
 export type HalfDayMode = 'NONE' | 'BEFORE' | 'AFTER' | 'BOTH';
@@ -1129,6 +1155,9 @@ export async function calculateStayPricing(
   currencyRate = 1
 ) {
   const nights = validateDateRange(checkInDate, checkOutDate);
+  if (nightlyRateOverride !== undefined && nightlyRateOverride !== null) {
+    assertSaneMoney(nightlyRateOverride, 'سعر الليلة', 1_000_000);
+  }
   // Settings-driven tax: the hotel-level toggles are the master switch;
   // the per-booking opt-in (taxExempt) is the second gate.
   const taxPolicy = await getTaxPolicy(db, propertyId);
@@ -1291,7 +1320,37 @@ export async function createBooking(
   }
 ) {
   if (!params.stays || params.stays.length === 0) {
-    throw new ReservationError('STAYS_REQUIRED', 'يلزم اختيار غرفة واحدة على الأقل');
+    throw new ReservationError('STAYS_REQUIRED', 'اختر غرفة واحدة على الأقل للحجز');
+  }
+  // Typo guard (track B 2026-12-23): a NEW booking cannot arrive in
+  // 1900 or 2100 — those are mistyped years, not stays. Backdating up
+  // to a year (late entry) and booking up to 5 years ahead stay legal.
+  {
+    const todayIso = formatDateISO();
+    const minIn = addDaysISO(todayIso, -366);
+    const maxIn = addDaysISO(todayIso, 5 * 366);
+    for (const st of params.stays) {
+      validateDateRange(st.checkInDate, st.checkOutDate);
+      if (st.checkInDate < minIn || st.checkInDate > maxIn) {
+        throw new ReservationError('INVALID_DATE_RANGE', `تاريخ الوصول (${st.checkInDate}) خارج النطاق المنطقي — راجع السنة، الحجز الجديد يكون من سنة فاتت لخمس سنين قدام كحد أقصى`);
+      }
+      if (st.nightlyRateOverride !== undefined && st.nightlyRateOverride !== null) {
+        assertSaneMoney(st.nightlyRateOverride, 'سعر الليلة', 1_000_000);
+      }
+    }
+    if (params.notes && params.notes.length > 2000) {
+      throw new ReservationError('VALIDATION_ERROR', 'ملاحظات الحجز طويلة جدًا — اختصرها في 2000 حرف كحد أقصى');
+    }
+    const dType = params.discountType || 'NONE';
+    if (!['NONE', 'PERCENT', 'FIXED'].includes(dType)) {
+      throw new ReservationError('INVALID_DISCOUNT', 'نوع الخصم غير صحيح');
+    }
+    if (params.discountValue !== undefined && params.discountValue !== null) {
+      const dv = assertSaneMoney(params.discountValue, 'قيمة الخصم');
+      if (dType === 'PERCENT' && dv > 100) {
+        throw new ReservationError('INVALID_DISCOUNT', 'نسبة الخصم لا يمكن أن تتجاوز 100%');
+      }
+    }
   }
   const bookingStatus = normalizeBookingStatusInput(params.status);
 
@@ -1336,8 +1395,8 @@ export async function createBooking(
 
   // Deposit must be a non-negative amount. The upper bound (<= total) is
   // checked after pricing, once the total planned room amount is known.
-  if (params.depositExpected !== undefined && params.depositExpected !== null && Number(params.depositExpected) < 0) {
-    throw new ReservationError('INVALID_DEPOSIT', 'Deposit expected cannot be negative');
+  if (params.depositExpected !== undefined && params.depositExpected !== null) {
+    assertSaneMoney(params.depositExpected, 'العربون المتوقع');
   }
 
   // Discount permission (design §5.3): `reservations.discount` exists in
@@ -1377,7 +1436,7 @@ export async function createBooking(
           half_day_after: b.halfDayAfter ?? modeFlags.after
         });
         if (rangesOverlap(ra.effectiveIn, ra.effectiveOut, rb.effectiveIn, rb.effectiveOut)) {
-          throw new ReservationError('DUPLICATE_ROOM_IN_BOOKING', 'Cannot book the same room twice for overlapping dates');
+          throw new ReservationError('DUPLICATE_ROOM_IN_BOOKING', 'نفس الغرفة محجوزة مرتين في تواريخ متداخلة داخل نفس الحجز — راجع الغرف والتواريخ');
         }
       }
     }
@@ -1392,11 +1451,11 @@ export async function createBooking(
   if (params.suiteId) {
     suite = await getSuiteWithChildren(db, params.propertyId, params.suiteId);
     if (!suite || !suite.is_active) {
-      throw new ReservationError('SUITE_NOT_FOUND', 'Suite not found or inactive', 404);
+      throw new ReservationError('SUITE_NOT_FOUND', 'السويت غير موجود أو غير مفعّل', 404);
     }
   }
   if (suiteMode === 'WHOLE') {
-    if (!suite) throw new ReservationError('SUITE_NOT_FOUND', 'Suite is required for a whole-suite booking', 400);
+    if (!suite) throw new ReservationError('SUITE_NOT_FOUND', 'اختر السويت أولاً لحجز السويت الكامل', 400);
     const childIds = new Set(suite.children.map((c) => c.room_id));
     const stayIds = new Set(params.stays.map((s) => s.roomId));
     if (stayIds.size !== childIds.size || [...stayIds].some((id) => !childIds.has(id))) {
@@ -1430,7 +1489,7 @@ export async function createBooking(
   // (the field is hidden for direct bookings — design §7.7).
   const bookingChannel = params.channelId ? await getChannelById(db, params.propertyId, params.channelId) : undefined;
   if (params.channelId && !bookingChannel) {
-    throw new ReservationError('CHANNEL_NOT_FOUND', 'القناة غير موجودة', 404);
+    throw new ReservationError('CHANNEL_NOT_FOUND', 'قناة الحجز غير موجودة — حدّث الصفحة واختر القناة من جديد', 404);
   }
   const bookingCollectionMode: 'CHANNEL_COLLECTED' | 'PROPERTY_COLLECTED' = bookingChannel
     ? params.collectionMode || bookingChannel.default_collection_mode
@@ -2366,6 +2425,57 @@ async function postStayAdjustmentJournal(
   return je.id;
 }
 
+/**
+ * Open ONE housekeeping task for a room a guest just vacated (check-out
+ * or room move), unless the day board already has an open task for it.
+ * TURNOVER when a new guest arrives into this room today (highest
+ * priority, deadline = arrival time − SLA); otherwise CHECKOUT_CLEAN.
+ * Returns the created task type, or null when an open task already
+ * covers the room.
+ */
+async function ensureVacatedRoomHousekeepingTask(
+  db: Db,
+  propertyId: number,
+  roomId: number,
+  stayId: number,
+  notes: string
+): Promise<string | null> {
+  const today = formatDateISO();
+  const openTask = await db
+    .prepare(
+      `SELECT id FROM housekeeping_tasks WHERE property_id = ? AND room_id = ?
+       AND status IN ('PENDING','IN_PROGRESS','SUBMITTED','NEEDS_RECLEAN','ON_HOLD') LIMIT 1`
+    )
+    .get(propertyId, roomId);
+  if (openTask) return null;
+  const arrival = await db
+    .prepare(
+      `SELECT s.id FROM stays s WHERE s.property_id = ? AND s.room_id = ? AND s.check_in_date = ? AND s.status = 'CONFIRMED' LIMIT 1`
+    )
+    .get(propertyId, roomId, today);
+  const isTurnover = Boolean(arrival);
+  const checkInTime = (await db.prepare('SELECT check_in_time FROM properties WHERE id = ?').get(propertyId) as { check_in_time: string } | undefined)?.check_in_time || '14:00';
+  const slaMin = Number(await getSetting(db, propertyId, 'hk_sla_minutes_turnover', '120')) || 120;
+  const deadlineTime = await getSetting(db, propertyId, 'hk_default_deadline_time', '14:00') || '14:00';
+  let dueAt = `${today} ${deadlineTime}`;
+  if (isTurnover) {
+    const [h, m] = checkInTime.split(':').map(Number);
+    const totalMin = h * 60 + m - slaMin;
+    dueAt = `${today} ${String(Math.max(0, Math.floor(totalMin / 60))).padStart(2, '0')}:${String(Math.max(0, totalMin % 60)).padStart(2, '0')}`;
+  }
+  const checklist = JSON.stringify([
+    { id: 'item-1', label_ar: 'تغيير الملاءات', label_en: 'Change bed linen', done: false, done_at: null, done_by: null, required: true },
+    { id: 'item-2', label_ar: 'تعقيم الحمام', label_en: 'Sanitise bathroom', done: false, done_at: null, done_by: null, required: true },
+    { id: 'item-3', label_ar: 'فحص المفقودات', label_en: 'Check for lost items', done: false, done_at: null, done_by: null, required: true }
+  ]);
+  const taskType = isTurnover ? 'TURNOVER' : 'CHECKOUT_CLEAN';
+  await db.prepare(
+    `INSERT INTO housekeeping_tasks (property_id, room_id, stay_id, task_type, status, checklist_json, notes, work_date, priority, due_at)
+     VALUES (?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?)`
+  ).run(propertyId, roomId, stayId, taskType, checklist, notes, today, isTurnover ? 'HIGH' : 'MEDIUM', dueAt);
+  return taskType;
+}
+
 async function updateStayCore(db: Db, params: StayUpdateInput) {
   const stay = await db
     .prepare(
@@ -2377,7 +2487,7 @@ async function updateStayCore(db: Db, params: StayUpdateInput) {
     )
     .get(params.stayId, params.propertyId) as StayRow | undefined;
 
-  if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'الإقامة غير موجودة — حدّث الصفحة', 404);
+  if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'الإقامة غير موجودة — حدّث الصفحة وحاول تاني', 404);
   if (stay.status === 'CANCELLED' || stay.status === 'CHECKED_OUT') {
     throw new ReservationError('STAY_CLOSED', `Cannot modify stay in ${stay.status} status`, 409);
   }
@@ -2406,8 +2516,33 @@ async function updateStayCore(db: Db, params: StayUpdateInput) {
   await checkRoomOverlap(db, params.propertyId, targetRoomId, targetIn, targetOut, stay.id, targetHdBefore, targetHdAfter);
 
   const newRoom = await db
-    .prepare('SELECT id, room_type_id, room_number, status FROM rooms WHERE id = ?')
-    .get(targetRoomId) as { id: number; room_type_id: number; room_number: string; status: string };
+    .prepare('SELECT id, room_type_id, room_number, status, hk_status FROM rooms WHERE id = ?')
+    .get(targetRoomId) as { id: number; room_type_id: number; room_number: string; status: string; hk_status: string };
+
+  // Room-move readiness gate (QA 2026-12-23 track A): a guest who is
+  // ALREADY in-house may only be moved into a room that could accept a
+  // check-in right now. Before this gate a direct stay edit moved the
+  // guest into a DIRTY / CLEANING / MAINTENANCE room and silently
+  // flipped it to OCCUPIED/CLEAN, bypassing the check-in cleanliness
+  // gate. A not-yet-arrived (CONFIRMED) stay may still be reassigned
+  // to a room that is dirty today — housekeeping has until arrival.
+  if (stay.status === 'CHECKED_IN' && targetRoomId !== stay.room_id) {
+    if (newRoom.status === 'MAINTENANCE' || newRoom.status === 'OUT_OF_SERVICE' || newRoom.status === 'OCCUPIED') {
+      throw new ReservationError(
+        'ROOM_NOT_READY',
+        `لا يمكن نقل النزيل إلى غرفة ${newRoom.room_number} — حالتها الحالية ${newRoom.status === 'MAINTENANCE' ? 'صيانة' : newRoom.status === 'OUT_OF_SERVICE' ? 'خارج الخدمة' : 'مشغولة'}`,
+        409
+      );
+    }
+    const requireClean = await getSetting(db, params.propertyId, 'hk_require_clean_for_checkin', '1') === '1';
+    if (requireClean && (newRoom.hk_status === 'DIRTY' || newRoom.hk_status === 'CLEANING')) {
+      throw new ReservationError(
+        'ROOM_NOT_CLEAN',
+        `لا يمكن نقل النزيل إلى غرفة ${newRoom.room_number} — الغرفة ${newRoom.hk_status === 'DIRTY' ? 'متسخة' : 'قيد التنظيف'}، يجب أن تنهي النظافة عملها أولاً`,
+        409
+      );
+    }
+  }
 
   // Suite membership (StayRow's type omits suite_id, so it is read via a
   // cast) — needed both for pricing and for the half-day reconciliation.
@@ -2654,10 +2789,43 @@ async function updateStayCore(db: Db, params: StayUpdateInput) {
     ).run(money.gross, money.commission, chRate, money.net, stay.id);
   }
 
-  // If checked in and room changed, swap physical room statuses
+  // If checked in and room changed, swap physical room statuses.
+  // The vacated room gets the same treatment as a check-out room —
+  // status history, an open housekeeping task and a housekeeping
+  // notification (QA 2026-12-23 track A: before this it only flipped
+  // to DIRTY, so no cleaning task ever appeared on the HK board).
   if (stay.status === 'CHECKED_IN' && targetRoomId !== stay.room_id) {
     await db.prepare("UPDATE rooms SET status = 'DIRTY', hk_status = 'DIRTY' WHERE id = ?").run(stay.room_id);
     await db.prepare("UPDATE rooms SET status = 'OCCUPIED', hk_status = 'CLEAN' WHERE id = ?").run(targetRoomId);
+    await db.prepare(
+      `INSERT INTO room_status_history (property_id, room_id, old_status, new_status, reason, changed_by)
+       VALUES (?, ?, 'OCCUPIED', 'DIRTY', ?, ?)`
+    ).run(params.propertyId, stay.room_id, `Room move ${stay.stay_number}: ${stay.room_number} -> ${newRoom.room_number}`, params.user.id);
+    await db.prepare(
+      `INSERT INTO room_status_history (property_id, room_id, old_status, new_status, reason, changed_by)
+       VALUES (?, ?, ?, 'OCCUPIED', ?, ?)`
+    ).run(params.propertyId, targetRoomId, newRoom.status, `Room move ${stay.stay_number}: ${stay.room_number} -> ${newRoom.room_number}`, params.user.id);
+    await ensureVacatedRoomHousekeepingTask(
+      db,
+      params.propertyId,
+      stay.room_id,
+      stay.id,
+      `مهمة تنظيف تلقائية بعد نقل النزيل من غرفة ${stay.room_number} إلى ${newRoom.room_number} (${stay.stay_number})`
+    );
+    await emitNotification(db, {
+      propertyId: params.propertyId,
+      type: 'ROOM_READY_CLEANING',
+      audience: { roleCode: 'HOUSEKEEPING_STAFF' },
+      titleAr: `غرفة ${stay.room_number} بحاجة للتنظيف`,
+      titleEn: `Room ${stay.room_number} Needs Cleaning After Room Move`,
+      bodyAr: `نُقل النزيل من غرفة ${stay.room_number} إلى ${newRoom.room_number} — الغرفة المُخلاة بحاجة للتنظيف`,
+      bodyEn: `Guest moved from room ${stay.room_number} to ${newRoom.room_number} — the vacated room needs cleaning`,
+      linkRoute: '/housekeeping',
+      entityType: 'ROOM',
+      entityId: stay.room_id,
+      data: { roomId: stay.room_id, roomNumber: stay.room_number, stayId: stay.id },
+      dedupKey: `ROOM_MOVE_CLEAN:${stay.id}:${stay.room_id}:${Date.now()}`
+    });
   }
 
   // If room folio charge already posted, adjust difference cleanly.
@@ -2898,7 +3066,7 @@ export async function applyApprovedRateChange(
         booking_suite_mode: string;
       }
     | undefined;
-  if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'الإقامة غير موجودة — حدّث الصفحة', 404);
+  if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'الإقامة غير موجودة — حدّث الصفحة وحاول تاني', 404);
   if (stay.status === 'CANCELLED' || stay.status === 'CHECKED_OUT' || stay.status === 'NO_SHOW') {
     throw new ReservationError('STAY_CLOSED', `Cannot change the rate of a stay in ${stay.status} status`, 409);
   }
@@ -3112,7 +3280,8 @@ type CheckInStayRow = {
  * WHOLE-suite booking, for every CONFIRMED sibling stay as well.
  */
 async function checkInOneStay(db: Db, propertyId: number, stay: CheckInStayRow, user: AuthUser): Promise<void> {
-  await db.prepare("UPDATE stays SET status = 'CHECKED_IN', actual_check_in_at = ?, updated_at = ? WHERE id = ?").run(nowSql(), nowSql(), stay.id);
+  const ciUpd = await db.prepare("UPDATE stays SET status = 'CHECKED_IN', actual_check_in_at = ?, updated_at = ? WHERE id = ? AND status IN ('CONFIRMED','TENTATIVE')").run(nowSql(), nowSql(), stay.id);
+  if (ciUpd.changes !== 1) throw new ReservationError('INVALID_CHECKIN', 'تم تسجيل دخول هذه الإقامة بالفعل من جهاز آخر — حدّث الصفحة وتأكد قبل إعادة المحاولة', 409);
   await db.prepare("UPDATE rooms SET status = 'OCCUPIED', hk_status = 'CLEAN' WHERE id = ?").run(stay.room_id);
   await db.prepare(
     `INSERT INTO room_status_history (property_id, room_id, old_status, new_status, reason, changed_by)
@@ -3371,7 +3540,7 @@ export async function checkInStay(
     )
     .get(stayId, propertyId) as CheckInStayRow | undefined;
 
-  if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'الإقامة غير موجودة — حدّث الصفحة', 404);
+  if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'الإقامة غير موجودة — حدّث الصفحة وحاول تاني', 404);
   if (stay.status === 'TENTATIVE') {
     throw new ReservationError(
       'BOOKING_TENTATIVE',
@@ -3380,7 +3549,7 @@ export async function checkInStay(
     );
   }
   if (stay.status !== 'CONFIRMED') {
-    throw new ReservationError('INVALID_CHECKIN', `Cannot check in stay with status ${stay.status}`, 409);
+    throw new ReservationError('INVALID_CHECKIN', 'لا يمكن تسجيل الدخول — الإقامة ليست في حالة «مؤكدة» الآن (ربما سُجّل دخولها أو أُلغيت)، حدّث الصفحة وتأكد', 409);
   }
   // Early check-in guard: arriving on the arrival DATE (even early in
   // the morning) is normal; checking in days BEFORE the arrival date
@@ -3412,7 +3581,7 @@ export async function checkInStay(
     earlyOverrideReason = earlyReason;
   }
   if (stay.room_status === 'MAINTENANCE' || stay.room_status === 'OUT_OF_SERVICE' || stay.room_status === 'OCCUPIED') {
-    throw new ReservationError('ROOM_NOT_READY', `Room ${stay.room_number} is currently ${stay.room_status}`, 409);
+    throw new ReservationError('ROOM_NOT_READY', `غرفة ${stay.room_number} غير جاهزة حاليًا — راجع حالة الغرفة قبل تسجيل الدخول`, 409);
   }
 
   // Cleanliness gate (migration 029, HK-01 — the P0): a guest must never
@@ -3427,7 +3596,7 @@ export async function checkInStay(
     if (opts?.forceClean) {
       const perms = user.permissions || [];
       if (!perms.includes('housekeeping.operate') || !perms.includes('reservations.edit')) {
-        throw new ReservationError('CLEAN_OVERRIDE_DENIED', 'تسجيل الوصول في غرفة غير نظيفة للمدير فقط', 403);
+        throw new ReservationError('CLEAN_OVERRIDE_DENIED', 'تجاوز نظافة الغرفة صلاحية مدير فقط — راجع المدير أو انتظر تجهيز الغرفة', 403);
       }
       await writeArabicAuditLog(db, {
         propertyId,
@@ -3479,7 +3648,7 @@ export async function checkInStay(
       : [];
   for (const sib of suiteSiblings) {
     if (sib.room_status === 'MAINTENANCE' || sib.room_status === 'OUT_OF_SERVICE' || sib.room_status === 'OCCUPIED') {
-      throw new ReservationError('ROOM_NOT_READY', `Room ${sib.room_number} is currently ${sib.room_status}`, 409);
+      throw new ReservationError('ROOM_NOT_READY', `غرفة ${sib.room_number} غير جاهزة حاليًا — راجع حالة الغرفة قبل تسجيل الدخول`, 409);
     }
     await assertClean(sib.room_number, sib.room_hk_status);
   }
@@ -3534,51 +3703,23 @@ type CheckOutStayRow = {
  * stay and, for a WHOLE-suite booking, for every CHECKED_IN sibling.
  */
 async function checkOutOneStay(db: Db, propertyId: number, stay: CheckOutStayRow, user: AuthUser): Promise<void> {
-  await db.prepare("UPDATE stays SET status = 'CHECKED_OUT', actual_check_out_at = ?, updated_at = ? WHERE id = ?").run(nowSql(), nowSql(), stay.id);
+  const coUpd = await db.prepare("UPDATE stays SET status = 'CHECKED_OUT', actual_check_out_at = ?, updated_at = ? WHERE id = ? AND status = 'CHECKED_IN'").run(nowSql(), nowSql(), stay.id);
+  if (coUpd.changes !== 1) throw new ReservationError('INVALID_CHECKOUT', 'تم تسجيل مغادرة هذه الإقامة بالفعل من جهاز آخر — حدّث الصفحة وتأكد قبل إعادة المحاولة', 409);
   await db.prepare("UPDATE rooms SET status = 'DIRTY', hk_status = 'DIRTY' WHERE id = ?").run(stay.room_id);
   await db.prepare(
     `INSERT INTO room_status_history (property_id, room_id, old_status, new_status, reason, changed_by)
      VALUES (?, ?, ?, 'DIRTY', ?, ?)`
   ).run(propertyId, stay.room_id, stay.room_status, `Check-out ${stay.stay_number}`, user.id);
 
-  // Automatically create Housekeeping cleaning task on checkout!
-  // TURNOVER when a new guest arrives into this room today (highest
-  // priority, deadline = arrival time − SLA); otherwise CHECKOUT_CLEAN.
-  // One open task per room: if the day board already made one, skip.
-  const today = formatDateISO();
-  const openTask = await db
-    .prepare(
-      `SELECT id FROM housekeeping_tasks WHERE property_id = ? AND room_id = ?
-       AND status IN ('PENDING','IN_PROGRESS','SUBMITTED','NEEDS_RECLEAN','ON_HOLD') LIMIT 1`
-    )
-    .get(propertyId, stay.room_id);
-  if (!openTask) {
-    const arrival = await db
-      .prepare(
-        `SELECT s.id FROM stays s WHERE s.property_id = ? AND s.room_id = ? AND s.check_in_date = ? AND s.status = 'CONFIRMED' LIMIT 1`
-      )
-      .get(propertyId, stay.room_id, today);
-    const isTurnover = Boolean(arrival);
-    const checkInTime = (await db.prepare('SELECT check_in_time FROM properties WHERE id = ?').get(propertyId) as { check_in_time: string } | undefined)?.check_in_time || '14:00';
-    const slaMin = Number(await getSetting(db, propertyId, 'hk_sla_minutes_turnover', '120')) || 120;
-    const deadlineTime = await getSetting(db, propertyId, 'hk_default_deadline_time', '14:00') || '14:00';
-    let dueAt = `${today} ${deadlineTime}`;
-    if (isTurnover) {
-      const [h, m] = checkInTime.split(':').map(Number);
-      const totalMin = h * 60 + m - slaMin;
-      dueAt = `${today} ${String(Math.max(0, Math.floor(totalMin / 60))).padStart(2, '0')}:${String(Math.max(0, totalMin % 60)).padStart(2, '0')}`;
-    }
-    const checklist = JSON.stringify([
-      { id: 'item-1', label_ar: 'تغيير الملاءات', label_en: 'Change bed linen', done: false, done_at: null, done_by: null, required: true },
-      { id: 'item-2', label_ar: 'تعقيم الحمام', label_en: 'Sanitise bathroom', done: false, done_at: null, done_by: null, required: true },
-      { id: 'item-3', label_ar: 'فحص المفقودات', label_en: 'Check for lost items', done: false, done_at: null, done_by: null, required: true }
-    ]);
-    await db.prepare(
-      `INSERT INTO housekeeping_tasks (property_id, room_id, stay_id, task_type, status, checklist_json, notes, work_date, priority, due_at)
-       VALUES (?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?)`
-    ).run(propertyId, stay.room_id, stay.id, isTurnover ? 'TURNOVER' : 'CHECKOUT_CLEAN', checklist, `مهمة تنظيف تلقائية بعد مغادرة ${stay.stay_number}`, today, isTurnover ? 'HIGH' : 'MEDIUM', dueAt);
-  }
-
+  // Automatically create Housekeeping cleaning task on checkout
+  // (shared with the room-move path — one open task per room).
+  await ensureVacatedRoomHousekeepingTask(
+    db,
+    propertyId,
+    stay.room_id,
+    stay.id,
+    `مهمة تنظيف تلقائية بعد مغادرة ${stay.stay_number}`
+  );
   await db.prepare(
     `INSERT INTO stay_history (property_id, booking_id, stay_id, action, details, performed_by)
      VALUES (?, ?, ?, 'CHECKED_OUT', ?, ?)`
@@ -3628,9 +3769,9 @@ export async function checkOutStay(
     )
     .get(stayId, propertyId) as CheckOutStayRow | undefined;
 
-  if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'الإقامة غير موجودة — حدّث الصفحة', 404);
+  if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'الإقامة غير موجودة — حدّث الصفحة وحاول تاني', 404);
   if (stay.status !== 'CHECKED_IN') {
-    throw new ReservationError('INVALID_CHECKOUT', 'لا يمكن تسجيل مغادرة إقامة ليست مقيمة حاليًا', 409);
+    throw new ReservationError('INVALID_CHECKOUT', 'لا يمكن تسجيل المغادرة — النزيل ليس مقيمًا الآن (ربما سُجّلت مغادرته)، حدّث الصفحة وتأكد', 409);
   }
 
   // P0 (Track 1): a guest must never leave with a REAL balance due.
@@ -3648,7 +3789,7 @@ export async function checkOutStay(
     if (!opts?.forceWithBalance) {
       throw new ReservationError(
         'CHECKOUT_BALANCE_DUE',
-        `لا يمكن مغادرة الحجز ${stay.booking_number} (غرفة ${stay.room_number}) وعليه متبقٍ ${roundMoney(checkoutFinPre.guestDue)} ${checkoutFinPre.currency} — حصّل المتبقي أولاً`,
+        `لا يمكن تسجيل مغادرة الحجز ${stay.booking_number} (غرفة ${stay.room_number}) وعليه مستحق ${roundMoney(checkoutFinPre.guestDue)} ${checkoutFinPre.currency} من إجمالي ${roundMoney(checkoutFinPre.totalAmount || 0)} ${checkoutFinPre.currency} — حصّل المبلغ أولاً أو اطلب موافقة مدير`,
         409
       );
     }
@@ -3656,13 +3797,13 @@ export async function checkOutStay(
     if (!managerRoles.has(user.roleCode)) {
       throw new ReservationError(
         'CHECKOUT_OVERRIDE_DENIED',
-        'المغادرة برصيد مستحق للمدير فقط',
+        'المغادرة مع وجود مبلغ مستحق صلاحية مدير فقط — راجع المدير',
         403
       );
     }
     const overrideReason = (opts.overrideReason || '').trim();
     if (!overrideReason) {
-      throw new ReservationError('CHECKOUT_OVERRIDE_REASON_REQUIRED', 'سبب المغادرة برصيد مستحق مطلوب', 400);
+      throw new ReservationError('CHECKOUT_OVERRIDE_REASON_REQUIRED', 'اكتب سبب المغادرة مع وجود مبلغ مستحق — السبب إجباري', 400);
     }
     await writeArabicAuditLog(db, {
       propertyId,
@@ -3830,12 +3971,12 @@ export async function getPolicyCancellationFee(db: Db, propertyId: number, stayI
       }
     | undefined;
 
-  if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'الإقامة غير موجودة — حدّث الصفحة', 404);
+  if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'الإقامة غير موجودة — حدّث الصفحة وحاول تاني', 404);
   if (stay.status === 'CHECKED_IN' || stay.status === 'CHECKED_OUT') {
-    throw new ReservationError('CANNOT_CANCEL', `Cannot cancel stay in ${stay.status} status`, 409);
+    throw new ReservationError('CANNOT_CANCEL', 'لا يمكن إلغاء إقامة بدأت أو انتهت — الإلغاء قبل تسجيل الدخول فقط', 409);
   }
   if (stay.status === 'CANCELLED') {
-    throw new ReservationError('ALREADY_CANCELLED', 'الإقامة ملغاة بالفعل', 409);
+    throw new ReservationError('ALREADY_CANCELLED', 'الإقامة ملغاة بالفعل — لا حاجة لإلغائها مرة أخرى', 409);
   }
 
   const suiteSiblings =
@@ -3905,12 +4046,12 @@ export async function cancelStay(
       }
     | undefined;
 
-  if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'الإقامة غير موجودة — حدّث الصفحة', 404);
+  if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'الإقامة غير موجودة — حدّث الصفحة وحاول تاني', 404);
   if (stay.status === 'CHECKED_IN' || stay.status === 'CHECKED_OUT') {
-    throw new ReservationError('CANNOT_CANCEL', `Cannot cancel stay in ${stay.status} status`, 409);
+    throw new ReservationError('CANNOT_CANCEL', 'لا يمكن إلغاء إقامة بدأت أو انتهت — الإلغاء قبل تسجيل الدخول فقط', 409);
   }
   if (stay.status === 'CANCELLED') {
-    throw new ReservationError('ALREADY_CANCELLED', 'الإقامة ملغاة بالفعل', 409);
+    throw new ReservationError('ALREADY_CANCELLED', 'الإقامة ملغاة بالفعل — لا حاجة لإلغائها مرة أخرى', 409);
   }
 
   // Channel cancellation commission (design §7.4 rule 4): the treatment is
@@ -3923,12 +4064,12 @@ export async function cancelStay(
     if (!commissionTreatment || !['WAIVED', 'CHARGED', 'CHARGED_PARTIAL'].includes(commissionTreatment)) {
       throw new ReservationError(
         'COMMISSION_TREATMENT_REQUIRED',
-        'Cancelling a channel-collected booking requires choosing the commission treatment: WAIVED (waived by the channel) or CHARGED (commission applies, e.g. no-show fee)',
+        'إلغاء حجز مدفوع من القناة يحتاج اختيار معاملة العمولة أولاً: معفاة من القناة أو تُحتسب على الرسوم',
         409
       );
     }
     if (commissionTreatment === 'CHARGED_PARTIAL' && !(Number(commissionAmount) > 0)) {
-      throw new ReservationError('COMMISSION_AMOUNT_REQUIRED', 'CHARGED_PARTIAL requires an explicit commission amount', 400);
+      throw new ReservationError('COMMISSION_AMOUNT_REQUIRED', 'اكتب مبلغ العمولة الجزئية أولاً', 400);
     }
   }
 
@@ -3965,13 +4106,13 @@ export async function cancelStay(
   // back here through the approval executor with the approved fee.
   let cancellationFee = 0;
   if (cancellationFeeOverride !== undefined && cancellationFeeOverride !== null) {
-    cancellationFee = roundMoney(Number(cancellationFeeOverride));
-    if (cancellationFee < 0) throw new ReservationError('INVALID_FEE', 'Cancellation fee cannot be negative');
+    cancellationFee = assertSaneMoney(cancellationFeeOverride, 'رسوم الإلغاء');
   } else {
     cancellationFee = await policyCancellationFee(db, propertyId, stay, suiteNightlyTotal);
   }
 
-  await db.prepare("UPDATE stays SET status = 'CANCELLED', updated_at = ? WHERE id = ?").run(nowSql(), stay.id);
+  const cancelUpd = await db.prepare("UPDATE stays SET status = 'CANCELLED', updated_at = ? WHERE id = ? AND status IN ('CONFIRMED','TENTATIVE')").run(nowSql(), stay.id);
+  if (cancelUpd.changes !== 1) throw new ReservationError('ALREADY_CANCELLED', 'تم إلغاء هذه الإقامة بالفعل من جهاز آخر — حدّث الصفحة وتأكد', 409);
   await db.prepare("UPDATE rooms SET status = 'AVAILABLE' WHERE id = ? AND status = 'RESERVED'").run(stay.room_id);
   // A cancelled arrival frees its room and cancels its open cleaning
   // task (no points — a cancelled task awards nothing).
@@ -4154,13 +4295,13 @@ export async function markStayNoShow(
       }
     | undefined;
 
-  if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'الإقامة غير موجودة — حدّث الصفحة', 404);
+  if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'الإقامة غير موجودة — حدّث الصفحة وحاول تاني', 404);
   if (stay.status === 'NO_SHOW') {
-    throw new ReservationError('ALREADY_NO_SHOW', 'الإقامة مسجلة عدم حضور بالفعل', 409);
+    throw new ReservationError('ALREADY_NO_SHOW', 'الإقامة مسجلة «لم يحضر» بالفعل', 409);
   }
   // TENTATIVE no-shows exactly like CONFIRMED (same fee policy).
   if (stay.status !== 'CONFIRMED' && stay.status !== 'TENTATIVE') {
-    throw new ReservationError('CANNOT_NO_SHOW', `Cannot mark stay in ${stay.status} status as no-show`, 409);
+    throw new ReservationError('CANNOT_NO_SHOW', 'لا يمكن تسجيل «لم يحضر» — الإقامة ليست مؤكدة الآن، حدّث الصفحة وتأكد', 409);
   }
 
   const suiteSiblings =
@@ -4185,14 +4326,14 @@ export async function markStayNoShow(
 
   let noShowFee = 0;
   if (feeOverride !== undefined && feeOverride !== null) {
-    noShowFee = roundMoney(Number(feeOverride));
-    if (noShowFee < 0) throw new ReservationError('INVALID_FEE', 'No-show fee cannot be negative');
+    noShowFee = assertSaneMoney(feeOverride, 'رسوم عدم الحضور');
   } else {
     const policy = await getBookingPolicy(db, propertyId);
     noShowFee = roundMoney(suiteNightlyTotal * policy.noShowFeeNights);
   }
 
-  await db.prepare("UPDATE stays SET status = 'NO_SHOW', updated_at = ? WHERE id = ?").run(nowSql(), stay.id);
+  const nsUpd = await db.prepare("UPDATE stays SET status = 'NO_SHOW', updated_at = ? WHERE id = ? AND status IN ('CONFIRMED','TENTATIVE')").run(nowSql(), stay.id);
+  if (nsUpd.changes !== 1) throw new ReservationError('ALREADY_NO_SHOW', 'سُجّلت هذه الإقامة «لم يحضر» بالفعل من جهاز آخر — حدّث الصفحة وتأكد', 409);
   await db.prepare("UPDATE rooms SET status = 'AVAILABLE' WHERE id = ? AND status = 'RESERVED'").run(stay.room_id);
 
   if (noShowFee > 0) {
@@ -6156,7 +6297,7 @@ export async function updateBooking(
     for (const entry of params.stays) {
       if (entry.id) {
         const old = staysById.get(entry.id);
-        if (!old) throw new ReservationError('STAY_NOT_FOUND', 'الإقامة غير موجودة — حدّث الصفحة', 404);
+        if (!old) throw new ReservationError('STAY_NOT_FOUND', 'الإقامة غير موجودة — حدّث الصفحة وحاول تاني', 404);
         const hdBefore = entry.halfDayBefore ?? modeFlags?.before;
         const hdAfter = entry.halfDayAfter ?? modeFlags?.after;
         if (
@@ -7038,7 +7179,7 @@ export async function previewBookingEdit(
 
   for (const entry of targetEntries) {
     const old = entry.id ? staysById.get(entry.id) : undefined;
-    if (entry.id && !old) throw new ReservationError('STAY_NOT_FOUND', 'الإقامة غير موجودة — حدّث الصفحة', 404);
+    if (entry.id && !old) throw new ReservationError('STAY_NOT_FOUND', 'الإقامة غير موجودة — حدّث الصفحة وحاول تاني', 404);
     const roomId = entry.roomId ?? old?.room_id;
     const checkIn = entry.checkInDate ?? old?.check_in_date;
     const checkOut = entry.checkOutDate ?? old?.check_out_date;

@@ -1424,7 +1424,7 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
 
   return (
     <div className="fixed inset-0 bg-black/55 backdrop-blur-xs z-[70] flex items-center justify-center p-4">
-      <div className={`bg-white dark:bg-slate-900 w-full ${step === 'review' ? 'max-w-4xl' : 'max-w-2xl'} max-h-[92vh] flex flex-col shadow-2xl rounded-2xl border border-slate-200 dark:border-slate-700`}>
+      <div className={`bg-white dark:bg-slate-900 w-full ${step === 'review' ? 'max-w-4xl' : 'max-w-2xl'} max-h-[92dvh] flex flex-col shadow-2xl rounded-2xl border border-slate-200 dark:border-slate-700`}>
         {/* Header */}
         <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2 min-w-0">
@@ -1676,7 +1676,7 @@ export const OcrScanModal: React.FC<OcrScanModalProps> = ({
                             setPreviewAspect(img.naturalWidth / img.naturalHeight);
                           }
                         }}
-                        className="w-full max-h-44 lg:max-h-[72vh] object-contain rounded-lg border bg-slate-50 dark:bg-slate-800"
+                        className="w-full max-h-44 lg:max-h-[72dvh] object-contain rounded-lg border bg-slate-50 dark:bg-slate-800"
                       />
                     )}
                     <div className="text-[10px] text-slate-500 font-semibold mt-1 text-center">

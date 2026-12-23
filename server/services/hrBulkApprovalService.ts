@@ -71,7 +71,9 @@ export async function listPendingHrApprovals(
       entityId: String(r.entity_id || ''),
       amount: redactAmounts ? null : Number(r.amount ?? 0),
       currency: String(r.currency || ''),
-      reason: String(r.reason || ''),
+      // The free-text reason embeds the amount («سلفة … — 500 على 1 قسط»),
+      // so redacting the amount field alone still leaked it.
+      reason: redactAmounts ? summaryAr : String(r.reason || ''),
       requestedAt: String(r.requested_at || ''),
       requestedBy: Number(r.requested_by),
       requesterName: r.requester_name || '',
@@ -96,16 +98,16 @@ export async function bulkDecideHrApprovals(
 ): Promise<{ results: BulkDecideResult[]; decided: number; failed: number }> {
   const decision = String(input.decision || '').toUpperCase();
   if (decision !== 'APPROVED' && decision !== 'REJECTED') {
-    throw new AccountingError('VALIDATION_ERROR', 'decision must be APPROVED or REJECTED', 400);
+    throw new AccountingError('VALIDATION_ERROR', 'القرار لازم يكون اعتماد أو رفض', 400);
   }
   const reason = String(input.reason || '').trim();
   if (decision === 'REJECTED' && !reason) {
-    throw new AccountingError('VALIDATION_ERROR', 'A rejection reason is required for a bulk rejection', 400);
+    throw new AccountingError('VALIDATION_ERROR', 'سبب الرفض مطلوب في الرفض الجماعي', 400);
   }
   const ids = Array.isArray(input.approvalIds)
     ? [...new Set((input.approvalIds as unknown[]).map((v) => Number(v)).filter((n) => Number.isFinite(n) && n > 0))]
     : [];
-  if (ids.length === 0) throw new AccountingError('VALIDATION_ERROR', 'approvalIds must be a non-empty array', 400);
+  if (ids.length === 0) throw new AccountingError('VALIDATION_ERROR', 'اختر طلبًا واحدًا على الأقل للاعتماد الجماعي', 400);
   if (ids.length > 50) throw new AccountingError('VALIDATION_ERROR', 'الاعتماد الجماعي بحد أقصى 50 طلبًا في المرة الواحدة', 400);
   const results: BulkDecideResult[] = [];
   for (const approvalId of ids) {
@@ -119,10 +121,10 @@ export async function bulkDecideHrApprovals(
           | undefined;
         if (!row) throw Object.assign(new Error('طلب الاعتماد غير موجود'), { code: 'NOT_FOUND', statusCode: 404 });
         if (!(HR_APPROVAL_TYPES as readonly string[]).includes(row.operation_type)) {
-          throw Object.assign(new Error(`Approval ${row.request_number} is a ${row.operation_type} request, not an HR request — decide it from the Approvals Center`), { code: 'NOT_HR_APPROVAL', statusCode: 400 });
+          throw Object.assign(new Error(`الطلب ${row.request_number} ليس طلب موارد بشرية — اعتمده من مركز الموافقات`), { code: 'NOT_HR_APPROVAL', statusCode: 400 });
         }
         if (row.status !== 'PENDING_APPROVAL') {
-          throw Object.assign(new Error(`Approval ${row.request_number} is already ${row.status}`), { code: 'ALREADY_DECIDED', statusCode: 409 });
+          throw Object.assign(new Error(`الطلب ${row.request_number} تم البت فيه بالفعل`), { code: 'ALREADY_DECIDED', statusCode: 409 });
         }
         const decided = await decideApprovalRequest(db, {
           propertyId,

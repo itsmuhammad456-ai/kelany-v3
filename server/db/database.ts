@@ -35,6 +35,7 @@ import {
   closeDatabase as closeSqliteDb,
 } from './connection.ts';
 import type { SQLInputValue } from 'node:sqlite';
+import { AsyncLocalStorage } from 'node:async_hooks';
 
 export interface RunResult {
   changes: number;
@@ -57,6 +58,33 @@ export function isPostgres(): boolean {
   return Boolean(process.env.DATABASE_URL);
 }
 
+// --- SQLite transaction isolation (track E stress, 2026-12-23) -----
+// ONE shared DatabaseSync connection means every statement issued
+// while a transaction is open physically joins that transaction.
+// The old code detected nesting with a GLOBAL depth counter, so a
+// CONCURRENT request starting during another request's transaction
+// was treated as nested (savepoint / plain statement inside the
+// foreign transaction): when the outer transaction rolled back, the
+// concurrent request's already-acknowledged write vanished with it
+// (deterministic repro: tests/track_e_tx_isolation.test.ts).
+// Fix: AsyncLocalStorage tells true nesting (same async context)
+// apart from concurrency. Concurrent outer transactions queue on a
+// mutex; plain writes (.run/exec) issued outside the open
+// transaction wait for it to finish instead of joining it. Reads
+// still pass (they may see uncommitted rows for the milliseconds a
+// transaction is open — pre-existing, transient, never money loss).
+interface SqliteTxContext { depth: number }
+const sqliteTxStore = new AsyncLocalStorage<SqliteTxContext>();
+let sqliteTxMutex: Promise<void> = Promise.resolve();
+let sqliteTxGate: Promise<void> | null = null;
+let sqliteSavepointSeq = 0;
+
+async function waitForForeignSqliteTx(): Promise<void> {
+  while (sqliteTxGate && !sqliteTxStore.getStore()) {
+    await sqliteTxGate;
+  }
+}
+
 function wrapSqlite(): Db {
   return {
     prepare(sql: string): DbStatement {
@@ -72,6 +100,7 @@ function wrapSqlite(): Db {
             .all(...(params as SQLInputValue[])) as any[];
         },
         async run(...params: unknown[]): Promise<RunResult> {
+          await waitForForeignSqliteTx();
           const res = getSqliteDb()
             .prepare(sql)
             .run(...(params as SQLInputValue[])) as unknown as {
@@ -89,6 +118,7 @@ function wrapSqlite(): Db {
       };
     },
     async exec(sql: string): Promise<void> {
+      await waitForForeignSqliteTx();
       getSqliteDb().exec(sql);
     },
   };
@@ -108,29 +138,24 @@ export function getDb(): Db {
 }
 
 // --- Transactions -------------------------------------------------------
-// SQLite has ONE shared DatabaseSync connection, so outer transactions
-// are serialized with a module-level promise mutex; nested calls use
-// SAVEPOINTs (same semantics as the old sync withTransaction in
-// ./connection.ts). Postgres delegates to ./pg.ts (AsyncLocalStorage).
-
-let txMutex: Promise<void> = Promise.resolve();
-let txDepth = 0;
+// SQLite: outer transactions serialized on the mutex above; nested
+// calls (same async context) use SAVEPOINTs. Postgres delegates to
+// ./pg.ts (AsyncLocalStorage + pool client per transaction).
 
 async function withSqliteTransaction<T>(fn: () => Promise<T>): Promise<T> {
   const db = getSqliteDb();
-  if (txDepth > 0) {
-    const savepoint = `sp_${txDepth}`;
-    txDepth++;
+  const ambient = sqliteTxStore.getStore();
+  if (ambient) {
+    const savepoint = `sp_${++sqliteSavepointSeq}`;
     db.exec(`SAVEPOINT ${savepoint};`);
     try {
-      const result = await fn();
-      txDepth--;
+      const result = await sqliteTxStore.run({ depth: ambient.depth + 1 }, fn);
       db.exec(`RELEASE SAVEPOINT ${savepoint};`);
       return result;
     } catch (err) {
-      txDepth--;
       try {
         db.exec(`ROLLBACK TO SAVEPOINT ${savepoint};`);
+        db.exec(`RELEASE SAVEPOINT ${savepoint};`);
       } catch {
         // ignore rollback errors; the original error is what matters
       }
@@ -142,25 +167,26 @@ async function withSqliteTransaction<T>(fn: () => Promise<T>): Promise<T> {
   const gate = new Promise<void>((resolve) => {
     release = resolve;
   });
-  const previous = txMutex;
-  txMutex = previous.then(() => gate);
+  const previous = sqliteTxMutex;
+  sqliteTxMutex = previous.then(() => gate);
   await previous;
-  txDepth = 1;
-  db.exec('BEGIN IMMEDIATE;');
+  sqliteTxGate = gate;
   try {
-    const result = await fn();
-    txDepth = 0;
-    db.exec('COMMIT;');
-    return result;
-  } catch (err) {
-    txDepth = 0;
+    db.exec('BEGIN IMMEDIATE;');
     try {
-      db.exec('ROLLBACK;');
-    } catch {
-      // ignore rollback errors
+      const result = await sqliteTxStore.run({ depth: 1 }, fn);
+      db.exec('COMMIT;');
+      return result;
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK;');
+      } catch {
+        // ignore rollback errors
+      }
+      throw err;
     }
-    throw err;
   } finally {
+    sqliteTxGate = null;
     release();
   }
 }
@@ -172,14 +198,16 @@ export async function withTransaction<T>(fn: () => Promise<T>): Promise<T> {
 
 /**
  * Run `fn` outside any ambient transaction (Postgres: pool
- * connection instead of the transaction client; SQLite: the one
- * shared connection, where a failed statement does not abort the
- * surrounding transaction). For fire-and-forget side writes whose
- * failure must never poison the caller's transaction (25P02).
+ * connection instead of the transaction client; SQLite: exit the
+ * tx context so its writes queue behind the open transaction
+ * instead of joining it — fire-and-forget callers only, awaiting
+ * this inside the transaction it must outlive would deadlock).
+ * For side writes whose failure must never poison the caller's
+ * transaction (25P02).
  */
 export async function runOutsideTransaction<T>(fn: () => Promise<T>): Promise<T> {
   if (isPostgres()) return await runOutsidePgTransaction(fn);
-  return await fn();
+  return await sqliteTxStore.exit(fn);
 }
 
 /** Close whichever backend is active (pool end for Postgres, close for SQLite). */

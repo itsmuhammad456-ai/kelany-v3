@@ -249,6 +249,42 @@ async function fdBaseCashPortionTotal(db: Db, propertyId: number, fdBoxId: numbe
 
 // ---------------------------------------------------------------- open
 
+/**
+ * Opening watermarks (QA 2026-12-23 track A): the envelope window is
+ * second-precision text timestamps, so a shift opened in the SAME
+ * second the previous envelope was received used to swallow that
+ * receive's FD->MAIN transfer into its own expected cash (observed:
+ * evening expected -19,000 instead of 0). Row ids are monotonic, so
+ * openShift freezes the current max payment/expense/container-tx ids
+ * in method_breakdown_json (overwritten by the real breakdown at
+ * close) and closeShift only snapshots rows ABOVE the watermarks.
+ * Legacy shifts without watermarks keep the old window behaviour.
+ */
+interface OpeningWatermarks {
+  paymentId: number;
+  expenseId: number;
+  containerTxId: number;
+}
+
+function parseOpeningWatermarks(shift: ShiftRow): OpeningWatermarks {
+  try {
+    const parsed = JSON.parse(String(shift.method_breakdown_json || '{}')) as {
+      openingWatermarks?: Partial<OpeningWatermarks>;
+    };
+    const w = parsed.openingWatermarks;
+    if (w) {
+      return {
+        paymentId: Number(w.paymentId || 0),
+        expenseId: Number(w.expenseId || 0),
+        containerTxId: Number(w.containerTxId || 0)
+      };
+    }
+  } catch {
+    // not JSON (legacy '') — fall through to zero watermarks
+  }
+  return { paymentId: 0, expenseId: 0, containerTxId: 0 };
+}
+
 export async function openShift(
   db: Db,
   propertyId: number,
@@ -272,12 +308,25 @@ export async function openShift(
   const fdBoxId = await fdBoxIdOrThrow(db, propertyId);
   const openingSystem = await fdBaseCashPortionTotal(db, propertyId, fdBoxId);
   const shiftNumber = await nextSequenceNumber(db, 'fd_shifts', 'shift_number', 'SH', propertyId);
+  const wmRow = await db
+    .prepare(
+      `SELECT
+         COALESCE((SELECT MAX(id) FROM payments WHERE property_id = ?), 0) AS payment_id,
+         COALESCE((SELECT MAX(id) FROM expenses WHERE property_id = ?), 0) AS expense_id,
+         COALESCE((SELECT MAX(id) FROM cash_container_transactions WHERE property_id = ?), 0) AS container_tx_id`
+    )
+    .get(propertyId, propertyId, propertyId) as { payment_id: number; expense_id: number; container_tx_id: number };
+  const openingWatermarks: OpeningWatermarks = {
+    paymentId: Number(wmRow.payment_id || 0),
+    expenseId: Number(wmRow.expense_id || 0),
+    containerTxId: Number(wmRow.container_tx_id || 0)
+  };
   const res = await db
     .prepare(
-      `INSERT INTO fd_shifts (property_id, shift_number, shift_name, shift_date, cash_box_id, status, opened_by, opened_at, opening_cash_counted, opening_cash_system)
-       VALUES (?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?)`
+      `INSERT INTO fd_shifts (property_id, shift_number, shift_name, shift_date, cash_box_id, status, opened_by, opened_at, opening_cash_counted, opening_cash_system, method_breakdown_json)
+       VALUES (?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?)`
     )
-    .run(propertyId, shiftNumber, shiftName, formatDateISO(), fdBoxId, user.id, nowSql(), counted, openingSystem);
+    .run(propertyId, shiftNumber, shiftName, formatDateISO(), fdBoxId, user.id, nowSql(), counted, openingSystem, JSON.stringify({ buckets: [], openingWatermarks }));
   const shift = await getShiftOrThrow(db, propertyId, Number(res.lastInsertRowid));
   await writeArabicAuditLog(db, {
     propertyId,
@@ -376,6 +425,7 @@ export async function closeShift(
   const fdBoxId = shift.cash_box_id;
   const closedAt = nowSql();
   const openedAt = shift.opened_at;
+  const watermarks = parseOpeningWatermarks(shift);
 
   // --- Snapshot: every payment recorded against the FD box in the
   // window (any status — the snapshot records it; only PENDING rows
@@ -385,19 +435,19 @@ export async function closeShift(
       `SELECT p.*, cc.kind AS container_kind, cc.currency AS container_currency, cc.primary_box_id AS container_primary_box
        FROM payments p
        LEFT JOIN cash_containers cc ON cc.id = p.container_id
-       WHERE p.property_id = ? AND p.cash_box_id = ? AND p.created_at >= ? AND p.created_at <= ?
+       WHERE p.property_id = ? AND p.cash_box_id = ? AND p.created_at >= ? AND p.created_at <= ? AND p.id > ?
        ORDER BY p.payment_number ASC`
     )
-    .all(propertyId, fdBoxId, openedAt, closedAt) as Array<Record<string, unknown>>;
+    .all(propertyId, fdBoxId, openedAt, closedAt, watermarks.paymentId) as Array<Record<string, unknown>>;
   const expRows = await db
     .prepare(
       `SELECT e.*, cc.kind AS container_kind, cc.currency AS container_currency, cc.primary_box_id AS container_primary_box
        FROM expenses e
        JOIN cash_containers cc ON cc.id = e.container_id
-       WHERE e.property_id = ? AND e.created_at >= ? AND e.created_at <= ?
+       WHERE e.property_id = ? AND e.created_at >= ? AND e.created_at <= ? AND e.id > ?
        ORDER BY e.voucher_number ASC`
     )
-    .all(propertyId, openedAt, closedAt) as Array<Record<string, unknown>>;
+    .all(propertyId, openedAt, closedAt, watermarks.expenseId) as Array<Record<string, unknown>>;
 
   const drafts: CloseOpDraft[] = [];
   for (const p of payRows) {
@@ -454,11 +504,11 @@ export async function closeShift(
       `SELECT COALESCE(SUM(cct.signed_amount), 0) AS t
        FROM cash_container_transactions cct
        JOIN cash_containers cc ON cc.id = cct.container_id
-       WHERE cct.property_id = ? AND cct.cash_box_id = ? AND cct.created_at >= ? AND cct.created_at <= ?
+       WHERE cct.property_id = ? AND cct.cash_box_id = ? AND cct.created_at >= ? AND cct.created_at <= ? AND cct.id > ?
          AND cc.kind = 'CASH' AND UPPER(cc.currency) = ?
          AND (cct.journal_entry_id IS NULL OR cct.journal_entry_id NOT IN (SELECT variance_journal_entry_id FROM fd_shifts WHERE property_id = ? AND variance_journal_entry_id IS NOT NULL))`
     )
-    .get(propertyId, fdBoxId, openedAt, closedAt, base.toUpperCase(), propertyId) as { t: number };
+    .get(propertyId, fdBoxId, openedAt, closedAt, watermarks.containerTxId, base.toUpperCase(), propertyId) as { t: number };
   const postedNet = roundMoney(postedRows?.t || 0);
   let pendingNet = 0;
   for (const d of drafts) {

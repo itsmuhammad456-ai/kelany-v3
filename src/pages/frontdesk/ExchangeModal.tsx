@@ -257,7 +257,7 @@ export const ExchangeModal: React.FC<ExchangeModalProps> = ({ lang, property, in
 
   return (
     <div className="fixed inset-0 bg-black/55 backdrop-blur-xs z-50 flex items-center justify-center p-2 sm:p-4">
-      <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700 w-full max-w-4xl max-h-[94vh] flex flex-col shadow-2xl">
+      <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700 w-full max-w-4xl max-h-[94dvh] flex flex-col shadow-2xl">
         <div className="px-4 py-2.5 sm:py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between shrink-0">
           <h3 className="font-extrabold text-base text-slate-900 dark:text-white">
             {ar ? '💱 تحويل عملة / صرافة' : '💱 Currency Exchange'}

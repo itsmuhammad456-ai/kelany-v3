@@ -577,7 +577,7 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
       {/* ===== Edit popup modal ===== */}
       {modal && modal !== 'rule' && (
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4" onClick={() => setModal(null)}>
-          <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full max-w-lg max-h-[85vh] overflow-y-auto p-5" onClick={(e) => e.stopPropagation()}>
+          <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full max-w-lg max-h-[85dvh] overflow-y-auto p-5" onClick={(e) => e.stopPropagation()}>
             <div className="flex items-center justify-between mb-3">
               <h3 className="font-extrabold">{ar ? 'تعديل الإعدادات' : 'Edit settings'}</h3>
               <button onClick={() => setModal(null)} className="p-1 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"><X className="w-4 h-4" /></button>
@@ -874,7 +874,7 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
       {/* ===== Onboarding wizard popup ===== */}
       {wizard && (
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full max-w-lg max-h-[85vh] overflow-y-auto p-5">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full max-w-lg max-h-[85dvh] overflow-y-auto p-5">
             <div className="flex items-center justify-between mb-1"><h3 className="font-extrabold">{ar ? 'معالج إعداد فندق جديد' : 'New hotel setup wizard'}</h3><button onClick={() => setWizard(false)} className="p-1 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"><X className="w-4 h-4" /></button></div>
             <p className="text-[11px] text-slate-500 mb-4">{ar ? `الخطوة ${wizardStep + 1} من 4 — كل خطوة اختيارية، ويمكنك تعديلها لاحقًا من الإعدادات.` : `Step ${wizardStep + 1} of 4 — every step is optional and editable later in Settings.`}</p>
             <div className="space-y-3">

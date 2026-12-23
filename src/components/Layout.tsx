@@ -314,7 +314,7 @@ export const Layout: React.FC<LayoutProps> = ({
   const tabs: RouteKey[] = ['dashboard', ...openTabs.filter((r) => r !== 'dashboard')];
 
   return (
-    <div className="h-screen flex flex-col overflow-hidden bg-[#eef4f3] dark:bg-slate-950 text-slate-900 dark:text-slate-100">
+    <div className="h-dvh flex flex-col overflow-hidden bg-[#eef4f3] dark:bg-slate-950 text-slate-900 dark:text-slate-100">
       {/* Offline mode: banner + saved-operations queue (booking/payment) */}
       <OfflineQueueBanner online={online} lang={lang} />
 

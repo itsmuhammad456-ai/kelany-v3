@@ -330,7 +330,7 @@ export const EnvelopeModal: React.FC<EnvelopeModalProps> = ({ lang, user, shiftI
   return (
     <div className="fixed inset-0 bg-black/55 backdrop-blur-xs z-50 flex items-center justify-center p-3 md:p-4" onClick={onClose}>
       <div
-        className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700 w-full max-w-5xl max-h-[94vh] flex flex-col shadow-2xl text-xs"
+        className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700 w-full max-w-5xl max-h-[94dvh] flex flex-col shadow-2xl text-xs"
         onClick={(e) => e.stopPropagation()}
         dir={ar ? 'rtl' : 'ltr'}
       >

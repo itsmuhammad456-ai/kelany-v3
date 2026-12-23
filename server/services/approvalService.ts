@@ -208,13 +208,13 @@ export async function decideApprovalRequest(
   if (reqRow.status !== 'PENDING_APPROVAL') {
     throw new ApprovalError(
       'ALREADY_DECIDED',
-      `طلب الاعتماد ${reqRow.request_number} تم البت فيه بالفعل ولا يمكن تعديله`,
+      `طلب الاعتماد ${reqRow.request_number} تم البت فيه بالفعل ولا يمكن تعديله — حدّث الصفحة لترى القرار`,
       409
     );
   }
 
   if (reqRow.executed_at) {
-    throw new ApprovalError('ALREADY_EXECUTED', 'تم تنفيذ هذا الطلب بالفعل — لا يمكن تنفيذه مرة أخرى', 409);
+    throw new ApprovalError('ALREADY_EXECUTED', 'هذا الطلب نُفّذ بالفعل ولا يمكن تنفيذه مرة أخرى', 409);
   }
 
   // Enforce Separation of Duties (SoD)
@@ -236,7 +236,7 @@ export async function decideApprovalRequest(
   if ((prop.enable_separation_of_duties || rule.require_sod) && isSelfDecision && !isSystemAdmin) {
     throw new ApprovalError(
       'SOD_VIOLATION',
-      'فصل المهام: لا يمكنك اعتماد أو رفض طلبك بنفسك — يلزم شخص آخر',
+      'فصل المهام: لا يمكنك اعتماد أو رفض طلبك بنفسك — يحتاج مديرًا آخر',
       403
     );
   }
@@ -274,7 +274,7 @@ export async function decideApprovalRequest(
   if (params.decision === 'REJECTED') {
     const rejectReason = (params.reason || '').trim();
     if (!rejectReason) {
-      throw new ApprovalError('REJECTION_REASON_REQUIRED', 'سبب الرفض مطلوب — اكتب السبب أولاً');
+      throw new ApprovalError('REJECTION_REASON_REQUIRED', 'اكتب سبب الرفض أولاً — السبب إجباري');
     }
 
     // Flag a self-rejection by the System Admin in the decision trail, so

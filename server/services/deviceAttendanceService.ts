@@ -191,7 +191,8 @@ async function insertDevicePunch(
   authType: string,
   duplicateWindowMinutes: number,
   openSessionMaxHours = 18,
-  timeZone = 'Africa/Cairo'
+  timeZone = 'Africa/Cairo',
+  syncCollector?: Set<string>
 ): Promise<{ eventId: number; eventType: 'IN' | 'OUT'; isDuplicate: boolean }> {
   const punchIso = punchAt.toISOString();
   const prev = await db
@@ -204,6 +205,19 @@ async function insertDevicePunch(
   const gapMs = prev ? punchAt.getTime() - new Date(prev.event_at).getTime() : Number.POSITIVE_INFINITY;
   if (prev && gapMs >= 0 && gapMs < duplicateWindowMinutes * 60000) {
     return { eventId: prev.id, eventType: prev.event_type === 'OUT' ? 'OUT' : 'IN', isDuplicate: true };
+  }
+  // Out-of-order arrival (agent backlog / clock fix / late mapping):
+  // a punch landing just BEFORE an existing event inside the duplicate
+  // window is the same tap seen twice — do not insert a second event.
+  const next = await db
+    .prepare(
+      `SELECT id, event_type, event_at, event_date FROM attendance_events
+       WHERE property_id = ? AND employee_id = ? AND event_at >= ?
+       ORDER BY event_at ASC, id ASC LIMIT 1`
+    )
+    .get(propertyId, employeeId, punchIso) as PrevEvent | undefined;
+  if (next && new Date(next.event_at).getTime() - punchAt.getTime() < duplicateWindowMinutes * 60000) {
+    return { eventId: next.id, eventType: next.event_type === 'OUT' ? 'OUT' : 'IN', isDuplicate: true };
   }
   const eventType: 'IN' | 'OUT' =
     prev && prev.event_type === 'IN' && gapMs <= openSessionMaxHours * 3600000 ? 'OUT' : 'IN';
@@ -223,7 +237,43 @@ async function insertDevicePunch(
   const eventId = Number(res.lastInsertRowid);
   const months = new Set([eventDate.slice(0, 7)]);
   if (prev && eventType === 'OUT') months.add(String(prev.event_date).slice(0, 7));
-  for (const m of months) await syncAttendanceLogs(db, propertyId, employeeId, m);
+  // Out-of-order insert: later device events were classified without
+  // this punch (e.g. 16:00 stored as IN, then 08:00 arrives). Walk
+  // forward re-deriving IN/OUT alternation for hikvision events;
+  // manual events stay as anchors and are never rewritten.
+  if (next) {
+    const later = await db
+      .prepare(
+        `SELECT id, event_type, event_at, event_date, source FROM attendance_events
+         WHERE property_id = ? AND employee_id = ? AND event_at > ?
+         ORDER BY event_at ASC, id ASC`
+      )
+      .all(propertyId, employeeId, punchIso) as Array<PrevEvent & { source: string }>;
+    let prevType: string = eventType;
+    let prevAt = punchAt.getTime();
+    for (const ev of later) {
+      const evAt = new Date(ev.event_at).getTime();
+      let evType = ev.event_type;
+      if (ev.source === 'hikvision') {
+        const expected = prevType === 'IN' && evAt - prevAt <= openSessionMaxHours * 3600000 ? 'OUT' : 'IN';
+        if (expected !== ev.event_type) {
+          await db.prepare('UPDATE attendance_events SET event_type = ? WHERE id = ?').run(expected, ev.id);
+          months.add(String(ev.event_date).slice(0, 7));
+        }
+        evType = expected;
+      }
+      prevType = evType;
+      prevAt = evAt;
+    }
+  }
+  // Deferred month sync: a backlog batch must not recompute the whole
+  // month per punch (120 mapped punches took ~10s that way; the agent
+  // times out at 15s). Callers collect (employee, month) and flush once.
+  if (syncCollector) {
+    for (const m of months) syncCollector.add(`${employeeId}:${m}`);
+  } else {
+    for (const m of months) await syncAttendanceLogs(db, propertyId, employeeId, m);
+  }
   return { eventId, eventType, isDuplicate: false };
 }
 
@@ -239,8 +289,15 @@ export async function ingestDevicePunches(
   events: PunchInput[]
 ): Promise<IngestCounts> {
   const counts: IngestCounts = { received: 0, inserted: 0, duplicates: 0, unmapped: 0, failed: 0 };
-  const list = Array.isArray(events) ? events.slice(0, 500) : [];
+  const list = Array.isArray(events) ? events : [];
+  // Never silently truncate: the agent chunks at 100, so anything past
+  // a generous ceiling is a broken client — refuse loudly (Arabic)
+  // instead of dropping punches while reporting success.
+  if (list.length > 5000) {
+    throw devError('BATCH_TOO_LARGE', `دفعة البصمات كبيرة جدًا (${list.length}) — الحد الأقصى 5000 بصمة في المرة الواحدة، قسّمها على دفعات`, 413);
+  }
   counts.received = list.length;
+  const syncCollector = new Set<string>();
   const settings = await getHrSettings(db, device.property_id);
 
   const parsed = list
@@ -280,12 +337,20 @@ export async function ingestDevicePunches(
     }
 
     const emp = await db
-      .prepare('SELECT id, employment_status, is_active FROM employees WHERE property_id = ? AND device_person_id = ?')
+      .prepare('SELECT id, employment_status, is_active, hire_date FROM employees WHERE property_id = ? AND device_person_id = ?')
       .get(device.property_id, p.personId) as
-      | { id: number; employment_status: string; is_active: number | boolean }
+      | { id: number; employment_status: string; is_active: number | boolean; hire_date: string }
       | undefined;
 
-    if (!emp || emp.employment_status !== 'ACTIVE' || !emp.is_active) {
+    // Sanity quarantine: a punch from the future (device clock wrong)
+    // or dated before the employee was hired (previous holder of the
+    // device number) must never become attendance — it would poison
+    // IN/OUT alternation and payroll. It stays visible as UNMAPPED so
+    // the manager can re-map/retry once the clock/hire date is right.
+    const punchDate = cairoDateString(p.at, settings.timezone);
+    const isFuture = p.at.getTime() > Date.now() + 15 * 60000;
+    const beforeHire = !!emp && !!emp.hire_date && punchDate < String(emp.hire_date).slice(0, 10);
+    if (!emp || emp.employment_status !== 'ACTIVE' || !emp.is_active || isFuture || beforeHire) {
       // Unmapped (or mapped to an inactive employee): kept, visible
       // in «بصمات غير مرتبطة», backfilled on mapping. Never dropped.
       await db
@@ -300,7 +365,7 @@ export async function ingestDevicePunches(
     }
 
     const out = await insertDevicePunch(
-      db, device.property_id, emp.id, device, p.at, p.authType, settings.duplicateWindowMinutes, settings.deviceOpenSessionMaxHours, settings.timezone
+      db, device.property_id, emp.id, device, p.at, p.authType, settings.duplicateWindowMinutes, settings.deviceOpenSessionMaxHours, settings.timezone, syncCollector
     );
     await db
       .prepare(
@@ -313,6 +378,10 @@ export async function ingestDevicePunches(
     else counts.inserted += 1;
   }
 
+  for (const key of syncCollector) {
+    const [empId, month] = key.split(':');
+    await syncAttendanceLogs(db, device.property_id, Number(empId), month);
+  }
   await db
     .prepare('UPDATE attendance_devices SET last_seen_at = ? WHERE id = ?')
     .run(new Date().toISOString(), device.id);
@@ -348,12 +417,23 @@ export async function mapDevicePerson(
   personIdRaw: unknown,
   employeeIdRaw: unknown,
   actor: AuthUser
-): Promise<{ personId: string; employeeId: number; backfilled: number; duplicates: number }> {
+): Promise<{ personId: string; employeeId: number; backfilled: number; duplicates: number; skipped: number }> {
   const personId = String(personIdRaw ?? '').trim();
   const employeeId = Number(employeeIdRaw);
   if (!personId) throw devError('VALIDATION_ERROR', 'رقم الشخص على الجهاز مطلوب');
   if (!employeeId) throw devError('VALIDATION_ERROR', 'اختر الموظف المراد الربط به');
   const emp = await getEmployeeOrThrow(db, propertyId, employeeId);
+  if (emp.employment_status !== 'ACTIVE' || !emp.is_active) {
+    throw devError('EMPLOYEE_INACTIVE', `الموظف ${emp.full_name} غير نشط (منتهية خدمته) — لا يمكن ربط بصمات به`, 409);
+  }
+  const existingPerson = String((emp as { device_person_id?: string }).device_person_id || '').trim();
+  if (existingPerson && existingPerson !== personId) {
+    throw devError(
+      'DEVICE_PERSON_ALREADY_SET',
+      `الموظف ${emp.full_name} مرتبط بالفعل برقم الجهاز ${existingPerson} — امسح الرقم القديم من ملفه أولًا لو قصدك تستبدله، عشان بصماته ما تضيعش`,
+      409
+    );
+  }
   const other = await db
     .prepare('SELECT id, full_name FROM employees WHERE property_id = ? AND device_person_id = ? AND id != ?')
     .get(propertyId, personId, employeeId) as { id: number; full_name: string } | undefined;
@@ -380,7 +460,17 @@ export async function mapDevicePerson(
     }>;
   let backfilled = 0;
   let duplicates = 0;
+  let skipped = 0;
+  const syncCollector = new Set<string>();
   for (const row of rows) {
+    // Same sanity quarantine as live ingest: future / before-hire
+    // punches stay UNMAPPED instead of becoming attendance.
+    const rowAt = new Date(row.event_at);
+    const rowDate = cairoDateString(rowAt, settings.timezone);
+    if (rowAt.getTime() > Date.now() + 15 * 60000 || (emp.hire_date && rowDate < String(emp.hire_date).slice(0, 10))) {
+      skipped += 1;
+      continue;
+    }
     let device: { id: number; name: string } | null = null;
     if (row.device_id) {
       const d = await db
@@ -390,7 +480,7 @@ export async function mapDevicePerson(
     }
     const out = await insertDevicePunch(
       db, propertyId, employeeId, device, new Date(row.event_at), row.auth_type || '',
-      settings.duplicateWindowMinutes, settings.deviceOpenSessionMaxHours, settings.timezone
+      settings.duplicateWindowMinutes, settings.deviceOpenSessionMaxHours, settings.timezone, syncCollector
     );
     await db
       .prepare(
@@ -400,10 +490,14 @@ export async function mapDevicePerson(
     if (out.isDuplicate) duplicates += 1;
     else backfilled += 1;
   }
+  for (const key of syncCollector) {
+    const [empId, month] = key.split(':');
+    await syncAttendanceLogs(db, propertyId, Number(empId), month);
+  }
   await writeAuditLog(db, {
     propertyId, userId: actor.id, username: actor.username,
     action: 'DEVICE_PERSON_MAPPED', entityType: 'EMPLOYEE', entityId: employeeId,
-    after: { personId, employeeName: emp.full_name, backfilled, duplicates }
+    after: { personId, employeeName: emp.full_name, backfilled, duplicates, skipped }
   });
-  return { personId, employeeId, backfilled, duplicates };
+  return { personId, employeeId, backfilled, duplicates, skipped };
 }

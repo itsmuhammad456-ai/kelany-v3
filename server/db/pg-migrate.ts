@@ -172,6 +172,13 @@ const FILES: PgMigrationFile[] = [
     name: 'schema-w.sql',
     ids: ['069'],
   },
+  {
+    // Migration 070 (atomic document sequences, QA torture
+    // 2026-12-23) ships separately: live ledger holds 001-069.
+    file: 'schema-x.sql',
+    name: 'schema-x.sql',
+    ids: ['070'],
+  },
 ];
 
 export async function runPgMigrations(): Promise<string[]> {

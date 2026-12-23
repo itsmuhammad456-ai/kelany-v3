@@ -265,7 +265,9 @@ export async function runIdempotent<T>(
   const method = req.method.toUpperCase();
   const routePath = req.baseUrl + req.path;
 
-  const outcome = await withTransaction(async () => {
+  let outcome: { statusCode: number; body: unknown };
+  try {
+    outcome = await withTransaction(async () => {
     const db = getDb();
     const existing = await db
       .prepare(
@@ -282,7 +284,7 @@ export async function runIdempotent<T>(
           statusCode: 409,
           body: {
             error: 'IDEMPOTENCY_CONFLICT',
-            message: 'Idempotency-Key reused with different request payload'
+            message: 'تم إرسال نفس العملية ببيانات مختلفة — حدّث الصفحة وتأكد من النتيجة قبل إعادة المحاولة'
           }
         };
       }
@@ -300,7 +302,29 @@ export async function runIdempotent<T>(
     ).run(user.propertyId, user.id, idemKey, method, routePath, reqHash, status, JSON.stringify(fresh.body));
 
     return { statusCode: status, body: fresh.body };
-  });
+    });
+  } catch (err) {
+    // Postgres concurrency: two identical retries can both pass the
+    // existence check; the loser's INSERT hits the unique key and its
+    // whole transaction (including the duplicate financial effect)
+    // rolls back. Replay the winner's stored response instead of a 500.
+    const code = (err as { code?: string }).code || '';
+    const msg = err instanceof Error ? err.message : '';
+    if (code !== '23505' && !msg.includes('idempotency_keys')) throw err;
+    const db2 = getDb();
+    const existing = await db2
+      .prepare(
+        `SELECT request_hash, status_code, response_json FROM idempotency_keys
+         WHERE property_id = ? AND user_id = ? AND idem_key = ? AND method = ? AND path = ?`
+      )
+      .get(user.propertyId, user.id, idemKey, method, routePath) as
+      | { request_hash: string; status_code: number; response_json: string }
+      | undefined;
+    if (!existing) throw err;
+    outcome = existing.request_hash !== reqHash
+      ? { statusCode: 409, body: { error: 'IDEMPOTENCY_CONFLICT', message: 'تم إرسال نفس العملية ببيانات مختلفة — حدّث الصفحة وتأكد من النتيجة قبل إعادة المحاولة' } }
+      : { statusCode: existing.status_code, body: JSON.parse(existing.response_json) };
+  }
 
   res.status(outcome.statusCode).json(outcome.body);
 }

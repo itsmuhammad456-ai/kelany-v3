@@ -17,6 +17,7 @@ import {
 import { addDaysISO, formatDateISO, roundMoney } from '../utils/crypto.ts';
 import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, writeAuditLog } from '../middleware/auth.ts';
 import {
+  assertSaneMoney,
   calculateStayPricing,
   calculateWholeSuitePricing,
   bulkGroupCheckIn,
@@ -347,9 +348,9 @@ async function computeCreateRateCuts(
     // as the edit gate).
     let requested =
       st.nightlyRateOverride !== undefined && st.nightlyRateOverride !== null ? Number(st.nightlyRateOverride) : undefined;
-    if (requested !== undefined && !Number.isFinite(requested)) requested = undefined;
+    if (requested !== undefined) requested = assertSaneMoney(requested, 'سعر الليلة', 1_000_000);
     const targetTotal =
-      st.totalRoomAmount !== undefined && st.totalRoomAmount !== null ? Number(st.totalRoomAmount) : undefined;
+      st.totalRoomAmount !== undefined && st.totalRoomAmount !== null ? assertSaneMoney(Number(st.totalRoomAmount), 'إجمالي سعر الغرفة') : undefined;
     if (targetTotal !== undefined && Number.isFinite(targetTotal)) {
       const derived = await deriveNightlyFromTotal(db, pid, {
         roomId,
@@ -1803,11 +1804,66 @@ pmsRouter.post('/guests', requireAuth, requirePermission('guests.manage'), async
   const pid = req.user!.propertyId;
   const b = req.body || {};
   // Trimmed names: a spaces-only name is no name (Arabic refusal).
-  const fullName = String(b.fullName || '').trim().replace(/\s+/g, ' ');
-  const fullNameAr = String(b.fullNameAr || '').trim().replace(/\s+/g, ' ');
+  // Control / bidi-override characters are stripped (they corrupt
+  // lists and can disguise text); length caps stop 1000+ char abuse
+  // while staying far above any real name (track B 2026-12-23).
+  const cleanText = (v: unknown) => String(v ?? '').replace(/[\u0000-\u001F\u007F\u202A-\u202E\u2066-\u2069]/g, ' ').trim().replace(/\s+/g, ' ');
+  const fullName = cleanText(b.fullName);
+  const fullNameAr = cleanText(b.fullNameAr);
   if (!fullName && !fullNameAr) {
     res.status(400).json({ error: 'VALIDATION_ERROR', message: 'اسم النزيل مطلوب' });
     return;
+  }
+  const phone = cleanText(b.phone);
+  const email = cleanText(b.email);
+  const address = cleanText(b.address);
+  const nationality = cleanText(b.nationality);
+  const maritalStatus = cleanText(b.maritalStatus);
+  const lengthChecks: Array<[string, string, number]> = [
+    [fullName, 'اسم النزيل', 200], [fullNameAr, 'اسم النزيل بالعربية', 200],
+    [phone, 'رقم الهاتف', 32], [email, 'البريد الإلكتروني', 254],
+    [address, 'العنوان', 500], [nationality, 'الجنسية', 100], [maritalStatus, 'الحالة الاجتماعية', 50]
+  ];
+  for (const [value, label, max] of lengthChecks) {
+    if (value.length > max) {
+      res.status(400).json({ error: 'VALIDATION_ERROR', message: `${label} طويل جدًا — الحد الأقصى ${max} حرف، راجع البيانات` });
+      return;
+    }
+  }
+  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'البريد الإلكتروني غير صحيح — راجعه أو اتركه فارغًا' });
+    return;
+  }
+  if (phone && !/^[+0-9][0-9\s()-]*$/.test(phone)) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'رقم الهاتف يجب أن يكون أرقامًا فقط (مع + في الأول لو دولي)' });
+    return;
+  }
+  const vipLevel = String(b.vipLevel || 'STANDARD').trim().toUpperCase() || 'STANDARD';
+  if (!['STANDARD', 'GOLD', 'VIP'].includes(vipLevel)) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'مستوى النزيل غير صحيح' });
+    return;
+  }
+  let companyId: number | null = null;
+  if (b.companyId !== undefined && b.companyId !== null && b.companyId !== '') {
+    companyId = Number(b.companyId);
+    if (!Number.isInteger(companyId) || companyId <= 0) {
+      res.status(400).json({ error: 'VALIDATION_ERROR', message: 'الشركة المختارة غير صحيحة — اختر شركة من القائمة أو اتركها فارغة' });
+      return;
+    }
+    const company = await db.prepare('SELECT id FROM corporate_accounts WHERE id = ? AND property_id = ?').get(companyId, pid);
+    if (!company) {
+      res.status(400).json({ error: 'VALIDATION_ERROR', message: 'الشركة المختارة غير موجودة — اختر شركة من القائمة أو اتركها فارغة' });
+      return;
+    }
+  }
+  const dob = guestDateOrThrow(b.dateOfBirth, 'تاريخ الميلاد');
+  if (dob) {
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const minDob = `${Number(todayIso.slice(0, 4)) - 120}${todayIso.slice(4)}`;
+    if (dob > todayIso || dob < minDob) {
+      res.status(400).json({ error: 'INVALID_DATE', message: 'تاريخ الميلاد غير منطقي — راجع السنة على البطاقة' });
+      return;
+    }
   }
   // Normalized ID stored (Eastern digits -> Western, spaces/dashes
   // stripped) so duplicate checks and search always match the stored
@@ -1815,7 +1871,12 @@ pmsRouter.post('/guests', requireAuth, requirePermission('guests.manage'), async
   // it must be a structurally valid Egyptian national ID (14 digits,
   // century, real birth date, governorate) — empty stays allowed
   // (never block reception on the non-essential).
-  const documentType = String(b.documentType || 'NATIONAL_ID').trim().toUpperCase() || 'NATIONAL_ID';
+  const rawDocType = String(b.documentType || 'NATIONAL_ID').trim().toUpperCase() || 'NATIONAL_ID';
+  const documentType = ['NATIONAL', 'EGY_ID', 'EGY_ID_FRONT', 'EGY_ID_BACK'].includes(rawDocType) ? 'NATIONAL_ID' : rawDocType;
+  if (!['NATIONAL_ID', 'PASSPORT', 'OTHER'].includes(documentType)) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'نوع المستند غير صحيح — اختر بطاقة قومية أو جواز سفر أو مستند آخر' });
+    return;
+  }
   const idNumber = normalizeIdNumber(String(b.idNumber || ''));
   const isNationalDoc = ['NATIONAL_ID', 'NATIONAL', 'EGY_ID', 'EGY_ID_FRONT', 'EGY_ID_BACK'].includes(documentType);
   if (idNumber && isNationalDoc) {
@@ -1842,7 +1903,7 @@ pmsRouter.post('/guests', requireAuth, requirePermission('guests.manage'), async
   // Guest flags are manager-only (migration 049): a receptionist may
   // create a plain guest, but a VIP level is a manager decision — the
   // booking wizard never sends vipLevel, so reception is unaffected.
-  if (b.vipLevel && String(b.vipLevel).toUpperCase() !== 'STANDARD' && !req.user!.permissions.includes('approvals.view')) {
+  if (vipLevel !== 'STANDARD' && !req.user!.permissions.includes('approvals.view')) {
     res.status(403).json({ error: 'FORBIDDEN', message: 'تعيين مستوى VIP صلاحية مدير فقط' });
     return;
   }
@@ -1861,17 +1922,17 @@ pmsRouter.post('/guests', requireAuth, requirePermission('guests.manage'), async
       fullNameAr || fullName,
       documentType,
       idNumber,
-      b.nationality || '',
-      guestDateOrThrow(b.dateOfBirth, 'تاريخ الميلاد'),
+      nationality,
+      dob,
       guestDateOrThrow(b.idIssueDate, 'تاريخ إصدار البطاقة'),
       guestDateOrThrow(b.idExpiryDate, 'تاريخ انتهاء البطاقة'),
-      b.phone || '',
-      b.email || '',
-      b.address || '',
-      b.companyId ?? null,
-      b.vipLevel || 'STANDARD',
+      phone,
+      email,
+      address,
+      companyId,
+      vipLevel,
       // Batch B: marital status is shown/persisted, never required.
-      String(b.maritalStatus || '').trim(),
+      maritalStatus,
       req.user!.id
     );
   const guest = await db.prepare('SELECT * FROM guests WHERE id = ?').get(Number(r.lastInsertRowid));
@@ -1882,9 +1943,18 @@ pmsRouter.post('/guests/:id/notes', requireAuth, requirePermission('guests.manag
   const db = getDb();
   const gid = Number(req.params.id);
   const { noteType, title, details } = req.body || {};
+  if (String(title || '').length > 200 || String(details || '').length > 2000) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'الملاحظة طويلة جدًا — اختصرها وحاول تاني' });
+    return;
+  }
+  const guestRow = await db.prepare('SELECT id FROM guests WHERE id = ? AND property_id = ?').get(gid, req.user!.propertyId);
+  if (!guestRow) {
+    res.status(404).json({ error: 'GUEST_NOT_FOUND', message: 'النزيل غير موجود' });
+    return;
+  }
   const r = await db
     .prepare('INSERT INTO guest_notes (property_id, guest_id, note_type, title, details, created_by) VALUES (?, ?, ?, ?, ?, ?)')
-    .run(req.user!.propertyId, gid, noteType || 'NOTE', title || 'Note', details || '', req.user!.id);
+    .run(req.user!.propertyId, gid, String(noteType || 'NOTE').slice(0, 50), title || 'ملاحظة', details || '', req.user!.id);
   res.status(201).json({ id: Number(r.lastInsertRowid) });
 });
 
@@ -2173,7 +2243,7 @@ pmsRouter.post('/ocr/check-frame', requireAuth, requirePermission('ocr.scan'), u
         message: 'صيغة الصورة غير مدعومة (HEIC بتاعة آيفون) — صوّر بصيغة JPEG أو PNG وحاول تاني.'
       });
     } else {
-      res.status(400).json({ error: 'IMAGE_REQUIRED', message: 'Upload an image to check' });
+      res.status(400).json({ error: 'IMAGE_REQUIRED', message: 'ارفع صورة البطاقة أولاً' });
     }
     return;
   }
@@ -2548,7 +2618,7 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
   const { decision, correctedFields, linkGuestId, bookingId, notes } = req.body || {};
 
   if (!['APPROVE', 'REJECT'].includes(decision)) {
-    res.status(400).json({ error: 'INVALID_DECISION', message: 'decision must be APPROVE or REJECT' });
+    res.status(400).json({ error: 'INVALID_DECISION', message: 'اختر «اعتماد» أو «رفض» أولاً' });
     return;
   }
 
@@ -5286,7 +5356,7 @@ pmsRouter.post('/reservations/stays/:id/cancel', requireAuth, requirePermission(
         waivedAmount,
         currency: pol.currency,
         bookingNumber: pol.bookingNumber,
-        message: `Waiving the cancellation fee from ${pol.policyFee} to ${override} ${pol.currency} needs a manager approval — request ${approval.requestNumber} was sent, the stay was NOT cancelled yet`
+        message: `تخفيض رسوم الإلغاء من ${pol.policyFee} إلى ${override} ${pol.currency} يحتاج اعتماد مدير — أُرسل الطلب ${approval.requestNumber}، ولم تُلغَ الإقامة بعد`
       });
     }
   }
@@ -5527,11 +5597,19 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
       };
     });
 
+  // Track E big-data (2026-12-23): these lists were UNBOUNDED.
+  // Forgotten CONFIRMED past arrivals / never-checked-out stays
+  // accumulate forever — at ~2,000 stale rows the board was a
+  // 2.7 MB payload taking 1.4-3.1s, and it only grows. Cap each
+  // list (oldest/most urgent first for overdue); totals ride
+  // along in the response so the UI can say «+N more» instead of
+  // silently hiding rows. Caps sit far above any real hotel's
+  // room count, so a healthy board is byte-identical.
   const [arrivals, departures, inHouse, overdue, tomorrowArrivals, tentativeArrivals, checkedOutRows] = await Promise.all([
-    db.prepare(`${baseQuery} AND s.check_in_date = ? AND s.status = 'CONFIRMED' ORDER BY r.room_number`).all(pid, today),
-    db.prepare(`${baseQuery} AND s.check_out_date = ? AND s.status = 'CHECKED_IN' ORDER BY r.room_number`).all(pid, today),
-    db.prepare(`${baseQuery} AND s.status = 'CHECKED_IN' ORDER BY r.room_number`).all(pid),
-    db.prepare(`${baseQuery} AND ((s.check_in_date < ? AND s.status = 'CONFIRMED') OR (s.check_out_date < ? AND s.status = 'CHECKED_IN')) ORDER BY s.check_in_date`).all(pid, today, today),
+    db.prepare(`${baseQuery} AND s.check_in_date = ? AND s.status = 'CONFIRMED' ORDER BY r.room_number LIMIT 500`).all(pid, today),
+    db.prepare(`${baseQuery} AND s.check_out_date = ? AND s.status = 'CHECKED_IN' ORDER BY r.room_number LIMIT 500`).all(pid, today),
+    db.prepare(`${baseQuery} AND s.status = 'CHECKED_IN' ORDER BY r.room_number LIMIT 500`).all(pid),
+    db.prepare(`${baseQuery} AND ((s.check_in_date < ? AND s.status = 'CONFIRMED') OR (s.check_out_date < ? AND s.status = 'CHECKED_IN')) ORDER BY s.check_in_date LIMIT 200`).all(pid, today, today),
     db.prepare(`${baseQuery} AND s.check_in_date = ? AND s.status = 'CONFIRMED' ORDER BY r.room_number`).all(pid, tomorrow),
     // Tentative («قيد الانتظار») arrivals today/tomorrow: visible on
     // the board with their confirmation deadline, but NOT counted as
@@ -5867,8 +5945,26 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
   // distinguished. No money moves: handovers are operational records.
   const handoversToday = await listHandoversToday(db, pid, today);
 
+  // True totals behind the capped lists above (track E): the UI
+  // can surface «+N» instead of the cap silently hiding stale rows.
+  const overdueTotal = (
+    await db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ?
+         AND ((check_in_date < ? AND status = 'CONFIRMED') OR (check_out_date < ? AND status = 'CHECKED_IN'))`
+      )
+      .get(pid, today, today) as { cnt: number }
+  ).cnt;
+  const inHouseTotal = (
+    await db
+      .prepare("SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND status = 'CHECKED_IN'")
+      .get(pid) as { cnt: number }
+  ).cnt;
+
   res.json({
     today,
+    overdueTotal,
+    inHouseTotal,
     arrivals: withBalance(arrivals),
     departures: withBalance(departures),
     inHouse: withBalance(inHouse),
