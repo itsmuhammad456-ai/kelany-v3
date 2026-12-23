@@ -37,14 +37,14 @@ export async function recordStockMovement(
   }
 ) {
   const qty = roundMoney(params.quantity);
-  if (qty === 0) throw new InventoryError('INVALID_QTY', 'Movement quantity cannot be zero');
+  if (qty === 0) throw new InventoryError('INVALID_QTY', 'كمية الحركة لا يمكن أن تكون صفرًا');
 
   const item = (await db
     .prepare('SELECT * FROM inventory_items WHERE id = ? AND property_id = ?')
     .get(params.itemId, params.propertyId)) as
     | { id: number; sku: string; name_ar: string; avg_cost: number; reorder_level: number }
     | undefined;
-  if (!item) throw new InventoryError('ITEM_NOT_FOUND', 'Inventory item not found', 404);
+  if (!item) throw new InventoryError('ITEM_NOT_FOUND', 'الصنف غير موجود في المخزون', 404);
 
   const prop = (await db
     .prepare('SELECT allow_negative_stock FROM properties WHERE id = ?')
@@ -66,7 +66,7 @@ export async function recordStockMovement(
   if (newQty < 0 && !canNegative) {
     throw new InventoryError(
       'NEGATIVE_STOCK_BLOCKED',
-      `Insufficient stock for ${item.name_ar} (available: ${currentQty}, requested: ${absQty})`,
+      `الرصيد لا يكفي لصرف «${item.name_ar}» — المتاح ${currentQty} والمطلوب ${absQty}، والمخزون لا ينزل تحت الصفر`,
       409
     );
   }
@@ -224,27 +224,11 @@ export async function recordStockMovement(
     params.user.id
   );
 
-  // Deduped: one open row per item (LOW_STOCK:<item>). While the row is
-  // unread a further movement below the level refreshes it in place;
-  // after the user reads/dismisses it and the item is still low, the
-  // next movement opens a fresh row. Restock above the level leaves
-  // the open row for the user to clear — it is not auto-resolved in v1.
-  if (newQty <= item.reorder_level) {
-    await emitNotification(db, {
-      propertyId: params.propertyId,
-      type: 'LOW_STOCK',
-      audience: { roleCodes: ['STOREKEEPER', 'RESTAURANT_MANAGER', 'HOTEL_MANAGER'] },
-      titleAr: `تنبيه حد إعادة الطلب: ${item.name_ar}`,
-      titleEn: `Low Stock Alert: ${item.name_ar}`,
-      bodyAr: `الرصيد الحالي ${newQty} أقل من أو يساوي حد إعادة الطلب (${item.reorder_level})`,
-      bodyEn: `Current stock ${newQty} is at or below reorder level (${item.reorder_level})`,
-      linkRoute: '/inventory',
-      entityType: 'INVENTORY_ITEM',
-      entityId: item.id,
-      data: { itemId: item.id, quantity: newQty, reorderLevel: item.reorder_level },
-      dedupKey: `LOW_STOCK:${item.id}`
-    });
-  }
+  // One alert per low-stock episode (migration 066): the flag is set
+  // when the alert fires and cleared only when total stock rises
+  // back above the reorder level — repeated issues below the level
+  // never spam the bell/push again.
+  await evaluateLowStock(db, params.propertyId, item.id);
 
   await writeAuditLog(db, {
     propertyId: params.propertyId,
@@ -258,4 +242,53 @@ export async function recordStockMovement(
 
   broadcastEvent(params.propertyId, 'INVENTORY_CHANGED', { itemId: item.id, warehouseId: params.warehouseId, newQty });
   return { movementNumber: movNum, newQty, unitCost: effectiveUnitCost, totalCost, journalEntryId };
+}
+
+/**
+ * Low-stock episode check for one item (total across warehouses).
+ * Fires exactly once when the item enters low stock
+ * (reorder_level > 0 and total <= level); re-arms after restock
+ * above the level. Reorder level 0 disables the alert.
+ */
+export async function evaluateLowStock(
+  db: Db,
+  propertyId: number,
+  itemId: number
+): Promise<{ low: boolean; notified: boolean; totalQty: number; reorderLevel: number }> {
+  const item = (await db
+    .prepare('SELECT id, name_ar, reorder_level, low_stock_alert_active FROM inventory_items WHERE id = ? AND property_id = ?')
+    .get(itemId, propertyId)) as
+    | { id: number; name_ar: string; reorder_level: number; low_stock_alert_active: boolean | number }
+    | undefined;
+  if (!item) return { low: false, notified: false, totalQty: 0, reorderLevel: 0 };
+  const row = (await db
+    .prepare('SELECT COALESCE(SUM(quantity), 0) AS qty FROM stock_balances WHERE property_id = ? AND item_id = ?')
+    .get(propertyId, itemId)) as { qty: number };
+  const totalQty = roundMoney(Number(row.qty || 0));
+  const reorderLevel = Number(item.reorder_level || 0);
+  const low = reorderLevel > 0 && totalQty <= reorderLevel;
+  const active = item.low_stock_alert_active === true || Number(item.low_stock_alert_active) === 1;
+  if (!low) {
+    if (active) {
+      await db.prepare('UPDATE inventory_items SET low_stock_alert_active = ? WHERE id = ?').run(false, item.id);
+    }
+    return { low: false, notified: false, totalQty, reorderLevel };
+  }
+  if (active) return { low: true, notified: false, totalQty, reorderLevel };
+  await db.prepare('UPDATE inventory_items SET low_stock_alert_active = ? WHERE id = ?').run(true, item.id);
+  await emitNotification(db, {
+    propertyId,
+    type: 'LOW_STOCK',
+    audience: { roleCodes: ['STOREKEEPER', 'RESTAURANT_MANAGER', 'HOTEL_MANAGER'] },
+    titleAr: `تنبيه نقص مخزون: ${item.name_ar}`,
+    titleEn: `Low Stock Alert: ${item.name_ar}`,
+    bodyAr: `الرصيد الحالي ${totalQty} وصل لحد إعادة الطلب (${reorderLevel}) أو أقل — اعمل طلب شراء من صفحة المخزون`,
+    bodyEn: `Current stock ${totalQty} is at or below reorder level (${reorderLevel})`,
+    linkRoute: '/inventory',
+    entityType: 'INVENTORY_ITEM',
+    entityId: item.id,
+    data: { itemId: item.id, quantity: totalQty, reorderLevel },
+    dedupKey: `LOW_STOCK:${item.id}`
+  });
+  return { low: true, notified: true, totalQty, reorderLevel };
 }

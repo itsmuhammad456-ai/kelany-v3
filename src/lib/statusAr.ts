@@ -20,7 +20,8 @@ export const STATUS_AR: Record<string, string> = {
   // inventory movements + purchase orders
   RECEIPT: 'استلام', ISSUE: 'صرف', WASTE: 'هالك', ADJUSTMENT: 'تسوية',
   RETURN_SUPPLIER: 'مرتجع للمورد', RECEIVED: 'تم الاستلام',
-  PARTIALLY_RECEIVED: 'استلام جزئي', ORDERED: 'تم الطلب',
+  PARTIALLY_RECEIVED: 'استلام جزئي', PARTIAL_RECEIVED: 'استلام جزئي',
+  REQUESTED: 'بانتظار الاعتماد', ORDERED: 'تم الطلب',
   // housekeeping / lost & found
   HELD: 'محفوظ عندنا', CLAIMED: 'استلمه صاحبه', DISPOSED: 'تم إتلافه',
   HANDED_TO_GUEST: 'سُلّم للنزيل', DIRTY: 'يحتاج تنظيف', CLEAN: 'نظيف',

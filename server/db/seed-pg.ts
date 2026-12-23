@@ -103,6 +103,7 @@ export const PERMISSIONS_SEED = [
   { code: 'inventory.view', module: 'inventory', name_ar: 'عرض المخازن والمشتريات', name_en: 'View Inventory & Procurement' },
   { code: 'inventory.operate', module: 'inventory', name_ar: 'استلام وصرف وتحويل وجرد المخزون', name_en: 'Operate Inventory & POs' },
   { code: 'inventory.negative_override', module: 'inventory', name_ar: 'صلاحية تجاوز الرصيد السالب', name_en: 'Override Negative Stock' },
+  { code: 'inventory.approve_purchase', module: 'inventory', name_ar: 'اعتماد طلبات الشراء', name_en: 'Approve Purchase Requests' },
   // Maintenance, Housekeeping, HR
   { code: 'maintenance.view', module: 'maintenance', name_ar: 'عرض الصيانة', name_en: 'View Maintenance' },
   { code: 'maintenance.operate', module: 'maintenance', name_ar: 'تشغيل طلبات الصيانة', name_en: 'Operate Maintenance' },
@@ -172,7 +173,7 @@ export const ROLE_PERMISSION_MAP: Record<string, string[]> = {
     'board.view', 'dashboard.view', 'reservations.view', 'guests.view', 'payments.view', 'payments.record',
     'payments.fx_override', 'payments.gateway_settle', 'approvals.view', 'approvals.decide', 'invoices.view', 'invoices.manage',
     'accounting.view', 'accounting.post_manual', 'accounting.close_period', 'cash.view', 'cash.operate',
-    'inventory.view', 'hr.view', 'hr.payroll.prepare', 'reports.view', 'reports.export', 'admin.audit',
+    'inventory.view', 'inventory.approve_purchase', 'hr.view', 'hr.payroll.prepare', 'reports.view', 'reports.export', 'admin.audit',
     'expenses.view', 'expenses.record', 'expenses.manage', 'shifts.view'
   ],
   ACCOUNTANT: [
@@ -400,6 +401,7 @@ export async function seedPgDatabase(): Promise<void> {
     // existing DB; the migration runs before the seed on a fresh DB,
     // when no GL accounts exist yet, so the seed does it here).
     const expenseCategoriesSeed: Array<[string, string, string]> = [
+      ['OPERATIONS', 'سداد مورد — مشتريات مخزون', '2101'],
       ['BUFFET', 'مشتريات خضار/لحوم', '5101'],
       ['BUFFET', 'غداء من الخارج', '5101'],
       ['BUFFET', 'غاز وأنابيب', '5101'],
@@ -1240,6 +1242,7 @@ export async function seedPgSkeleton(): Promise<void> {
 
     // Expense categories (same 12 as the full seed).
     const expenseCategoriesSeed: Array<[string, string, string]> = [
+      ['OPERATIONS', 'سداد مورد — مشتريات مخزون', '2101'],
       ['BUFFET', 'مشتريات خضار/لحوم', '5101'],
       ['BUFFET', 'غداء من الخارج', '5101'],
       ['BUFFET', 'غاز وأنابيب', '5101'],

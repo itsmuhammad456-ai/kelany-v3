@@ -325,7 +325,7 @@ authRouter.get('/dashboard', requireAuth, requirePermission('dashboard.view'), a
       .prepare(
         `SELECT COUNT(*) AS cnt FROM inventory_items ii
          LEFT JOIN (SELECT item_id, SUM(quantity) AS qty FROM stock_balances WHERE property_id = ? GROUP BY item_id) sb ON sb.item_id = ii.id
-         WHERE ii.property_id = ? AND ii.is_active = true AND COALESCE(sb.qty, 0) <= ii.reorder_level`
+         WHERE ii.property_id = ? AND ii.is_active = true AND ii.reorder_level > 0 AND COALESCE(sb.qty, 0) <= ii.reorder_level`
       )
       .get(pid, pid) as { cnt: number }
   ).cnt;

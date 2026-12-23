@@ -628,6 +628,14 @@ test('5. Accounting balance enforcement, journal reversal, Inventory, Cash recon
     body: { supplierId: 1, warehouseId: 2, lines: [{ itemId: 1, quantity: 10, unitCost: 155 }] }
   });
   assert.equal(poRes.status, 201);
+  assert.equal(poRes.json.status, 'REQUESTED', 'purchase request is never auto-approved (066)');
+  const mgrToken2 = await loginAs('manager');
+  const approvePo = await api(`/api/inventory/purchase-requests/${poRes.json.poId}/decide`, {
+    method: 'POST',
+    token: mgrToken2,
+    body: { decision: 'APPROVE' }
+  });
+  assert.equal(approvePo.status, 200, JSON.stringify(approvePo.json));
   const recPo = await api(`/api/inventory/pos/${poRes.json.poId}/receive`, {
     method: 'POST',
     token: storeToken,

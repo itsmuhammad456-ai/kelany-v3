@@ -7,7 +7,8 @@ import { assertCashBoxBaseCurrency, getAccountIdByRole, getCostCenterIdByCode, g
 import { buildReportCsv, getReportsData, parseReportRange, REPORT_TABS, ReportRangeError, type ReportTab } from '../services/reportsService.ts';
 import { getBookingFinancialSummary, ReservationError } from '../services/reservationService.ts';
 import { getBaseCurrency, storedRateOrNull, sumInBaseCurrency } from '../services/fxService.ts';
-import { recordStockMovement } from '../services/inventoryService.ts';
+import { InventoryError, evaluateLowStock, recordStockMovement } from '../services/inventoryService.ts';
+import { cancelPurchaseRequest, createPurchaseRequest, decidePurchaseRequest, receivePurchaseOrder } from '../services/purchaseRequestService.ts';
 import { applyContainerDelta, assertContainerCurrency, containerLiveBalance, getBoxIdByDepartment, getDefaultContainerForBox, getPortionBalance, resolveCashTarget, type ContainerRow, type ResolvedCashTarget } from '../services/cashContainerService.ts';
 import { broadcastEvent } from '../ws.ts';
 import { emitNotification } from '../services/notificationService.ts';
@@ -4414,6 +4415,40 @@ opsRouter.post('/tours/settlements', requireAuth, requirePermission('tours.settl
 });
 
 // ===== INVENTORY & PROCUREMENT =====
+// Low-stock alerts + purchase requests (migration 066): reorder level
+// per item, one notification per low episode, REQUESTED → APPROVED/
+// REJECTED (requester ≠ approver, SYSTEM_ADMIN logged) → partial/full
+// receive with stock + invoice + linked supplier-payment expense.
+const LOW_STOCK_SQL = `
+  SELECT ii.id, ii.sku, ii.name_ar, ii.uom, ii.reorder_level, ii.avg_cost,
+         COALESCE((SELECT SUM(sb.quantity) FROM stock_balances sb
+                   WHERE sb.item_id = ii.id AND sb.property_id = ii.property_id), 0) AS total_qty
+  FROM inventory_items ii
+  WHERE ii.property_id = ? AND ii.is_active = true AND ii.reorder_level > 0
+    AND COALESCE((SELECT SUM(sb.quantity) FROM stock_balances sb
+                  WHERE sb.item_id = ii.id AND sb.property_id = ii.property_id), 0) <= ii.reorder_level`;
+
+async function purchaseRequestRows(db: Db, pid: number, where: string, params: Array<string | number>, limit: number, offset: number) {
+  return await db
+    .prepare(
+      `SELECT po.*, s.name AS supplier_name, w.name_ar AS warehouse_name_ar,
+              u1.full_name AS requested_by_name, u2.full_name AS approved_by_name,
+              (SELECT COUNT(*) FROM purchase_order_lines pol WHERE pol.purchase_order_id = po.id) AS lines_count,
+              (SELECT COALESCE(SUM(pol.received_qty * pol.unit_cost), 0) FROM purchase_order_lines pol WHERE pol.purchase_order_id = po.id) AS received_value,
+              (SELECT pinv.invoice_number FROM purchase_invoices pinv WHERE pinv.purchase_order_id = po.id ORDER BY pinv.id DESC LIMIT 1) AS last_invoice_number,
+              (SELECT e.voucher_number FROM expenses e WHERE e.purchase_order_id = po.id ORDER BY e.id DESC LIMIT 1) AS last_expense_voucher,
+              (SELECT e.status FROM expenses e WHERE e.purchase_order_id = po.id ORDER BY e.id DESC LIMIT 1) AS last_expense_status
+       FROM purchase_orders po
+       JOIN suppliers s ON s.id = po.supplier_id
+       JOIN warehouses w ON w.id = po.warehouse_id
+       LEFT JOIN users u1 ON u1.id = po.created_by
+       LEFT JOIN users u2 ON u2.id = po.approved_by
+       WHERE po.property_id = ? ${where}
+       ORDER BY po.id DESC LIMIT ? OFFSET ?`
+    )
+    .all(pid, ...params, limit, offset);
+}
+
 opsRouter.get('/inventory/overview', requireAuth, requirePermission('inventory.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
@@ -4422,18 +4457,18 @@ opsRouter.get('/inventory/overview', requireAuth, requirePermission('inventory.v
   const items = await db
     .prepare(
       `SELECT ii.*, ic.name_ar AS category_name_ar,
-              COALESCE((SELECT SUM(sb.quantity) FROM stock_balances sb WHERE sb.item_id = ii.id), 0) AS total_qty
+              COALESCE((SELECT SUM(sb.quantity) FROM stock_balances sb WHERE sb.item_id = ii.id AND sb.property_id = ii.property_id), 0) AS total_qty
        FROM inventory_items ii LEFT JOIN item_categories ic ON ic.id = ii.category_id
-       WHERE ii.property_id = ? ORDER BY ii.id`
+       WHERE ii.property_id = ? AND ii.is_active = true ORDER BY ii.name_ar, ii.id`
     )
-    .all(pid);
+    .all(pid) as Array<Record<string, unknown>>;
   const balances = await db
     .prepare(
       `SELECT sb.*, w.name_ar AS warehouse_name_ar, ii.sku, ii.name_ar AS item_name_ar, ii.uom, ii.reorder_level
        FROM stock_balances sb
        JOIN warehouses w ON w.id = sb.warehouse_id
        JOIN inventory_items ii ON ii.id = sb.item_id
-       WHERE sb.property_id = ? ORDER BY w.id, ii.id`
+       WHERE sb.property_id = ? ORDER BY w.id, ii.name_ar`
     )
     .all(pid);
   const movements = await db
@@ -4446,28 +4481,160 @@ opsRouter.get('/inventory/overview', requireAuth, requirePermission('inventory.v
        WHERE sm.property_id = ? ORDER BY sm.id DESC LIMIT 80`
     )
     .all(pid);
-  const suppliers = await db.prepare('SELECT * FROM suppliers WHERE property_id = ?').all(pid);
-  const purchaseOrders = await db
+  const suppliers = await db.prepare('SELECT * FROM suppliers WHERE property_id = ? ORDER BY name').all(pid);
+  const purchaseOrders = await purchaseRequestRows(db, pid, '', [], 50, 0);
+  const lowStock = items
+    .filter((it) => Number(it.reorder_level) > 0 && Number(it.total_qty) <= Number(it.reorder_level))
+    .map((it) => ({
+      id: it.id, sku: it.sku, name_ar: it.name_ar, uom: it.uom,
+      total_qty: Number(it.total_qty), reorder_level: Number(it.reorder_level),
+      avg_cost: Number(it.avg_cost || 0),
+      suggested_qty: Math.max(0, roundMoney(Number(it.reorder_level) * 2 - Number(it.total_qty)))
+    }))
+    .sort((a, b) => a.total_qty - a.reorder_level - (b.total_qty - b.reorder_level));
+  const pendingRow = (await db
+    .prepare("SELECT COUNT(*) AS n FROM purchase_orders WHERE property_id = ? AND status = 'REQUESTED'")
+    .get(pid)) as { n: number };
+  const containers = await db
     .prepare(
-      `SELECT po.*, s.name AS supplier_name, w.name_ar AS warehouse_name_ar
-       FROM purchase_orders po
-       JOIN suppliers s ON s.id = po.supplier_id
-       JOIN warehouses w ON w.id = po.warehouse_id
-       WHERE po.property_id = ? ORDER BY po.id DESC LIMIT 50`
+      `SELECT id, name_ar, currency FROM cash_containers
+       WHERE property_id = ? AND is_active = true ORDER BY name_ar`
     )
-    .all(pid);
-  res.json({ warehouses, categories, items, balances, movements, suppliers, purchaseOrders });
+    .all(pid)
+    .catch(() => []);
+  res.json({
+    warehouses, categories, items, balances, movements, suppliers, purchaseOrders,
+    lowStock, lowStockCount: lowStock.length,
+    pendingPurchaseCount: Number(pendingRow.n || 0),
+    containers
+  });
+});
+
+// Paginated + searchable low-stock list (fast at any catalogue size).
+opsRouter.get('/inventory/low-stock', requireAuth, requirePermission('inventory.view'), async (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const q = String(req.query.search || '').trim();
+  const page = Math.max(1, Number(req.query.page || 1) || 1);
+  const pageSize = Math.min(100, Math.max(1, Number(req.query.pageSize || 20) || 20));
+  const where = q ? 'AND (lower(ii.name_ar) LIKE lower(?) OR lower(ii.sku) LIKE lower(?))' : '';
+  const params: Array<string | number> = q ? [pid, `%${q}%`, `%${q}%`] : [pid];
+  const totalRow = (await db
+    .prepare(`SELECT COUNT(*) AS n FROM (${LOW_STOCK_SQL} ${where}) t`)
+    .get(...params)) as { n: number };
+  const rows = await db
+    .prepare(`${LOW_STOCK_SQL} ${where} ORDER BY (total_qty - ii.reorder_level) ASC, ii.name_ar LIMIT ? OFFSET ?`)
+    .all(...params, pageSize, (page - 1) * pageSize) as Array<Record<string, unknown>>;
+  res.json({
+    items: rows.map((r) => ({
+      ...r,
+      suggested_qty: Math.max(0, roundMoney(Number(r.reorder_level) * 2 - Number(r.total_qty)))
+    })),
+    total: Number(totalRow.n || 0), page, pageSize
+  });
+});
+
+// Paginated + searchable purchase-request history.
+opsRouter.get('/inventory/purchase-requests', requireAuth, requirePermission('inventory.view'), async (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const q = String(req.query.search || '').trim();
+  const status = String(req.query.status || '').trim().toUpperCase();
+  const page = Math.max(1, Number(req.query.page || 1) || 1);
+  const pageSize = Math.min(100, Math.max(1, Number(req.query.pageSize || 20) || 20));
+  const conds: string[] = [];
+  const params: Array<string | number> = [];
+  if (status) { conds.push('AND po.status = ?'); params.push(status); }
+  if (q) {
+    conds.push('AND (lower(po.po_number) LIKE lower(?) OR lower(s.name) LIKE lower(?) OR lower(u1.full_name) LIKE lower(?))');
+    params.push(`%${q}%`, `%${q}%`, `%${q}%`);
+  }
+  const where = conds.join(' ');
+  const totalRow = (await db
+    .prepare(
+      `SELECT COUNT(*) AS n FROM purchase_orders po
+       JOIN suppliers s ON s.id = po.supplier_id
+       LEFT JOIN users u1 ON u1.id = po.created_by
+       WHERE po.property_id = ? ${where}`
+    )
+    .get(pid, ...params)) as { n: number };
+  const requests = await purchaseRequestRows(db, pid, where, params, pageSize, (page - 1) * pageSize);
+  res.json({ requests, total: Number(totalRow.n || 0), page, pageSize });
+});
+
+opsRouter.get('/inventory/purchase-requests/:id', requireAuth, requirePermission('inventory.view'), async (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const rows = (await purchaseRequestRows(db, pid, 'AND po.id = ?', [Number(req.params.id)], 1, 0)) as Array<Record<string, unknown>>;
+  if (!rows[0]) {
+    res.status(404).json({ error: 'PO_NOT_FOUND', message: 'طلب الشراء غير موجود — حدّث الصفحة وحاول تاني' });
+    return;
+  }
+  const lines = await db
+    .prepare(
+      `SELECT pol.*, ii.name_ar AS item_name_ar, ii.sku, ii.uom,
+              COALESCE((SELECT SUM(sb.quantity) FROM stock_balances sb WHERE sb.item_id = ii.id AND sb.property_id = ?), 0) AS total_qty,
+              ii.reorder_level
+       FROM purchase_order_lines pol JOIN inventory_items ii ON ii.id = pol.item_id
+       WHERE pol.purchase_order_id = ? ORDER BY pol.id`
+    )
+    .all(pid, Number(req.params.id));
+  const invoices = await db
+    .prepare(
+      `SELECT pinv.*, e.voucher_number AS expense_voucher, e.status AS expense_status
+       FROM purchase_invoices pinv LEFT JOIN expenses e ON e.id = pinv.expense_id
+       WHERE pinv.purchase_order_id = ? AND pinv.property_id = ? ORDER BY pinv.id`
+    )
+    .all(Number(req.params.id), pid);
+  res.json({ request: rows[0], lines, invoices });
 });
 
 opsRouter.post('/inventory/items', requireAuth, requirePermission('inventory.operate'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const { sku, barcode, nameAr, nameEn, categoryId, uom, reorderLevel, avgCost } = req.body || {};
+  if (!String(sku || '').trim() || !String(nameAr || '').trim()) {
+    res.status(400).json({ error: 'VALIDATION', message: 'كود الصنف واسمه بالعربي مطلوبان' });
+    return;
+  }
+  const level = Number(reorderLevel ?? 5);
+  if (!Number.isFinite(level) || level < 0) {
+    res.status(400).json({ error: 'INVALID_REORDER', message: 'حد إعادة الطلب لا يمكن أن يكون سالبًا — صفر يعني إيقاف التنبيه' });
+    return;
+  }
   const r = await db
     .prepare(
       'INSERT INTO inventory_items (property_id, sku, barcode, name_ar, name_en, category_id, uom, reorder_level, avg_cost) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
     )
-    .run(req.user!.propertyId, sku, barcode || '', nameAr, nameEn, categoryId ? Number(categoryId) : null, uom || 'UNIT', Number(reorderLevel || 5), Number(avgCost || 0));
+    .run(req.user!.propertyId, sku, barcode || '', nameAr, nameEn || nameAr, categoryId ? Number(categoryId) : null, uom || 'UNIT', level, Number(avgCost || 0));
   res.status(201).json({ id: Number(r.lastInsertRowid) });
+});
+
+// Editable reorder level per item; raising it above current stock
+// fires the (once-per-episode) low-stock alert immediately.
+opsRouter.patch('/inventory/items/:id/reorder', requireAuth, requirePermission('inventory.operate'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db: Db) => {
+    const pid = req.user!.propertyId;
+    const itemId = Number(req.params.id);
+    const level = roundMoney(Number((req.body || {}).reorderLevel));
+    if (!Number.isFinite(level) || level < 0) {
+      throw new InventoryError('INVALID_REORDER', 'حد إعادة الطلب لا يمكن أن يكون سالبًا — صفر يعني إيقاف التنبيه');
+    }
+    const item = (await db
+      .prepare('SELECT id, name_ar, reorder_level FROM inventory_items WHERE id = ? AND property_id = ?')
+      .get(itemId, pid)) as { id: number; name_ar: string; reorder_level: number } | undefined;
+    if (!item) throw new InventoryError('ITEM_NOT_FOUND', 'الصنف غير موجود في المخزون', 404);
+    await db.prepare('UPDATE inventory_items SET reorder_level = ? WHERE id = ?').run(level, itemId);
+    const check = await evaluateLowStock(db, pid, itemId);
+    await writeArabicAuditLog(db, {
+      propertyId: pid, userId: req.user!.id, username: req.user!.username,
+      action: 'REORDER_LEVEL_UPDATED', entityType: 'INVENTORY_ITEM', entityId: itemId,
+      entityLabel: item.name_ar,
+      messageAr: `عدّل حد إعادة طلب «${item.name_ar}» من ${item.reorder_level} إلى ${level}`,
+      before: { reorderLevel: Number(item.reorder_level) }, after: { reorderLevel: level, low: check.low }
+    });
+    broadcastEvent(pid, 'INVENTORY_CHANGED', { itemId, reorderLevel: level });
+    return { body: { ok: true, itemId, reorderLevel: level, low: check.low, notified: check.notified, totalQty: check.totalQty } };
+  });
 });
 
 opsRouter.post('/inventory/movements', requireAuth, requirePermission('inventory.operate'), async (req: AuthedRequest, res) => {
@@ -4494,16 +4661,16 @@ opsRouter.post('/inventory/movements', requireAuth, requirePermission('inventory
 opsRouter.post('/inventory/transfer', requireAuth, requirePermission('inventory.operate'), async (req: AuthedRequest, res) => {
   await runIdempotent(req, res, async (db: Db) => {
     const { fromWarehouseId, toWarehouseId, itemId, quantity, notes } = req.body || {};
-    const out = await (await recordStockMovement(db, {
+    const out = await recordStockMovement(db, {
       propertyId: req.user!.propertyId,
       warehouseId: Number(fromWarehouseId),
       targetWarehouseId: Number(toWarehouseId),
       itemId: Number(itemId),
       movementType: 'TRANSFER_OUT',
       quantity: Number(quantity),
-      notes: notes || 'Warehouse transfer out',
+      notes: notes || 'تحويل مخزني صادر',
       user: req.user!
-    }));
+    });
     const inn = await recordStockMovement(db, {
       propertyId: req.user!.propertyId,
       warehouseId: Number(toWarehouseId),
@@ -4512,7 +4679,7 @@ opsRouter.post('/inventory/transfer', requireAuth, requirePermission('inventory.
       movementType: 'TRANSFER_IN',
       quantity: Number(quantity),
       unitCost: out.unitCost,
-      notes: notes || 'Warehouse transfer in',
+      notes: notes || 'تحويل مخزني وارد',
       user: req.user!
     });
     return { statusCode: 201, body: { out, inn } };
@@ -4521,107 +4688,77 @@ opsRouter.post('/inventory/transfer', requireAuth, requirePermission('inventory.
 
 opsRouter.post('/inventory/suppliers', requireAuth, requirePermission('inventory.operate'), async (req: AuthedRequest, res) => {
   const { code, name, contactPerson, phone, email, taxNumber } = req.body || {};
-  const r = await getDb()
-    .prepare('INSERT INTO suppliers (property_id, code, name, contact_person, phone, email, tax_number) VALUES (?, ?, ?, ?, ?, ?, ?)')
-    .run(req.user!.propertyId, code, name, contactPerson || '', phone || '', email || '', taxNumber || '');
-  res.status(201).json({ id: Number(r.lastInsertRowid) });
-});
-
-opsRouter.post('/inventory/pos', requireAuth, requirePermission('inventory.operate'), async (req: AuthedRequest, res) => {
-  const db = getDb();
-  const pid = req.user!.propertyId;
-  const { supplierId, warehouseId, expectedDate, lines, notes } = req.body || {};
-  if (!Array.isArray(lines) || lines.length === 0) {
-    res.status(400).json({ error: 'LINES_REQUIRED', message: 'PO lines required' });
+  if (!String(name || '').trim()) {
+    res.status(400).json({ error: 'SUPPLIER_REQUIRED', message: 'اسم المورد مطلوب' });
     return;
   }
-  const out = await withTransaction(async () => {
-    const poNumber = await nextSequenceNumber(db, 'purchase_orders', 'po_number', 'PO', pid);
-    const subtotal = roundMoney(lines.reduce((s: number, l: { quantity: number; unitCost: number }) => s + Number(l.quantity) * Number(l.unitCost), 0));
-    const poRes = await db
-      .prepare(
-        `INSERT INTO purchase_orders (property_id, po_number, supplier_id, warehouse_id, order_date, expected_date, status, subtotal, total_amount, notes, created_by)
-         VALUES (?, ?, ?, ?, ?, ?, 'APPROVED', ?, ?, ?, ?)`
-      )
-      .run(pid, poNumber, Number(supplierId), Number(warehouseId), formatDateISO(), expectedDate || formatDateISO(), subtotal, subtotal, notes || '', req.user!.id);
-    const poId = Number(poRes.lastInsertRowid);
-    for (const l of lines) {
-      const lt = roundMoney(Number(l.quantity) * Number(l.unitCost));
-      await db.prepare('INSERT INTO purchase_order_lines (purchase_order_id, item_id, quantity, unit_cost, line_total) VALUES (?, ?, ?, ?, ?)').run(
-        poId,
-        Number(l.itemId),
-        Number(l.quantity),
-        Number(l.unitCost),
-        lt
-      );
-    }
-    return { poId, poNumber, totalAmount: subtotal };
-  });
-  res.status(201).json(out);
+  const db = getDb();
+  const supplierCode = String(code || '').trim()
+    || (await nextSequenceNumber(db, 'suppliers', 'code', 'SUP', req.user!.propertyId));
+  const r = await db
+    .prepare('INSERT INTO suppliers (property_id, code, name, contact_person, phone, email, tax_number) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .run(req.user!.propertyId, supplierCode, name, contactPerson || '', phone || '', email || '', taxNumber || '');
+  res.status(201).json({ id: Number(r.lastInsertRowid), code: supplierCode });
 });
 
-opsRouter.post('/inventory/pos/:id/receive', requireAuth, requirePermission('inventory.operate'), async (req: AuthedRequest, res) => {
+// New purchase request — always REQUESTED, never auto-approved.
+// (/inventory/pos kept as the legacy alias with the same semantics.)
+const createPurchaseRequestHandler = async (req: AuthedRequest, res: import('express').Response) => {
   await runIdempotent(req, res, async (db: Db) => {
-    const pid = req.user!.propertyId;
-    const poId = Number(req.params.id);
-    const po = await db.prepare('SELECT * FROM purchase_orders WHERE id = ? AND property_id = ?').get(poId, pid) as
-      | { id: number; po_number: string; supplier_id: number; warehouse_id: number; status: string; total_amount: number }
-      | undefined;
-    if (!po || po.status === 'RECEIVED') throw new Error('PO not found or already received');
-
-    const lines = await db.prepare('SELECT * FROM purchase_order_lines WHERE purchase_order_id = ?').all(poId) as Array<{
-      id: number;
-      item_id: number;
-      quantity: number;
-      unit_cost: number;
-      line_total: number;
-    }>;
-
-    let totalReceived = 0;
-    for (const l of lines) {
-      const mov = await (await recordStockMovement(db, {
-        propertyId: pid,
-        warehouseId: po.warehouse_id,
-        itemId: l.item_id,
-        movementType: 'RECEIPT',
-        quantity: l.quantity,
-        unitCost: l.unit_cost,
-        sourceModule: 'PROCUREMENT',
-        sourceId: po.po_number,
-        notes: `استلام أمر شراء ${po.po_number}`,
-        user: req.user!,
-        postAccounting: false
-      }));
-      totalReceived = roundMoney(totalReceived + mov.totalCost);
-      await db.prepare('UPDATE purchase_order_lines SET received_qty = quantity WHERE id = ?').run(l.id);
-    }
-
-    const je = await postJournalEntry(db, {
-      propertyId: pid,
-      entryDate: formatDateISO(),
-      sourceModule: 'PROCUREMENT',
-      sourceId: po.id,
-      referenceNumber: po.po_number,
-      description: `فاتورة مشتريات واستلام مخزني لأمر شراء ${po.po_number}`,
-      createdBy: req.user!.id,
-      lines: [
-        { accountId: await getAccountIdByRole(db, pid, 'INVENTORY'), debit: totalReceived, credit: 0 },
-        { accountId: await getAccountIdByRole(db, pid, 'SUPPLIER_AP'), debit: 0, credit: totalReceived, partyType: 'SUPPLIER', partyId: po.supplier_id }
-      ]
+    const b = req.body || {};
+    const out = await createPurchaseRequest(db, req.user!, {
+      supplierId: b.supplierId, supplierName: b.supplierName,
+      warehouseId: b.warehouseId, expectedDate: b.expectedDate, notes: b.notes,
+      lines: Array.isArray(b.lines)
+        ? b.lines.map((l: Record<string, unknown>) => ({
+            itemId: Number(l.itemId), quantity: Number(l.quantity),
+            unitCost: Number(l.unitCost ?? l.estimatedPrice ?? 0)
+          }))
+        : []
     });
+    return { statusCode: 201, body: out };
+  });
+};
+opsRouter.post('/inventory/purchase-requests', requireAuth, requirePermission('inventory.operate'), createPurchaseRequestHandler);
+opsRouter.post('/inventory/pos', requireAuth, requirePermission('inventory.operate'), createPurchaseRequestHandler);
 
-    const invNum = await nextSequenceNumber(db, 'purchase_invoices', 'invoice_number', 'PINV', pid);
-    await db.prepare(
-      `INSERT INTO purchase_invoices (property_id, invoice_number, supplier_id, purchase_order_id, warehouse_id, invoice_date, subtotal, total_amount, journal_entry_id, created_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(pid, invNum, po.supplier_id, po.id, po.warehouse_id, formatDateISO(), totalReceived, totalReceived, je.id, req.user!.id);
+opsRouter.post(
+  '/inventory/purchase-requests/:id/decide',
+  requireAuth,
+  requirePermission('inventory.approve_purchase'),
+  async (req: AuthedRequest, res) => {
+    await runIdempotent(req, res, async (db: Db) => {
+      const b = req.body || {};
+      const out = await decidePurchaseRequest(
+        db, req.user!, Number(req.params.id),
+        String(b.decision || ''), String(b.reason || '')
+      );
+      return { body: out };
+    });
+  }
+);
 
-    await db.prepare('UPDATE suppliers SET balance = balance + ? WHERE id = ?').run(totalReceived, po.supplier_id);
-    await db.prepare("UPDATE purchase_orders SET status = 'RECEIVED' WHERE id = ?").run(po.id);
-
-    return { body: { ok: true, invoiceNumber: invNum, totalReceived, journalEntryId: je.id } };
+opsRouter.post('/inventory/purchase-requests/:id/cancel', requireAuth, requirePermission('inventory.operate'), async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db: Db) => {
+    const out = await cancelPurchaseRequest(db, req.user!, Number(req.params.id), String((req.body || {}).reason || ''));
+    return { body: out };
   });
 });
+
+// Receive (partial or full) an APPROVED request. Empty body receives
+// everything remaining; lines[] receives exactly those quantities.
+const receivePurchaseHandler = async (req: AuthedRequest, res: import('express').Response) => {
+  await runIdempotent(req, res, async (db: Db) => {
+    const b = req.body || {};
+    const out = await receivePurchaseOrder(db, req.user!, Number(req.params.id), {
+      lines: Array.isArray(b.lines) ? b.lines : undefined,
+      containerId: b.containerId, receiptPath: b.receiptPath, noReceiptReason: b.noReceiptReason
+    });
+    return { body: out };
+  });
+};
+opsRouter.post('/inventory/purchase-requests/:id/receive', requireAuth, requirePermission('inventory.operate'), receivePurchaseHandler);
+opsRouter.post('/inventory/pos/:id/receive', requireAuth, requirePermission('inventory.operate'), receivePurchaseHandler);
 
 // ===== MAINTENANCE & HOUSEKEEPING =====
 opsRouter.get('/maintenance/tickets', requireAuth, requirePermission('maintenance.view'), async (req: AuthedRequest, res) => {

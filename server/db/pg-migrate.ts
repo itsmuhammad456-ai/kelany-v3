@@ -144,6 +144,12 @@ const FILES: PgMigrationFile[] = [
     name: 'schema-s.sql',
     ids: ['065'],
   },
+  {
+    // Migration 066 (inventory low-stock + purchase requests).
+    file: 'schema-t.sql',
+    name: 'schema-t.sql',
+    ids: ['066'],
+  },
 ];
 
 export async function runPgMigrations(): Promise<string[]> {

@@ -70,7 +70,7 @@ export const CATEGORY_GROUPS: Record<string, { labelAr: string; labelEn: string;
   STOCK: {
     labelAr: 'المخزون',
     labelEn: 'Stock',
-    categories: ['LOW_STOCK', 'INVENTORY']
+    categories: ['LOW_STOCK', 'INVENTORY', 'PURCHASE_REQUESTED', 'PURCHASE_DECIDED']
   },
   SYSTEM: {
     labelAr: 'النظام والورديات',
