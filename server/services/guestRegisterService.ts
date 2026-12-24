@@ -177,17 +177,20 @@ export async function getGuestRegister(
   ];
   const params: unknown[] = [propertyId, ...scopeParams];
 
+  // QA 2026-12-24: LIKE wildcards in q/nationality (% _) matched
+  // every guest — escape them so search is literal text.
+  const escapeLike = (v: string) => v.replace(/[\\%_]/g, (c) => `\\${c}`);
   if (q) {
     where.push(
-      `(lower(g.full_name) LIKE lower(?) OR lower(g.full_name_ar) LIKE lower(?)
-        OR lower(r.room_number) LIKE lower(?) OR lower(b.booking_number) LIKE lower(?))`
+      `(lower(g.full_name) LIKE lower(?) ESCAPE '\\' OR lower(g.full_name_ar) LIKE lower(?) ESCAPE '\\'
+        OR lower(r.room_number) LIKE lower(?) ESCAPE '\\' OR lower(b.booking_number) LIKE lower(?) ESCAPE '\\')`
     );
-    const like = `%${q}%`;
+    const like = `%${escapeLike(q)}%`;
     params.push(like, like, like, like);
   }
   if (nationality) {
-    where.push('lower(g.nationality) LIKE lower(?)');
-    params.push(`%${nationality}%`);
+    where.push("lower(g.nationality) LIKE lower(?) ESCAPE '\\'");
+    params.push(`%${escapeLike(nationality)}%`);
   }
 
   const fromSql = `
@@ -202,6 +205,15 @@ export async function getGuestRegister(
     .prepare(`SELECT COUNT(*) AS c ${fromSql}`)
     .get(...params)) as { c: number } | undefined;
   const total = Number(countRow?.c || 0);
+  // An official export must never silently truncate: above the cap
+  // the caller narrows the filter instead of filing a partial sheet.
+  if (filters.allRows && total > MAX_EXPORT_ROWS) {
+    throw new GuestRegisterError(
+      'REGISTER_TOO_LARGE',
+      `عدد صفوف الكشف (${total}) أكبر من حد التصدير (${MAX_EXPORT_ROWS}) — ضيّق البحث أو الجنسية ثم صدّر`,
+      409
+    );
+  }
 
   const pageSizeRaw = Number(filters.pageSize);
   const pageSize = filters.allRows
@@ -379,7 +391,8 @@ export function registerRowCells(row: GuestRegisterRow, index: number): string[]
 /** CSV cell: quote when needed; neutralise spreadsheet formula injection. */
 export function csvCell(value: string): string {
   let v = String(value ?? '');
-  if (/^[=+\-@\t\r]/.test(v)) v = `'${v}`;
+  // Leading spaces do not save a formula in Excel, and | starts DDE.
+  if (/^[ \t]*[=+\-@|]/.test(v) || /^[\t\r]/.test(v)) v = `'${v}`;
   if (/[",\n\r]/.test(v)) v = `"${v.replace(/"/g, '""')}"`;
   return v;
 }

@@ -117,12 +117,35 @@ const isActive = (v: unknown) => v === true || Number(v) === 1;
 
 // ------------------------------------------------------------- preview
 
+/**
+ * Handover scope (QA 2026-12-24): the preview carries pending
+ * payments, guest dues and phone numbers, and the snapshot names the
+ * outgoing holder — so only the shift opener or a shifts.receive
+ * holder (manager) may preview/create. Any other shifts.open user
+ * used to read any shift's preview and forge a handover in their
+ * own name for a drawer they never held. Mirrors the history/detail
+ * scoping (own only; shifts.receive sees all).
+ */
+function assertHandoverScope(shift: Record<string, unknown>, user: AuthUser): void {
+  const isOpener = Number(shift.opened_by) === user.id;
+  const canReceive = (user.permissions || []).includes('shifts.receive');
+  if (!isOpener && !canReceive) {
+    throw new AccountingError(
+      'HANDOVER_FORBIDDEN',
+      'تسليم هذه الوردية لصاحبها (من فتحها) أو للمدير فقط — لا يمكنك معاينة أو تسليم وردية زميلك',
+      403
+    );
+  }
+}
+
 export async function buildHandoverPreview(
   db: Db,
   propertyId: number,
-  shiftId: number
+  shiftId: number,
+  user?: AuthUser
 ): Promise<HandoverPreview> {
   const shift = await getShiftOrThrow(db, propertyId, shiftId);
+  if (user) assertHandoverScope(shift, user);
   const fdBoxId = Number(shift.cash_box_id);
   const openedAt = String(shift.opened_at);
   const base = await getBaseCurrency(db, propertyId);
@@ -444,6 +467,14 @@ export async function createShiftHandover(
   input: CreateHandoverInput
 ) {
   const shift = await getShiftOrThrow(db, propertyId, shiftId);
+  assertHandoverScope(shift, user);
+  if (input.incomingUserId && input.managerUserId) {
+    throw new AccountingError(
+      'SIGNOFF_AMBIGUOUS',
+      'توقيع واحد فقط: إما المستلم يدخل كلمة سره، أو مدير يعتمد لغياب المستلم — لا الاثنان معًا',
+      400
+    );
+  }
   if (!['OPEN', 'CLOSED'].includes(String(shift.status))) {
     throw new AccountingError(
       'SHIFT_NOT_HANDOVERABLE',
@@ -515,11 +546,22 @@ export async function createShiftHandover(
   }
 
   // --- counts against the live preview (server expected, never client's).
-  const preview = await buildHandoverPreview(db, propertyId, shiftId);
+  const preview = await buildHandoverPreview(db, propertyId, shiftId, user);
   const countsBy = new Map<number, number>();
   for (const c of input.counts || []) {
-    const counted = roundMoney(Number(c.counted));
-    if (!Number.isFinite(counted) || counted < 0) {
+    // Type confusion (QA 2026-12-24): null→0, "18000", true→1 and
+    // [18000] used to coerce into a plausible count via Number().
+    if (typeof c.counted !== 'number' || !Number.isFinite(c.counted)) {
+      throw new AccountingError('INVALID_COUNTED', 'المبلغ المعدود يجب أن يكون رقماً — لا يقبل النصوص أو القيم الفارغة', 400);
+    }
+    if (!Number.isInteger(Number(c.containerId)) || Number(c.containerId) <= 0) {
+      throw new AccountingError('INVALID_COUNTED', 'حاوية العدّ غير صالحة', 400);
+    }
+    if (countsBy.has(Number(c.containerId))) {
+      throw new AccountingError('COUNT_DUPLICATE_CONTAINER', 'نفس الحاوية مكررة في العدّ — عدّ كل حاوية مرة واحدة فقط', 400);
+    }
+    const counted = roundMoney(c.counted);
+    if (counted < 0) {
       throw new AccountingError('INVALID_COUNTED', 'المبلغ المعدود يجب أن يكون رقماً صفراً أو أكبر — لا يقبل السالب', 400);
     }
     if (counted > MAX_COUNTED) {
@@ -549,6 +591,9 @@ export async function createShiftHandover(
   }
   const hasDiscrepancy = lines.some((l) => Number(l.discrepancy) !== 0);
   const discrepancyReason = String(input.discrepancyReason || '').trim();
+  if (discrepancyReason.length > 2000) {
+    throw new AccountingError('VALIDATION_ERROR', 'سبب الفرق بحد أقصى 2000 حرف', 400);
+  }
   if (hasDiscrepancy && discrepancyReason.length < 3) {
     throw new AccountingError(
       'DISCREPANCY_REASON_REQUIRED',

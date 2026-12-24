@@ -1,6 +1,7 @@
 import { Router, type NextFunction, type Response } from 'express';
 import multer from 'multer';
 import crypto from 'node:crypto';
+import sharp from 'sharp';
 import { getDb, withTransaction } from '../db/database.ts';
 import {
   STORAGE_BUCKETS,
@@ -52,7 +53,7 @@ const canEditPhotos = requirePermission('rooms.manage', 'rooms.photos');
 
 const photoUpload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: MAX_ROOM_PHOTO_BYTES, files: MAX_ROOM_PHOTOS }
+  limits: { fileSize: MAX_ROOM_PHOTO_BYTES, files: MAX_ROOM_PHOTOS, fields: 5, parts: MAX_ROOM_PHOTOS + 5, fieldSize: 1024 }
 });
 
 /** Multer errors → specific Arabic, next to the upload button. */
@@ -154,15 +155,34 @@ roomPhotosRouter.post('/rooms/:id/photos', requireAuth, canEditPhotos, uploadPho
   const validated: Array<{ buffer: Buffer; ext: string; contentType: string }> = [];
   for (const file of files) {
     const fmt = file.buffer?.length ? detectImageFormat(file.buffer.subarray(0, 12)) : null;
-    if (!fmt) {
+    // Magic bytes alone accept a 12-byte fake header, a truncated file,
+    // a dimension bomb (100000x100000 header) and a polyglot (real JPEG
+    // + appended script). Decode server-side with a pixel cap and store
+    // the RE-ENCODED bytes: what comes back is a clean image of the
+    // detected format, nothing appended, no EXIF payload.
+    let clean: Buffer | null = null;
+    if (fmt) {
+      try {
+        const pipeline = sharp(file.buffer, { limitInputPixels: 25_000_000, failOn: 'error' }).rotate();
+        clean = fmt === 'jpeg'
+          ? await pipeline.jpeg({ quality: 88 }).toBuffer()
+          : fmt === 'png'
+            ? await pipeline.png().toBuffer()
+            : await pipeline.webp({ quality: 88 }).toBuffer();
+      } catch {
+        clean = null;
+      }
+    }
+    if (!fmt || !clean || clean.length === 0) {
+      const safeName = String(file.originalname || 'الصورة').replace(/[\u0000-\u001F\u007F]/g, '').slice(0, 80) || 'الصورة';
       res.status(400).json({
         error: 'INVALID_PHOTO_TYPE',
-        message: `«${file.originalname || 'الصورة'}» مش صورة سليمة بصيغة مسموحة — الصيغ المسموحة JPEG أو PNG أو WebP بس. اختر صورة تانية وحاول مرة أخرى`
+        message: `«${safeName}» مش صورة سليمة بصيغة مسموحة — الصيغ المسموحة JPEG أو PNG أو WebP بس. اختر صورة تانية وحاول مرة أخرى`
       });
       return;
     }
     validated.push({
-      buffer: file.buffer,
+      buffer: clean,
       ext: fmt === 'jpeg' ? 'jpg' : fmt,
       contentType: `image/${fmt}`
     });

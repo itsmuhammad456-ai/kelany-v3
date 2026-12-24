@@ -132,7 +132,7 @@ export async function createHandover(
   db: Db,
   propertyId: number,
   user: AuthUser,
-  input: { shiftId: number; toUserId: number; containerId: number; amount: number; currency?: string; note?: string }
+  input: { shiftId: number; toUserId: number; containerId: number; amount: unknown; currency?: string; note?: string }
 ): Promise<HandoverRow> {
   const shift = await db
     .prepare('SELECT id, shift_number, cash_box_id, status FROM fd_shifts WHERE id = ? AND property_id = ?')
@@ -160,8 +160,11 @@ export async function createHandover(
   if (!container.is_active) {
     throw new AccountingError('CONTAINER_INACTIVE', 'الحاوية غير مفعّلة', 400);
   }
-  const amount = roundMoney(Number(input.amount));
-  if (!Number.isFinite(amount) || amount <= 0) {
+  if (typeof input.amount !== 'number' || !Number.isFinite(input.amount)) {
+    throw new AccountingError('INVALID_AMOUNT', 'المبلغ يجب أن يكون رقمًا — لا يقبل النصوص أو القيم الفارغة', 400);
+  }
+  const amount = roundMoney(input.amount);
+  if (amount <= 0) {
     throw new AccountingError('INVALID_AMOUNT', 'المبلغ يجب أن يكون رقماً أكبر من صفر', 400);
   }
   const currency = input.currency ? String(input.currency).toUpperCase() : String(container.currency).toUpperCase();
@@ -184,7 +187,7 @@ export async function createHandover(
       409
     );
   }
-  const note = String(input.note || '').trim();
+  const note = String(input.note || '').trim().slice(0, 2000);
   const res = await db
     .prepare(
       `INSERT INTO custody_handovers
@@ -241,7 +244,11 @@ export async function acceptHandover(
     throw new AccountingError('HANDOVER_NOT_PENDING', 'هذا التسليم ليس معلقاً — سبق قبوله', 409);
   }
   const isRecipient = user.id === handover.to_user_id;
-  const isManagerConfirm = (user.permissions || []).includes('shifts.receive');
+  // Manager confirm must never be the SENDER confirming their own
+  // handover (QA 2026-12-24): a shifts.receive holder used to
+  // complete a custody handover to anyone without the recipient.
+  const isManagerConfirm =
+    (user.permissions || []).includes('shifts.receive') && user.id !== handover.from_user_id;
   if (!isRecipient && !isManagerConfirm) {
     throw new AccountingError(
       'HANDOVER_NOT_RECIPIENT',
@@ -250,9 +257,12 @@ export async function acceptHandover(
     );
   }
   const acceptedAt = nowSql();
-  await db.prepare(
+  const acceptUpd = await db.prepare(
     `UPDATE custody_handovers SET status = 'COMPLETED', accepted_by = ?, accepted_at = ? WHERE id = ? AND property_id = ? AND status = 'PENDING'`
   ).run(user.id, acceptedAt, handoverId, propertyId);
+  if (acceptUpd.changes !== 1) {
+    throw new AccountingError('HANDOVER_NOT_PENDING', 'هذا التسليم ليس معلقاً — سبق قبوله', 409);
+  }
   const done = await getHandoverOrThrow(db, propertyId, handoverId);
 
   await writeArabicAuditLog(db, {

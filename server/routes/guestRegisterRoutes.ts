@@ -53,7 +53,12 @@ async function handle(res: AuthedRequest['res'], fn: () => Promise<void>): Promi
 
 guestRegisterRouter.get('/guest-register', ...gate, async (req: AuthedRequest, res) => {
   await handle(res, async () => {
-    const data = await getGuestRegister(getDb(), req.user!.propertyId, req.user!.permissions, filtersFromQuery(req));
+    const filters = filtersFromQuery(req);
+    const data = await getGuestRegister(getDb(), req.user!.propertyId, req.user!.permissions, filters);
+    // QA 2026-12-24: print-all (?all=1) returns every full-ID row for
+    // the day — same exposure as a CSV export, so it is audit-logged
+    // the same way (it previously left no trace at all).
+    if (filters.allRows) await auditExport(req, 'PRINT', data.date, data.scope, data.rows.length);
     res.json(data);
   });
 });

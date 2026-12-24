@@ -5,9 +5,10 @@ import path from 'node:path';
 import multer from 'multer';
 import { getDb, withTransaction } from '../db/database.ts';
 import { STORAGE_BUCKETS, StorageError, getObject, putObject } from '../db/storage.ts';
-import { type AuthedRequest, requireAuth, requirePermission, runIdempotent } from '../middleware/auth.ts';
+import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, writeArabicAuditLog } from '../middleware/auth.ts';
 import { sniffUpload } from '../utils/uploadMagic.ts';
 import {
+  assertCountedCash,
   closeShift,
   correctPaymentMethod,
   dailyReconciliation,
@@ -141,10 +142,10 @@ shiftRouter.get(
 
 shiftRouter.post('/shifts/open', requireAuth, requirePermission('shifts.open'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  const b = (req.body || {}) as { shiftName?: string; openingCashCounted?: number };
+  const b = (req.body || {}) as { shiftName?: string; openingCashCounted?: unknown };
   const out = await withTransaction(async () => { const db = getDb(); return await openShift(db, req.user!.propertyId, req.user!, {
       shiftName: String(b.shiftName || ''),
-      openingCashCounted: Number(b.openingCashCounted || 0)
+      openingCashCounted: b.openingCashCounted
     }); }
   );
   res.status(201).json({ shift: out });
@@ -174,17 +175,31 @@ shiftRouter.post('/shifts/close-old', requireAuth, requirePermission('shifts.ope
     return;
   }
   // Validate EVERY shift first: any failure rejects the whole batch.
+  // Duplicate ids would close the same shift twice in parallel
+  // (QA 2026-12-24) — refuse the batch outright.
+  const seenIds = new Set<number>();
+  for (const c of closes) {
+    const id = Number((c as { shiftId?: unknown }).shiftId);
+    if (seenIds.has(id)) {
+      res.status(400).json({ error: 'VALIDATION_ERROR', message: 'نفس الوردية مكررة في طلب إغلاق الورديات القديمة — كل وردية مرة واحدة فقط' });
+      return;
+    }
+    seenIds.add(id);
+  }
   const parsed: Array<{ shiftId: number; countedCash: number; ledgerNotes?: string }> = [];
   for (const c of closes) {
     const row = c as { shiftId?: unknown; countedCash?: unknown; ledgerNotes?: unknown };
     const shiftId = Number(row.shiftId);
-    const countedCash = Number(row.countedCash);
     if (!Number.isInteger(shiftId) || shiftId <= 0) {
       res.status(400).json({ error: 'VALIDATION_ERROR', message: 'shiftId غير صالح' });
       return;
     }
-    if (!Number.isFinite(countedCash) || countedCash < 0) {
-      res.status(400).json({ error: 'VALIDATION_ERROR', message: 'عدّ الدرج عند الإغلاق يجب أن يكون رقمًا ≥ صفر' });
+    let countedCash: number;
+    try {
+      countedCash = assertCountedCash(row.countedCash, 'عدّ الدرج عند الإغلاق');
+    } catch (err) {
+      const e = err as { code?: string; message?: string };
+      res.status(400).json({ error: e.code || 'VALIDATION_ERROR', message: e.message || 'عدّ الدرج غير صالح' });
       return;
     }
     const shift = await db
@@ -225,9 +240,9 @@ shiftRouter.post('/shifts/close-old', requireAuth, requirePermission('shifts.ope
 
 shiftRouter.post('/shifts/:id/close', requireAuth, requirePermission('shifts.open'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  const b = (req.body || {}) as { countedCash?: number; ledgerNotes?: string };
+  const b = (req.body || {}) as { countedCash?: unknown; ledgerNotes?: string };
   const out = await withTransaction(async () => { const db = getDb(); return await closeShift(db, req.user!.propertyId, req.user!, Number(req.params.id), {
-      countedCash: Number(b.countedCash),
+      countedCash: b.countedCash,
       ledgerNotes: b.ledgerNotes ? String(b.ledgerNotes) : undefined
     }); }
   );
@@ -318,18 +333,22 @@ shiftRouter.get('/shifts/full-handovers/:handoverId', requireAuth, requirePermis
 
 shiftRouter.get('/shifts/:id/handover-preview', requireAuth, requirePermission('shifts.open'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  res.json(await buildHandoverPreview(db, req.user!.propertyId, Number(req.params.id)));
+  res.json(await buildHandoverPreview(db, req.user!.propertyId, Number(req.params.id), req.user!));
 });
 
 shiftRouter.post('/shifts/:id/full-handover', requireAuth, requirePermission('shifts.open'), async (req: AuthedRequest, res) => {
   const b = (req.body || {}) as Record<string, unknown>;
-  const out = await withTransaction(async () => {
+  let out;
+  try {
+    out = await withTransaction(async () => {
     const db = getDb();
     return await createShiftHandover(db, req.user!.propertyId, req.user!, Number(req.params.id), {
       counts: Array.isArray(b.counts)
         ? (b.counts as Array<Record<string, unknown>>).map((c) => ({
             containerId: Number(c.containerId),
-            counted: Number(c.counted)
+            // Raw value: the service rejects type-confused counts
+            // (null/string/bool/array) instead of Number() coercion.
+            counted: c.counted as number
           }))
         : [],
       discrepancyReason: b.discrepancyReason ? String(b.discrepancyReason) : undefined,
@@ -341,7 +360,29 @@ shiftRouter.post('/shifts/:id/full-handover', requireAuth, requirePermission('sh
       managerUserId: b.managerUserId ? Number(b.managerUserId) : null,
       managerPassword: b.managerPassword ? String(b.managerPassword) : undefined
     });
-  });
+    });
+  } catch (err) {
+    // Failed sign-off passwords are audited OUTSIDE the rolled-back
+    // transaction (QA 2026-12-24): unlimited silent guessing at the
+    // incoming/manager password left no trace before.
+    const code = String((err as { code?: string })?.code || '');
+    if (['OUTGOING_PASSWORD_WRONG', 'INCOMING_PASSWORD_WRONG', 'MANAGER_PASSWORD_WRONG'].includes(code)) {
+      try {
+        await writeArabicAuditLog(getDb(), {
+          propertyId: req.user!.propertyId,
+          userId: req.user!.id,
+          username: req.user!.username,
+          action: 'SHIFT_HANDOVER_PASSWORD_FAILED',
+          entityType: 'FD_SHIFT',
+          entityId: Number(req.params.id),
+          entityLabel: String(req.params.id),
+          messageAr: `محاولة توقيع تسليم وردية بكلمة سر خاطئة (${code}) بواسطة ${req.user!.fullName} — لم يتم أي تسليم`,
+          after: { code, shiftId: Number(req.params.id) }
+        });
+      } catch { /* audit must never mask the original refusal */ }
+    }
+    throw err;
+  }
   res.status(201).json(out);
 });
 
@@ -380,7 +421,7 @@ shiftRouter.post('/shifts/:id/handovers', requireAuth, requirePermission('shifts
       shiftId: Number(req.params.id),
       toUserId: Number(b.toUserId),
       containerId: Number(b.containerId),
-      amount: Number(b.amount),
+      amount: b.amount,
       currency: b.currency ? String(b.currency) : undefined,
       note: b.note ? String(b.note) : undefined
     }); }

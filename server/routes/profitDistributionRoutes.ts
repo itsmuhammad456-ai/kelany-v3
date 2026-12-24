@@ -3,6 +3,7 @@ import type { Response } from 'express';
 import { getDb } from '../db/database.ts';
 import type { Db } from '../db/database.ts';
 import { type AuthedRequest, requireAuth, requirePermission, runIdempotent } from '../middleware/auth.ts';
+import { requireBusinessDayOpen } from '../services/dayLockService.ts';
 
 // CONV-MONEY: runIdempotent's callback becomes async when auth.ts converts
 // (CONV-PEOPLE); until then the sync implementation cannot await it. This
@@ -161,7 +162,7 @@ profitDistributionRouter.get('/profit-distributions/withdrawals/:id', requireAut
   res.json({ withdrawal: await getWithdrawalOrThrow(db, req.user!.propertyId, Number(req.params.id)) });
 });
 
-profitDistributionRouter.post('/profit-distributions/withdrawals', requireAuth, MANAGE, async (req: AuthedRequest, res) => {
+profitDistributionRouter.post('/profit-distributions/withdrawals', requireAuth, MANAGE, requireBusinessDayOpen, async (req: AuthedRequest, res) => {
   await runIdempotent(req, res, async (db) => {
     const pid = req.user!.propertyId;
     const b = (req.body || {}) as Record<string, unknown>;
@@ -213,7 +214,7 @@ profitDistributionRouter.post('/profit-distributions/preview', requireAuth, MANA
   res.json(await previewDistribution(db, req.user!.propertyId, Number(b.periodId || 0)));
 });
 
-profitDistributionRouter.post('/profit-distributions', requireAuth, MANAGE, async (req: AuthedRequest, res) => {
+profitDistributionRouter.post('/profit-distributions', requireAuth, MANAGE, requireBusinessDayOpen, async (req: AuthedRequest, res) => {
   await runIdempotent(req, res, async (db) => {
     const b = (req.body || {}) as Record<string, unknown>;
     const dist = await createDistribution(db, { propertyId: req.user!.propertyId, user: req.user!, periodId: Number(b.periodId || 0) });

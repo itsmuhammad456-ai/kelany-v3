@@ -1,3 +1,4 @@
+import sharp from 'sharp';
 import type { Db } from '../db/database.ts';
 import { formatDateISO } from '../utils/crypto.ts';
 import { nextSequenceNumber } from './accountingService.ts';
@@ -84,7 +85,32 @@ function cleanDate(v: unknown, label: string): string | null {
   if (v === undefined || v === null || v === '') return null;
   const s = String(v).slice(0, 10);
   if (!DATE_RE.test(s)) throw new MaintenanceError('INVALID_DATE', `${label} يجب أن يكون تاريخًا صحيحًا`);
+  // Real calendar date, not just shape: 2028-02-30 must not be stored.
+  const [y, m, d] = s.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) {
+    throw new MaintenanceError('INVALID_DATE', `${label} يجب أن يكون تاريخًا صحيحًا`);
+  }
   return s;
+}
+
+/** Is there an OPEN out-of-order (stop-sale) ticket holding this room?
+ *  The single guard every room-reopen path must consult: manual status
+ *  flips, bulk status, check-out and room-move must never reopen a
+ *  room maintenance still holds. */
+export async function openOutOfOrderTicket(
+  db: Db,
+  propertyId: number,
+  roomId: number
+): Promise<{ id: number; ticket_number: string } | undefined> {
+  return (await db
+    .prepare(
+      `SELECT id, ticket_number FROM maintenance_requests
+       WHERE property_id = ? AND room_id = ? AND stop_sale_room = true
+         AND status IN ('OPEN','IN_PROGRESS')
+       ORDER BY id ASC LIMIT 1`
+    )
+    .get(propertyId, roomId)) as { id: number; ticket_number: string } | undefined;
 }
 
 /** Validate an optional fault photo sent as a data URL. Magic bytes
@@ -113,6 +139,26 @@ export function parsePhotoDataUrl(
   throw new MaintenanceError('INVALID_PHOTO', 'ملف الصورة غير صالح — ارفع صورة حقيقية JPG أو PNG أو WebP');
 }
 
+/** Decode + re-encode a fault photo server-side (pixel-capped): a fake
+ *  header, truncated file, dimension bomb or polyglot never reaches
+ *  storage — only clean image bytes of the detected format do. */
+export async function reencodeFaultPhoto(
+  photo: { buffer: Buffer; ext: string; mime: string }
+): Promise<{ buffer: Buffer; ext: string; mime: string }> {
+  try {
+    const pipeline = sharp(photo.buffer, { limitInputPixels: 25_000_000, failOn: 'error' }).rotate();
+    const buffer = photo.ext === 'jpg'
+      ? await pipeline.jpeg({ quality: 88 }).toBuffer()
+      : photo.ext === 'png'
+        ? await pipeline.png().toBuffer()
+        : await pipeline.webp({ quality: 88 }).toBuffer();
+    if (!buffer.length) throw new Error('empty');
+    return { buffer, ext: photo.ext, mime: photo.mime };
+  } catch {
+    throw new MaintenanceError('INVALID_PHOTO', 'ملف الصورة غير صالح — ارفع صورة حقيقية JPG أو PNG أو WebP');
+  }
+}
+
 /** Current/future stays that an out-of-order block would collide with. */
 export async function outOfOrderConflicts(
   db: Db,
@@ -129,7 +175,7 @@ export async function outOfOrderConflicts(
        JOIN guests g ON g.id = b.primary_guest_id
        WHERE s.property_id = ? AND s.room_id = ?
          AND s.status NOT IN ('CANCELLED','NO_SHOW','CHECKED_OUT')
-         AND s.check_out_date > ?
+         AND (s.check_out_date > ? OR s.status = 'CHECKED_IN')
        ORDER BY s.check_in_date ASC`
     )
     .all(propertyId, roomId, today) as Array<Record<string, unknown>>;
@@ -200,6 +246,10 @@ export async function createFault(
 ): Promise<{ id: number; ticketNumber: string; warnings: OooConflict[] }> {
   const title = String(input.title || '').trim();
   if (!title) throw new MaintenanceError('TITLE_REQUIRED', 'وصف العطل مطلوب');
+  if (title.length > 200) throw new MaintenanceError('TITLE_TOO_LONG', 'وصف العطل طويل — الحد الأقصى 200 حرف');
+  if (String(input.description || '').length > 2000) {
+    throw new MaintenanceError('DESCRIPTION_TOO_LONG', 'تفاصيل العطل طويلة — الحد الأقصى 2000 حرف');
+  }
   const category = String(input.category || 'GENERAL').toUpperCase();
   if (!FAULT_CATEGORIES[category]) {
     throw new MaintenanceError('INVALID_CATEGORY', `تصنيف العطل غير معروف: ${category}`);
@@ -217,6 +267,25 @@ export async function createFault(
   const oooUntil = cleanDate(input.oooUntil, 'تاريخ نهاية الإخراج من الخدمة');
   if (oooFrom && oooUntil && oooUntil < oooFrom) {
     throw new MaintenanceError('INVALID_OOO_RANGE', 'نهاية الإخراج من الخدمة قبل بدايته');
+  }
+  if (stopSale) {
+    // Out-of-order is a binary room block that starts NOW (no scheduler
+    // arms it later, booking overlap does not read the window). A future
+    // start would silently block from today; an ended window would
+    // block until the ticket closes. Refuse both, in Arabic.
+    const today = formatDateISO();
+    if (oooFrom && oooFrom > today) {
+      throw new MaintenanceError(
+        'OOO_STARTS_FUTURE',
+        `إخراج الغرفة من الخدمة يبدأ فورًا عند حفظ البلاغ — تاريخ البداية ${oooFrom} في المستقبل. لو الإصلاح لسه ما بدأش، احفظ البلاغ من غير إيقاف بيع وفعّله يوم ما يبدأ`
+      );
+    }
+    if (oooUntil && oooUntil < today) {
+      throw new MaintenanceError(
+        'OOO_ALREADY_ENDED',
+        `نهاية الإخراج من الخدمة (${oooUntil}) عدّت خلاص — راجع التاريخ قبل إيقاف بيع الغرفة`
+      );
+    }
   }
   const assignedEmployeeId = input.assignedEmployeeId ? Number(input.assignedEmployeeId) : null;
   const assignedTo = input.assignedTo ? Number(input.assignedTo) : null;
@@ -323,6 +392,20 @@ export async function updateFault(
   }
   if (patch.priority && !FAULT_PRIORITIES[String(patch.priority).toUpperCase()]) {
     throw new MaintenanceError('INVALID_PRIORITY', `أولوية العطل غير معروفة: ${patch.priority}`);
+  }
+  for (const [value, code, label] of [
+    [patch.laborCost, 'INVALID_LABOR_COST', 'تكلفة العمالة'],
+    [patch.addedPartsCost, 'INVALID_PARTS_COST', 'تكلفة قطع الغيار']
+  ] as const) {
+    if (value !== undefined) {
+      const n = Number(value);
+      if (!Number.isFinite(n) || n < 0 || n > 10000000) {
+        throw new MaintenanceError(code, `${label} يجب أن تكون مبلغًا موجبًا معقولًا`);
+      }
+    }
+  }
+  if (String(patch.resolutionNotes || '').length > 2000) {
+    throw new MaintenanceError('RESOLUTION_TOO_LONG', 'ملاحظات الإصلاح طويلة — الحد الأقصى 2000 حرف');
   }
   const assignTouched = patch.assignedEmployeeId !== undefined || patch.assignedTo !== undefined;
   const assignedEmployeeId =

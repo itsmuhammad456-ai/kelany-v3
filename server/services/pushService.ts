@@ -535,9 +535,11 @@ export async function processPushOutbox(db: Db, sender?: PushSender): Promise<vo
       // per property before sending (no-op for a fake sender).
       if (!sender) await ensureVapidConfigured(db, notif.property_id);
 
+      // Provider payload cap (~4KB): truncate title/body so a giant
+      // guest name in a notification can never 413 every device.
       const payload = JSON.stringify({
-        title: notif.title_ar,
-        body: notif.body_ar,
+        title: String(notif.title_ar || '').slice(0, 120),
+        body: String(notif.body_ar || '').slice(0, 500),
         link: notif.link_route || '/notifications',
         notificationId: notif.id,
         type: notif.category

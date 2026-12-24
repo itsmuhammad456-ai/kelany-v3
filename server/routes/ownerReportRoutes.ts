@@ -37,6 +37,12 @@ ownerReportRouter.get('/owner-reports/snapshots', requireAuth, VIEW, async (req:
 });
 
 ownerReportRouter.post('/owner-reports/snapshots', requireAuth, VIEW, async (req: AuthedRequest, res) => {
+  // QA 2026-12-24: OWNER is view-only — storing/refreshing a snapshot
+  // is a write and stays with admin/manager.
+  if (!['SYSTEM_ADMIN', 'HOTEL_MANAGER'].includes(req.user!.roleCode)) {
+    res.status(403).json({ error: 'FORBIDDEN', message: 'حفظ ملخص تقرير المالك لمدير النظام أو مدير الفندق فقط — دور المالك للعرض فقط' });
+    return;
+  }
   await runIdempotent(req, res, async (db) => {
     const b = (req.body || {}) as Record<string, unknown>;
     const period = parseOwnerPeriod(b);
@@ -48,6 +54,17 @@ ownerReportRouter.post('/owner-reports/snapshots', requireAuth, VIEW, async (req
 ownerReportRouter.get('/owner-reports/snapshots/:id', requireAuth, VIEW, async (req: AuthedRequest, res) => {
   res.json(await getOwnerSnapshot(getDb(), req.user!.propertyId, Number(req.params.id)));
 });
+
+/** Neutralise spreadsheet formula injection in text cells (partner /
+ * account names are user-entered): a leading = + - @ (after spaces)
+ * is prefixed with an apostrophe so Excel shows text, never a formula. */
+function safeCell(v: string | number): string | number {
+  if (typeof v !== 'string') return v;
+  return /^[ \t]*[=+\-@|]/.test(v) ? `'${v}` : v;
+}
+function safeSheet(rows: Array<Array<string | number>>) {
+  return XLSX.utils.aoa_to_sheet(rows.map((r) => r.map(safeCell)));
+}
 
 function buildWorkbook(report: OwnerReport): Buffer {
   const wb = XLSX.utils.book_new();
@@ -82,7 +99,7 @@ function buildWorkbook(report: OwnerReport): Buffer {
     ['مستحق الشركاء 2305 نهاية الفترة', report.reconciliation.payable2305AsOfEnd],
     ['مجموع متبقي الشركاء = 2305', report.reconciliation.partnerRemainingEquals2305 ? 'مطابق ✓' : 'فرق ⚠']
   ];
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(summary), 'ملخص');
+  XLSX.utils.book_append_sheet(wb, safeSheet(summary), 'ملخص');
 
   const revenue: Array<Array<string | number>> = [['المصدر', 'الحساب', 'الكود', `مدين (${cur})`, `دائن (${cur})`, `المبلغ (${cur})`, '% من الإيرادات']];
   for (const src of report.revenueBySource) {
@@ -90,12 +107,12 @@ function buildWorkbook(report: OwnerReport): Buffer {
     for (const a of src.accounts) revenue.push(['', a.nameAr, a.code, a.debit, a.credit, a.amount, a.pctOfTotal]);
   }
   revenue.push(['إجمالي الإيرادات', '', '', '', '', report.totalRevenue, 100]);
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(revenue), 'إيرادات');
+  XLSX.utils.book_append_sheet(wb, safeSheet(revenue), 'إيرادات');
 
   const expenses: Array<Array<string | number>> = [['فئة المصروف (حساب القيود)', 'الكود', `مدين (${cur})`, `دائن (${cur})`, `المبلغ (${cur})`, '% من المصروفات']];
   for (const a of report.expenseAccounts) expenses.push([a.nameAr, a.code, a.debit, a.credit, a.amount, a.pctOfTotal]);
   expenses.push(['إجمالي المصروفات', '', '', '', report.totalExpense, 100]);
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(expenses), 'مصروفات');
+  XLSX.utils.book_append_sheet(wb, safeSheet(expenses), 'مصروفات');
 
   const partners: Array<Array<string | number>> = [[
     'الشريك', 'النسبة %', `حصة صافي الفترة (${cur})`, `وُزّع له في الفترة (${cur})`,
@@ -117,7 +134,7 @@ function buildWorkbook(report: OwnerReport): Buffer {
     report.partnerTotals.pendingWithdrawalNow
   ]);
   if (report.sharesWarning) partners.push([report.sharesWarning]);
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(partners), 'شركاء');
+  XLSX.utils.book_append_sheet(wb, safeSheet(partners), 'شركاء');
 
   const comparison: Array<Array<string | number>> = [['المصدر', `الفترة (${cur})`, `السابقة (${cur})`, 'الفرق', 'الفرق %']];
   for (const s of report.revenueBySource) {
@@ -128,7 +145,7 @@ function buildWorkbook(report: OwnerReport): Buffer {
   comparison.push(['إجمالي الإيرادات', report.totalRevenue, report.previous.totalRevenue, report.previous.deltas.totalRevenue.amount, report.previous.deltas.totalRevenue.pct ?? '—']);
   comparison.push(['إجمالي المصروفات', report.totalExpense, report.previous.totalExpense, report.previous.deltas.totalExpense.amount, report.previous.deltas.totalExpense.pct ?? '—']);
   comparison.push(['صافي الربح', report.netProfit, report.previous.netProfit, report.previous.deltas.netProfit.amount, report.previous.deltas.netProfit.pct ?? '—']);
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(comparison), 'مقارنة');
+  XLSX.utils.book_append_sheet(wb, safeSheet(comparison), 'مقارنة');
 
   return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
 }

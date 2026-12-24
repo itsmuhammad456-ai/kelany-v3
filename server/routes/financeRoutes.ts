@@ -29,7 +29,7 @@ import {
   reverseJournalEntry
 } from '../services/accountingService.ts';
 import { createApprovalRequest, decideApprovalRequest } from '../services/approvalService.ts';
-import { assertDayOpen } from '../services/dayLockService.ts';
+import { assertBusinessDayOpen, assertDayOpen, businessToday, requireBusinessDayOpen } from '../services/dayLockService.ts';
 import { todayInPropertyTimezone } from '../services/collectionService.ts';
 import {
   APPROVAL_DIRECTION_SQL,
@@ -833,7 +833,7 @@ financeRouter.post('/fx/rates', requireAuth, requirePermission('payments.fx_over
 });
 
 // Explicit Card Gateway / Bank Settlement Confirmation (distinct from Manager Approval!)
-financeRouter.post('/payments/:id/gateway-settle', requireAuth, requirePermission('payments.gateway_settle'), async (req: AuthedRequest, res) => {
+financeRouter.post('/payments/:id/gateway-settle', requireAuth, requirePermission('payments.gateway_settle'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
   await runIdempotent(req, res, async (db) => {
     const pid = req.user!.propertyId;
     const paymentId = Number(req.params.id);
@@ -1229,7 +1229,7 @@ financeRouter.get('/approvals/:id/detail', requireAuth, requirePermission('appro
 });
 
 // Correct the payment method (§7.1) — manager only.
-financeRouter.post('/approvals/:id/correct-method', requireAuth, requirePermission('approvals.decide'), async (req: AuthedRequest, res) => {
+financeRouter.post('/approvals/:id/correct-method', requireAuth, requirePermission('approvals.decide'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
   await runIdempotent(req, res, async (db) => {
     const out = await correctPaymentMethod(db, req.user!.propertyId, Number(req.params.id), req.user!, (req.body || {}).payment_method, (req.body || {}).reason);
     return { body: out };
@@ -1397,13 +1397,17 @@ financeRouter.get('/invoices/:id/eta-json', requireAuth, requirePermission('invo
 
 // Credit note (إشعار دائن): a NEW linked document — the original is
 // never deleted or edited. Amount is capped at what remains uncredited.
-financeRouter.post('/invoices/:id/credit-note', requireAuth, requirePermission('invoices.manage'), async (req: AuthedRequest, res) => {
+financeRouter.post('/invoices/:id/credit-note', requireAuth, requirePermission('invoices.manage'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const invId = Number(req.params.id);
   const reason = String(req.body?.reason || '').trim();
   if (!reason) { res.status(400).json({ error: 'REASON_REQUIRED', message: 'اكتب سبب الإشعار الدائن أولاً — السبب إجباري.' }); return; }
+  // QA 2026-12-24: idempotent + invoice row lock — concurrent credit
+  // notes (Postgres) each read the same remaining and over-credited.
+  await runIdempotent(req, res, async (db) => {
   const out = await withTransaction(async () => {
+    await db.prepare('UPDATE invoices SET status = status WHERE id = ? AND property_id = ?').run(invId, pid);
     const inv = await db.prepare('SELECT * FROM invoices WHERE id = ? AND property_id = ?').get(invId, pid) as Record<string, unknown> | undefined;
     if (!inv) throw new AccountingError('INVOICE_NOT_FOUND', 'الفاتورة غير موجودة', 404);
     if (String(inv.document_type || 'i') !== 'i') throw new AccountingError('NOT_AN_INVOICE', 'الإشعار الدائن يرتبط بفاتورة أصلية فقط', 409);
@@ -1456,13 +1460,17 @@ financeRouter.post('/invoices/:id/credit-note', requireAuth, requirePermission('
     await writeArabicAuditLog(db, { propertyId: pid, userId: req.user!.id, username: req.user!.username, action: 'INVOICE_CREDIT_NOTE', entityType: 'INVOICE', entityId: cnId, entityLabel: cnNum, messageAr: `إشعار دائن ${cnNum} مرتبط بالفاتورة ${String(inv.invoice_number)} بقيمة ${requested}`, reason });
     return { creditNoteId: cnId, creditNoteNumber: cnNum, amount: requested, remainingAfter: roundPiastre(remaining - requested), relatedInvoiceNumber: String(inv.invoice_number) };
   });
-  res.status(201).json(out);
+  return { statusCode: 201, body: out };
+  });
 });
 
-financeRouter.post('/invoices/generate', requireAuth, requirePermission('invoices.manage'), async (req: AuthedRequest, res) => {
+financeRouter.post('/invoices/generate', requireAuth, requirePermission('invoices.manage'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const bookingNumber = String(req.body?.bookingNumber || '').trim();
+  // QA 2026-12-24: double-click generated duplicate tax invoices for
+  // the same folio (no idempotency, no existing-invoice check).
+  await runIdempotent(req, res, async (db) => {
   const out = await withTransaction(async () => {
     const bkRow = bookingNumber
       ? await db.prepare('SELECT * FROM bookings WHERE booking_number = ? AND property_id = ?').get(bookingNumber, pid)
@@ -1472,6 +1480,15 @@ financeRouter.post('/invoices/generate', requireAuth, requirePermission('invoice
       | undefined;
     if (!bk) throw new AccountingError('BOOKING_NOT_FOUND', 'الحجز غير موجود — تأكد من رقم الحجز', 404);
     const bookingId = bk.id;
+    // Row-lock the booking so concurrent generates serialise, then
+    // refuse a second live invoice for the same folio.
+    await db.prepare('UPDATE bookings SET status = status WHERE id = ? AND property_id = ?').run(bookingId, pid);
+    const existingInv = await db.prepare(
+      "SELECT invoice_number FROM invoices WHERE property_id = ? AND booking_id = ? AND document_type = 'i' AND status != 'VOIDED' ORDER BY id DESC LIMIT 1"
+    ).get(pid, bookingId) as { invoice_number: string } | undefined;
+    if (existingInv) {
+      throw new AccountingError('INVOICE_ALREADY_EXISTS', `يوجد فاتورة قائمة لهذا الحجز (${existingInv.invoice_number}) — لا يمكن إصدار فاتورة ثانية لنفس الفوليو. للتصحيح استخدم إشعارًا دائنًا أو اطلب إلغاء الفاتورة`, 409);
+    }
 
     const charges = await db
       .prepare("SELECT * FROM folio_charges WHERE booking_id = ? AND status = 'POSTED' ORDER BY id")
@@ -1485,9 +1502,12 @@ financeRouter.post('/invoices/generate', requireAuth, requirePermission('invoice
       total_amount: number;
     }>;
 
-    if (charges.length === 0) throw new AccountingError('NO_CHARGES', 'No posted folio charges to invoice');
+    if (charges.length === 0) throw new AccountingError('NO_CHARGES', 'لا توجد بنود فوليو مرحّلة لإصدار فاتورة عنها');
 
     const total = roundMoney(charges.reduce((s, c) => s + c.total_amount, 0));
+    if (!Number.isFinite(total) || total <= 0) {
+      throw new AccountingError('INVOICE_TOTAL_NOT_POSITIVE', `إجمالي الفوليو (${total}) ليس موجبًا — لا يمكن إصدار فاتورة بمبلغ صفر أو سالب، راجع بنود الخصم أولًا`, 409);
+    }
     const taxTotal = roundMoney(charges.reduce((s, c) => s + c.tax_amount, 0));
     const subtotal = roundMoney(total - taxTotal);
     // ETA breakdown: discount lines reduce sales, service-charge lines
@@ -1511,9 +1531,16 @@ financeRouter.post('/invoices/generate', requireAuth, requirePermission('invoice
       : corp
         ? 'B'
         : 'P';
-    const receiverName = String(req.body?.receiverName || corp?.name || guest?.full_name_ar || guest?.full_name || '').trim();
-    const receiverTaxId = String(req.body?.receiverTaxId || (receiverType === 'B' ? corp?.tax_number || '' : '') || '').trim();
-    const receiverAddress = String(req.body?.receiverAddress || '').trim();
+    const stripCtl = (v: string) => v.replace(/[\u0000-\u001F\u007F]/g, '').trim();
+    const receiverName = stripCtl(String(req.body?.receiverName || corp?.name || guest?.full_name_ar || guest?.full_name || ''));
+    const receiverTaxId = stripCtl(String(req.body?.receiverTaxId || (receiverType === 'B' ? corp?.tax_number || '' : '') || ''));
+    const receiverAddress = stripCtl(String(req.body?.receiverAddress || ''));
+    if (receiverName.length > 200 || receiverAddress.length > 500) {
+      throw new AccountingError('VALIDATION_ERROR', 'اسم المستلم بحد أقصى 200 حرف والعنوان 500 حرف', 400);
+    }
+    if (receiverTaxId && !/^[A-Za-z0-9-]{5,30}$/.test(receiverTaxId)) {
+      throw new AccountingError('INVALID_RECEIVER_TAX_ID', 'الرقم الضريبي/القومي للمستلم غير صحيح — أرقام وشرطات فقط', 400);
+    }
     const baseCurrency = await getBaseCurrency(db, pid);
     const fxRate = (await storedRateOrNull(db, pid, bk.currency, baseCurrency)) ?? 1;
 
@@ -1585,10 +1612,11 @@ financeRouter.post('/invoices/generate', requireAuth, requirePermission('invoice
     }
     return { invoiceId: invId, invoiceNumber: invNum, total, paid, status, legacyFxUnknown, disclaimerAr: ETA_DISCLAIMER_AR };
   });
-  res.status(201).json(out);
+  return { statusCode: 201, body: out };
+  });
 });
 
-financeRouter.post('/invoices/:id/void-request', requireAuth, requirePermission('invoices.manage'), async (req: AuthedRequest, res) => {
+financeRouter.post('/invoices/:id/void-request', requireAuth, requirePermission('invoices.manage'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const invId = Number(req.params.id);
@@ -2033,6 +2061,10 @@ financeRouter.get('/accounting/transactions', requireAuth, requirePermission('ac
 financeRouter.post('/accounting/journals', requireAuth, requirePermission('accounting.post_manual'), async (req: AuthedRequest, res) => {
   await runIdempotent(req, res, async (db) => {
     const { entryDate, description, referenceNumber, lines } = req.body || {};
+    // Night-audit lock (QA 2026-12-24): a manual journal may not be
+    // dated into a closed day — neither created as draft nor approved
+    // later (approval re-checks the entry date).
+    await assertDayOpen(db, req.user!.propertyId, String(entryDate || (await businessToday(db, req.user!.propertyId))).slice(0, 10));
     const cleanLines = (Array.isArray(lines) ? lines : []).map((l: Record<string, unknown>) => ({
       accountId: Number(l.accountId),
       costCenterId: l.costCenterId ? Number(l.costCenterId) : null,
@@ -2248,7 +2280,7 @@ financeRouter.get('/accounting/integrity', requireAuth, requirePermission('accou
 // P1-7 (a): settle channel commission payable (2110) — Dr 2110 / Cr
 // container. The payable is only ever credited at check-in; this is
 // the flow that pays it down, against the channel's monthly statement.
-financeRouter.post('/accounting/commission-payable/settle', requireAuth, requirePermission('accounting.post_manual'), async (req: AuthedRequest, res) => {
+financeRouter.post('/accounting/commission-payable/settle', requireAuth, requirePermission('accounting.post_manual'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const base = await getBaseCurrency(db, pid);
@@ -2801,7 +2833,7 @@ financeRouter.patch('/cash/boxes/:id', requireAuth, requirePermission('cash.oper
   res.json(out);
 });
 
-financeRouter.post('/cash/transfer', requireAuth, requirePermission('cash.operate'), async (req: AuthedRequest, res) => {
+financeRouter.post('/cash/transfer', requireAuth, requirePermission('cash.operate'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
   await runIdempotent(req, res, async (db) => {
     const pid = req.user!.propertyId;
     // fromBoxId/toBoxId are the canonical names; fromCashBoxId /
@@ -2875,7 +2907,7 @@ financeRouter.post('/cash/transfer', requireAuth, requirePermission('cash.operat
   });
 });
 
-financeRouter.post('/cash/reconcile', requireAuth, requirePermission('cash.operate'), async (req: AuthedRequest, res) => {
+financeRouter.post('/cash/reconcile', requireAuth, requirePermission('cash.operate'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const { cashBoxId, reconcileType, actualBalance, statementRef, notes, containerId } = req.body || {};
@@ -3683,7 +3715,7 @@ financeRouter.patch('/cash/containers/:id', requireAuth, requirePermission('cash
   res.json(out);
 });
 
-financeRouter.post('/cash/containers/:id/link', requireAuth, requirePermission('cash.operate'), async (req: AuthedRequest, res) => {
+financeRouter.post('/cash/containers/:id/link', requireAuth, requirePermission('cash.operate'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const containerId = Number(req.params.id);
@@ -3715,7 +3747,7 @@ financeRouter.post('/cash/containers/:id/link', requireAuth, requirePermission('
   res.json(out);
 });
 
-financeRouter.post('/cash/containers/:id/unlink', requireAuth, requirePermission('cash.operate'), async (req: AuthedRequest, res) => {
+financeRouter.post('/cash/containers/:id/unlink', requireAuth, requirePermission('cash.operate'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const containerId = Number(req.params.id);
@@ -3774,7 +3806,7 @@ function cashBoxIdFromBody(b: Record<string, unknown>): number | null {
   const n = Number(v);
   return Number.isFinite(n) && n > 0 ? n : null;
 }
-financeRouter.post('/cash/containers/:id/deposit', requireAuth, requirePermission('cash.operate'), async (req: AuthedRequest, res) => {
+financeRouter.post('/cash/containers/:id/deposit', requireAuth, requirePermission('cash.operate'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
   await runIdempotent(req, res, async (db) => {
     const pid = req.user!.propertyId;
     const c = await getContainerOrThrow(db, pid, Number(req.params.id));
@@ -3819,7 +3851,7 @@ financeRouter.post('/cash/containers/:id/deposit', requireAuth, requirePermissio
   });
 });
 
-financeRouter.post('/cash/containers/:id/withdraw', requireAuth, requirePermission('cash.operate'), async (req: AuthedRequest, res) => {
+financeRouter.post('/cash/containers/:id/withdraw', requireAuth, requirePermission('cash.operate'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
   await runIdempotent(req, res, async (db) => {
     const pid = req.user!.propertyId;
     const c = await getContainerOrThrow(db, pid, Number(req.params.id));
@@ -3872,7 +3904,7 @@ financeRouter.post('/cash/containers/:id/withdraw', requireAuth, requirePermissi
 });
 
 // ===== PROFIT WITHDRAWAL (سحب أرباح) =====
-financeRouter.post('/cash/containers/:id/profit-withdrawal', requireAuth, requirePermission('cash.operate'), async (req: AuthedRequest, res) => {
+financeRouter.post('/cash/containers/:id/profit-withdrawal', requireAuth, requirePermission('cash.operate'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
   await runIdempotent(req, res, async (db) => {
     const pid = req.user!.propertyId;
     const c = await getContainerOrThrow(db, pid, Number(req.params.id));
@@ -4311,7 +4343,7 @@ financeRouter.post('/cash/containers/transfer/preview', requireAuth, requirePerm
 });
 
 // ===== CONTAINER → CONTAINER TRANSFER =====
-financeRouter.post('/cash/containers/transfer', requireAuth, requirePermission('cash.operate'), async (req: AuthedRequest, res) => {
+financeRouter.post('/cash/containers/transfer', requireAuth, requirePermission('cash.operate'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
   await runIdempotent(req, res, async (db) => {
     const pid = req.user!.propertyId;
     const { fromContainerId, toContainerId, amount, notes, fxRate } = (req.body || {}) as {

@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import type { Db } from '../db/database.ts';
 import { isPostgres, withTransaction } from '../db/database.ts';
@@ -228,6 +228,17 @@ export async function exportSnapshot(
   propertyId: number,
   now: Date = new Date()
 ): Promise<BackupSnapshot> {
+  // ONE transaction for the whole export (QA 2026-12-24): table-by-table
+  // reads outside a transaction produced a Frankenstein snapshot under
+  // concurrent writes (booking from after, payment from before) that
+  // still passed the drill. SQLite BEGIN IMMEDIATE queues writers;
+  // Postgres REPEATABLE READ pins one snapshot. Must not be called
+  // inside an existing Postgres transaction (SET TRANSACTION rule) —
+  // no caller does.
+  return withTransaction(async () => {
+  if (isPostgres()) {
+    await db.prepare('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY').run();
+  }
   const schema = await introspectSchema(db);
   const tables: Record<string, BackupTableSnapshot> = {};
   const counts: Record<string, number> = {};
@@ -259,6 +270,7 @@ export async function exportSnapshot(
     tables,
     checksum: snapshotChecksum(tables)
   };
+  });
 }
 
 /**
@@ -288,20 +300,46 @@ export function parseAndValidateSnapshot(payload: string | Buffer): BackupSnapsh
   }
   if (!obj.tables || typeof obj.tables !== 'object' || Array.isArray(obj.tables)) throw bad('لا جداول');
   if (typeof obj.checksum !== 'string' || !obj.checksum) throw bad('لا بصمة تحقق');
+  // QA 2026-12-24 hardening: metadata is mandatory and must agree with
+  // the payload. An empty-tables snapshot used to parse + drill OK and
+  // "restore" as a silent no-op (sessions cleared); counts/rowCount
+  // were optional; excluded tables could be injected; duplicate/zero
+  // columns crashed the drill with a raw sqlite error.
+  const tableNames = Object.keys(obj.tables);
+  if (tableNames.length === 0) throw bad('لا جداول — نسخة فارغة');
+  if (!Number.isInteger(obj.propertyId) || obj.propertyId <= 0) throw bad('رقم الفندق غير صالح');
+  if (typeof obj.createdAt !== 'string' || !obj.createdAt) throw bad('لا تاريخ إنشاء');
+  if (!obj.counts || typeof obj.counts !== 'object' || Array.isArray(obj.counts)) throw bad('لا أعداد صفوف');
+  if (Object.keys(obj.counts).length !== tableNames.length) throw bad('أعداد الصفوف لا تطابق الجداول');
+  if (obj.tableCount !== tableNames.length) throw bad('عدد الجداول لا يطابق');
+  if (!Number.isInteger(obj.rowCount) || obj.rowCount < 0) throw bad('إجمالي الصفوف غير صالح');
   let rowCount = 0;
   for (const [name, t] of Object.entries<any>(obj.tables)) {
     if (!IDENT_RE.test(name)) throw bad(`اسم جدول غير صالح: ${name}`);
+    if ((BACKUP_EXCLUDED_TABLES as readonly string[]).includes(name)) {
+      throw bad(`جدول ${name} لا يدخل النسخ الاحتياطية أصلًا — وجوده يعني ملفًا معدّلًا`);
+    }
     if (!t || !Array.isArray(t.columns) || !Array.isArray(t.rows)) throw bad(`جدول ${name} ناقص`);
+    if (t.columns.length === 0) throw bad(`جدول ${name} بلا أعمدة`);
+    if (new Set(t.columns).size !== t.columns.length) throw bad(`أعمدة مكررة في ${name}`);
     for (const c of t.columns) if (!IDENT_RE.test(String(c))) throw bad(`عمود غير صالح في ${name}`);
     for (const row of t.rows) {
       if (!Array.isArray(row) || row.length !== t.columns.length) throw bad(`صف ناقص في جدول ${name}`);
+      for (const cell of row) {
+        const okCell = cell === null || typeof cell === 'string' || typeof cell === 'boolean'
+          || (typeof cell === 'number' && Number.isFinite(cell))
+          || (cell !== null && typeof cell === 'object' && !Array.isArray(cell)
+            && Object.keys(cell).length === 1 && typeof cell.__b64 === 'string'
+            && /^[A-Za-z0-9+/]*={0,2}$/.test(cell.__b64) && cell.__b64.length % 4 === 0);
+        if (!okCell) throw bad(`قيمة غير صالحة في جدول ${name}`);
+      }
     }
-    if (obj.counts && obj.counts[name] !== t.rows.length) {
+    if (obj.counts[name] !== t.rows.length) {
       throw bad(`عدد صفوف ${name} لا يطابق المسجل`);
     }
     rowCount += t.rows.length;
   }
-  if (obj.rowCount !== undefined && obj.rowCount !== rowCount) throw bad('إجمالي الصفوف لا يطابق');
+  if (obj.rowCount !== rowCount) throw bad('إجمالي الصفوف لا يطابق');
   if (snapshotChecksum(obj.tables) !== obj.checksum) throw bad('بصمة التحقق لا تطابق المحتوى');
   return obj as BackupSnapshot;
 }
@@ -402,8 +440,26 @@ export interface LiveRestoreResult {
   restoredTables: number;
   restoredRows: number;
   skippedTables: string[];
+  /** Live tables absent from the snapshot (added after it): emptied. */
+  missingTablesCleared: string[];
+  /** Snapshot columns that no longer exist live: values dropped. */
+  droppedColumns: string[];
   perTable: Record<string, number>;
 }
+
+/**
+ * Tables a snapshot must contain to be restorable at all (QA
+ * 2026-12-24). A snapshot missing `payments` used to restore
+ * "successfully" leaving today's payments on yesterday's bookings —
+ * a Frankenstein ledger. Missing NON-core tables (features added
+ * after the snapshot) are emptied instead: at snapshot time they did
+ * not exist, so empty is the snapshot-time truth, and it is reported.
+ */
+export const BACKUP_CORE_TABLES = [
+  'properties', 'users', 'roles', 'rooms', 'guests', 'bookings', 'stays',
+  'payments', 'cash_boxes', 'cash_containers', 'journal_entries',
+  'journal_lines', 'employees', 'hotel_settings'
+] as const;
 
 function bindValue(v: unknown, isBooleanColumn: boolean, targetPostgres: boolean): unknown {
   if (v === null || v === undefined) return null;
@@ -436,6 +492,7 @@ export async function restoreSnapshotToLive(
   const targetPostgres = isPostgres();
   const schema = await introspectSchema(db);
   const skippedTables: string[] = [];
+  const droppedColumns: string[] = [];
   const plan: Array<{ name: string; columns: string[]; rows: unknown[][]; schema: TableSchema }> = [];
   for (const [name, t] of Object.entries(snapshot.tables)) {
     if ((BACKUP_EXCLUDED_TABLES as readonly string[]).includes(name)) continue;
@@ -447,6 +504,13 @@ export async function restoreSnapshotToLive(
     const keepIdx = t.columns
       .map((c, i) => (live.columns.includes(c) ? i : -1))
       .filter((i) => i >= 0);
+    for (const c of t.columns) if (!live.columns.includes(c)) droppedColumns.push(`${name}.${c}`);
+    if (keepIdx.length === 0) {
+      throw new BackupError(
+        'BACKUP_CORRUPT',
+        `جدول ${name} في النسخة لا يطابق أي عمود حالي — تم رفض الاستعادة ولم يتغير أي شيء.`
+      );
+    }
     plan.push({
       name,
       columns: keepIdx.map((i) => t.columns[i]),
@@ -454,15 +518,34 @@ export async function restoreSnapshotToLive(
       schema: live
     });
   }
+  const planned = new Set(plan.map((p) => p.name));
+  const missingCore = BACKUP_CORE_TABLES.filter((t) => schema.has(t) && !planned.has(t));
+  if (missingCore.length > 0) {
+    throw new BackupError(
+      'BACKUP_MISSING_TABLES',
+      `النسخة ناقصة جداول أساسية (${missingCore.join(', ')}) — الاستعادة الجزئية تخلط بيانات يومين، فتم رفضها ولم يتغير أي شيء. أنشئ نسخة كاملة جديدة.`
+    );
+  }
+  const missingTablesCleared = [...schema.keys()]
+    .filter((name) => !planned.has(name)
+      && !(BACKUP_EXCLUDED_TABLES as readonly string[]).includes(name))
+    .sort();
 
   const run = async (): Promise<LiveRestoreResult> => {
     // NOTE: db.exec() on the pg adapter runs on a pool connection,
     // OUTSIDE the transaction — so every statement here goes through
     // prepare(), which uses the transaction client.
     if (targetPostgres) {
-      for (const p of plan) await db.prepare(`ALTER TABLE "${p.name}" DISABLE TRIGGER ALL`).run();
-      if (schema.has('user_sessions')) {
-        await db.prepare(`ALTER TABLE "user_sessions" DISABLE TRIGGER ALL`).run();
+      // QA 2026-12-24: lock every touched table first so a concurrent
+      // write/restore cannot interleave with the delete+insert (it
+      // queues until commit instead of landing as an orphan/lost row).
+      const touched = [...plan.map((p) => p.name), ...missingTablesCleared,
+        ...(schema.has('user_sessions') ? ['user_sessions'] : [])].sort();
+      for (const name of touched) {
+        await db.prepare(`LOCK TABLE "${name}" IN ACCESS EXCLUSIVE MODE`).run();
+      }
+      for (const name of touched) {
+        await db.prepare(`ALTER TABLE "${name}" DISABLE TRIGGER ALL`).run();
       }
     }
     try {
@@ -471,11 +554,15 @@ export async function restoreSnapshotToLive(
       for (const p of plan) {
         await db.prepare(`DELETE FROM "${p.name}"`).run();
       }
+      for (const name of missingTablesCleared) {
+        await db.prepare(`DELETE FROM "${name}"`).run();
+      }
       // Sessions never travel in a backup; clear them so nobody
       // keeps a token minted against the pre-restore data.
       if (schema.has('user_sessions')) await db.prepare(`DELETE FROM "user_sessions"`).run();
       for (const p of plan) {
-        const CHUNK = 200;
+        // Stay under sqlite/PG bind-parameter limits on wide tables.
+        const CHUNK = Math.max(1, Math.min(200, Math.floor(20000 / Math.max(1, p.columns.length))));
         for (let i = 0; i < p.rows.length; i += CHUNK) {
           const chunk = p.rows.slice(i, i + CHUNK);
           const placeholders = chunk
@@ -509,12 +596,13 @@ export async function restoreSnapshotToLive(
           }
         }
       }
-      return { restoredTables: plan.length, restoredRows, skippedTables, perTable };
+      return { restoredTables: plan.length, restoredRows, skippedTables, missingTablesCleared, droppedColumns, perTable };
     } finally {
       if (targetPostgres) {
-        for (const p of plan) await db.prepare(`ALTER TABLE "${p.name}" ENABLE TRIGGER ALL`).run();
-        if (schema.has('user_sessions')) {
-          await db.prepare(`ALTER TABLE "user_sessions" ENABLE TRIGGER ALL`).run();
+        const touched = [...plan.map((p) => p.name), ...missingTablesCleared,
+          ...(schema.has('user_sessions') ? ['user_sessions'] : [])].sort();
+        for (const name of touched) {
+          await db.prepare(`ALTER TABLE "${name}" ENABLE TRIGGER ALL`).run();
         }
       }
     }
@@ -592,7 +680,10 @@ export interface CreatedBackup {
 
 function backupFileName(kind: BackupKind, now: Date): string {
   const stamp = now.toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
-  return `kelany-backup-${stamp}-${kind}.json`;
+  // QA 2026-12-24: second-precision names collided — five manual
+  // backups in one second overwrote ONE storage object, so deleting
+  // any row destroyed the bytes behind the other four.
+  return `kelany-backup-${stamp}-${kind}-${randomBytes(4).toString('hex')}.json`;
 }
 
 export async function getBackupRow(
@@ -623,8 +714,15 @@ export async function listBackups(
   return { backups, total: Number(totalRow?.cnt || 0), page: safePage, pageSize: safeSize };
 }
 
-/** Load + validate the snapshot behind a metadata row. */
+/**
+ * Load + validate the snapshot behind a metadata row. The payload's
+ * own checksum is unkeyed — anyone who can edit the file can recompute
+ * it (QA 2026-12-24 proved an edited amount + fixed checksum drilled
+ * OK). The metadata row recorded at creation is the anchor: payload
+ * checksum/counts/property must match it exactly.
+ */
 export async function loadBackupSnapshot(db: Db, row: BackupRow): Promise<BackupSnapshot> {
+  let snapshot: BackupSnapshot;
   if (row.storage_kind === 'db') {
     const p = (await db
       .prepare('SELECT payload FROM backup_payloads WHERE backup_id = ?')
@@ -632,9 +730,8 @@ export async function loadBackupSnapshot(db: Db, row: BackupRow): Promise<Backup
     if (!p) {
       throw new BackupError('BACKUP_MISSING', 'محتوى النسخة الاحتياطية غير موجود — لا يمكن استعادتها.', 404);
     }
-    return parseAndValidateSnapshot(p.payload);
-  }
-  if (row.storage_kind === 'storage' && row.storage_key) {
+    snapshot = parseAndValidateSnapshot(p.payload);
+  } else if (row.storage_kind === 'storage' && row.storage_key) {
     const obj = await getStoredObject(row.storage_key);
     if (!obj) {
       throw new BackupError(
@@ -643,13 +740,24 @@ export async function loadBackupSnapshot(db: Db, row: BackupRow): Promise<Backup
         404
       );
     }
-    return parseAndValidateSnapshot(obj.buffer);
+    snapshot = parseAndValidateSnapshot(obj.buffer);
+  } else {
+    throw new BackupError(
+      'BACKUP_LEGACY',
+      'هذه نسخة قديمة بصيغة ملف قاعدة بيانات محلي قبل نظام النسخ الجديد — لا تُستعاد من هنا. أنشئ نسخة جديدة بصيغة JSON.',
+      422
+    );
   }
-  throw new BackupError(
-    'BACKUP_LEGACY',
-    'هذه نسخة قديمة بصيغة ملف قاعدة بيانات محلي قبل نظام النسخ الجديد — لا تُستعاد من هنا. أنشئ نسخة جديدة بصيغة JSON.',
-    422
-  );
+  if ((row.checksum && snapshot.checksum !== row.checksum)
+    || snapshot.tableCount !== Number(row.table_count)
+    || snapshot.rowCount !== Number(row.row_count)
+    || snapshot.propertyId !== Number(row.property_id)) {
+    throw new BackupError(
+      'BACKUP_CORRUPT',
+      'محتوى النسخة الاحتياطية لا يطابق بصمتها المسجلة وقت إنشائها — معدّلة أو تالفة، فتم رفضها ولم يتغير أي شيء.'
+    );
+  }
+  return snapshot;
 }
 
 export async function deleteBackup(db: Db, row: BackupRow): Promise<void> {
@@ -728,34 +836,37 @@ export async function createBackup(
         ? 'نسخة أمان تلقائية قبل الاستعادة'
         : 'نسخة يدوية');
 
-  const ins = await db
-    .prepare(
-      `INSERT INTO backups
-         (property_id, file_name, file_path, size_bytes, created_by, notes,
-          kind, status, storage_kind, storage_key, checksum, table_count, row_count, cairo_date)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'ready', ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
-      params.propertyId,
-      fileName,
-      storageKey || '',
-      buffer.length,
-      params.createdBy ?? null,
-      notes,
-      params.kind,
-      storageKind,
-      storageKey,
-      snapshot.checksum,
-      snapshot.tableCount,
-      snapshot.rowCount,
-      params.cairoDate ?? null
-    );
-  const id = Number(ins.lastInsertRowid);
-  if (storageKind === 'db') {
-    await db
-      .prepare('INSERT INTO backup_payloads (backup_id, payload) VALUES (?, ?) RETURNING backup_id')
-      .run(id, payload);
-  }
+  const id = await withTransaction(async () => {
+    const ins = await db
+      .prepare(
+        `INSERT INTO backups
+           (property_id, file_name, file_path, size_bytes, created_by, notes,
+            kind, status, storage_kind, storage_key, checksum, table_count, row_count, cairo_date)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'ready', ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        params.propertyId,
+        fileName,
+        storageKey || '',
+        buffer.length,
+        params.createdBy ?? null,
+        notes,
+        params.kind,
+        storageKind,
+        storageKey,
+        snapshot.checksum,
+        snapshot.tableCount,
+        snapshot.rowCount,
+        params.cairoDate ?? null
+      );
+    const newId = Number(ins.lastInsertRowid);
+    if (storageKind === 'db') {
+      await db
+        .prepare('INSERT INTO backup_payloads (backup_id, payload) VALUES (?, ?) RETURNING backup_id')
+        .run(newId, payload);
+    }
+    return newId;
+  });
 
   // Prove it restores before calling it a backup.
   let drill: DrillResult = {
@@ -838,10 +949,25 @@ export interface DailyBackupResult {
  * cadence-agnostic cron tick (duplicate calls create nothing) and
  * under the local hourly scheduler.
  */
-export async function runDailyAutoBackup(
+let dailyBackupChain: Promise<unknown> = Promise.resolve();
+
+export function runDailyAutoBackup(
   db: Db,
   propertyId: number,
   now: Date = new Date()
+): Promise<DailyBackupResult> {
+  // QA 2026-12-24: check-then-create raced under concurrent cron
+  // ticks on one instance (two autos for one Cairo day). Serialise
+  // in-process; cross-instance Postgres still relies on the day check.
+  const run = dailyBackupChain.then(() => runDailyAutoBackupInner(db, propertyId, now));
+  dailyBackupChain = run.catch(() => undefined);
+  return run;
+}
+
+async function runDailyAutoBackupInner(
+  db: Db,
+  propertyId: number,
+  now: Date
 ): Promise<DailyBackupResult> {
   const { date, hour } = cairoDateAndHour(now);
   const settings = await getBackupSettings(db, propertyId);

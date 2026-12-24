@@ -202,10 +202,10 @@ test('R6. CSV export works for every tab (BOM, headers, filename)', async () => 
   );
 });
 
-test('R7. RBAC: view is open to reception, export is not; unauthenticated is 401', async () => {
+test('R7. RBAC: reception has neither reports view nor export (069); unauthenticated is 401', async () => {
   const reception = await loginAs('reception');
   const view = await api('/api/reports/summary?preset=7d', { token: reception });
-  assert.equal(view.status, 200, 'receptionist has reports.view');
+  assert.equal(view.status, 403, 'receptionist must NOT have reports.view');
   const csv = await raw('/api/reports/overview/csv?preset=7d', { token: reception });
   assert.equal(csv.status, 403, 'receptionist must NOT have reports.export');
   const anon = await api('/api/reports/summary?preset=7d');

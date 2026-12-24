@@ -73,6 +73,24 @@ function publicRow(row: BackupRow) {
 
 const guard = [requireAuth, requirePermission('admin.settings')];
 
+/**
+ * QA 2026-12-24: admin.settings alone is not enough for the dangerous
+ * ends — a permission holder who is not a manager could download the
+ * full snapshot (password hashes inside), DELETE every safety copy,
+ * or switch auto-backup off. Those stay with the two manager roles,
+ * same as live restore. List/create/drill keep the permission.
+ */
+function requireManagerRole(req: AuthedRequest, res: Response): boolean {
+  if (!MANAGER_ROLES.includes(req.user!.roleCode)) {
+    res.status(403).json({
+      error: 'FORBIDDEN',
+      message: 'العملية دي للمدير فقط (تنزيل/حذف النسخ الاحتياطية وإعداداتها) — ليس لديك صلاحية تنفيذها.'
+    });
+    return false;
+  }
+  return true;
+}
+
 backupRouter.get('/admin/backups', ...guard, async (req: AuthedRequest, res) => {
   try {
     const db = getDb();
@@ -136,6 +154,7 @@ backupRouter.post('/admin/backups', ...guard, async (req: AuthedRequest, res) =>
 });
 
 backupRouter.put('/admin/backups/settings', ...guard, async (req: AuthedRequest, res) => {
+  if (!requireManagerRole(req, res)) return;
   try {
     const db = getDb();
     const pid = req.user!.propertyId;
@@ -184,6 +203,7 @@ backupRouter.put('/admin/backups/settings', ...guard, async (req: AuthedRequest,
 });
 
 backupRouter.get('/admin/backups/:id/download', ...guard, async (req: AuthedRequest, res) => {
+  if (!requireManagerRole(req, res)) return;
   try {
     const db = getDb();
     const pid = req.user!.propertyId;
@@ -294,6 +314,11 @@ backupRouter.post('/admin/backups/:id/restore', ...guard, async (req: AuthedRequ
     const result = await restoreSnapshotToLive(db, snapshot);
     // Audit AFTER restore (audit_logs itself was just overwritten by
     // the snapshot — this row is the record of the restore event).
+    // QA 2026-12-24: if this write fails the restore has still
+    // COMMITTED — reporting a generic 500 «لم يتغير أي شيء» would be
+    // a lie. Warn in the response instead.
+    let auditWarningAr: string | null = null;
+    try {
     await writeArabicAuditLog(db, {
       propertyId: pid,
       userId: req.user!.id,
@@ -303,11 +328,21 @@ backupRouter.post('/admin/backups/:id/restore', ...guard, async (req: AuthedRequ
       entityId: row.id,
       messageAr: `استعادة النسخة الاحتياطية رقم ${row.id} على البيانات الحية: ${result.restoredTables} جدول، ${result.restoredRows} صف. نسخة الأمان قبل الاستعادة رقم ${preRestore.row.id}.`
     });
+    } catch {
+      auditWarningAr = 'تنبيه: الاستعادة تمت فعلًا لكن كتابة سجل التدقيق فشلت — وثّقها يدويًا.';
+    }
     res.json({
+      auditWarningAr,
       restored: result,
       preRestoreBackupId: preRestore.row.id,
       message:
         `تمت الاستعادة: ${result.restoredTables} جدول و${result.restoredRows} صف. ` +
+        (result.missingTablesCleared.length
+          ? `جداول أحدث من النسخة تم تفريغها (${result.missingTablesCleared.join(', ')}). `
+          : '') +
+        (result.skippedTables.length
+          ? `جداول في النسخة غير موجودة حاليًا تم تخطيها (${result.skippedTables.join(', ')}). `
+          : '') +
         `حُفظت نسخة أمان من البيانات السابقة (رقم ${preRestore.row.id}) لو احتجت ترجع. ` +
         'تم تسجيل خروج كل المستخدمين — سجّل الدخول من جديد.'
     });
@@ -317,6 +352,7 @@ backupRouter.post('/admin/backups/:id/restore', ...guard, async (req: AuthedRequ
 });
 
 backupRouter.delete('/admin/backups/:id', ...guard, async (req: AuthedRequest, res) => {
+  if (!requireManagerRole(req, res)) return;
   try {
     const db = getDb();
     const pid = req.user!.propertyId;

@@ -5,7 +5,7 @@ import { AccountingError } from './accountingService.ts';
 import { getBaseCurrency } from './fxService.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { getBookingFinancialSummary } from './reservationService.ts';
-import { lockingClose } from './dayLockService.ts';
+import { latestClose, lockingClose } from './dayLockService.ts';
 
 /**
  * Night audit / day close (إقفال اليوم الليلي, migration 071).
@@ -118,8 +118,12 @@ function naError(code: string, message: string, status = 400): AccountingError {
 }
 
 export function assertValidAuditDate(date: string): void {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(date || '')) || Number.isNaN(Date.parse(`${date}T00:00:00Z`))) {
-    throw naError('VALIDATION_ERROR', 'التاريخ مطلوب بصيغة YYYY-MM-DD', 400);
+  // Round-trip check: Date.parse rolls 2026-02-31 over to Mar 3
+  // instead of failing, so a fake calendar day used to be closable.
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(date || ''));
+  const d = m ? new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]))) : null;
+  if (!m || !d || d.getUTCFullYear() !== Number(m[1]) || d.getUTCMonth() !== Number(m[2]) - 1 || d.getUTCDate() !== Number(m[3])) {
+    throw naError('VALIDATION_ERROR', 'التاريخ مطلوب بصيغة YYYY-MM-DD ويومًا حقيقيًا في التقويم', 400);
   }
 }
 
@@ -145,7 +149,7 @@ export async function listNightAudits(db: Db, propertyId: number, limit = 31): P
        LEFT JOIN users ru ON ru.id = na.reopened_by
        WHERE na.property_id = ? ORDER BY na.audit_date DESC LIMIT ?`
     )
-    .all(propertyId, Math.min(Math.max(limit, 1), 92)) as NightAuditRow[];
+    .all(propertyId, Math.min(Math.max(Number.isFinite(limit) ? Math.trunc(limit) : 31, 1), 92)) as NightAuditRow[];
 }
 
 const sumByCurrency = (rows: Array<{ currency: string; amount: number }>) => {
@@ -247,10 +251,18 @@ export async function nightAuditReview(db: Db, propertyId: number, date: string)
     .all(propertyId, date, date) as Array<{ booking_id: number; booking_number: string; room_number: string; guest_name: string | null }>;
   const dueItems: NightAuditReview['dues']['items'] = [];
   const seenBooking = new Set<number>();
-  for (const row of dueBookings) {
-    if (seenBooking.has(row.booking_id)) continue;
+  const uniqueDue = dueBookings.filter((row) => {
+    if (seenBooking.has(row.booking_id)) return false;
     seenBooking.add(row.booking_id);
-    const fin = await getBookingFinancialSummary(db, row.booking_id);
+    return true;
+  });
+  // QA 2026-12-24 perf: financial summaries are independent reads —
+  // run them concurrently instead of one awaited round-trip per
+  // booking (274 SQL statements sequentially on Postgres).
+  const dueFins = await Promise.all(
+    uniqueDue.map(async (row) => ({ row, fin: await getBookingFinancialSummary(db, row.booking_id) }))
+  );
+  for (const { row, fin } of dueFins) {
     if (fin.balanceDue <= 0.005 && fin.pendingCoveredDue <= 0.005) continue;
     dueItems.push({
       bookingId: row.booking_id,
@@ -446,6 +458,9 @@ export async function closeNightAudit(
     );
   }
   const overrideReason = String(input.overrideReason || '').trim();
+  if (overrideReason.length > 2000 || String(input.notes || '').length > 2000) {
+    throw naError('VALIDATION_ERROR', 'سبب التجاوز والملاحظات بحد أقصى 2000 حرف', 400);
+  }
   if (review.requiresOverride && overrideReason.length < 10) {
     throw naError(
       'PENDING_OVERRIDE_REQUIRED',
@@ -470,7 +485,7 @@ export async function closeNightAudit(
     overrideReason,
     signOff: { by: actor.id, name: actor.fullName, username: actor.username, at: now }
   };
-  await db.prepare(
+  const upsert = await db.prepare(
     `INSERT INTO night_audits
        (property_id, audit_date, status, revenue_total, collected_total, pending_total, dues_total,
         occupancy_pct, snapshot_json, checklist_json, override_reason, notes, closed_by, closed_at, updated_at)
@@ -483,13 +498,21 @@ export async function closeNightAudit(
        override_reason = excluded.override_reason, notes = excluded.notes,
        closed_by = excluded.closed_by, closed_at = excluded.closed_at,
        reopened_by = NULL, reopened_at = NULL, reopen_reason = '',
-       updated_at = excluded.updated_at`
+       updated_at = excluded.updated_at
+     WHERE night_audits.status = 'REOPENED'`
   ).run(
     propertyId, input.date, revenueTotal, collectedTotal, pendingTotal, duesTotal,
     review.occupancy.occupancyPct, JSON.stringify(snapshot),
     JSON.stringify({ checks: review.checks, confirmations: input.confirmations }),
     overrideReason, String(input.notes || ''), actor.id, now, now
   );
+  // Concurrent double close (Postgres): the review above can pass in
+  // two transactions at once; the upsert's WHERE makes exactly one
+  // win — the loser updates 0 rows instead of overwriting the
+  // winner's snapshot/sign-off and double-auditing.
+  if (upsert.changes !== 1) {
+    throw naError('ALREADY_CLOSED', `يوم ${input.date} مقفول بالفعل — إعادة الفتح للمدير فقط وبسبب موثّق`, 409);
+  }
   const close = (await getNightAudit(db, propertyId, input.date))!;
   await writeArabicAuditLog(db, {
     propertyId, userId: actor.id, username: actor.username,
@@ -509,18 +532,32 @@ export async function reopenNightAudit(
 ): Promise<NightAuditRow> {
   assertValidAuditDate(input.date);
   const reason = String(input.reason || '').trim();
-  if (reason.length < 10) {
-    throw naError('VALIDATION_ERROR', 'سبب إعادة الفتح مطلوب وواضح (10 أحرف على الأقل) — يُسجَّل في التدقيق', 400);
+  if (reason.length < 10 || reason.length > 2000) {
+    throw naError('VALIDATION_ERROR', 'سبب إعادة الفتح مطلوب وواضح (10 أحرف على الأقل وبحد أقصى 2000 حرف) — يُسجَّل في التدقيق', 400);
   }
   const row = await getNightAudit(db, propertyId, input.date);
   if (!row || row.status !== 'CLOSED') {
     throw naError('NOT_CLOSED', `يوم ${input.date} ليس مقفولًا — لا شيء يُعاد فتحه`, 409);
   }
+  // A later close covers this day: reopening it now changes nothing
+  // (still locked) yet silently unlocks it when the later day is
+  // reopened. Force reverse order: latest closed day first.
+  const covering = await latestClose(db, propertyId);
+  if (covering && covering.audit_date > input.date) {
+    throw naError(
+      'COVERED_BY_LATER_CLOSE',
+      `يوم ${covering.audit_date} مقفول وهو يقفل كل ما قبله — أعد فتح يوم ${covering.audit_date} أولًا، ثم ${input.date}`,
+      409
+    );
+  }
   const now = new Date().toISOString();
-  await db.prepare(
+  const upd = await db.prepare(
     `UPDATE night_audits SET status = 'REOPENED', reopened_by = ?, reopened_at = ?,
-       reopen_reason = ?, updated_at = ? WHERE id = ? AND property_id = ?`
+       reopen_reason = ?, updated_at = ? WHERE id = ? AND property_id = ? AND status = 'CLOSED'`
   ).run(actor.id, now, reason, now, row.id, propertyId);
+  if (upd.changes !== 1) {
+    throw naError('NOT_CLOSED', `يوم ${input.date} ليس مقفولًا — لا شيء يُعاد فتحه`, 409);
+  }
   const reopened = (await getNightAudit(db, propertyId, input.date))!;
   await writeArabicAuditLog(db, {
     propertyId, userId: actor.id, username: actor.username,

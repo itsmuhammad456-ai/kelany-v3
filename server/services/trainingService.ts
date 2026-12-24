@@ -103,7 +103,17 @@ function findBooking(state: TrainingState, id: unknown): TrainingBooking {
 function positiveAmount(v: unknown, label: string): number {
   const n = Number(v);
   if (!Number.isFinite(n) || n <= 0) throw new TrainingError(`${label} لازم يكون مبلغ أكبر من صفر`);
-  return money(n);
+  // QA 2026-12-24: 0.001 rounded to 0.00 and "succeeded" as a
+  // zero-value payment/advance with a ledger line.
+  const rounded = money(n);
+  if (rounded <= 0) throw new TrainingError(`${label} لازم يكون قرش واحد على الأقل`);
+  return rounded;
+}
+
+/** Bounded fake log (QA 2026-12-24: state_json grew forever). */
+function pushLog(state: TrainingState, msg: string): void {
+  state.log.unshift(msg);
+  if (state.log.length > 100) state.log.length = 100;
 }
 
 export type TrainingOp =
@@ -126,6 +136,7 @@ export function applyTrainingOp(state: TrainingState, input: TrainingOp): string
       if (nights < 1 || nights > 30) throw new TrainingError('عدد الليالي لازم يكون من 1 إلى 30');
       const guestName = String(input.guestName || '').trim();
       if (!guestName) throw new TrainingError('اكتب اسم النزيل الوهمي');
+      if (guestName.length > 120) throw new TrainingError('اسم النزيل الوهمي طويل جدًا — 120 حرف كحد أقصى');
       const id = state.nextBookingId++;
       const b: TrainingBooking = {
         id, code: `TRN-${String(id).padStart(4, '0')}`,
@@ -135,7 +146,7 @@ export function applyTrainingOp(state: TrainingState, input: TrainingOp): string
       };
       state.bookings.push(b); syncRoomStatus(state, room.id);
       const msg = `اتعمل حجز تدريبي ${b.code} لغرفة ${room.number} — الإجمالي الوهمي ${bookingTotal(b)}`;
-      state.log.unshift(msg); return msg;
+      pushLog(state, msg); return msg;
     }
     case 'pay': {
       const b = findBooking(state, input.bookingId);
@@ -148,14 +159,14 @@ export function applyTrainingOp(state: TrainingState, input: TrainingOp): string
       state.cashbox.balance = money(state.cashbox.balance + amount);
       ledger(state, `تحصيل تدريبي من ${b.code}`, amount);
       const msg = `اتحصّل ${amount} وهمي لحجز ${b.code} — الباقي ${bookingDue(b)} (خزنة التدريب بقت ${state.cashbox.balance})`;
-      state.log.unshift(msg); return msg;
+      pushLog(state, msg); return msg;
     }
     case 'checkin': {
       const b = findBooking(state, input.bookingId);
       if (b.status !== 'CONFIRMED') throw new TrainingError('تسجيل الدخول في التدريب للحجوزات المؤكدة بس');
       b.status = 'CHECKED_IN'; syncRoomStatus(state, b.roomId);
       const msg = `اتسجل دخول ${b.guestName} في التدريب (حجز ${b.code})`;
-      state.log.unshift(msg); return msg;
+      pushLog(state, msg); return msg;
     }
     case 'checkout': {
       const b = findBooking(state, input.bookingId);
@@ -164,7 +175,7 @@ export function applyTrainingOp(state: TrainingState, input: TrainingOp): string
       if (due > 0) throw new TrainingError(`لسه على النزيل الوهمي باقي ${due} — حصّله الأول قبل تسجيل الخروج (ده الدرس!)`);
       b.status = 'CHECKED_OUT'; syncRoomStatus(state, b.roomId);
       const msg = `اتسجل خروج حجز ${b.code} في التدريب — الغرفة بقت محتاجة نظافة`;
-      state.log.unshift(msg); return msg;
+      pushLog(state, msg); return msg;
     }
     case 'buffet': {
       const b = findBooking(state, input.bookingId);
@@ -177,7 +188,7 @@ export function applyTrainingOp(state: TrainingState, input: TrainingOp): string
       b.buffetTotal = money(b.buffetTotal + total);
       ledger(state, `بوفيه تدريبي على ${b.code}: ${item.nameAr} × ${qty}`, total);
       const msg = `اتضاف ${item.nameAr} × ${qty} = ${total} وهمي على حجز ${b.code} — الباقي بقى ${bookingDue(b)}`;
-      state.log.unshift(msg); return msg;
+      pushLog(state, msg); return msg;
     }
     case 'advance': {
       const emp = state.employees.find((e) => e.id === Number(input.employeeId));
@@ -190,7 +201,7 @@ export function applyTrainingOp(state: TrainingState, input: TrainingOp): string
       state.cashbox.balance = money(state.cashbox.balance - amount);
       ledger(state, `سلفة تدريبية لـ ${emp.name}`, amount);
       const msg = `اتصرفت سلفة وهمية ${amount} لـ ${emp.name} — خزنة التدريب بقت ${state.cashbox.balance}`;
-      state.log.unshift(msg); return msg;
+      pushLog(state, msg); return msg;
     }
     case 'clean': {
       const room = state.rooms.find((r) => r.id === Number(input.roomId));
@@ -198,7 +209,7 @@ export function applyTrainingOp(state: TrainingState, input: TrainingOp): string
       if (room.status !== 'DIRTY') throw new TrainingError('الغرفة دي مش محتاجة نظافة في التدريب');
       room.status = 'AVAILABLE';
       const msg = `غرفة ${room.number} اتنضفت وبقت متاحة في التدريب`;
-      state.log.unshift(msg); return msg;
+      pushLog(state, msg); return msg;
     }
     default:
       throw new TrainingError('عملية تدريب مش معروفة');

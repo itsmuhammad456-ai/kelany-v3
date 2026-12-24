@@ -150,8 +150,9 @@ export function sanitizeComment(raw: unknown): string {
   if (typeof raw !== 'string') {
     throw reviewError('REVIEW_COMMENT_INVALID', 'التعليق لازم يكون نصًا');
   }
+  // Control chars + bidi overrides (manager-list spoofing) stripped.
   // eslint-disable-next-line no-control-regex
-  const cleaned = raw.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '').trim();
+  const cleaned = raw.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u202A-\u202E\u2066-\u2069]/g, '').trim();
   if (cleaned.length > 1000) {
     throw reviewError('REVIEW_COMMENT_TOO_LONG', 'التعليق طويل — الحد الأقصى 1000 حرف');
   }
@@ -163,7 +164,12 @@ function validateRating(raw: unknown, required: boolean, labelAr: string): numbe
     if (required) throw reviewError('REVIEW_RATING_REQUIRED', `اختر تقييم ${labelAr} من نجمة لخمس نجوم`);
     return null;
   }
-  const n = Number(raw);
+  // Strict types: true / [5] / {v:5} must not coerce into a rating.
+  const n = typeof raw === 'number'
+    ? raw
+    : typeof raw === 'string' && raw.trim() !== ''
+      ? Number(raw)
+      : Number.NaN;
   if (!Number.isInteger(n) || n < 1 || n > 5) {
     throw reviewError('REVIEW_RATING_INVALID', `تقييم ${labelAr} لازم يكون من 1 ل5 نجوم`);
   }
@@ -195,6 +201,12 @@ export function checkRateLimit(
     rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
     if (rateBuckets.size > 10000) {
       for (const [k, v] of rateBuckets) if (v.resetAt <= now) rateBuckets.delete(k);
+      // Rotating identities inside one window must not grow the map
+      // without bound (memory DoS on a public endpoint): evict oldest.
+      while (rateBuckets.size > 10000) {
+        const oldest = rateBuckets.keys().next().value as string;
+        rateBuckets.delete(oldest);
+      }
     }
     return { allowed: true, retryAfterSec: 0 };
   }
@@ -283,11 +295,27 @@ export async function issueReviewInvite(
       409
     );
   }
+  // One review per BOOKING (visit), not per stay row: suite siblings
+  // share one visit, so a review — or a still-live invite — on any
+  // sibling stay blocks issuing another link for this booking.
   const existingReview = await db
-    .prepare('SELECT id FROM guest_reviews WHERE property_id = ? AND stay_id = ?')
-    .get(propertyId, stayId);
+    .prepare('SELECT id FROM guest_reviews WHERE property_id = ? AND booking_id = ?')
+    .get(propertyId, stay.booking_id);
   if (existingReview) {
     throw reviewError('REVIEW_ALREADY_SUBMITTED', 'النزيل قيّم الإقامة دي بالفعل — تقييم واحد لكل إقامة', 409);
+  }
+  const siblingInvite = (await db
+    .prepare(
+      `SELECT id, expires_at FROM guest_review_invites
+       WHERE property_id = ? AND booking_id = ? AND stay_id != ? AND status = 'PENDING'`
+    )
+    .get(propertyId, stay.booking_id, stayId)) as { id: number; expires_at: string } | undefined;
+  if (siblingInvite && Date.parse(siblingInvite.expires_at) > Date.now()) {
+    throw reviewError(
+      'REVIEW_INVITE_EXISTS',
+      'في رابط تقييم شغال بالفعل للحجز ده — تقييم واحد لكل زيارة، ابعت الرابط الموجود أو الغيه الأول',
+      409
+    );
   }
 
   const token = generateReviewToken();
@@ -497,7 +525,8 @@ async function loadInviteByToken(db: Db, token: unknown): Promise<InviteRow> {
   if (invite.status === 'REVOKED') {
     throw reviewError('REVIEW_LINK_INVALID', 'رابط التقييم غير صالح — تأكد من الرابط أو اطلب رابطًا جديدًا من الاستقبال', 404);
   }
-  if (Date.parse(invite.expires_at) <= Date.now()) {
+  // An unparseable expiry is expired, never immortal (NaN <= now is false).
+  if (!(Date.parse(invite.expires_at) > Date.now())) {
     throw reviewError('REVIEW_LINK_EXPIRED', 'انتهت صلاحية رابط التقييم — اطلب رابطًا جديدًا من الاستقبال لو حابب تقيّم', 410);
   }
   return invite;
@@ -540,7 +569,10 @@ export async function submitGuestReview(
   input: SubmitReviewInput,
   ipAddress: string
 ): Promise<{ reviewId: number; overallRating: number; lowRatingAlert: boolean }> {
-  if (typeof input.website === 'string' && input.website.trim() !== '') {
+  if (
+    input.website !== undefined && input.website !== null &&
+    !(typeof input.website === 'string' && input.website.trim() === '')
+  ) {
     throw reviewError('REVIEW_LINK_INVALID', 'رابط التقييم غير صالح', 404);
   }
   const overall = validateRating(input.overallRating, true, 'الإقامة عمومًا') as number;
@@ -554,6 +586,19 @@ export async function submitGuestReview(
   const settings = await getReviewSettings(db, invite.property_id);
   if (!settings.enabled) {
     throw reviewError('REVIEWS_DISABLED', 'التقييمات متوقفة حاليًا — شكرًا لاهتمامك', 409);
+  }
+  // The stay must still be checked out (a reopened/corrected stay is
+  // not a finished visit), and the booking must not already carry a
+  // review from a sibling stay.
+  const stayNow = await loadStayForReview(db, invite.property_id, invite.stay_id);
+  if (!stayNow || stayNow.status !== 'CHECKED_OUT') {
+    throw reviewError('REVIEW_STAY_NOT_CHECKED_OUT', 'رابط التقييم بيشتغل بعد المغادرة بس — الإقامة دي لسه ما غادرتش', 409);
+  }
+  const bookingReview = await db
+    .prepare('SELECT id FROM guest_reviews WHERE property_id = ? AND booking_id = ?')
+    .get(invite.property_id, invite.booking_id);
+  if (bookingReview) {
+    throw reviewError('REVIEW_ALREADY_SUBMITTED', 'شكرًا! تم استلام تقييمك لهذه الإقامة بالفعل', 409);
   }
 
   const now = nowIso();
@@ -672,8 +717,8 @@ export async function listGuestReviews(
   }
   const search = (opts.search || '').trim();
   if (search) {
-    where.push('(lower(COALESCE(g.full_name, \'\')) LIKE lower(?) OR lower(COALESCE(g.full_name_ar, \'\')) LIKE lower(?) OR lower(gr.comment) LIKE lower(?) OR b.booking_number LIKE ?)');
-    const like = `%${search}%`;
+    where.push('(lower(COALESCE(g.full_name, \'\')) LIKE lower(?) ESCAPE \'\\\' OR lower(COALESCE(g.full_name_ar, \'\')) LIKE lower(?) ESCAPE \'\\\' OR lower(gr.comment) LIKE lower(?) ESCAPE \'\\\' OR b.booking_number LIKE ? ESCAPE \'\\\')');
+    const like = `%${search.replace(/[%_\\]/g, '\\$&')}%`;
     params.push(like, like, like, like);
   }
   const whereSql = where.join(' AND ');

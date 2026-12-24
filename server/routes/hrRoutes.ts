@@ -8,6 +8,7 @@ import {
   runIdempotent,
   writeAuditLog
 } from '../middleware/auth.ts';
+import { requireBusinessDayOpen } from '../services/dayLockService.ts';
 import { AccountingError } from '../services/accountingService.ts';
 import { createApprovalRequest, decideApprovalRequest } from '../services/approvalService.ts';
 import {
@@ -614,14 +615,14 @@ hrRouter.get('/hr/advances/:id', requireAuth, requirePermission('hr.view'), asyn
   });
 });
 
-hrRouter.post('/hr/advances/:id/disburse', requireAuth, requirePermission('hr.advances.disburse'), async (req: AuthedRequest, res) => {
+hrRouter.post('/hr/advances/:id/disburse', requireAuth, requirePermission('hr.advances.disburse'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
   await runIdempotent(req, res, async (db) => {
     const out = await disburseAdvance(db, req.user!.propertyId, Number(req.params.id), Number(req.body?.containerId), req.user!);
     return { body: { advance: await getAdvanceOrThrow(db, req.user!.propertyId, Number(req.params.id)), ...out } };
   });
 });
 
-hrRouter.post('/hr/advances/:id/settle-early', requireAuth, requirePermission('hr.advances.disburse'), async (req: AuthedRequest, res) => {
+hrRouter.post('/hr/advances/:id/settle-early', requireAuth, requirePermission('hr.advances.disburse'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
   await runIdempotent(req, res, async (db) => {
     const out = await settleAdvanceEarly(db, req.user!.propertyId, Number(req.params.id), Number(req.body?.containerId), req.user!);
     return { body: { advance: await getAdvanceOrThrow(db, req.user!.propertyId, Number(req.params.id)), ...out } };
@@ -770,7 +771,7 @@ hrRouter.post('/hr/payroll/runs/:id/reopen', requireAuth, requirePermission('hr.
   });
 });
 
-hrRouter.post('/hr/payroll/runs/:id/pay', requireAuth, requirePermission('hr.payroll.pay'), async (req: AuthedRequest, res) => {
+hrRouter.post('/hr/payroll/runs/:id/pay', requireAuth, requirePermission('hr.payroll.pay'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
   await runIdempotent(req, res, async (db) => {
     const out = await payRun(db, req.user!.propertyId, Number(req.params.id), Number(req.body?.containerId), req.user!, req.body?.lineContainers);
     return { body: { run: await getRunOrThrow(db, req.user!.propertyId, Number(req.params.id)), ...out } };

@@ -137,11 +137,35 @@ export interface ValidatedSeasonalInput {
   notes: string;
 }
 
+/** isActive is strict: the string "false" means OFF (Boolean("false")
+ *  is true — a deactivated offer would silently stay live). */
+function parseSeasonalActive(raw: unknown): boolean {
+  if (raw === undefined || raw === null) return true;
+  if (typeof raw === 'boolean') return raw;
+  if (raw === 1 || raw === '1' || raw === 'true') return true;
+  if (raw === 0 || raw === '0' || raw === 'false') return false;
+  throw new SeasonalError('SEASONAL_ACTIVE_INVALID', 'حالة تفعيل الموسم غير صحيحة');
+}
+
 /** Pure validation shared by create/update (update merges first). */
+function strictNumber(raw: unknown): number {
+  if (typeof raw === 'number') return raw;
+  if (typeof raw === 'string' && raw.trim() !== '' && Number.isFinite(Number(raw))) return Number(raw);
+  return Number.NaN;
+}
+
 export function validateSeasonalInput(input: SeasonalRuleInput): ValidatedSeasonalInput {
+  if (typeof input.nameAr !== 'string' && input.nameAr !== undefined && input.nameAr !== null) {
+    throw new SeasonalError('SEASONAL_NAME_REQUIRED', 'اسم الموسم أو العرض مطلوب بالعربية');
+  }
   const nameAr = String(input.nameAr ?? '').trim();
   if (!nameAr) throw new SeasonalError('SEASONAL_NAME_REQUIRED', 'اسم الموسم أو العرض مطلوب بالعربية');
+  if (nameAr.length > 200) throw new SeasonalError('SEASONAL_NAME_TOO_LONG', 'اسم الموسم طويل — الحد الأقصى 200 حرف');
   const nameEn = String(input.nameEn ?? '').trim() || nameAr;
+  if (nameEn.length > 200) throw new SeasonalError('SEASONAL_NAME_TOO_LONG', 'اسم الموسم بالإنجليزية طويل — الحد الأقصى 200 حرف');
+  if (String(input.notes ?? '').length > 1000) {
+    throw new SeasonalError('SEASONAL_NOTES_TOO_LONG', 'ملاحظات الموسم طويلة — الحد الأقصى 1000 حرف');
+  }
   const startDate = String(input.startDate ?? '');
   const endDate = String(input.endDate ?? '');
   if (!isRealDateISO(startDate) || !isRealDateISO(endDate)) {
@@ -157,7 +181,10 @@ export function validateSeasonalInput(input: SeasonalRuleInput): ValidatedSeason
   if (adjustmentType !== 'PERCENT' && adjustmentType !== 'FIXED') {
     throw new SeasonalError('SEASONAL_TYPE_INVALID', 'نوع التعديل يجب أن يكون نسبة مئوية أو مبلغًا ثابتًا');
   }
-  const adjustmentValue = Number(input.adjustmentValue);
+  // Validate the ROUNDED value that will actually be stored: -99.999
+  // rounds to -100.00 (a smuggled 100% discount) and 0.001 rounds to a
+  // stored 0.00 no-op. Booleans/arrays/objects are not numbers here.
+  const adjustmentValue = roundMoney(strictNumber(input.adjustmentValue));
   if (!Number.isFinite(adjustmentValue) || adjustmentValue === 0) {
     throw new SeasonalError(
       'SEASONAL_VALUE_ZERO',
@@ -179,12 +206,12 @@ export function validateSeasonalInput(input: SeasonalRuleInput): ValidatedSeason
   }
   let roomTypeId: number | null = null;
   if (input.roomTypeId !== undefined && input.roomTypeId !== null && input.roomTypeId !== '') {
-    roomTypeId = Number(input.roomTypeId);
+    roomTypeId = strictNumber(input.roomTypeId);
     if (!Number.isInteger(roomTypeId) || roomTypeId <= 0) {
       throw new SeasonalError('SEASONAL_ROOM_TYPE_INVALID', 'نوع الغرفة غير صحيح');
     }
   }
-  const priorityRaw = input.priority === undefined || input.priority === null || input.priority === '' ? 0 : Number(input.priority);
+  const priorityRaw = input.priority === undefined || input.priority === null || input.priority === '' ? 0 : strictNumber(input.priority);
   if (!Number.isInteger(priorityRaw) || priorityRaw < -100 || priorityRaw > 100) {
     throw new SeasonalError('SEASONAL_PRIORITY_INVALID', 'الأولوية رقم صحيح بين -١٠٠ و١٠٠ (الأعلى يكسب عند التعارض)');
   }
@@ -194,10 +221,10 @@ export function validateSeasonalInput(input: SeasonalRuleInput): ValidatedSeason
     startDate,
     endDate,
     adjustmentType: adjustmentType as SeasonalAdjustmentType,
-    adjustmentValue: roundMoney(adjustmentValue),
+    adjustmentValue,
     roomTypeId,
     priority: priorityRaw,
-    isActive: input.isActive === undefined ? true : Boolean(input.isActive),
+    isActive: parseSeasonalActive(input.isActive),
     notes: String(input.notes ?? '').trim()
   };
 }
@@ -244,7 +271,11 @@ export function applySeasonalAdjustment(
   const raw =
     rule.adjustment_type === 'PERCENT' ? baseRate * (1 + value / 100) : baseRate + value;
   if (raw < 0) return { rate: 0, clamped: true };
-  return { rate: roundMoney(raw), clamped: false };
+  // A positive raw rate must not round to a free night (-99.99% on a
+  // 10.00 base is 0.001): floor at one piastre, flagged clamped.
+  const rounded = roundMoney(raw);
+  if (rounded === 0 && raw > 0) return { rate: 0.01, clamped: true };
+  return { rate: rounded, clamped: false };
 }
 
 /**
@@ -288,7 +319,9 @@ export function priceSeasonalNights(args: {
       continue;
     }
     const { rate: rateBase, clamped } = applySeasonalAdjustment(args.baseNightlyBaseCurrency, winner);
-    const rate = roundMoney(rateBase * fx);
+    // Same never-free floor after FX conversion into booking currency.
+    const converted = roundMoney(rateBase * fx);
+    const rate = converted === 0 && rateBase > 0 ? 0.01 : converted;
     nights.push({
       date,
       baseRate: baseRateBooking,
@@ -414,11 +447,36 @@ async function assertRoomTypeAndFixedGuard(
   // zero by rule at save time.
   if (v.adjustmentType === 'FIXED' && v.adjustmentValue < 0) {
     const covered = v.roomTypeId !== null ? types.filter((t) => Number(t.id) === v.roomTypeId) : types;
+    // The guard must see the cheapest STANDARD rate a covered night can
+    // actually price at: a room's base_rate_override (room 401 @1000
+    // under an 1800 type) and rate-plan fixed/multiplier rates all sit
+    // below the type rate — judging by the type rate alone let a fixed
+    // discount clamp such a room to a free night.
+    const rooms = (await db
+      .prepare(
+        `SELECT r.room_type_id, COALESCE(r.base_rate_override, rt.base_rate) AS effective_rate
+         FROM rooms r JOIN room_types rt ON rt.id = r.room_type_id
+         WHERE r.property_id = ? AND r.is_active = true`
+      )
+      .all(propertyId)) as Array<{ room_type_id: number; effective_rate: number }>;
+    const plans = (await db
+      .prepare('SELECT multiplier, fixed_rate FROM rate_plans WHERE property_id = ?')
+      .all(propertyId)) as Array<{ multiplier: number; fixed_rate: number | null }>;
     for (const t of covered) {
-      if (Math.abs(v.adjustmentValue) >= Number(t.base_rate)) {
+      let cheapest = Number(t.base_rate);
+      for (const r of rooms) {
+        if (Number(r.room_type_id) === Number(t.id)) cheapest = Math.min(cheapest, Number(r.effective_rate));
+      }
+      for (const plan of plans) {
+        const planRate = plan.fixed_rate !== null && plan.fixed_rate !== undefined
+          ? Number(plan.fixed_rate)
+          : cheapest * Number(plan.multiplier);
+        if (Number.isFinite(planRate) && planRate > 0) cheapest = Math.min(cheapest, planRate);
+      }
+      if (Math.abs(v.adjustmentValue) >= cheapest) {
         throw new SeasonalError(
           'SEASONAL_FIXED_DISCOUNT_TOO_BIG',
-          `خصم ثابت ${Math.abs(v.adjustmentValue)} يساوي أو يتجاوز سعر «${t.name_ar}» الأساسي (${Number(t.base_rate)}) — الليلة لا تصبح مجانية. قلّل الخصم أو خصّصه لنوع غرفة أغلى`
+          `خصم ثابت ${Math.abs(v.adjustmentValue)} يساوي أو يتجاوز أرخص سعر قياسي مغطى في «${t.name_ar}» (${roundMoney(cheapest)}) — الليلة لا تصبح مجانية. قلّل الخصم أو خصّصه لنوع غرفة أغلى`
         );
       }
     }

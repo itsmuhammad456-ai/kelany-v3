@@ -131,6 +131,13 @@ export function parseOwnerPeriod(query: Record<string, unknown>, todayIso?: stri
   if (startDate > endDate) {
     throw new OwnerReportError('INVALID_PERIOD', 'تاريخ بداية الفترة بعد تاريخ نهايتها — راجع التواريخ');
   }
+  // QA 2026-12-24: year 0000/9999 produced NaN previous periods and
+  // absurd KPI spans. Hotel reports live in a sane calendar window.
+  const startYear = Number(startDate.slice(0, 4));
+  const endYear = Number(endDate.slice(0, 4));
+  if (startYear < 2000 || endYear > 2100) {
+    throw new OwnerReportError('INVALID_PERIOD', 'سنة الفترة يجب أن تكون بين 2000 و 2100');
+  }
   const days = daysBetween(startDate, endDate);
   if (days > 366) {
     throw new OwnerReportError('INVALID_PERIOD', 'الفترة لا تتجاوز سنة واحدة (366 يومًا)');

@@ -29,6 +29,10 @@ export const OFFLINE_QUEUED_MESSAGE =
  * response instead of creating a second booking/payment.
  */
 export async function syncOfflineQueueNow() {
+  // QA 2026-12-24: syncing logged-out burned attempts on 401s.
+  if (!getStoredToken()) {
+    return { synced: 0, conflicts: 0, failed: 0, remaining: (await offlineQueue.list()).length, stoppedForRetry: true };
+  }
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
     return { synced: 0, conflicts: 0, failed: 0, remaining: (await offlineQueue.list()).length, stoppedForRetry: true };
   }
@@ -163,7 +167,14 @@ export async function apiFetch<T = unknown>(
     if (!headers.has('Idempotency-Key')) headers.set('Idempotency-Key', key);
     const promise = apiFetchInner<T>(path, { ...options, headers }).then(
       (v) => {
-        const m = loadPendingKeys(); delete m[fp]; savePendingKeys(m);
+        // QA 2026-12-24: a queued-offline result is NOT a server
+        // confirmation. Clearing the key here let a re-submit while
+        // still offline queue a SECOND op with a fresh key — a
+        // duplicate payment at sync time. Keep the key until the
+        // queue drains / a definitive server answer arrives.
+        if (!isQueuedOffline(v)) {
+          const m = loadPendingKeys(); delete m[fp]; savePendingKeys(m);
+        }
         return v;
       },
       (e: unknown) => {

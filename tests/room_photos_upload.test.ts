@@ -32,9 +32,11 @@ import {
  * batch (one bad file stores nothing).
  */
 
-const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xaa]);
-const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0xbb]);
-const WEBP = Buffer.concat([Buffer.from('RIFF'), Buffer.from([0x10, 0, 0, 0]), Buffer.from('WEBPVP8 '), Buffer.from([0xcc])]);
+// Real decodable 2x2 images: the server now decodes + re-encodes every
+// upload (QA 2026-12-24), so a bare magic-byte header is refused.
+const JPEG = Buffer.from('/9j/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCj/wAARCAACAAIDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAj/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAAAAAAAwT/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCbAFAH/9k=', 'base64');
+const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAEUlEQVQImWPgEpHjEpFjgFAABk4A8YCCZIUAAAAASUVORK5CYII=', 'base64');
+const WEBP = Buffer.from('UklGRi4AAABXRUJQVlA4ICIAAABwAQCdASoCAAIAAUAmJZQCdAFAAAD+/DeBV/fU6D4r4AAA', 'base64');
 const GIF = Buffer.from('GIF89a123456');
 const TEXT = Buffer.from('this is not a photo at all');
 
@@ -179,7 +181,9 @@ test('upload multiple, cover order, reorder, delete — bytes served back', asyn
     // Served back through the existing authenticated image route.
     const img0 = await api(baseUrl, `/api/rooms/${roomId}/image/0`, { token: mgr });
     assert.equal(img0.status, 200);
-    assert.deepEqual(img0.buf, JPEG);
+    // Stored bytes are the server re-encode, not the upload verbatim.
+    assert.equal(img0.buf[0], 0xff);
+    assert.equal(img0.buf[1], 0xd8);
 
     // Reorder: make the WebP (index 2) the cover.
     const re = await api(baseUrl, `/api/rooms/${roomId}/photos/order`, {
@@ -190,7 +194,8 @@ test('upload multiple, cover order, reorder, delete — bytes served back', asyn
     assert.equal(re.status, 200, re.text);
     assert.deepEqual(storedPaths(roomId), [paths[2], paths[0], paths[1]]);
     const cover = await api(baseUrl, `/api/rooms/${roomId}/image/0`, { token: mgr });
-    assert.deepEqual(cover.buf, WEBP);
+    assert.equal(cover.buf.subarray(0, 4).toString('ascii'), 'RIFF');
+    assert.equal(cover.buf.subarray(8, 12).toString('ascii'), 'WEBP');
 
     // Delete the cover: next becomes cover, file removed from disk.
     const del = await api(baseUrl, `/api/rooms/${roomId}/photos/0`, { method: 'DELETE', token: mgr });

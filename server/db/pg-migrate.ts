@@ -222,6 +222,13 @@ const FILES: PgMigrationFile[] = [
     name: 'schema-ad.sql',
     ids: ['076'],
   },
+  {
+    // Migration 077 (perf: journal_lines entry index) ships
+    // separately: live ledger holds 001-076, so 077 applies alone.
+    file: 'schema-ae.sql',
+    name: 'schema-ae.sql',
+    ids: ['077'],
+  },
 ];
 
 export async function runPgMigrations(): Promise<string[]> {

@@ -1,6 +1,7 @@
 import { Router, type Request, type Response } from 'express';
 import { getDb, withTransaction } from '../db/database.ts';
 import { requireAuth, requirePermission, type AuthedRequest } from '../middleware/auth.ts';
+import { requireBusinessDayOpen } from '../services/dayLockService.ts';
 import { ChannelError, assertChannelCollected, buildExportIcal, fetchFeedText, generateMonthlySettlement, generatePerReservationSettlement, getChannelById, getChannelOutstanding, importListingFeed, newExportToken, parseIcal, recordPayout, releaseBlockManually, resolveConflict, writeOffVariance } from '../services/channelService.ts';
 import { getBaseCurrency } from '../services/fxService.ts';
 
@@ -408,7 +409,7 @@ channelRouter.get('/channels/settlements/:id', requireAuth, requirePermission('r
   res.json({ settlement, lines, payouts });
 });
 
-channelRouter.post('/channels/settlements/generate', requireAuth, requirePermission('admin.settings'), async (req: AuthedRequest, res) => {
+channelRouter.post('/channels/settlements/generate', requireAuth, requirePermission('admin.settings'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const b = req.body || {};
@@ -431,7 +432,7 @@ channelRouter.post('/channels/settlements/generate', requireAuth, requirePermiss
   }
 });
 
-channelRouter.post('/channels/settlements/:id/payouts', requireAuth, requirePermission('payments.record'), async (req: AuthedRequest, res) => {
+channelRouter.post('/channels/settlements/:id/payouts', requireAuth, requirePermission('payments.record'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const b = req.body || {};
@@ -456,7 +457,7 @@ channelRouter.post('/channels/settlements/:id/payouts', requireAuth, requirePerm
   }
 });
 
-channelRouter.post('/channels/settlements/:id/write-off', requireAuth, requirePermission('admin.settings'), async (req: AuthedRequest, res) => {
+channelRouter.post('/channels/settlements/:id/write-off', requireAuth, requirePermission('admin.settings'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const b = req.body || {};
@@ -509,7 +510,7 @@ channelRouter.get('/channels/bookings/:id/money', requireAuth, requirePermission
 
 // The hard rule (§7.6): a CHANNEL_COLLECTED booking can only be marked
 // collected once the payout is actually recorded. Server-side, 409 until then.
-channelRouter.post('/channels/bookings/:id/collect', requireAuth, requirePermission('reservations.view'), async (req: AuthedRequest, res) => {
+channelRouter.post('/channels/bookings/:id/collect', requireAuth, requirePermission('reservations.view'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   try {

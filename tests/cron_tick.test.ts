@@ -179,7 +179,7 @@ test('3. tick drains push once (mocked sender) and auto-checks-out open attendan
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${rec}` },
       body: JSON.stringify({
-        endpoint: 'https://example.com/ep-cron-rec',
+        endpoint: 'https://fcm.googleapis.com/fcm/send/ep-cron-rec',
         keys: { p256dh: 'p256dh-cron', auth: 'auth-cron' },
         deviceName: 'هاتف الاستقبال',
         deviceType: 'phone'
@@ -226,7 +226,7 @@ test('3. tick drains push once (mocked sender) and auto-checks-out open attendan
     assert.equal(tick.ok, true);
     assert.equal(tick.pushPendingAfter, 0, 'outbox fully drained by the tick');
     assert.equal(sent.length, 1, 'exactly one push sent');
-    assert.equal(sent[0].endpoint, 'https://example.com/ep-cron-rec');
+    assert.equal(sent[0].endpoint, 'https://fcm.googleapis.com/fcm/send/ep-cron-rec');
     assert.equal(tick.properties[0].autoCheckoutClosed, 1, 'open session auto-closed');
 
     const out = (await db

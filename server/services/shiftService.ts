@@ -22,6 +22,33 @@ import { getShiftDrawerFloat } from './settingsService.ts';
 import { emitNotification } from './notificationService.ts';
 import { broadcastEvent } from '../ws.ts';
 import { normalizeStoredKey } from '../db/storage.ts';
+import { assertBusinessDayOpen, assertDayOpen } from './dayLockService.ts';
+
+/**
+ * Counted-cash validation shared by open/close (QA 2026-12-24):
+ * JSON type confusion (null→0, "18000", true→1, [18000]) used to be
+ * coerced by Number() into a plausible count, and there was no
+ * ceiling — a giant close count becomes a giant variance journal at
+ * receive. Same ceiling as the full handover (MAX_COUNTED there).
+ */
+export const MAX_SHIFT_COUNTED = 100_000_000;
+export function assertCountedCash(value: unknown, labelAr: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new AccountingError('INVALID_AMOUNT', `${labelAr} يجب أن يكون رقمًا — لا يقبل النصوص أو القيم الفارغة`, 400);
+  }
+  const counted = roundMoney(value);
+  if (counted < 0) {
+    throw new AccountingError('INVALID_AMOUNT', `${labelAr} يجب أن يكون رقمًا ≥ صفر`, 400);
+  }
+  if (counted > MAX_SHIFT_COUNTED) {
+    throw new AccountingError(
+      'COUNTED_TOO_LARGE',
+      `${labelAr} كبير بشكل غير منطقي (الحد الأقصى ${MAX_SHIFT_COUNTED.toLocaleString('en-US')}) — راجع العدّ`,
+      400
+    );
+  }
+  return counted;
+}
 
 /**
  * Front-desk shifts (migration 033) — the digital envelope.
@@ -289,16 +316,15 @@ export async function openShift(
   db: Db,
   propertyId: number,
   user: AuthUser,
-  input: { shiftName: string; openingCashCounted: number }
+  input: { shiftName: string; openingCashCounted: unknown }
 ): Promise<ShiftRow> {
   const shiftName = String(input.shiftName || '').toUpperCase();
   if (!SHIFT_NAMES.includes(shiftName as (typeof SHIFT_NAMES)[number])) {
     throw new AccountingError('INVALID_SHIFT_NAME', 'اسم الوردية يجب أن يكون MORNING أو EVENING أو NIGHT', 400);
   }
-  const counted = roundMoney(Number(input.openingCashCounted || 0));
-  if (!Number.isFinite(counted) || counted < 0) {
-    throw new AccountingError('INVALID_AMOUNT', 'عدّ الدرج عند الفتح يجب أن يكون رقمًا ≥ صفر', 400);
-  }
+  const counted = assertCountedCash(input.openingCashCounted, 'عدّ الدرج عند الفتح');
+  // Night-audit lock: no new shift inside a closed business day.
+  await assertBusinessDayOpen(db, propertyId);
   const open = await db
     .prepare(`SELECT id FROM fd_shifts WHERE property_id = ? AND status = 'OPEN' LIMIT 1`)
     .get(propertyId) as { id: number } | undefined;
@@ -411,16 +437,13 @@ export async function closeShift(
   propertyId: number,
   user: AuthUser,
   shiftId: number,
-  input: { countedCash: number; ledgerNotes?: string }
+  input: { countedCash: unknown; ledgerNotes?: string }
 ): Promise<{ shift: ShiftRow; envelope: Awaited<ReturnType<typeof buildEnvelope>> }> {
   const shift = await getShiftOrThrow(db, propertyId, shiftId);
   if (shift.status !== 'OPEN') {
     throw new AccountingError('SHIFT_NOT_OPEN', 'هذه الوردية ليست مفتوحة', 409);
   }
-  const counted = roundMoney(Number(input.countedCash));
-  if (!Number.isFinite(counted) || counted < 0) {
-    throw new AccountingError('INVALID_AMOUNT', 'عدّ الدرج عند الإغلاق يجب أن يكون رقمًا ≥ صفر', 400);
-  }
+  const counted = assertCountedCash(input.countedCash, 'عدّ الدرج عند الإغلاق');
   const base = await getBaseCurrency(db, propertyId);
   const fdBoxId = shift.cash_box_id;
   const closedAt = nowSql();
@@ -544,12 +567,17 @@ export async function closeShift(
     );
   }
 
-  await db.prepare(
+  const closeUpd = await db.prepare(
     `UPDATE fd_shifts
      SET status = 'CLOSED', closed_by = ?, closed_at = ?, counted_cash = ?, expected_cash = ?, variance = ?,
          method_breakdown_json = ?, ledger_notes = ?
      WHERE id = ? AND property_id = ? AND status = 'OPEN'`
   ).run(user.id, closedAt, counted, expected, variance, JSON.stringify(breakdown), String(input.ledgerNotes || ''), shift.id, propertyId);
+  // Concurrent double close: exactly one wins; the loser's whole
+  // transaction (snapshot rows included) rolls back on this throw.
+  if (closeUpd.changes !== 1) {
+    throw new AccountingError('SHIFT_NOT_OPEN', 'هذه الوردية ليست مفتوحة — أُغلقت للتو', 409);
+  }
 
   const closed = await withNames(db, await getShiftOrThrow(db, propertyId, shift.id));
   await writeArabicAuditLog(db, {
@@ -889,6 +917,10 @@ export async function receiveShift(
     }
     throw new AccountingError('SHIFT_NOT_CLOSED', 'الوردية ليست مغلقة بعد — أغلقها أولاً قبل الاستلام', 409);
   }
+  // Night-audit lock (QA 2026-12-24): receive approves pending ops,
+  // posts the variance journal and transfers portions — all dated
+  // today. Into a closed day it rewrote the frozen snapshot.
+  await assertBusinessDayOpen(db, propertyId);
   const base = await getBaseCurrency(db, propertyId);
   const variance = roundMoney(Number(shift.variance || 0));
   const varianceReason = String(input.varianceReason || '').trim();
@@ -1240,7 +1272,7 @@ export async function receiveShift(
       : variance > 0
         ? 'RECEIVED_WITH_OVERAGE'
         : 'RECEIVED';
-  await db.prepare(
+  const receiveUpd = await db.prepare(
     `UPDATE fd_shifts
      SET status = ?, received_by = ?, received_at = ?, variance_journal_entry_id = ?, transfer_journal_ids_json = ?,
          drawer_float = ?, ledger_unmatched_count = ?, ledger_notes = ?
@@ -1249,6 +1281,11 @@ export async function receiveShift(
     finalStatus, manager.id, nowSql(), varianceJeId, JSON.stringify(transferJeIds),
     float, ledgerUnmatchedCount, String(input.ledgerNotes ?? shift.ledger_notes ?? ''), shift.id, propertyId
   );
+  // Concurrent double receive: exactly one wins; the loser's
+  // variance journal + transfers roll back with this throw.
+  if (receiveUpd.changes !== 1) {
+    throw new AccountingError('SHIFT_ALREADY_RECEIVED', 'هذه الوردية مستلَمة بالفعل — لا يمكن استلامها مرتين', 409);
+  }
   const receivedShift = await withNames(db, await getShiftOrThrow(db, propertyId, shift.id));
 
   await writeArabicAuditLog(db, {
@@ -1342,6 +1379,10 @@ export async function correctPaymentMethod(
   if (String(payment.status) !== 'PENDING_APPROVAL') {
     throw new AccountingError('PAYMENT_NOT_PENDING', 'لا يمكن تصحيح دفعة معتمدة أو مرفوضة — التصحيح للدفعات المعلقة فقط', 409);
   }
+  // Night-audit lock: re-pointing a closed day's pending payment at
+  // another container rewrites that day's drawer composition.
+  await assertDayOpen(db, propertyId, String(payment.created_at || '').slice(0, 10));
+  await assertBusinessDayOpen(db, propertyId);
   const container = await getContainerOrThrow(db, propertyId, Number(input.containerId));
   await assertContainerCurrency(db, propertyId, container, String(payment.currency || await getBaseCurrency(db, propertyId)));
   const oldMethod = String(payment.payment_method || '');

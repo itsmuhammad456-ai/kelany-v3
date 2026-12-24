@@ -79,12 +79,40 @@ notificationPushRouter.post('/push/subscribe', requireAuth, async (req: AuthedRe
     res.status(400).json({ error: 'VALIDATION_ERROR', message: 'رابط اشتراك الإشعارات غير آمن — أعد تفعيل الإشعارات على هذا الجهاز.' });
     return;
   }
+  // SSRF guard: the server POSTs to this endpoint on every push, so only
+  // real browser push services may be registered — never arbitrary hosts.
+  const host = endpointUrl.hostname.toLowerCase();
+  const pushHosts = ['fcm.googleapis.com', 'android.googleapis.com', 'updates.push.services.mozilla.com'];
+  const pushSuffixes = ['.push.apple.com', '.notify.windows.com', '.push.services.mozilla.com'];
+  if (!pushHosts.includes(host) && !pushSuffixes.some((sfx) => host.endsWith(sfx))) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'رابط اشتراك الإشعارات غير معروف — أعد تفعيل الإشعارات على هذا الجهاز.' });
+    return;
+  }
+  if (String(endpoint).length > 2048 || keys.p256dh.length > 512 || keys.auth.length > 512
+      || String(deviceName || '').length > 120 || String(browser || '').length > 120) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'بيانات اشتراك الإشعارات كبيرة جدًا — أعد تفعيل الإشعارات على هذا الجهاز.' });
+    return;
+  }
   const type = deviceType === 'phone' || deviceType === 'computer' ? deviceType : 'unknown';
   const row = await withTransaction(async () => {
     const db = getDb();
     const existing = await db
       .prepare('SELECT * FROM push_subscriptions WHERE property_id = ? AND endpoint = ?')
       .get(user.propertyId, String(endpoint)) as unknown as PushSubscriptionRow | undefined;
+    // Endpoint takeover guard: reassigning another user's subscription
+    // (shared-browser user switch) requires proving possession of the
+    // subscription keys the browser holds — an endpoint alone is not enough.
+    if (existing && Number(existing.user_id) !== user.id
+        && (existing.p256dh !== keys.p256dh || existing.auth !== keys.auth)) {
+      return { hijack: true } as unknown as PushSubscriptionRow;
+    }
+    // Device flood cap: max 10 subscriptions per user.
+    if (!existing) {
+      const cnt = await db
+        .prepare('SELECT COUNT(*) AS c FROM push_subscriptions WHERE property_id = ? AND user_id = ?')
+        .get(user.propertyId, user.id) as { c: number };
+      if (Number(cnt.c) >= 10) return { flood: true } as unknown as PushSubscriptionRow;
+    }
     if (existing && syncOnly === true) {
       // Self-heal re-register on app open (subscription rotation /
       // user switch on a shared browser): refresh keys + owner +
@@ -122,6 +150,14 @@ notificationPushRouter.post('/push/subscribe', requireAuth, async (req: AuthedRe
       .prepare('SELECT * FROM push_subscriptions WHERE property_id = ? AND endpoint = ?')
       .get(user.propertyId, String(endpoint)) as unknown as PushSubscriptionRow;
   });
+  if ((row as unknown as { hijack?: boolean }).hijack) {
+    res.status(409).json({ error: 'SUBSCRIPTION_OWNED', message: 'هذا الجهاز مسجل لمستخدم آخر — فعّل الإشعارات من الجهاز نفسه بعد تسجيل الدخول.' });
+    return;
+  }
+  if ((row as unknown as { flood?: boolean }).flood) {
+    res.status(429).json({ error: 'DEVICE_LIMIT', message: 'وصلت للحد الأقصى للأجهزة المسجلة (10) — احذف جهازًا قديمًا أولًا.' });
+    return;
+  }
   res.status(201).json({ subscription: sanitizeSubscription(row) });
 });
 

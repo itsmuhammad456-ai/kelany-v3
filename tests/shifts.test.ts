@@ -372,20 +372,22 @@ test('S1 — happy path, bulk receive (planted numbers)', async () => {
 
     // Portions after receive: FD emptied, MAIN topped up.
     assert.equal(await portion(ctx, 'CNT-CB-FB', 'CB-FD'), 0);
-    assert.equal(await portion(ctx, 'CNT-CB-FB', 'CB-MAIN'), 120450);
+    assert.equal(await portion(ctx, 'CNT-CB-FB', 'CB-MAIN'), 120150); // QA 2026-12-24: OPERATIONS expense deducts the ADMIN/MAIN portion, not FD/FB
     assert.equal(await portion(ctx, 'CNT-CB-INSTAPAY', 'CB-FD'), 0);
     assert.equal(await portion(ctx, 'CNT-CB-INSTAPAY', 'CB-MAIN'), 23500);
     assert.equal(await portion(ctx, 'CNT-CB-VODACASH', 'CB-FD'), 0);
     assert.equal(await portion(ctx, 'CNT-CB-VODACASH', 'CB-MAIN'), 11000);
-    // The buffet (FB) portion is untouched by the FD receive.
-    assert.equal(await portion(ctx, 'CNT-CB-FB', 'CB-FB'), 5000);
+    // The buffet (FB) portion is untouched by the FD receive and by
+    // the OPERATIONS expense (QA 2026-12-24 portion fix): seed 5000
+    // + 300 buffet payments, expense came out of MAIN instead.
+    assert.equal(await portion(ctx, 'CNT-CB-FB', 'CB-FB'), 5300);
     assert.equal(await trialBalanced(ctx), true);
 
     // Second receive → 409, nothing changes.
     const recv2 = await receiveShift(ctx, ctx.mgr, shift.id, {});
     assert.equal(recv2.status, 409);
     assert.equal(recv2.json.error, 'SHIFT_ALREADY_RECEIVED');
-    assert.equal(await portion(ctx, 'CNT-CB-FB', 'CB-MAIN'), 120450);
+    assert.equal(await portion(ctx, 'CNT-CB-FB', 'CB-MAIN'), 120150); // QA 2026-12-24: OPERATIONS expense deducts the ADMIN/MAIN portion, not FD/FB
   } finally {
     await close();
   }
@@ -445,8 +447,8 @@ test('S2 — shortage (pocketed cash): variance JE, transfer of counted only', a
 
     // Transfer is the COUNTED cash only; the 500 never reaches MAIN.
     assert.equal(await portion(ctx, 'CNT-CB-FB', 'CB-FD'), 0);
-    assert.equal(await portion(ctx, 'CNT-CB-FB', 'CB-MAIN'), 119950);
-    assert.equal(await portion(ctx, 'CNT-CB-FB', 'CB-FB'), 5000);
+    assert.equal(await portion(ctx, 'CNT-CB-FB', 'CB-MAIN'), 119650); // QA 2026-12-24: see S1 expense-portion fix
+    assert.equal(await portion(ctx, 'CNT-CB-FB', 'CB-FB'), 5300); // QA 2026-12-24 portion fix, see S1
     assert.equal(await trialBalanced(ctx), true);
     // CASH_SHORTAGE notification fired (entity_id is a TEXT column —
     // bind the id as a string or SQLite never matches it).

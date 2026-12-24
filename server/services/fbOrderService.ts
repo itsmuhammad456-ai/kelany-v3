@@ -17,6 +17,7 @@ import { getBaseCurrency, getStoredRate } from './fxService.ts';
 import { recordStockMovement } from './inventoryService.ts';
 import { applyContainerDelta, assertContainerCurrency, getBoxIdByDepartment, resolveCashTarget, type ResolvedCashTarget } from './cashContainerService.ts';
 import { broadcastEvent } from '../ws.ts';
+import { assertBusinessDayOpen } from './dayLockService.ts';
 
 
 export type FbOrderUser = AuthUser;
@@ -276,6 +277,10 @@ export async function createFbOrder(
   user: FbOrderUser,
   body: Record<string, unknown>
 ): Promise<{ statusCode: number; body: { orderId: number; orderNumber: string; totalAmount: number; totalCost: number; journalEntryId: number | null; lossWarning: boolean } }> {
+  // Night-audit lock (QA 2026-12-24): no buffet order may be created
+  // into a closed business day — route, repeat and discount-approval
+  // execution all pass through here.
+  await assertBusinessDayOpen(db, pid);
   const b = body as Record<string, any>;
   const { orderType, bookingId, stayId, customerName, cashBoxId, containerId, items, discountAmount, applyTax, staffEmployeeId, payMode, creditCustomerId } = b;
   if (!Array.isArray(items) || items.length === 0) {

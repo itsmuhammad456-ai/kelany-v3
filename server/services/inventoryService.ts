@@ -36,15 +36,61 @@ export async function recordStockMovement(
     postAccounting?: boolean;
   }
 ) {
+  // QA 2026-12-24 adversarial validation: garbage type, sign-flipped
+  // quantities (RECEIPT -100 used to ADD 100), negative/huge costs and
+  // forged warehouse/supplier ids all moved real stock before.
+  const MOVEMENT_TYPES = ['RECEIPT', 'ISSUE', 'TRANSFER_OUT', 'TRANSFER_IN', 'ADJUSTMENT', 'WASTE', 'POS_DEDUCTION', 'RETURN_SUPPLIER'];
+  if (!MOVEMENT_TYPES.includes(params.movementType)) {
+    throw new InventoryError('INVALID_MOVEMENT_TYPE', 'نوع حركة المخزون غير صحيح');
+  }
+  if (!Number.isFinite(params.quantity)) {
+    throw new InventoryError('INVALID_QTY', 'كمية الحركة يجب أن تكون رقمًا صحيحًا');
+  }
   const qty = roundMoney(params.quantity);
   if (qty === 0) throw new InventoryError('INVALID_QTY', 'كمية الحركة لا يمكن أن تكون صفرًا');
+  // Only ADJUSTMENT is signed; every other movement takes a positive
+  // quantity and its direction comes from the type alone.
+  if (params.movementType !== 'ADJUSTMENT' && qty < 0) {
+    throw new InventoryError('INVALID_QTY', 'كمية الحركة يجب أن تكون أكبر من صفر — الاتجاه يحدده نوع الحركة');
+  }
+  if (Math.abs(qty) > 1_000_000) {
+    throw new InventoryError('INVALID_QTY', 'كمية الحركة أكبر من الحد الأقصى المسموح (1,000,000) — راجع الرقم');
+  }
+  if (params.unitCost !== undefined && (!Number.isFinite(params.unitCost) || params.unitCost < 0 || params.unitCost > 10_000_000)) {
+    throw new InventoryError('INVALID_COST', 'سعر الوحدة يجب أن يكون رقمًا بين صفر و 10,000,000');
+  }
+  if (params.expiryDate && !/^\d{4}-\d{2}-\d{2}$/.test(String(params.expiryDate))) {
+    throw new InventoryError('INVALID_EXPIRY', 'تاريخ الصلاحية يجب أن يكون بصيغة YYYY-MM-DD');
+  }
+  const warehouse = (await db
+    .prepare('SELECT id FROM warehouses WHERE id = ? AND property_id = ?')
+    .get(params.warehouseId, params.propertyId)) as { id: number } | undefined;
+  if (!warehouse) throw new InventoryError('WAREHOUSE_NOT_FOUND', 'المخزن المختار غير موجود — حدّث الصفحة واختر مخزنًا تاني', 404);
+  if (params.targetWarehouseId) {
+    if (Number(params.targetWarehouseId) === Number(params.warehouseId)) {
+      throw new InventoryError('SAME_WAREHOUSE', 'لا يمكن التحويل من مخزن إلى نفسه');
+    }
+    const target = (await db
+      .prepare('SELECT id FROM warehouses WHERE id = ? AND property_id = ?')
+      .get(params.targetWarehouseId, params.propertyId)) as { id: number } | undefined;
+    if (!target) throw new InventoryError('WAREHOUSE_NOT_FOUND', 'المخزن المستهدف غير موجود', 404);
+  }
+  if (params.supplierId) {
+    const supplier = (await db
+      .prepare('SELECT id FROM suppliers WHERE id = ? AND property_id = ?')
+      .get(params.supplierId, params.propertyId)) as { id: number } | undefined;
+    if (!supplier) throw new InventoryError('SUPPLIER_NOT_FOUND', 'المورد المختار غير موجود', 404);
+  }
 
   const item = (await db
     .prepare('SELECT * FROM inventory_items WHERE id = ? AND property_id = ?')
     .get(params.itemId, params.propertyId)) as
-    | { id: number; sku: string; name_ar: string; avg_cost: number; reorder_level: number }
+    | { id: number; sku: string; name_ar: string; avg_cost: number; reorder_level: number; is_active: boolean | number }
     | undefined;
   if (!item) throw new InventoryError('ITEM_NOT_FOUND', 'الصنف غير موجود في المخزون', 404);
+  if (!(item.is_active === true || Number(item.is_active) === 1)) {
+    throw new InventoryError('ITEM_INACTIVE', `الصنف «${item.name_ar}» غير مفعّل — فعّله أولًا قبل أي حركة مخزنية`, 409);
+  }
 
   const prop = (await db
     .prepare('SELECT allow_negative_stock FROM properties WHERE id = ?')
@@ -71,7 +117,7 @@ export async function recordStockMovement(
     );
   }
 
-  const effectiveUnitCost = params.unitCost !== undefined && params.unitCost > 0 ? roundMoney(params.unitCost) : roundMoney(currentAvgCost);
+  const effectiveUnitCost = params.unitCost !== undefined ? roundMoney(params.unitCost) : roundMoney(currentAvgCost);
   const totalCost = roundMoney(absQty * effectiveUnitCost);
 
   let newAvgCost = currentAvgCost;
@@ -83,16 +129,28 @@ export async function recordStockMovement(
 
   if (bal) {
     const now = new Date().toISOString();
-    await db.prepare("UPDATE stock_balances SET quantity = ?, avg_cost = ?, updated_at = ? WHERE id = ?").run(
-      newQty,
-      newAvgCost,
-      now,
-      bal.id
-    );
+    // Compare-and-swap on the quantity we read: on Postgres two
+    // concurrent issues can both pass the negative-stock check from
+    // the same snapshot; the loser's UPDATE matches 0 rows and the
+    // whole movement aborts instead of driving stock negative.
+    const upd = await db.prepare(
+      'UPDATE stock_balances SET quantity = ?, avg_cost = ?, updated_at = ? WHERE id = ? AND quantity = ?'
+    ).run(newQty, newAvgCost, now, bal.id, currentQty);
+    if (upd.changes !== 1) {
+      throw new InventoryError('STOCK_CHANGED_CONCURRENTLY', `تغيّر رصيد «${item.name_ar}» أثناء الحركة — حدّث الصفحة وحاول تاني`, 409);
+    }
   } else {
-    await db.prepare(
-      'INSERT INTO stock_balances (property_id, warehouse_id, item_id, quantity, avg_cost) VALUES (?, ?, ?, ?, ?)'
-    ).run(params.propertyId, params.warehouseId, params.itemId, newQty, newAvgCost);
+    try {
+      await db.prepare(
+        'INSERT INTO stock_balances (property_id, warehouse_id, item_id, quantity, avg_cost) VALUES (?, ?, ?, ?, ?)'
+      ).run(params.propertyId, params.warehouseId, params.itemId, newQty, newAvgCost);
+    } catch (err) {
+      const code = (err as { code?: string }).code || '';
+      if (code === '23505' || String((err as Error).message || '').includes('UNIQUE')) {
+        throw new InventoryError('STOCK_CHANGED_CONCURRENTLY', `تغيّر رصيد «${item.name_ar}» أثناء الحركة — حدّث الصفحة وحاول تاني`, 409);
+      }
+      throw err;
+    }
   }
 
   if (isInbound && params.batchNumber) {

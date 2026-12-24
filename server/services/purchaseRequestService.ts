@@ -5,10 +5,25 @@ import { emitNotification } from './notificationService.ts';
 import { getAccountIdByRole, nextSequenceNumber, postJournalEntry } from './accountingService.ts';
 import { InventoryError, evaluateLowStock, recordStockMovement } from './inventoryService.ts';
 import { createApprovalRequest } from './approvalService.ts';
-import { getReceiptThreshold, nextVoucherNumber } from './expenseService.ts';
-import { getContainerOrThrow, resolvePortionBoxId } from './cashContainerService.ts';
+import { getReceiptThreshold, nextVoucherNumber, resolveExpenseBoxId } from './expenseService.ts';
+import { getContainerOrThrow } from './cashContainerService.ts';
 import { getBaseCurrency } from './fxService.ts';
 import { broadcastEvent } from '../ws.ts';
+import { getStoredObject, normalizeStoredKey } from '../db/storage.ts';
+
+/** QA 2026-12-24: a receiptPath string alone is not evidence — the
+ * object must actually exist in the expense-receipts bucket (it is
+ * only created by the authenticated upload endpoint). */
+export async function receiptEvidenceExists(receiptPath: string | null): Promise<boolean> {
+  if (!receiptPath) return false;
+  const key = normalizeStoredKey(receiptPath);
+  if (!key || !key.startsWith('expense-receipts/')) return false;
+  try {
+    return (await getStoredObject(key)) !== null;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * طلبات الشراء (migration 066): REQUESTED → APPROVED/REJECTED →
@@ -86,8 +101,8 @@ export async function createPurchaseRequest(
   for (const l of input.lines) {
     const qty = roundMoney(Number(l.quantity));
     const cost = roundMoney(Number(l.unitCost));
-    if (!Number.isFinite(qty) || qty <= 0) throw new InventoryError('INVALID_QTY', 'كمية كل صنف يجب أن تكون أكبر من صفر');
-    if (!Number.isFinite(cost) || cost < 0) throw new InventoryError('INVALID_COST', 'السعر التقديري لا يمكن أن يكون سالبًا');
+    if (!Number.isFinite(qty) || qty <= 0 || qty > 1_000_000) throw new InventoryError('INVALID_QTY', 'كمية كل صنف يجب أن تكون أكبر من صفر وبحد أقصى 1,000,000');
+    if (!Number.isFinite(cost) || cost < 0 || cost > 10_000_000) throw new InventoryError('INVALID_COST', 'السعر التقديري يجب أن يكون بين صفر و 10,000,000');
     const item = (await db
       .prepare('SELECT id, name_ar FROM inventory_items WHERE id = ? AND property_id = ? AND is_active = true')
       .get(Number(l.itemId), pid)) as { id: number; name_ar: string } | undefined;
@@ -104,8 +119,17 @@ export async function createPurchaseRequest(
     lineTotal: v.total
   }));
   const total = roundMoney(lines.reduce((s, l) => s + l.lineTotal, 0));
+  if (!Number.isFinite(total) || total > 100_000_000) {
+    throw new InventoryError('TOTAL_TOO_LARGE', 'إجمالي طلب الشراء أكبر من الحد الأقصى (100,000,000) — راجع الكميات والأسعار أو قسّم الطلب');
+  }
   const poNumber = await nextSequenceNumber(db, 'purchase_orders', 'po_number', 'PO', pid);
   const expected = String(input.expectedDate || '').trim();
+  if (expected) {
+    const d = new Date(`${expected}T00:00:00Z`);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(expected) || Number.isNaN(d.getTime()) || d.toISOString().slice(0, 10) !== expected) {
+      throw new InventoryError('INVALID_DATE', 'تاريخ الاستلام المتوقع غير صحيح — الصيغة YYYY-MM-DD');
+    }
+  }
   const ins = await db
     .prepare(
       `INSERT INTO purchase_orders (property_id, po_number, supplier_id, warehouse_id, order_date, expected_date, status, subtotal, total_amount, notes, created_by)
@@ -182,9 +206,13 @@ export async function decidePurchaseRequest(
     );
   }
   const status = approve ? 'APPROVED' : 'REJECTED';
-  await db
-    .prepare('UPDATE purchase_orders SET status = ?, approved_by = ?, rejection_reason = ?, decided_at = ? WHERE id = ?')
+  // CAS on REQUESTED: two concurrent decisions (Postgres) cannot both land.
+  const decided = await db
+    .prepare("UPDATE purchase_orders SET status = ?, approved_by = ?, rejection_reason = ?, decided_at = ? WHERE id = ? AND status = 'REQUESTED'")
     .run(status, user.id, approve ? '' : String(reason).trim(), new Date().toISOString(), po.id);
+  if (decided.changes !== 1) {
+    throw new InventoryError('PO_NOT_PENDING', `طلب الشراء ${po.po_number} تم البت فيه بالفعل — حدّث الصفحة`, 409);
+  }
   await writeArabicAuditLog(db, {
     propertyId: pid, userId: user.id, username: user.username,
     action: self ? (approve ? 'SELF_APPROVAL_BY_SYSTEM_ADMIN' : 'SELF_REJECTION_BY_SYSTEM_ADMIN') : approve ? 'PURCHASE_REQUEST_APPROVED' : 'PURCHASE_REQUEST_REJECTED',
@@ -227,9 +255,12 @@ export async function cancelPurchaseRequest(db: Db, user: AuthUser, poId: number
   if (Number(po.created_by) !== user.id && !isManager) {
     throw new InventoryError('FORBIDDEN', 'إلغاء طلب الشراء لصاحبه أو المدير فقط', 403);
   }
-  await db
-    .prepare("UPDATE purchase_orders SET status = 'CANCELLED', rejection_reason = ?, decided_at = ? WHERE id = ?")
+  const cancelled = await db
+    .prepare("UPDATE purchase_orders SET status = 'CANCELLED', rejection_reason = ?, decided_at = ? WHERE id = ? AND status = 'REQUESTED'")
     .run(String(reason || '').trim(), new Date().toISOString(), po.id);
+  if (cancelled.changes !== 1) {
+    throw new InventoryError('PO_NOT_CANCELLABLE', 'طلب الشراء لم يعد بانتظار الاعتماد — حدّث الصفحة', 409);
+  }
   await writeArabicAuditLog(db, {
     propertyId: pid, userId: user.id, username: user.username,
     action: 'PURCHASE_REQUEST_CANCELLED', entityType: 'PURCHASE_ORDER', entityId: po.id,
@@ -252,6 +283,10 @@ export async function receivePurchaseOrder(
   }
 ) {
   const pid = user.propertyId;
+  // Row-lock the PO inside the caller's transaction (a no-op UPDATE
+  // takes the row lock on Postgres; SQLite serialises writers), so
+  // two concurrent receives cannot both read the same remaining qty.
+  await db.prepare('UPDATE purchase_orders SET status = status WHERE id = ? AND property_id = ?').run(poId, pid);
   const po = await getPo(db, pid, poId);
   if (po.status === 'REQUESTED') {
     throw new InventoryError('PO_NOT_APPROVED', `طلب الشراء ${po.po_number} ما زال بانتظار الاعتماد — الاستلام بعد الاعتماد فقط`, 409);
@@ -297,7 +332,18 @@ export async function receivePurchaseOrder(
     const unitCost = r.unitCost !== undefined && r.unitCost !== null && String(r.unitCost) !== ''
       ? roundMoney(Number(r.unitCost))
       : roundMoney(Number(line.unit_cost));
-    if (!Number.isFinite(unitCost) || unitCost < 0) throw new InventoryError('INVALID_COST', `سعر استلام «${line.item_name_ar}» لا يمكن أن يكون سالبًا`);
+    if (!Number.isFinite(unitCost) || unitCost < 0 || unitCost > 10_000_000) throw new InventoryError('INVALID_COST', `سعر استلام «${line.item_name_ar}» يجب أن يكون بين صفر و 10,000,000`);
+    // QA 2026-12-24: the approved price is the ceiling. A receiver
+    // (inventory.operate only) cannot inflate the payable above what
+    // was approved; only an approver-role user may receive dearer.
+    const approvedCost = roundMoney(Number(line.unit_cost));
+    if (unitCost > approvedCost && !user.permissions.includes('inventory.approve_purchase')) {
+      throw new InventoryError(
+        'RECEIVE_PRICE_ABOVE_APPROVED',
+        `سعر استلام «${line.item_name_ar}» (${unitCost}) أعلى من السعر المعتمد في الطلب (${approvedCost}) — الاستلام بسعر أعلى يحتاج مديرًا بصلاحية اعتماد الشراء`,
+        409
+      );
+    }
     plan.push({ line, quantity: qty, unitCost });
   }
   const totalReceived = roundMoney(plan.reduce((s, p) => s + p.quantity * p.unitCost, 0));
@@ -311,13 +357,16 @@ export async function receivePurchaseOrder(
   if (containerId > 0) {
     if (totalReceived <= 0) throw new InventoryError('INVALID_AMOUNT', 'إجمالي الاستلام صفر — لا يوجد مبلغ لسداد المورد');
     container = await getContainerOrThrow(db, pid, containerId);
+    if (Number(container.is_active) !== 1) {
+      throw new InventoryError('CONTAINER_INACTIVE', `الحاوية ${container.name_ar} غير مفعلة — اختر حاوية مفعلة لسداد المورد`, 409);
+    }
     const base = await getBaseCurrency(db, pid);
     if (String(container.currency || '').toUpperCase() !== base.toUpperCase()) {
       throw new InventoryError('CURRENCY_MISMATCH', `سداد المورد بالعملة الأساسية فقط (${base}) — الحاوية المختارة بعملة ${container.currency}`, 409);
     }
     const threshold = await getReceiptThreshold(db, pid);
-    if (threshold !== null && totalReceived >= threshold && !receiptPath) {
-      throw new InventoryError('RECEIPT_REQUIRED', `المبلغ ${totalReceived} يساوي أو يتجاوز حد الإيصال (${threshold}) — إرفاق صورة إيصال المورد إلزامي`, 409);
+    if (threshold !== null && totalReceived >= threshold && !(await receiptEvidenceExists(receiptPath))) {
+      throw new InventoryError('RECEIPT_REQUIRED', `المبلغ ${totalReceived} يساوي أو يتجاوز حد الإيصال (${threshold}) — إرفاق صورة إيصال المورد إلزامي (ارفع الصورة أولًا ثم استلم)`, 409);
     }
     if (!receiptPath && (!noReceiptReason || noReceiptReason.length < 10)) {
       throw new InventoryError('NO_RECEIPT_REASON_REQUIRED', 'بدون إيصال مورد يجب كتابة سبب واضح (10 أحرف على الأقل) قبل الاستلام والسداد');
@@ -338,9 +387,12 @@ export async function receivePurchaseOrder(
       user,
       postAccounting: false
     });
-    await db
-      .prepare('UPDATE purchase_order_lines SET received_qty = received_qty + ? WHERE id = ?')
-      .run(p.quantity, p.line.id);
+    const lineUpd = await db
+      .prepare('UPDATE purchase_order_lines SET received_qty = received_qty + ? WHERE id = ? AND received_qty = ?')
+      .run(p.quantity, p.line.id, Number(p.line.received_qty || 0));
+    if (lineUpd.changes !== 1) {
+      throw new InventoryError('RECEIVE_CHANGED_CONCURRENTLY', `تغيّرت كمية استلام «${p.line.item_name_ar}» أثناء الاستلام — حدّث الصفحة وحاول تاني`, 409);
+    }
   }
 
   const je = totalReceived > 0 ? await postJournalEntry(db, {
@@ -412,7 +464,7 @@ export async function receivePurchaseOrder(
         receiptPath, noReceiptReason, user.id, po.id, invoiceId
       );
     expenseId = Number(expIns.lastInsertRowid);
-    const boxId = await resolvePortionBoxId(db, pid, container, null);
+    const boxId = await resolveExpenseBoxId(db, pid, container, 'OPERATIONS');
     const approval = await createApprovalRequest(db, {
       propertyId: pid,
       operationType: 'EXPENSE_PAYMENT',

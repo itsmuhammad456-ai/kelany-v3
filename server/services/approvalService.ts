@@ -27,7 +27,7 @@ import {
   rejectWithdrawal
 } from './profitDistributionService.ts';
 import { getBaseCurrency } from './fxService.ts';
-import { assertDayOpen } from './dayLockService.ts';
+import { assertBusinessDayOpen, assertDayOpen } from './dayLockService.ts';
 import { broadcastEvent } from '../ws.ts';
 
 export class ApprovalError extends Error {
@@ -277,12 +277,33 @@ export async function decideApprovalRequest(
   // frozen snapshot — refused. Rejecting stays open (cleaning the
   // pending list), and reversing an approved operation stays open
   // (that is the correction path for closed days).
-  if (params.decision === 'APPROVED' && (reqRow.entity_type === 'PAYMENT' || reqRow.entity_type === 'EXPENSE')) {
-    const entityDate =
-      reqRow.entity_type === 'PAYMENT'
-        ? ((await db.prepare('SELECT date(created_at) AS d FROM payments WHERE id = ? AND property_id = ?').get(Number(reqRow.entity_id), params.propertyId)) as { d: string } | undefined)?.d
-        : ((await db.prepare('SELECT expense_date AS d FROM expenses WHERE id = ? AND property_id = ?').get(Number(reqRow.entity_id), params.propertyId)) as { d: string } | undefined)?.d;
-    if (entityDate) await assertDayOpen(db, params.propertyId, String(entityDate).slice(0, 10));
+  //
+  // QA 2026-12-24: the lock covered ONLY payment/expense approvals.
+  // Manual journals, currency exchange, guest-credit refunds, partner
+  // withdrawals, rate/discount overrides, payroll, profit
+  // distribution, invoice voids… all executed straight into a closed
+  // day. Approval execution is dated the execution day, so every
+  // money/revenue approval now requires the business day to be open,
+  // plus the entity's own business date where it has one. Exempt:
+  // LEAVE_REQUEST (no money), SALARY_ADVANCE (approval moves no
+  // money — disbursement is guarded at payout), JOURNAL_REVERSAL
+  // (the correction path itself).
+  if (params.decision === 'APPROVED') {
+    const exempt = ['LEAVE_REQUEST', 'SALARY_ADVANCE', 'JOURNAL_REVERSAL'].includes(reqRow.operation_type);
+    if (!exempt) await assertBusinessDayOpen(db, params.propertyId);
+    if (reqRow.entity_type === 'PAYMENT' || reqRow.entity_type === 'EXPENSE') {
+      const entityDate =
+        reqRow.entity_type === 'PAYMENT'
+          ? ((await db.prepare('SELECT date(created_at) AS d FROM payments WHERE id = ? AND property_id = ?').get(Number(reqRow.entity_id), params.propertyId)) as { d: string } | undefined)?.d
+          : ((await db.prepare('SELECT expense_date AS d FROM expenses WHERE id = ? AND property_id = ?').get(Number(reqRow.entity_id), params.propertyId)) as { d: string } | undefined)?.d;
+      if (entityDate) await assertDayOpen(db, params.propertyId, String(entityDate).slice(0, 10));
+    }
+    if (reqRow.operation_type === 'MANUAL_JOURNAL') {
+      const je = (await db
+        .prepare('SELECT entry_date AS d FROM journal_entries WHERE id = ? AND property_id = ?')
+        .get(Number(reqRow.entity_id), params.propertyId)) as { d: string } | undefined;
+      if (je?.d) await assertDayOpen(db, params.propertyId, String(je.d).slice(0, 10));
+    }
   }
 
   if (params.decision === 'REJECTED') {

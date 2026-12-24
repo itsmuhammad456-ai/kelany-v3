@@ -31,9 +31,16 @@ import {
   getReceiptThreshold,
   getReceptionistCap,
   nextVoucherNumber,
+  resolveExpenseBoxId,
   type ExpenseRow
 } from '../services/expenseService.ts';
-import { getContainerOrThrow, resolvePortionBoxId } from '../services/cashContainerService.ts';
+import { receiptEvidenceExists } from '../services/purchaseRequestService.ts';
+
+/** Server-side POS ceiling — mirrors src/lib/expensePos POS_MAX_AMOUNT.
+ * QA 2026-12-24: the cap lived only in the client, so a direct API
+ * call recorded a 1e12 pending expense. */
+export const EXPENSE_MAX_AMOUNT = 9_999_999.99;
+import { getContainerOrThrow } from '../services/cashContainerService.ts';
 import { getBaseCurrency } from '../services/fxService.ts';
 import { broadcastEvent } from '../ws.ts';
 
@@ -181,12 +188,25 @@ async function insertExpenseRecord(
   if (category.section !== input.section) {
     throw new AccountingError('CATEGORY_SECTION_MISMATCH', `الفئة ${category.name_ar} لا تنتمي إلى قسم ${input.section}`, 400);
   }
-  const amount = roundMoney(input.amount);
-  if (!Number.isFinite(amount) || amount <= 0) {
+  if (!Number.isFinite(input.amount) || input.amount <= 0) {
     throw new AccountingError('INVALID_AMOUNT', 'مبلغ المصروف يجب أن يكون رقمًا أكبر من صفر', 400);
+  }
+  // Money is piastre-exact: sub-piastre fractions are refused, never
+  // silently rounded into a different amount (10.999 -> 11.00).
+  if (Math.abs(input.amount * 100 - Math.round(input.amount * 100)) > 1e-6) {
+    throw new AccountingError('INVALID_AMOUNT', 'مبلغ المصروف يجب أن يكون بالقرش بالضبط (خانتان عشريتان كحد أقصى)', 400);
+  }
+  const amount = roundMoney(input.amount);
+  if (amount <= 0 || amount > EXPENSE_MAX_AMOUNT) {
+    throw new AccountingError('INVALID_AMOUNT', `مبلغ المصروف يجب أن يكون أكبر من صفر وبحد أقصى ${EXPENSE_MAX_AMOUNT.toLocaleString('en-US')} — راجع الرقم`, 400);
   }
   if (!isValidDate(input.date)) {
     throw new AccountingError('INVALID_DATE', 'تاريخ المصروف غير صحيح — الصيغة YYYY-MM-DD', 400);
+  }
+  // A paid expense cannot be dated in the future. Template-generated
+  // fixed drafts are the one exception (they stay pending).
+  if (!input.generatedFromTemplateId && input.date > formatDateISO()) {
+    throw new AccountingError('EXPENSE_DATE_FUTURE', 'تاريخ المصروف في المستقبل — المصروف المدفوع لا يُسجَّل بتاريخ لاحق', 400);
   }
   // Night-audit lock (migration 071): no expense may be backdated
   // into a closed day.
@@ -195,7 +215,13 @@ async function insertExpenseRecord(
   if (!payee) {
     throw new AccountingError('PAYEE_REQUIRED', 'اسم المستفيد (الجهة المدفوع لها) مطلوب', 400);
   }
+  if (payee.length > 200 || String(input.notes || '').length > 1000) {
+    throw new AccountingError('VALIDATION_ERROR', 'اسم المستفيد بحد أقصى 200 حرف والملاحظات 1000 حرف', 400);
+  }
   const container = await getContainerOrThrow(db, propertyId, input.containerId);
+  if (Number(container.is_active) !== 1) {
+    throw new AccountingError('CONTAINER_INACTIVE', `الحاوية ${container.name_ar} غير مفعلة — اختر حاوية مفعلة`, 409);
+  }
   if (String(container.currency || '').toUpperCase() !== base.toUpperCase()) {
     throw new AccountingError(
       'CURRENCY_MISMATCH',
@@ -222,10 +248,12 @@ async function insertExpenseRecord(
   const receiptPath = input.receiptPath ? String(input.receiptPath).trim() : null;
   const noReceiptReason = input.noReceiptReason ? String(input.noReceiptReason).trim() : null;
   const threshold = await getReceiptThreshold(db, propertyId);
-  if (threshold !== null && amount >= threshold && !receiptPath && !input.skipReceiptThreshold) {
+  // QA 2026-12-24: a forged receiptPath string satisfied the hard
+  // block — the uploaded object must actually exist in storage.
+  if (threshold !== null && amount >= threshold && !input.skipReceiptThreshold && !(await receiptEvidenceExists(receiptPath))) {
     throw new AccountingError(
       'RECEIPT_REQUIRED',
-      `المبلغ ${amount} ${base} يساوي أو يتجاوز حد الإيصال (${threshold} ${base}) — إرفاق صورة الإيصال إلزامي`,
+      `المبلغ ${amount} ${base} يساوي أو يتجاوز حد الإيصال (${threshold} ${base}) — إرفاق صورة الإيصال إلزامي (ارفع الصورة أولًا ثم سجّل)`,
       409
     );
   }
@@ -277,7 +305,7 @@ async function createExpenseApproval(
   categoryNameAr: string
 ): Promise<number> {
   const container = await getContainerOrThrow(db, propertyId, expense.container_id);
-  const boxId = await resolvePortionBoxId(db, propertyId, container, null);
+  const boxId = await resolveExpenseBoxId(db, propertyId, container, expense.section);
   const category = await getCategoryOrThrow(db, propertyId, expense.category_id);
   const approval = await createApprovalRequest(db, {
     propertyId,
@@ -533,9 +561,13 @@ expenseRouter.get('/expenses/templates', requireAuth, requirePermission('expense
 async function validateTemplateInput(db: Db, pid: number, b: Record<string, unknown>) {
   const categoryId = Number(b.categoryId);
   const category = await getCategoryOrThrow(db, pid, categoryId);
-  const amount = roundMoney(Number(b.amount));
-  if (!Number.isFinite(amount) || amount <= 0) {
-    throw new AccountingError('INVALID_AMOUNT', 'مبلغ القالب يجب أن يكون رقمًا أكبر من صفر', 400);
+  const rawAmount = Number(b.amount);
+  if (!Number.isFinite(rawAmount) || rawAmount <= 0 || Math.abs(rawAmount * 100 - Math.round(rawAmount * 100)) > 1e-6) {
+    throw new AccountingError('INVALID_AMOUNT', 'مبلغ القالب يجب أن يكون رقمًا أكبر من صفر وبالقرش بالضبط', 400);
+  }
+  const amount = roundMoney(rawAmount);
+  if (amount > EXPENSE_MAX_AMOUNT) {
+    throw new AccountingError('INVALID_AMOUNT', `مبلغ القالب أكبر من الحد الأقصى للمصروف الواحد (${EXPENSE_MAX_AMOUNT.toLocaleString('en-US')})`, 400);
   }
   const day = Number(b.day_of_month ?? b.dayOfMonth);
   if (!Number.isInteger(day) || day < 1 || day > 31) {

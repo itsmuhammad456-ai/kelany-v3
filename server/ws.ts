@@ -72,6 +72,21 @@ export function setupWebSocket(server: Server): WebSocketServer {
   return wss;
 }
 
+/** Money-bearing keys never ride the property-wide socket: every
+ * authenticated role (buffet, housekeeping…) receives refresh events,
+ * so amounts/fees/costs/variances are stripped server-side. Clients
+ * refetch through their permission-scoped APIs. */
+const SENSITIVE_KEY = /(amount|fee|cost|variance|balance|price|salary|total|remaining|revenue|profit|due|paid)/i;
+export function sanitizeBroadcastPayload(payload: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(payload || {})) {
+    if (SENSITIVE_KEY.test(k)) continue;
+    out[k] = v && typeof v === 'object' && !Array.isArray(v)
+      ? sanitizeBroadcastPayload(v as Record<string, unknown>) : v;
+  }
+  return out;
+}
+
 export function broadcastEvent(
   propertyId: number,
   eventType: string,
@@ -84,7 +99,7 @@ export function broadcastEvent(
   const message = JSON.stringify({
     type: eventType,
     propertyId,
-    payload,
+    payload: sanitizeBroadcastPayload(payload),
     timestamp: new Date().toISOString()
   });
 

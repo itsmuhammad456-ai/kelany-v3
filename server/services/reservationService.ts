@@ -8,6 +8,7 @@ import { computeChannelMoney, findBlockingBlock, getChannelById, getChannelNight
 import { getActiveCurrencies, getBaseCurrency, getHalfDayPercent, getSetting, halfDayAmount, storedRateOrNull, sumInBaseCurrency } from './fxService.ts';
 import { getBookingPolicy, getExtraBedPrice, getTaxPolicy, getTentativeHoldSettings } from './settingsService.ts';
 import { listSeasonalRules, priceSeasonalNights, type SeasonalPricing } from './seasonalRateService.ts';
+import { openOutOfOrderTicket } from './maintenanceService.ts';
 import { broadcastEvent } from '../ws.ts';
 import { enqueueWhatsAppSafe } from './whatsappQueueService.ts';
 import { ensureReviewInvitesAfterCheckout } from './guestReviewService.ts';
@@ -2675,6 +2676,85 @@ async function updateStayCore(db: Db, params: StayUpdateInput) {
       params.fxRate ?? 1
     );
   }
+
+  // Seasonal stay resized (extend/shorten/shift, same room & plan, no
+  // explicit price): nights that were already sold keep their FROZEN
+  // per-night rate from seasonal_breakdown_json — the stored
+  // nightly_rate is only their average, and repricing every night at
+  // that average over/under-charges (6120/3nt extended one standard
+  // night billed 2040x4 instead of 6120+1800). Nights outside the
+  // original range are a new sale and price at today's rules. The
+  // breakdown trail is rewritten to match the new subtotal exactly.
+  let seasonalTrailDirty =
+    params.forceReprice === true ||
+    targetRoomId !== stay.room_id ||
+    targetRatePlanId !== stay.rate_plan_id ||
+    params.newNightlyRateOverride !== undefined;
+  const frozenJson = (stay as unknown as { seasonal_breakdown_json?: string | null }).seasonal_breakdown_json;
+  if (
+    !seasonalTrailDirty &&
+    frozenJson &&
+    (targetIn !== stay.check_in_date || targetOut !== stay.check_out_date)
+  ) {
+    try {
+      const frozen = JSON.parse(frozenJson) as SeasonalPricing;
+      const frozenByDate = new Map(frozen.nights.map((n) => [n.date, n]));
+      const current = await calculateStayPricing(
+        db, params.propertyId, targetRoomId, targetRatePlanId, targetIn, targetOut,
+        undefined, Boolean(stay.tax_exempt), params.fxRate ?? 1
+      );
+      const currentByDate = new Map(current.seasonal.nights.map((n) => [n.date, n]));
+      const nightsCount = diffDaysISO(targetIn, targetOut);
+      const nights: SeasonalPricing['nights'] = [];
+      for (let i = 0; i < nightsCount; i++) {
+        const date = addDaysISO(targetIn, i);
+        const kept = date >= stay.check_in_date && date < stay.check_out_date ? frozenByDate.get(date) : undefined;
+        if (kept) { nights.push(kept); continue; }
+        const cur = currentByDate.get(date);
+        nights.push(cur ?? {
+          date, baseRate: current.nightlyRate, rate: current.nightlyRate, adjustmentAmount: 0,
+          ruleId: null, ruleNameAr: null, adjustmentType: null, adjustmentValue: null, clamped: false
+        });
+      }
+      const subtotal = roundMoney(nights.reduce((sum, n) => sum + n.rate, 0));
+      const baseSubtotal = roundMoney(nights.reduce((sum, n) => sum + n.baseRate, 0));
+      const appliedMap = new Map<number, { id: number; nameAr: string; nights: number }>();
+      for (const n of nights) {
+        if (n.ruleId === null) continue;
+        const seen = appliedMap.get(n.ruleId);
+        if (seen) seen.nights += 1;
+        else appliedMap.set(n.ruleId, { id: n.ruleId, nameAr: n.ruleNameAr || '', nights: 1 });
+      }
+      const taxPolicy = await getTaxPolicy(db, params.propertyId);
+      const taxExempt = Boolean(stay.tax_exempt);
+      const serviceCharge = taxExempt || !taxPolicy.serviceEnabled ? 0 : roundMoney((subtotal * taxPolicy.serviceRate) / 100);
+      const taxAmount = taxExempt || !taxPolicy.taxEnabled ? 0 : roundMoney((subtotal * taxPolicy.taxRate) / 100);
+      const cityTaxAmount = taxExempt || !taxPolicy.cityTaxEnabled ? 0 : roundMoney((subtotal * taxPolicy.cityTaxRate) / 100);
+      pricing = {
+        nights: nightsCount,
+        mealPlan: pricing.mealPlan,
+        nightlyRate: roundMoney(subtotal / nightsCount),
+        subtotalRoom: subtotal,
+        serviceCharge,
+        taxAmount,
+        cityTaxAmount,
+        totalRoomAmount: roundMoney(subtotal + serviceCharge + taxAmount + cityTaxAmount),
+        seasonal: {
+          applied: appliedMap.size > 0,
+          reason: appliedMap.size > 0 ? 'APPLIED' : 'NO_RULE',
+          nights,
+          subtotal,
+          baseSubtotal,
+          adjustmentTotal: roundMoney(subtotal - baseSubtotal),
+          appliedRules: [...appliedMap.values()]
+        }
+      };
+      seasonalTrailDirty = true;
+    } catch {
+      // A corrupt frozen trail must not block the edit; fall back to the
+      // average-rate pricing above and leave the trail untouched.
+    }
+  }
   const hdCount = (targetHdBefore ? 1 : 0) + (targetHdAfter ? 1 : 0);
   // Explicit half-day total (reference edit model / approved rate
   // override): the derived amount is not used. Negative amounts are
@@ -2815,6 +2895,8 @@ async function updateStayCore(db: Db, params: StayUpdateInput) {
          service_charge_amount = ?, city_tax_amount = ?, total_room_amount = ?,
          half_day_before = ?, half_day_after = ?, half_day_amount = ?,
          extra_beds = ?, extra_bed_price = ?, extra_bed_amount = ?,
+         seasonal_breakdown_json = CASE WHEN ? THEN ? ELSE seasonal_breakdown_json END,
+         seasonal_adjustment_amount = CASE WHEN ? THEN ? ELSE seasonal_adjustment_amount END,
          updated_at = ?
      WHERE id = ?`
   ).run(
@@ -2838,6 +2920,10 @@ async function updateStayCore(db: Db, params: StayUpdateInput) {
     targetExtraBeds,
     extraBed.price,
     extraBed.amount,
+    seasonalTrailDirty,
+    seasonalFreezeValues(pricing).breakdownJson,
+    seasonalTrailDirty,
+    seasonalFreezeValues(pricing).adjustmentAmount,
     nowSql(),
     stay.id
   );
@@ -2865,7 +2951,13 @@ async function updateStayCore(db: Db, params: StayUpdateInput) {
   // notification (QA 2026-12-23 track A: before this it only flipped
   // to DIRTY, so no cleaning task ever appeared on the HK board).
   if (stay.status === 'CHECKED_IN' && targetRoomId !== stay.room_id) {
-    await db.prepare("UPDATE rooms SET status = 'DIRTY', hk_status = 'DIRTY' WHERE id = ?").run(stay.room_id);
+    // Vacated room stays held if maintenance has an open OOO ticket on it.
+    const vacatedHold = await openOutOfOrderTicket(db, params.propertyId, stay.room_id);
+    await db.prepare(
+      vacatedHold
+        ? "UPDATE rooms SET status = 'MAINTENANCE', hk_status = 'DIRTY' WHERE id = ?"
+        : "UPDATE rooms SET status = 'DIRTY', hk_status = 'DIRTY' WHERE id = ?"
+    ).run(stay.room_id);
     await db.prepare("UPDATE rooms SET status = 'OCCUPIED', hk_status = 'CLEAN' WHERE id = ?").run(targetRoomId);
     await db.prepare(
       `INSERT INTO room_status_history (property_id, room_id, old_status, new_status, reason, changed_by)
@@ -3775,11 +3867,18 @@ type CheckOutStayRow = {
 async function checkOutOneStay(db: Db, propertyId: number, stay: CheckOutStayRow, user: AuthUser): Promise<void> {
   const coUpd = await db.prepare("UPDATE stays SET status = 'CHECKED_OUT', actual_check_out_at = ?, updated_at = ? WHERE id = ? AND status = 'CHECKED_IN'").run(nowSql(), nowSql(), stay.id);
   if (coUpd.changes !== 1) throw new ReservationError('INVALID_CHECKOUT', 'تم تسجيل مغادرة هذه الإقامة بالفعل من جهاز آخر — حدّث الصفحة وتأكد قبل إعادة المحاولة', 409);
-  await db.prepare("UPDATE rooms SET status = 'DIRTY', hk_status = 'DIRTY' WHERE id = ?").run(stay.room_id);
+  // An open out-of-order ticket holds the room past the departure:
+  // check-out must not reopen (and re-sell) a room maintenance holds.
+  const oooHold = await openOutOfOrderTicket(db, propertyId, stay.room_id);
+  if (oooHold) {
+    await db.prepare("UPDATE rooms SET status = 'MAINTENANCE', hk_status = 'DIRTY' WHERE id = ?").run(stay.room_id);
+  } else {
+    await db.prepare("UPDATE rooms SET status = 'DIRTY', hk_status = 'DIRTY' WHERE id = ?").run(stay.room_id);
+  }
   await db.prepare(
     `INSERT INTO room_status_history (property_id, room_id, old_status, new_status, reason, changed_by)
-     VALUES (?, ?, ?, 'DIRTY', ?, ?)`
-  ).run(propertyId, stay.room_id, stay.room_status, `Check-out ${stay.stay_number}`, user.id);
+     VALUES (?, ?, ?, ?, ?, ?)`
+  ).run(propertyId, stay.room_id, stay.room_status, oooHold ? 'MAINTENANCE' : 'DIRTY', `Check-out ${stay.stay_number}`, user.id);
 
   // Automatically create Housekeeping cleaning task on checkout
   // (shared with the room-move path — one open task per room).

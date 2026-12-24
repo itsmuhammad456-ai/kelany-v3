@@ -20,15 +20,24 @@
 export function normalizeWhatsAppPhone(raw?: string | null): string | null {
   if (!raw) return null;
   const western = String(raw).replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
+  // Letters (extension "ext 123") would merge into a wrong number.
+  if (/[a-zA-Z]/.test(western)) return null;
+  const hasIntlPrefix = /^\s*(\+|00)/.test(western);
   let digits = western.replace(/\D/g, '');
   if (!digits) return null;
   if (digits.startsWith('00')) digits = digits.slice(2);
-  // Egyptian local mobile: 01 + 9 digits.
-  if (/^01\d{9}$/.test(digits)) digits = `20${digits.slice(1)}`;
-  // Egyptian mobile typed without the leading 0: 1 + 9 digits.
-  else if (/^1\d{9}$/.test(digits)) digits = `20${digits}`;
-  // Already international (Egypt 20 + 10, or any country code):
-  // 8–15 digits total per E.164, never starting with 0.
+  // Egyptian mobiles only for local forms: 010/011/012/015.
+  if (/^01\d{9}$/.test(digits)) {
+    if (!/^01[0125]\d{8}$/.test(digits)) return null;
+    digits = `20${digits.slice(1)}`;
+  } else if (/^1\d{9}$/.test(digits) && !hasIntlPrefix) {
+    if (!/^1[0125]\d{8}$/.test(digits)) return null;
+    digits = `20${digits}`;
+  } else if (digits.startsWith('20') && digits.length === 12) {
+    if (!/^201[0125]\d{8}$/.test(digits)) return null;
+  } else if (!hasIntlPrefix && digits.length < 11) {
+    return null;
+  }
   if (!/^[1-9]\d{7,14}$/.test(digits)) return null;
   return digits;
 }

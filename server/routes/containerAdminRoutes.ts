@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { getDb, withTransaction } from '../db/database.ts';
 import type { Db } from '../db/database.ts';
 import { type AuthedRequest, requireAuth, requirePermission, writeArabicAuditLog } from '../middleware/auth.ts';
+import { requireBusinessDayOpen } from '../services/dayLockService.ts';
 import { AccountingError } from '../services/accountingService.ts';
 import { getContainerOrThrow, getContainerTotal } from '../services/cashContainerService.ts';
 
@@ -23,7 +24,7 @@ export const containerAdminRouter = Router();
  * Idempotent: clicking again links nothing new.
  * Returns { linked, alreadyLinked, containers, boxes }.
  */
-containerAdminRouter.post('/cash/containers/share-all', requireAuth, requirePermission('cash.operate'), async (req: AuthedRequest, res) => {
+containerAdminRouter.post('/cash/containers/share-all', requireAuth, requirePermission('cash.operate'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const out = await withTransaction(async () => {
@@ -73,7 +74,7 @@ containerAdminRouter.post('/cash/containers/share-all', requireAuth, requirePerm
  * payment ever referenced it. Anything else → 409 with an Arabic
  * message explaining what blocks the delete.
  */
-containerAdminRouter.post('/cash/containers/:id/delete', requireAuth, requirePermission('cash.operate'), async (req: AuthedRequest, res) => {
+containerAdminRouter.post('/cash/containers/:id/delete', requireAuth, requirePermission('cash.operate'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const containerId = Number(req.params.id);

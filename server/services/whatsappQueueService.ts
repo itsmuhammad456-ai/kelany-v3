@@ -135,14 +135,17 @@ export function renderWhatsAppTemplate(body: string, vars: WhatsAppTemplateVars)
     const canonical = PLACEHOLDER_ALIASES[String(raw).trim()];
     if (!canonical) return '';
     const value = (vars as Record<string, unknown>)[canonical];
-    return value === undefined || value === null ? '' : String(value);
+    // Cap each substituted value: a giant guest/hotel name must not
+    // produce an unsendable message or a multi-KB wa.me link.
+    return value === undefined || value === null ? '' : String(value).slice(0, 200);
   });
   return rendered
     .split('\n')
     .map((line) => line.replace(/[ \t]{2,}/g, ' ').trim())
     .filter((line, i, arr) => line !== '' || (i > 0 && arr[i - 1] !== ''))
     .join('\n')
-    .trim();
+    .trim()
+    .slice(0, 2000);
 }
 
 /**
@@ -155,11 +158,27 @@ export function renderWhatsAppTemplate(body: string, vars: WhatsAppTemplateVars)
 export function normalizeWhatsAppPhone(raw?: string | null): string | null {
   if (!raw) return null;
   const western = String(raw).replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
+  // Letters (e.g. "ext 123" / "x123") mean an extension or junk — merging
+  // those digits would message a wrong number, so refuse outright.
+  if (/[a-zA-Z]/.test(western)) return null;
+  const hasIntlPrefix = /^\s*(\+|00)/.test(western);
   let digits = western.replace(/\D/g, '');
   if (!digits) return null;
   if (digits.startsWith('00')) digits = digits.slice(2);
-  if (/^01\d{9}$/.test(digits)) digits = `20${digits.slice(1)}`;
-  else if (/^1\d{9}$/.test(digits)) digits = `20${digits}`;
+  // Egyptian mobiles only for local forms: 01[0125]xxxxxxxx (010/011/012/015).
+  if (/^01\d{9}$/.test(digits)) {
+    if (!/^01[0125]\d{8}$/.test(digits)) return null;
+    digits = `20${digits.slice(1)}`;
+  } else if (/^1\d{9}$/.test(digits) && !hasIntlPrefix) {
+    if (!/^1[0125]\d{8}$/.test(digits)) return null;
+    digits = `20${digits}`;
+  } else if (digits.startsWith('20') && digits.length === 12) {
+    // Stored international Egyptian form must also be a real mobile.
+    if (!/^201[0125]\d{8}$/.test(digits)) return null;
+  } else if (!hasIntlPrefix && digits.length < 11) {
+    // Bare short numbers (landlines, 8-digit junk) are not WhatsApp mobiles.
+    return null;
+  }
   if (!/^[1-9]\d{7,14}$/.test(digits)) return null;
   return digits;
 }
@@ -449,6 +468,36 @@ export async function enqueueWhatsApp(
 ): Promise<WhatsAppQueueRow | null> {
   const ctx = await loadBookingContext(db, params.propertyId, params.bookingId);
   if (!ctx) return null;
+  // Never queue a message about a dead booking (manual path included;
+  // the auto-event wrapper swallows this so bookings never break).
+  if (['CANCELLED', 'NO_SHOW'].includes(ctx.bookingStatus)) {
+    throw new WhatsAppError('BOOKING_CANCELLED', 'الحجز ملغي أو لم يحضر النزيل — لا تُرسل له رسالة واتساب', 409);
+  }
+  if (params.templateCode !== 'THANK_YOU' && ctx.bookingStatus === 'CHECKED_OUT') {
+    throw new WhatsAppError('BOOKING_CHECKED_OUT', 'النزيل غادر بالفعل — رسالة الشكر فقط هي المناسبة الآن', 409);
+  }
+  if (params.forceNew) {
+    // Manual re-send cap: max 3 per booking+template per hour, so a
+    // double-click storm / flood cannot spam the guest or the queue.
+    const manual = (await db
+      .prepare(
+        `SELECT created_at FROM whatsapp_queue
+         WHERE property_id = ? AND booking_id = ? AND template_code = ? AND dedup_key LIKE '%:manual:%'`
+      )
+      .all(params.propertyId, params.bookingId, params.templateCode)) as any[];
+    const hourAgo = Date.now() - 60 * 60 * 1000;
+    const recent = manual.filter((r) => {
+      const t = Date.parse(String(r.created_at).replace(' ', 'T') + (String(r.created_at).includes('T') ? '' : 'Z'));
+      return Number.isFinite(t) && t >= hourAgo;
+    }).length;
+    if (recent >= 3) {
+      throw new WhatsAppError(
+        'RESEND_RATE_LIMITED',
+        'أُعيد إرسال هذه الرسالة 3 مرات خلال ساعة — انتظر قليلًا قبل إعادة الإرسال حتى لا تزعج النزيل',
+        429
+      );
+    }
+  }
 
   const dedupKey = params.forceNew
     ? `WA:${params.templateCode}:${params.bookingId}:manual:${Date.now()}:${Math.floor(Math.random() * 1e6)}`

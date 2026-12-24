@@ -70,15 +70,17 @@ export interface EInvoiceTotals {
  */
 export function computeInvoiceTotals(inputs: EInvoiceLineInput[]): EInvoiceTotals {
   const lines: EInvoiceLine[] = inputs.map((l) => {
-    const quantity = Number.isFinite(l.quantity) && l.quantity > 0 ? l.quantity : 1;
-    const unitPrice = roundPiastre(Math.max(0, Number(l.unitPrice) || 0));
+    // QA 2026-12-24: caps keep totals finite and sane under garbage
+    // input (qty/price 1e12, taxRate 10000% all flowed through).
+    const quantity = Number.isFinite(l.quantity) && l.quantity > 0 ? Math.min(l.quantity, 1_000_000) : 1;
+    const unitPrice = roundPiastre(Math.min(10_000_000, Math.max(0, Number(l.unitPrice) || 0)));
     const salesTotal = roundPiastre(quantity * unitPrice);
     const discountAmount = roundPiastre(Math.min(salesTotal, Math.max(0, Number(l.discountAmount) || 0)));
     const netTotal = roundPiastre(salesTotal - discountAmount);
-    const taxRate = Math.max(0, Number(l.taxRate) || 0);
+    const taxRate = Math.min(100, Math.max(0, Number(l.taxRate) || 0));
     const taxAmount = taxRate > 0 ? roundPiastre((netTotal * taxRate) / 100) : 0;
     return {
-      description: String(l.description || ''),
+      description: String(l.description || '').slice(0, 500),
       quantity,
       unitPrice,
       discountAmount,
@@ -141,6 +143,12 @@ function scaleWord(n: number, one: string, two: string, few: string, many: strin
 export function numberToArabicWords(value: number): string {
   const n = Math.floor(Math.abs(value));
   if (n === 0) return 'صفر';
+  if (n >= 1_000_000_000_000) {
+    const trillions = Math.floor(n / 1_000_000_000_000);
+    const rest = n % 1_000_000_000_000;
+    const head = trillions === 1 ? 'تريليون' : trillions === 2 ? 'تريليونان' : `${numberToArabicWords(trillions)} تريليون`;
+    return rest ? `${head} و${numberToArabicWords(rest)}` : head;
+  }
   const parts: string[] = [];
   const billions = Math.floor(n / 1_000_000_000);
   const millions = Math.floor((n % 1_000_000_000) / 1_000_000);
@@ -163,13 +171,14 @@ const CURRENCY_WORDS: Record<string, { major: string; minor: string }> = {
 };
 
 export function amountInWordsArabic(amount: number, currency: string): string {
+  const negative = Number.isFinite(amount) && amount < 0;
   const total = roundPiastre(Math.abs(amount));
   const major = Math.floor(total);
   const minor = Math.round((total - major) * 100);
   const words = CURRENCY_WORDS[String(currency || '').toUpperCase()] || { major: String(currency || ''), minor: 'جزء' };
   let out = `${numberToArabicWords(major)} ${words.major}`;
   if (minor > 0) out += ` و${numberToArabicWords(minor)} ${words.minor}`;
-  return `فقط ${out} لا غير`;
+  return `فقط ${negative ? 'سالب ' : ''}${out} لا غير`;
 }
 
 /* ---------------- ETA v1.0-shaped document ---------------- */
@@ -210,6 +219,10 @@ export interface EInvoiceDocumentInput {
  */
 export function buildEtaDocument(input: EInvoiceDocumentInput): Record<string, unknown> {
   const { totals } = input;
+  // QA 2026-12-24: a negative/garbage fxRate produced negative
+  // amountEGP in the exported document. Invalid rate = 1 (no-op),
+  // never a sign flip on tax money.
+  const fxRate = Number.isFinite(input.fxRate) && input.fxRate > 0 ? input.fxRate : 1;
   const taxTotals =
     totals.totalTaxAmount > 0 ? [{ taxType: 'T1', amount: totals.totalTaxAmount }] : [];
   const doc: Record<string, unknown> = {
@@ -260,9 +273,9 @@ export function buildEtaDocument(input: EInvoiceDocumentInput): Record<string, u
       itemsDiscount: 0,
       unitValue: {
         currencySold: input.currency,
-        amountEGP: roundPiastre(l.unitPrice * (input.fxRate || 1)),
+        amountEGP: roundPiastre(l.unitPrice * fxRate),
         amountSold: l.unitPrice,
-        currencyExchangeRate: input.fxRate || 1
+        currencyExchangeRate: fxRate
       },
       discount: { rate: l.salesTotal > 0 ? roundPiastre((l.discountAmount / l.salesTotal) * 100) : 0, amount: l.discountAmount },
       taxableItems:
@@ -283,8 +296,8 @@ export function buildEtaDocument(input: EInvoiceDocumentInput): Record<string, u
       etaUuid: null,
       submittedToEta: false,
       currency: input.currency,
-      currencyExchangeRate: input.fxRate || 1,
-      totalAmountBase: roundPiastre(totals.totalAmount * (input.fxRate || 1)),
+      currencyExchangeRate: fxRate,
+      totalAmountBase: roundPiastre(totals.totalAmount * fxRate),
       serviceChargeAmount: totals.totalServiceAmount,
       referencesInternal: input.references || []
     }

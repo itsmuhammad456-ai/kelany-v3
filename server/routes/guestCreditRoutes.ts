@@ -4,6 +4,7 @@ import { getDb } from '../db/database.ts';
 import type { Db } from '../db/database.ts';
 import { roundMoney } from '../utils/crypto.ts';
 import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, writeArabicAuditLog } from '../middleware/auth.ts';
+import { requireBusinessDayOpen } from '../services/dayLockService.ts';
 
 // CONV-MONEY: runIdempotent's callback becomes async when auth.ts converts
 // (CONV-PEOPLE); until then the sync implementation cannot await it. This
@@ -70,7 +71,7 @@ guestCreditRouter.get('/guests/:id/credit', requireAuth, requirePermission('paym
   res.json({ guest, balance, transactions });
 });
 
-guestCreditRouter.post('/guests/:id/credit/top-up', requireAuth, requirePermission('payments.record'), async (req: AuthedRequest, res) => {
+guestCreditRouter.post('/guests/:id/credit/top-up', requireAuth, requirePermission('payments.record'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const guestId = Number(req.params.id);
@@ -120,7 +121,7 @@ guestCreditRouter.post('/guests/:id/credit/top-up', requireAuth, requirePermissi
   });
 });
 
-guestCreditRouter.post('/guests/:id/credit/spend', requireAuth, requirePermission('payments.record'), async (req: AuthedRequest, res) => {
+guestCreditRouter.post('/guests/:id/credit/spend', requireAuth, requirePermission('payments.record'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const guestId = Number(req.params.id);
@@ -178,7 +179,7 @@ guestCreditRouter.post('/guests/:id/credit/spend', requireAuth, requirePermissio
   });
 });
 
-guestCreditRouter.post('/guests/:id/credit/refund', requireAuth, requirePermission('payments.record'), async (req: AuthedRequest, res) => {
+guestCreditRouter.post('/guests/:id/credit/refund', requireAuth, requirePermission('payments.record'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const guestId = Number(req.params.id);

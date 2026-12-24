@@ -278,6 +278,40 @@ export async function runIdempotent<T>(
       | { request_hash: string; status_code: number; response_json: string }
       | undefined;
 
+    if (!existing) {
+      // QA 2026-12-24: shift change on the shared reception device —
+      // user A queued a payment offline, it reached the server before
+      // the drop, user B syncs the same op. User-scoped lookup missed
+      // A's record and B executed a SECOND payment. Same property +
+      // key + method + path + payload hash from any user replays the
+      // stored response instead of re-executing money movement. The
+      // key is an unguessable UUID held by the device queue.
+      const otherUser = await db
+        .prepare(
+          `SELECT request_hash, status_code, response_json FROM idempotency_keys
+           WHERE property_id = ? AND idem_key = ? AND method = ? AND path = ?
+           ORDER BY id ASC LIMIT 1`
+        )
+        .get(user.propertyId, idemKey, method, routePath) as
+        | { request_hash: string; status_code: number; response_json: string }
+        | undefined;
+      if (otherUser) {
+        if (otherUser.request_hash !== reqHash) {
+          return {
+            statusCode: 409,
+            body: {
+              error: 'IDEMPOTENCY_CONFLICT',
+              message: 'تم إرسال نفس العملية ببيانات مختلفة — حدّث الصفحة وتأكد من النتيجة قبل إعادة المحاولة'
+            }
+          };
+        }
+        return {
+          statusCode: otherUser.status_code,
+          body: JSON.parse(otherUser.response_json)
+        };
+      }
+    }
+
     if (existing) {
       if (existing.request_hash !== reqHash) {
         return {

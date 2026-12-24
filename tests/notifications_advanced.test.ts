@@ -156,18 +156,18 @@ test('2. Subscribe + my devices; missing fields 400; endpoint reassigns to the l
     const bad = await api('/api/notifications/push/subscribe', {
       method: 'POST',
       token: rec,
-      body: { endpoint: 'https://example.com/ep-bad' }
+      body: { endpoint: 'https://fcm.googleapis.com/fcm/send/ep-bad' }
     });
     assert.equal(bad.status, 400, 'Missing keys must be 400');
 
-    const sub = await subscribe(api, rec, 'https://example.com/ep-rec-1', 'هاتف الاستقبال');
+    const sub = await subscribe(api, rec, 'https://fcm.googleapis.com/fcm/send/ep-rec-1', 'هاتف الاستقبال');
     const mine = await api('/api/notifications/push/devices', { token: rec });
     assert.equal(mine.status, 200);
     assert.equal((mine.json.devices as Array<{ id: number }>).length, 1);
     assert.equal((mine.json.devices as Array<{ deviceName: string }>)[0].deviceName, 'هاتف الاستقبال');
 
     // Same endpoint subscribes as the manager: it moves to the manager.
-    await subscribe(api, mgr, 'https://example.com/ep-rec-1', 'هاتف المدير');
+    await subscribe(api, mgr, 'https://fcm.googleapis.com/fcm/send/ep-rec-1', 'هاتف المدير');
     const mineAfter = await api('/api/notifications/push/devices', { token: rec });
     assert.equal((mineAfter.json.devices as Array<unknown>).length, 0, 'Endpoint left the receptionist');
     const mgrDevices = await api('/api/notifications/push/devices', { token: mgr });
@@ -190,7 +190,7 @@ test('3. Another user’s device: PATCH / DELETE / test all 403', async () => {
   try {
     const api = makeApi(baseUrl);
     const { mgr, rec } = await loginAll(api);
-    const sub = await subscribe(api, rec, 'https://example.com/ep-rec-2');
+    const sub = await subscribe(api, rec, 'https://fcm.googleapis.com/fcm/send/ep-rec-2');
 
     const patch = await api(`/api/notifications/push/devices/${sub.id}`, {
       method: 'PATCH',
@@ -231,7 +231,7 @@ test('4. Disabled device: test is 409 and nothing is sent', async () => {
   try {
     const api = makeApi(baseUrl);
     const { rec } = await loginAll(api);
-    const sub = await subscribe(api, rec, 'https://example.com/ep-rec-3');
+    const sub = await subscribe(api, rec, 'https://fcm.googleapis.com/fcm/send/ep-rec-3');
 
     const dis = await api(`/api/notifications/push/devices/${sub.id}`, {
       method: 'PATCH',
@@ -330,7 +330,7 @@ test('8. Deleting a device with delivery-log rows succeeds (FK regression); 410 
 
     // (a) DELETE route: subscribe, send once so a 'sent' log row
     // references the subscription, then DELETE the device.
-    const sub = await subscribe(api, rec, 'https://example.com/ep-del-log', 'هاتف مع سجل');
+    const sub = await subscribe(api, rec, 'https://fcm.googleapis.com/fcm/send/ep-del-log', 'هاتف مع سجل');
     const ids = await emitNotification(db, {
       propertyId: 1,
       type: 'COLLECTION_DUE_TODAY',
@@ -361,7 +361,7 @@ test('8. Deleting a device with delivery-log rows succeeds (FK regression); 410 
     // (b) 410 drain path: a subscription that ALREADY has a 'sent'
     // log row goes 410 on the next send — the drain's delete must
     // succeed instead of dying on the FK.
-    const sub2 = await subscribe(api, rec, 'https://example.com/ep-gone-log', 'هاتف قديم مع سجل');
+    const sub2 = await subscribe(api, rec, 'https://fcm.googleapis.com/fcm/send/ep-gone-log', 'هاتف قديم مع سجل');
     const ids2 = await emitNotification(db, {
       propertyId: 1,
       type: 'COLLECTION_DUE_TODAY',
@@ -460,16 +460,16 @@ test('6. Fan-out with a fake sender: bell → no push, both → right role only,
     const mgrUser = await db.prepare(`SELECT id FROM users WHERE username = 'manager'`).get() as { id: number };
 
     // Receptionist: one enabled phone + one disabled phone + one gone endpoint.
-    const recPhone = await subscribe(api, rec, 'https://example.com/ep-rec-on', 'هاتف الاستقبال');
-    const recOff = await subscribe(api, rec, 'https://example.com/ep-rec-off', 'هاتف موقوف');
+    const recPhone = await subscribe(api, rec, 'https://fcm.googleapis.com/fcm/send/ep-rec-on', 'هاتف الاستقبال');
+    const recOff = await subscribe(api, rec, 'https://fcm.googleapis.com/fcm/send/ep-rec-off', 'هاتف موقوف');
     await api(`/api/notifications/push/devices/${recOff.id}`, {
       method: 'PATCH',
       token: rec,
       body: { enabled: false }
     });
-    const recGone = await subscribe(api, rec, 'https://example.com/ep-gone', 'هاتف قديم');
+    const recGone = await subscribe(api, rec, 'https://fcm.googleapis.com/fcm/send/ep-gone', 'هاتف قديم');
     // Manager: one enabled phone.
-    const mgrPhone = await subscribe(api, mgr, 'https://example.com/ep-mgr-on', 'هاتف المدير');
+    const mgrPhone = await subscribe(api, mgr, 'https://fcm.googleapis.com/fcm/send/ep-mgr-on', 'هاتف المدير');
     void mgrPhone;
 
     const sent: Array<{ endpoint: string; payload: string }> = [];
@@ -523,7 +523,7 @@ test('6. Fan-out with a fake sender: bell → no push, both → right role only,
     await processPushOutbox(db, fakeSender);
     assert.deepEqual(
       sent.map((s) => s.endpoint).sort(),
-      ['https://example.com/ep-gone', 'https://example.com/ep-rec-on'].sort(),
+      ['https://fcm.googleapis.com/fcm/send/ep-gone', 'https://fcm.googleapis.com/fcm/send/ep-rec-on'].sort(),
       'Only the receptionist enabled + gone endpoints are pushed'
     );
     assert.equal(await outboxStatus(dueIds[0]), 'sent');
@@ -542,7 +542,7 @@ test('6. Fan-out with a fake sender: bell → no push, both → right role only,
       .get(recOff.id) as { id: number } | undefined;
     assert.ok(offRow, 'Disabled subscription must NOT be deleted');
     // Payload is the Arabic title/body with a link.
-    const payload = JSON.parse(sent.find((s) => s.endpoint === 'https://example.com/ep-rec-on')!.payload) as {
+    const payload = JSON.parse(sent.find((s) => s.endpoint === 'https://fcm.googleapis.com/fcm/send/ep-rec-on')!.payload) as {
       title: string;
       body: string;
       link: string;
@@ -562,7 +562,7 @@ test('6. Fan-out with a fake sender: bell → no push, both → right role only,
       bodyEn: 'Overdue 1000'
     });
     await processPushOutbox(db, fakeSender);
-    assert.deepEqual(sent.map((s) => s.endpoint), ['https://example.com/ep-mgr-on']);
+    assert.deepEqual(sent.map((s) => s.endpoint), ['https://fcm.googleapis.com/fcm/send/ep-mgr-on']);
     assert.equal(await outboxStatus(mgrIds[0]), 'sent');
 
     // (d) User-targeted notification → that user's devices, via their role.
@@ -577,7 +577,7 @@ test('6. Fan-out with a fake sender: bell → no push, both → right role only,
       bodyEn: 'Room 202 owes 300'
     });
     await processPushOutbox(db, fakeSender);
-    assert.deepEqual(sent.map((s) => s.endpoint), ['https://example.com/ep-rec-on']);
+    assert.deepEqual(sent.map((s) => s.endpoint), ['https://fcm.googleapis.com/fcm/send/ep-rec-on']);
     assert.equal(await outboxStatus(userIds[0]), 'sent');
     void mgrUser;
 

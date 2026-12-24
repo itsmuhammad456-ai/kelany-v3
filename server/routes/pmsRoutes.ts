@@ -16,6 +16,7 @@ import {
 } from '../db/storage.ts';
 import { addDaysISO, formatDateISO, roundMoney } from '../utils/crypto.ts';
 import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, writeAuditLog } from '../middleware/auth.ts';
+import { latestClose, requireBusinessDayOpen } from '../services/dayLockService.ts';
 import {
   assertSaneMoney,
   calculateStayPricing,
@@ -92,6 +93,7 @@ import { PreprocessError } from '../services/ocrPreprocess.ts';
 import { applyPerspectiveToFile, PerspectiveError } from '../services/perspectiveService.ts';
 import { detectImageFormat } from '../services/ocrUploadValidation.ts';
 import { parseRoomImagePaths } from '../services/roomPhotosAssistantService.ts';
+import { openOutOfOrderTicket } from '../services/maintenanceService.ts';
 import { broadcastEvent } from '../ws.ts';
 import { emitNotification } from '../services/notificationService.ts';
 import { createPaymentRecord, resolvePaymentFx } from './financeRoutes.ts';
@@ -739,6 +741,10 @@ pmsRouter.get('/rooms/:id/image/:index', requireAuth, requirePermission('rooms.v
     return;
   }
   res.set('Content-Type', `image/${fmt}`);
+  // Stored bytes are user uploads: never let a browser sniff them into
+  // HTML/script, and sandbox any document interpretation.
+  res.set('X-Content-Type-Options', 'nosniff');
+  res.set('Content-Security-Policy', "default-src 'none'; sandbox");
   res.set('Content-Disposition', `inline; filename="room-${roomId}-${index}.${fmt === 'jpeg' ? 'jpg' : fmt}"`);
   res.send(imageBytes);
 });
@@ -787,6 +793,19 @@ pmsRouter.patch('/rooms/:id/status', requireAuth, requirePermission('rooms.manag
     const db = getDb();
     const rm = await db.prepare('SELECT id, status FROM rooms WHERE id = ? AND property_id = ?').get(roomId, pid) as { id: number; status: string } | undefined;
     if (!rm) throw new ReservationError('ROOM_NOT_FOUND', 'الغرفة غير موجودة — حدّث الصفحة وحاول تاني', 404);
+    // An open out-of-order maintenance ticket holds the room: a manual
+    // status flip must not reopen (and re-sell) it behind maintenance's
+    // back. Close the ticket first — that returns the room as DIRTY.
+    if (!['MAINTENANCE', 'OUT_OF_SERVICE'].includes(status)) {
+      const hold = await openOutOfOrderTicket(db, pid, roomId);
+      if (hold) {
+        throw new ReservationError(
+          'ROOM_OUT_OF_ORDER_HELD',
+          `الغرفة خارج الخدمة ببلاغ صيانة مفتوح (${hold.ticket_number}) — اقفل البلاغ أولًا عشان ترجع الغرفة، ما ينفعش تتفتح يدويًا وهي لسه في الصيانة`,
+          409
+        );
+      }
+    }
     if (!perms.has('rooms.manage') && status === 'AVAILABLE' && !['DIRTY', 'CLEANING'].includes(rm.status)) {
       throw new ReservationError('INVALID_TRANSITION', 'لا يمكن إتاحة الغرفة من حالتها الحالية — الإتاحة بعد التنظيف فقط', 409);
     }
@@ -863,6 +882,16 @@ pmsRouter.post('/rooms/bulk', requireAuth, requirePermission('rooms.manage'), as
     if (!rm) {
       failed.push({ roomId: id, roomNumber: null, error: 'ROOM_NOT_FOUND', message: 'الغرفة غير موجودة' });
       continue;
+    }
+    if (action === 'status' && status && !['MAINTENANCE', 'OUT_OF_SERVICE'].includes(status)) {
+      const hold = await openOutOfOrderTicket(db, pid, id);
+      if (hold) {
+        failed.push({
+          roomId: id, roomNumber: rm.room_number, error: 'ROOM_OUT_OF_ORDER_HELD',
+          message: `الغرفة خارج الخدمة ببلاغ صيانة مفتوح (${hold.ticket_number}) — اقفل البلاغ أولًا`
+        });
+        continue;
+      }
     }
     if (action === 'deactivate') {
       const active = await db
@@ -3360,7 +3389,7 @@ pmsRouter.post('/reservations/groups/:id/check-in', requireAuth, requirePermissi
   res.json({ ok: true, ...out });
 });
 
-pmsRouter.post('/reservations/groups/:id/check-out', requireAuth, requirePermission('frontdesk.operate'), async (req: AuthedRequest, res) => {
+pmsRouter.post('/reservations/groups/:id/check-out', requireAuth, requirePermission('frontdesk.operate'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
   const db = getDb();
   const out = await bulkGroupCheckOut(db, req.user!.propertyId, Number(req.params.id), req.user!);
   res.json({ ok: true, ...out });
@@ -3368,7 +3397,7 @@ pmsRouter.post('/reservations/groups/:id/check-out', requireAuth, requirePermiss
 
 // Cancel a whole group (every CONFIRMED stay, policy fee each). A guest
 // who is already checked in is skipped, never cancelled by a group action.
-pmsRouter.post('/reservations/groups/:id/cancel', requireAuth, requirePermission('reservations.cancel'), async (req: AuthedRequest, res) => {
+pmsRouter.post('/reservations/groups/:id/cancel', requireAuth, requirePermission('reservations.cancel'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
   const db = getDb();
   const out = await cancelGroup(db, req.user!.propertyId, Number(req.params.id), req.user!, (req.body || {}).reason || 'Group cancelled');
   res.json({ ok: true, ...out });
@@ -4371,6 +4400,32 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
     res.status(404).json({ error: 'NOT_FOUND', message: 'الحجز غير موجود — حدّث الصفحة وحاول تاني.' });
     return;
   }
+  // Night-audit lock (QA 2026-12-24): editing dates/rates/discount of
+  // a stay that already has nights in a closed day — or moving a stay
+  // INTO a closed day — rewrites the frozen snapshot. Refused; the
+  // manager reopens the day with a reason, or corrects by reversal.
+  {
+    const moneyEdit = Array.isArray(b.stays) || b.discountType !== undefined || b.discountValue !== undefined || b.currency !== undefined;
+    if (moneyEdit) {
+      const lock = await latestClose(db, pid);
+      if (lock) {
+        const existing = await db
+          .prepare('SELECT check_in_date FROM stays WHERE booking_id = ? AND property_id = ?')
+          .all(bookingId, pid) as Array<{ check_in_date: string }>;
+        const touchesClosed = existing.some((st) => String(st.check_in_date).slice(0, 10) <= lock.audit_date);
+        const movesIntoClosed = Array.isArray(b.stays) && b.stays.some(
+          (st: Record<string, unknown>) => typeof st.checkInDate === 'string' && st.checkInDate.slice(0, 10) <= lock.audit_date
+        );
+        if (touchesClosed || movesIntoClosed) {
+          res.status(409).json({
+            error: 'DAY_CLOSED',
+            message: `يوم ${lock.audit_date} مقفول (إقفال ليلي) — لا يمكن تعديل تواريخ أو أسعار أو خصم إقامة لها ليالٍ في يوم مقفول. التصحيح بعكس العملية أو إعادة فتح المدير لليوم بسبب موثّق`
+          });
+          return;
+        }
+      }
+    }
+  }
   const fxRate = await resolveBookingFxRate(db, pid, b.currency || bookingRow.currency, Boolean(b.staleRateConfirmed));
   const isSystemAdmin = req.user!.roleCode === 'SYSTEM_ADMIN';
   const currency = (b.currency || bookingRow.currency || 'EGP').toUpperCase();
@@ -5090,8 +5145,20 @@ pmsRouter.patch('/reservations/stays/:id', requireAuth, requirePermission('reser
   // Price the edit in the booking's currency (live rate, resolved before
   // the transaction — see resolveBookingFxRate).
   const stayRow = await db
-    .prepare('SELECT b.currency FROM stays s JOIN bookings b ON b.id = s.booking_id WHERE s.id = ? AND s.property_id = ?')
-    .get(Number(req.params.id), req.user!.propertyId) as { currency: string } | undefined;
+    .prepare('SELECT b.currency, s.check_in_date FROM stays s JOIN bookings b ON b.id = s.booking_id WHERE s.id = ? AND s.property_id = ?')
+    .get(Number(req.params.id), req.user!.propertyId) as { currency: string; check_in_date: string } | undefined;
+  // Night-audit lock (QA 2026-12-24): same rule as booking edit.
+  {
+    const lock = await latestClose(db, req.user!.propertyId);
+    const newIn = typeof req.body?.checkInDate === 'string' ? req.body.checkInDate.slice(0, 10) : null;
+    if (lock && stayRow && (String(stayRow.check_in_date).slice(0, 10) <= lock.audit_date || (newIn !== null && newIn <= lock.audit_date))) {
+      res.status(409).json({
+        error: 'DAY_CLOSED',
+        message: `يوم ${lock.audit_date} مقفول (إقفال ليلي) — لا يمكن تعديل تواريخ إقامة لها ليالٍ في يوم مقفول. التصحيح بعكس العملية أو إعادة فتح المدير لليوم بسبب موثّق`
+      });
+      return;
+    }
+  }
   const fxRate = await resolveBookingFxRate(db, req.user!.propertyId, stayRow?.currency, Boolean(req.body?.staleRateConfirmed));
   const result = await withTransaction(async () => { const db = getDb(); return await updateStayDatesOrRoom(db, {
       propertyId: req.user!.propertyId,
@@ -5136,6 +5203,20 @@ pmsRouter.post('/reservations/stays/swap', requireAuth, requirePermission('reser
     }
     if (a.room_id === b.room_id) {
       throw new ReservationError('INVALID_SWAP', 'الإقامتان في نفس الغرفة — لا يوجد تبديل', 409);
+    }
+    // Neither side may land in a maintenance / out-of-service room
+    // (e.g. OOO was confirmed around guest A, then a swap would move
+    // guest B into that held room).
+    const swapRooms = await db
+      .prepare('SELECT id, room_number, status FROM rooms WHERE id IN (?, ?) AND property_id = ?')
+      .all(a.room_id, b.room_id, pid) as Array<{ id: number; room_number: string; status: string }>;
+    const heldRoom = swapRooms.find((r) => r.status === 'MAINTENANCE' || r.status === 'OUT_OF_SERVICE');
+    if (heldRoom) {
+      throw new ReservationError(
+        'ROOM_NOT_READY',
+        `لا يمكن التبديل — غرفة ${heldRoom.room_number} ${heldRoom.status === 'MAINTENANCE' ? 'في الصيانة' : 'خارج الخدمة'} حاليًا`,
+        409
+      );
     }
 
     // A swap is atomic — both rooms are vacated at once — so BOTH stays
@@ -5290,7 +5371,7 @@ pmsRouter.post('/reservations/stays/:id/check-in', requireAuth, requirePermissio
   }));
 });
 
-pmsRouter.post('/reservations/stays/:id/check-out', requireAuth, requirePermission('frontdesk.operate'), async (req: AuthedRequest, res) => {
+pmsRouter.post('/reservations/stays/:id/check-out', requireAuth, requirePermission('frontdesk.operate'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
   await runIdempotent(req, res, async (db) => ({
     body: await checkOutStay(db, req.user!.propertyId, Number(req.params.id), req.user!, {
       forceWithBalance: Boolean((req.body || {}).forceWithBalance),
@@ -5308,7 +5389,7 @@ pmsRouter.get('/reservations/stays/:id/cancel-policy', requireAuth, requirePermi
   res.json({ ok: true, ...pol });
 });
 
-pmsRouter.post('/reservations/stays/:id/cancel', requireAuth, requirePermission('reservations.cancel'), async (req: AuthedRequest, res) => {
+pmsRouter.post('/reservations/stays/:id/cancel', requireAuth, requirePermission('reservations.cancel'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const stayId = Number(req.params.id);
@@ -5385,7 +5466,7 @@ pmsRouter.post('/reservations/stays/:id/cancel', requireAuth, requirePermission(
 // Mark a stay as no-show (migration 014): the guest never arrived.
 // Fee = no_show_fee_nights × nightly rate (Settings, default 1 night),
 // charged once as a folio charge with a balanced journal entry.
-pmsRouter.post('/reservations/stays/:id/no-show', requireAuth, requirePermission('reservations.cancel'), async (req: AuthedRequest, res) => {
+pmsRouter.post('/reservations/stays/:id/no-show', requireAuth, requirePermission('reservations.cancel'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const stayId = Number(req.params.id);
@@ -6253,7 +6334,7 @@ pmsRouter.get('/frontdesk/exchange/quote', requireAuth, requirePermission('front
 // the exchange PENDING + an approval request (nothing moves until
 // the manager approves in the Approvals Center). PHONE executes
 // immediately (the recorder attests the manager's phone approval).
-pmsRouter.post('/frontdesk/exchange', requireAuth, requirePermission('frontdesk.operate'), async (req: AuthedRequest, res) => {
+pmsRouter.post('/frontdesk/exchange', requireAuth, requirePermission('frontdesk.operate'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
   await runIdempotent(req, res, async (db): Promise<{ statusCode?: number; body: Record<string, unknown> }> => {
     const pid = req.user!.propertyId;
     const b = (req.body || {}) as Record<string, unknown>;

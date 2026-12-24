@@ -94,8 +94,28 @@ const CONFLICT_CODES = new Set(['OVERLAPPING_BOOKING', 'ROOM_UNAVAILABLE', 'CHAN
 
 export function classifySyncError(status: number, code: string): 'conflict' | 'failed' | 'retry' {
   if (status === 409 || CONFLICT_CODES.has(code)) return 'conflict';
+  // QA 2026-12-24: 401 (session expired while offline), 403 (training
+  // mode switched on meanwhile / permission changed), 408 and 429 are
+  // TRANSIENT — they used to mark every queued op «مرفوضة» one by one.
+  // Stop the FIFO run and retry later instead; bounded attempts in
+  // sync() dead-letter a permanently-refused op for a human.
+  if (status === 401 || status === 403 || status === 408 || status === 429) return 'retry';
   if (status >= 400 && status < 500) return 'failed';
   return 'retry'; // 0 (network), 5xx, anything else transient
+}
+
+/** Server-refused (non-network) retries before an op waits for a human. */
+export const MAX_RETRY_ATTEMPTS = 10;
+
+/** Shape check for ops read back from storage (legacy/corrupt rows). */
+export function isWellFormedOp(op: Partial<OfflineOp> | null | undefined): op is OfflineOp {
+  if (!op || typeof op.id !== 'string' || !op.id) return false;
+  if (typeof op.method !== 'string' || typeof op.path !== 'string' || typeof op.body !== 'string') return false;
+  if (offlineKindFor(op.method, op.path) !== op.kind) return false;
+  try {
+    const parsed = JSON.parse(op.body) as unknown;
+    return Boolean(parsed) && typeof parsed === 'object' && !Array.isArray(parsed);
+  } catch { return false; }
 }
 
 export interface SyncSummary { synced: number; conflicts: number; failed: number; remaining: number; stoppedForRetry: boolean }
@@ -110,7 +130,17 @@ export class OfflineQueue {
   private listeners = new Set<() => void>();
   private syncing: Promise<SyncSummary> | null = null;
   private storage: OfflineStorageAdapter;
+  // QA 2026-12-24: enqueue/remove/requeue raced on a shared snapshot —
+  // 20 concurrent enqueues kept only a fraction (lost update). Every
+  // mutation now runs through one promise chain.
+  private mutationChain: Promise<unknown> = Promise.resolve();
   constructor(storage: OfflineStorageAdapter) { this.storage = storage; }
+
+  private withLock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.mutationChain.then(fn, fn);
+    this.mutationChain = run.catch(() => undefined);
+    return run;
+  }
 
   subscribe(fn: () => void): () => void {
     this.listeners.add(fn);
@@ -131,39 +161,63 @@ export class OfflineQueue {
    * Queue an op. Same id + same body = the same operation (returns the
    * existing one, never a duplicate). Same id + different body is a
    * programming error and throws — mirroring the server's 409 rule.
+   * Garbage (bad JSON, kind/path mismatch, empty id) never enters.
    */
-  async enqueue(input: { id: string; kind: OfflineOpKind; method: string; path: string; body: string; now?: number }): Promise<OfflineOp> {
-    const ops = await this.list();
-    const existing = ops.find((o) => o.id === input.id);
-    if (existing) {
-      if (existing.body !== input.body || existing.path !== input.path) {
-        throw new Error('مفتاح عدم التكرار مستخدم لعملية مختلفة — لن تُحفظ العملية مرتين');
+  enqueue(input: { id: string; kind: OfflineOpKind; method: string; path: string; body: string; now?: number }): Promise<OfflineOp> {
+    return this.withLock(async () => {
+      if (!input.id || offlineKindFor(input.method, input.path) !== input.kind) {
+        throw new Error('عملية غير صالحة للحفظ دون اتصال — لن تُحفظ');
       }
-      return existing;
-    }
-    const op: OfflineOp = {
-      id: input.id, kind: input.kind, method: input.method.toUpperCase(), path: input.path,
-      body: input.body, labelAr: offlineLabelAr(input.kind, input.body),
-      createdAt: input.now ?? Date.now(), attempts: 0, status: 'queued'
-    };
-    this.ops = [...ops, op];
-    await this.persist();
-    return op;
+      try {
+        const parsed = JSON.parse(input.body) as unknown;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('bad');
+      } catch {
+        throw new Error('بيانات العملية غير سليمة — لن تُحفظ دون اتصال');
+      }
+      const ops = await this.list();
+      const existing = ops.find((o) => o.id === input.id);
+      if (existing) {
+        if (existing.body !== input.body || existing.path !== input.path) {
+          throw new Error('مفتاح عدم التكرار مستخدم لعملية مختلفة — لن تُحفظ العملية مرتين');
+        }
+        return existing;
+      }
+      const op: OfflineOp = {
+        id: input.id, kind: input.kind, method: input.method.toUpperCase(), path: input.path,
+        body: input.body, labelAr: offlineLabelAr(input.kind, input.body),
+        createdAt: input.now ?? Date.now(), attempts: 0, status: 'queued'
+      };
+      this.ops = [...ops, op];
+      await this.persist();
+      return op;
+    });
   }
 
-  async remove(id: string): Promise<void> {
-    const ops = await this.list();
-    this.ops = ops.filter((o) => o.id !== id);
-    await this.persist();
+  remove(id: string): Promise<void> {
+    return this.withLock(async () => {
+      const ops = await this.list();
+      this.ops = ops.filter((o) => o.id !== id);
+      await this.persist();
+    });
   }
 
   /** Human decision on a conflict/failed op: try again from scratch. */
-  async requeue(id: string): Promise<void> {
-    const ops = await this.list();
-    this.ops = ops.map((o) => o.id === id
-      ? { ...o, status: 'queued' as const, errorAr: undefined, errorCode: undefined, nextRetryAt: undefined }
-      : o);
-    await this.persist();
+  requeue(id: string): Promise<void> {
+    return this.withLock(async () => {
+      const ops = await this.list();
+      this.ops = ops.map((o) => o.id === id
+        ? { ...o, status: 'queued' as const, attempts: 0, errorAr: undefined, errorCode: undefined, nextRetryAt: undefined }
+        : o);
+      await this.persist();
+    });
+  }
+
+  private async updateOp(id: string, patch: (o: OfflineOp) => OfflineOp): Promise<void> {
+    await this.withLock(async () => {
+      const ops = await this.list();
+      this.ops = ops.map((o) => (o.id === id ? patch(o) : o));
+      await this.persist();
+    });
   }
 
   /**
@@ -177,8 +231,23 @@ export class OfflineQueue {
     this.syncing = (async (): Promise<SyncSummary> => {
       const summary: SyncSummary = { synced: 0, conflicts: 0, failed: 0, remaining: 0, stoppedForRetry: false };
       try {
-        for (const op of await this.list()) {
-          if (op.status !== 'queued') continue;
+        for (const snapshotOp of await this.list()) {
+          // Re-read: a human may have removed/requeued it mid-run, and
+          // ops enqueued mid-run wait for the next sync.
+          const op = (await this.list()).find((o) => o.id === snapshotOp.id);
+          if (!op || op.status !== 'queued') continue;
+          if (!isWellFormedOp(op as Partial<OfflineOp>)) {
+            // Legacy/corrupt row: keep it visible for a human, never
+            // send it, never let it sink the ops behind it.
+            await this.updateOp(op.id, (o) => ({
+              ...o, status: 'failed', attempts: o.attempts + 1,
+              errorCode: 'MALFORMED_OP',
+              errorAr: 'عملية محفوظة تالفة على الجهاز — راجعها واحذفها يدويًا لو مش مطلوبة',
+              nextRetryAt: undefined
+            }));
+            summary.failed++;
+            continue;
+          }
           if (op.nextRetryAt && op.nextRetryAt > now()) { summary.stoppedForRetry = true; break; }
           try {
             await send(op);
@@ -188,21 +257,28 @@ export class OfflineQueue {
             const err = (e || {}) as OfflineSendError;
             const status = Number(err.status || 0);
             const code = String(err.code || '');
-            const verdict = classifySyncError(status, code);
-            const ops = await this.list();
+            let verdict = classifySyncError(status, code);
+            const attempts = op.attempts + 1;
+            // QA 2026-12-24: a permanently-500/401/403 head op blocked
+            // the whole FIFO queue forever. Network loss (status 0)
+            // retries forever; a server that keeps refusing
+            // dead-letters after MAX_RETRY_ATTEMPTS for a human
+            // decision, and the ops behind it flow.
+            if (verdict === 'retry' && status !== 0 && attempts >= MAX_RETRY_ATTEMPTS) {
+              verdict = 'failed';
+            }
             if (verdict === 'retry') {
-              const attempts = op.attempts + 1;
-              this.ops = ops.map((o) => o.id === op.id
-                ? { ...o, attempts, nextRetryAt: now() + backoffMs(attempts) } : o);
-              await this.persist();
+              await this.updateOp(op.id, (o) => ({
+                ...o, attempts, nextRetryAt: now() + backoffMs(attempts)
+              }));
               summary.stoppedForRetry = true;
               break;
             }
-            this.ops = ops.map((o) => o.id === op.id
-              ? { ...o, status: verdict, attempts: o.attempts + 1, errorCode: code || undefined,
-                  errorAr: String(err.message || 'رفض الخادم العملية بدون سبب مكتوب'), nextRetryAt: undefined }
-              : o);
-            await this.persist();
+            await this.updateOp(op.id, (o) => ({
+              ...o, status: verdict, attempts, errorCode: code || undefined,
+              errorAr: String(err.message || 'رفض الخادم العملية بدون سبب مكتوب'),
+              nextRetryAt: undefined
+            }));
             if (verdict === 'conflict') summary.conflicts++; else summary.failed++;
           }
         }
@@ -258,14 +334,28 @@ function idbAdapter(): OfflineStorageAdapter | null {
 function lsAdapter(): OfflineStorageAdapter {
   return {
     async load() {
+      const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(LS_KEY) : null;
+      if (!raw) return [];
       try {
-        const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(LS_KEY) : null;
-        const parsed = raw ? JSON.parse(raw) : [];
-        return Array.isArray(parsed) ? parsed : [];
-      } catch { return []; }
+        const parsed = JSON.parse(raw) as unknown;
+        if (!Array.isArray(parsed)) throw new Error('bad shape');
+        return parsed as OfflineOp[];
+      } catch {
+        // QA 2026-12-24: corrupt queue used to load as [] and the next
+        // save silently overwrote the evidence. Preserve + fail loud.
+        try { localStorage.setItem(`${LS_KEY}.corrupt`, raw); } catch { /* keep original */ }
+        throw new Error('العمليات المحفوظة دون اتصال تالفة على الجهاز — لم تُحذف، راجع المدير قبل أي مزامنة');
+      }
     },
     async save(ops) {
-      try { if (typeof localStorage !== 'undefined') localStorage.setItem(LS_KEY, JSON.stringify(ops)); } catch { /* full/blocked: op stays in memory */ }
+      // Quota/blocked storage must fail loud: the UI must never say
+      // «اتحفظت على الجهاز» for an op that only lives in memory.
+      if (typeof localStorage === 'undefined') throw new Error('تخزين الجهاز غير متاح — العملية لم تُحفظ');
+      try {
+        localStorage.setItem(LS_KEY, JSON.stringify(ops));
+      } catch {
+        throw new Error('مساحة تخزين الجهاز ممتلئة أو محظورة — العملية لم تُحفظ دون اتصال');
+      }
     }
   };
 }

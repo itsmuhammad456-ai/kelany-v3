@@ -4,11 +4,13 @@ import { type AuthUser, writeArabicAuditLog } from '../middleware/auth.ts';
 import { AccountingError, getCostCenterIdByCode, postJournalEntry } from './accountingService.ts';
 import {
   applyContainerDelta,
+  getBoxIdByDepartment,
   getContainerOrThrow,
   getPortionBalance,
   resolvePortionBoxId,
   type ContainerRow
 } from './cashContainerService.ts';
+import { assertDayOpen } from './dayLockService.ts';
 import { getBaseCurrency, getSetting } from './fxService.ts';
 import { broadcastEvent } from '../ws.ts';
 
@@ -69,6 +71,44 @@ export async function getExpenseOrThrow(db: Db, propertyId: number, expenseId: n
     | undefined;
   if (!row) throw new AccountingError('NOT_FOUND', 'المصروف غير موجود', 404);
   return row;
+}
+
+/**
+ * Which box's portion an expense draws (QA 2026-12-24). The shared
+ * cash container's primary box is the buffet drawer (CB-FB), so the
+ * old primary-box rule made every OPERATIONS expense eat the buffet
+ * portion (and block above it) while the main portion sat untouched.
+ * Rule: BUFFET expenses draw the FB portion; every other section
+ * draws the ADMIN (main) portion when the container is linked there,
+ * and never the FB portion.
+ */
+export async function resolveExpenseBoxId(
+  db: Db,
+  propertyId: number,
+  container: ContainerRow,
+  section: string
+): Promise<number | null> {
+  const primary = await resolvePortionBoxId(db, propertyId, container, null);
+  const fbBoxId = await getBoxIdByDepartment(db, propertyId, 'FB');
+  if (String(section || '').toUpperCase() === 'BUFFET') {
+    if (fbBoxId) {
+      const linked = await db
+        .prepare('SELECT cash_box_id FROM cash_box_containers WHERE property_id = ? AND container_id = ? AND cash_box_id = ?')
+        .get(propertyId, container.id, fbBoxId) as { cash_box_id: number } | undefined;
+      if (linked) return fbBoxId;
+    }
+    return primary;
+  }
+  if (primary !== null && fbBoxId !== null && primary === fbBoxId) {
+    const adminBoxId = await getBoxIdByDepartment(db, propertyId, 'ADMIN');
+    if (adminBoxId) {
+      const linked = await db
+        .prepare('SELECT cash_box_id FROM cash_box_containers WHERE property_id = ? AND container_id = ? AND cash_box_id = ?')
+        .get(propertyId, container.id, adminBoxId) as { cash_box_id: number } | undefined;
+      if (linked) return adminBoxId;
+    }
+  }
+  return primary;
 }
 
 /** Manager/admin post directly; everyone else goes to approval. */
@@ -168,6 +208,17 @@ export async function executeExpensePosting(
   }
   const category = await getCategoryOrThrow(db, propertyId, expense.category_id);
   const container: ContainerRow = await getContainerOrThrow(db, propertyId, expense.container_id);
+  if (Number(container.is_active) !== 1) {
+    throw new AccountingError('CONTAINER_INACTIVE', `الحاوية ${container.name_ar} غير مفعلة — لا يمكن الصرف منها`, 409);
+  }
+  // QA 2026-12-24: the JE is dated the EXPENSE date (summary and GL
+  // must agree on the month), so posting re-checks the day lock and
+  // refuses future-dated expenses — approval after night close can
+  // no longer slip money into a closed day under today's date.
+  if (expense.expense_date > formatDateISO()) {
+    throw new AccountingError('EXPENSE_DATE_FUTURE', `تاريخ المصروف ${expense.expense_date} في المستقبل — لا يمكن ترحيله قبل تاريخه`, 409);
+  }
+  await assertDayOpen(db, propertyId, expense.expense_date);
   if (String(container.currency || '').toUpperCase() !== base.toUpperCase()) {
     throw new AccountingError(
       'CURRENCY_MISMATCH',
@@ -181,7 +232,7 @@ export async function executeExpensePosting(
   // the container belongs to). The sufficiency check is against
   // THAT portion — money sitting in another box's portion is not in
   // this drawer.
-  const portionBoxId = await resolvePortionBoxId(db, propertyId, container, null);
+  const portionBoxId = await resolveExpenseBoxId(db, propertyId, container, expense.section);
   if (!portionBoxId) {
     throw new AccountingError('CASH_BOX_NOT_FOUND', `الحاوية ${container.name_ar} غير مرتبطة بأي خزنة`, 404);
   }
@@ -199,7 +250,7 @@ export async function executeExpensePosting(
 
   const je = await postJournalEntry(db, {
     propertyId,
-    entryDate: formatDateISO(),
+    entryDate: expense.expense_date,
     sourceModule: 'EXPENSES',
     sourceId: expense.id,
     referenceNumber: expense.voucher_number,

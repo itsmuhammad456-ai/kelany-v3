@@ -206,8 +206,19 @@ export interface NotificationRow {
  * Guarded: if the push tables are missing (pre-038 DB), the bell
  * notification still stands and push is silently skipped.
  */
-async function enqueuePush(db: Db, propertyId: number, notificationId: number): Promise<void> {
+async function enqueuePush(
+  db: Db, propertyId: number, notificationId: number, opts: { refresh?: boolean } = {}
+): Promise<void> {
   try {
+    if (opts.refresh) {
+      // Dedup refresh of an already-open notification updates the bell
+      // in place — it must not re-push the phone on every re-emit
+      // (digest-on-login would otherwise flood the manager).
+      const existing = await db
+        .prepare('SELECT id FROM push_outbox WHERE notification_id = ? LIMIT 1')
+        .get(notificationId);
+      if (existing) return;
+    }
     await db.prepare('INSERT INTO push_outbox (property_id, notification_id) VALUES (?, ?)').run(
       propertyId,
       notificationId
@@ -280,7 +291,7 @@ export async function emitNotification(db: Db, params: EmitNotificationParams): 
         );
         const row = await db.prepare('SELECT * FROM notifications WHERE id = ?').get(existing.id) as unknown as NotificationRow;
         broadcastNotification(params.propertyId, target, row as unknown as Record<string, unknown>);
-        await enqueuePush(db, params.propertyId, existing.id);
+        await enqueuePush(db, params.propertyId, existing.id, { refresh: true });
         ids.push(existing.id);
         continue;
       }

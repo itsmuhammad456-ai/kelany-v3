@@ -1,5 +1,5 @@
 import { Router, type NextFunction, type Response } from 'express';
-import { getDb, withTransaction } from '../db/database.ts';
+import { getDb, isPostgres, withTransaction } from '../db/database.ts';
 import { getAuthUserByToken, requireAuth, writeAuditLog, type AuthedRequest } from '../middleware/auth.ts';
 import {
   applyTrainingOp, canManageTraining, seedTrainingState, TrainingError,
@@ -18,13 +18,26 @@ export const trainingRouter = Router();
 
 interface WorkspaceRow { id: number; user_id: number; enabled_by: number | null; status: string; state_json: string }
 
-async function getWorkspace(userId: number): Promise<WorkspaceRow | undefined> {
-  return await getDb().prepare('SELECT id, user_id, enabled_by, status, state_json FROM training_workspaces WHERE user_id = ?').get(userId) as WorkspaceRow | undefined;
+async function getWorkspace(userId: number, forUpdate = false): Promise<WorkspaceRow | undefined> {
+  // QA 2026-12-24: concurrent training ops read-modify-wrote
+  // state_json and lost each other's updates (10x pay 10 landed as
+  // less). Ops now run in a transaction; Postgres also row-locks.
+  const lock = forUpdate && isPostgres() ? ' FOR UPDATE' : '';
+  return await getDb().prepare(`SELECT id, user_id, enabled_by, status, state_json FROM training_workspaces WHERE user_id = ?${lock}`).get(userId) as WorkspaceRow | undefined;
+}
+
+/** Target user must belong to the caller's property (cross-hotel guard). */
+async function targetInProperty(userId: number, propertyId: number): Promise<boolean> {
+  const row = await getDb().prepare('SELECT id FROM users WHERE id = ? AND property_id = ?')
+    .get(userId, propertyId) as { id: number } | undefined;
+  return Boolean(row);
 }
 function parseState(row: WorkspaceRow): TrainingState {
   try {
     const s = JSON.parse(row.state_json) as TrainingState;
-    if (s && s.version === 1 && Array.isArray(s.rooms)) return s;
+    if (s && s.version === 1 && Array.isArray(s.rooms) && Array.isArray(s.bookings)
+      && Array.isArray(s.employees) && Array.isArray(s.menu) && Array.isArray(s.ledger)
+      && Array.isArray(s.log) && s.cashbox && typeof s.cashbox.balance === 'number') return s;
   } catch { /* fall through to fresh seed */ }
   return seedTrainingState();
 }
@@ -77,8 +90,8 @@ trainingRouter.post('/training/enable', requireAuth, async (req: AuthedRequest, 
   await withTransaction(async () => {
     const db = getDb();
     if (existing) {
-      await db.prepare("UPDATE training_workspaces SET status = 'ACTIVE', enabled_by = ?, state_json = ?, updated_at = ? WHERE user_id = ?")
-        .run(req.user!.id, JSON.stringify(state), nowIso(), targetId);
+      await db.prepare("UPDATE training_workspaces SET status = 'ACTIVE', property_id = ?, enabled_by = ?, state_json = ?, updated_at = ? WHERE user_id = ?")
+        .run(req.user!.propertyId, req.user!.id, JSON.stringify(state), nowIso(), targetId);
     } else {
       await db.prepare('INSERT INTO training_workspaces (property_id, user_id, enabled_by, status, state_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
         .run(req.user!.propertyId, targetId, req.user!.id, 'ACTIVE', JSON.stringify(state), nowIso(), nowIso());
@@ -96,6 +109,9 @@ trainingRouter.post('/training/enable', requireAuth, async (req: AuthedRequest, 
 trainingRouter.post('/training/exit', requireAuth, async (req: AuthedRequest, res: Response) => {
   const targetId = Number(req.body?.userId) || req.user!.id;
   if (targetId !== req.user!.id && !requireManager(req, res)) return;
+  if (targetId !== req.user!.id && !(await targetInProperty(targetId, req.user!.propertyId))) {
+    res.status(404).json({ error: 'USER_NOT_FOUND', message: 'المستخدم مش موجود' }); return;
+  }
   await withTransaction(async () => {
     const db = getDb();
     await db.prepare("UPDATE training_workspaces SET status = 'EXITED', updated_at = ? WHERE user_id = ?").run(nowIso(), targetId);
@@ -112,6 +128,9 @@ trainingRouter.post('/training/exit', requireAuth, async (req: AuthedRequest, re
 trainingRouter.post('/training/reset', requireAuth, async (req: AuthedRequest, res: Response) => {
   const targetId = Number(req.body?.userId) || req.user!.id;
   if (targetId !== req.user!.id && !requireManager(req, res)) return;
+  if (targetId !== req.user!.id && !(await targetInProperty(targetId, req.user!.propertyId))) {
+    res.status(404).json({ error: 'USER_NOT_FOUND', message: 'المستخدم مش موجود' }); return;
+  }
   const ws = await getWorkspace(targetId);
   if (!ws) { res.status(404).json({ error: 'TRAINING_NOT_FOUND', message: 'وضع التدريب مش مفعّل للمستخدم ده' }); return; }
   const state = seedTrainingState();
@@ -128,19 +147,28 @@ trainingRouter.post('/training/reset', requireAuth, async (req: AuthedRequest, r
   res.json({ ok: true, message: 'بيانات التدريب اتصفّرت — بداية جديدة ببيانات وهمية نظيفة', state: targetId === req.user!.id ? state : undefined });
 });
 
-/** One training operation against the caller's OWN fake dataset only. */
+/**
+ * One training operation against the caller's OWN fake dataset only.
+ * Read-modify-write inside one transaction (QA 2026-12-24 concurrent
+ * ops lost updates); status is re-checked under the lock so an exit
+ * racing an op cannot resurrect training state.
+ */
 trainingRouter.post('/training/op', requireAuth, async (req: AuthedRequest, res: Response) => {
-  const ws = await getWorkspace(req.user!.id);
-  if (!ws || ws.status !== 'ACTIVE') {
-    res.status(403).json({ error: 'TRAINING_NOT_ACTIVE', message: 'وضع التدريب مش مفعّل ليك — المدير يفعّله الأول' });
-    return;
-  }
-  const state = parseState(ws);
   try {
-    const message = applyTrainingOp(state, (req.body || {}) as TrainingOp);
-    await getDb().prepare('UPDATE training_workspaces SET state_json = ?, updated_at = ? WHERE user_id = ?')
-      .run(JSON.stringify(state), nowIso(), req.user!.id);
-    res.json({ ok: true, message, state });
+    const out = await withTransaction(async () => {
+      const ws = await getWorkspace(req.user!.id, true);
+      if (!ws || ws.status !== 'ACTIVE') return null;
+      const state = parseState(ws);
+      const message = applyTrainingOp(state, (req.body || {}) as TrainingOp);
+      await getDb().prepare('UPDATE training_workspaces SET state_json = ?, updated_at = ? WHERE user_id = ?')
+        .run(JSON.stringify(state), nowIso(), req.user!.id);
+      return { message, state };
+    });
+    if (!out) {
+      res.status(403).json({ error: 'TRAINING_NOT_ACTIVE', message: 'وضع التدريب مش مفعّل ليك — المدير يفعّله الأول' });
+      return;
+    }
+    res.json({ ok: true, message: out.message, state: out.state });
   } catch (e) {
     if (e instanceof TrainingError) { res.status(e.status).json({ error: 'TRAINING_OP_REJECTED', message: e.message }); return; }
     throw e;
@@ -156,9 +184,12 @@ trainingRouter.post('/training/op', requireAuth, async (req: AuthedRequest, res:
  */
 export async function trainingWriteGuard(req: AuthedRequest, res: Response, next: NextFunction): Promise<void> {
   try {
-    if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return next();
     const p = req.path || '';
-    if (p.startsWith('/training') || p.startsWith('/auth/')) return next();
+    // Exports/downloads are GETs but exfiltrate real data (official
+    // guest register, backups, reports) — blocked while training too.
+    const isExport = /export|download|\.csv$|\.xlsx$/.test(p);
+    if ((req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') && !isExport) return next();
+    if (p === '/training' || p.startsWith('/training/') || p.startsWith('/auth/')) return next();
     const header = req.headers.authorization;
     if (!header || !header.startsWith('Bearer ')) return next();
     const user = await getAuthUserByToken(getDb(), header.slice(7).trim());
@@ -173,6 +204,13 @@ export async function trainingWriteGuard(req: AuthedRequest, res: Response, next
     }
     next();
   } catch {
-    next(); // never let the guard itself break the real system
+    // QA 2026-12-24: fail CLOSED. The old catch called next(), so any
+    // guard error silently opened real writes to a trainee. Reads are
+    // unaffected (GET returns above); a write during a DB hiccup
+    // would fail downstream anyway — refuse it honestly instead.
+    res.status(503).json({
+      error: 'TRAINING_GUARD_UNAVAILABLE',
+      message: 'تعذّر التحقق من وضع التدريب دلوقتي — العملية اتوقفت احتياطيًا، حاول تاني بعد لحظات'
+    });
   }
 }
