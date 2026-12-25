@@ -1,4 +1,4 @@
-import { formatDateISO, roundMoney } from '../utils/crypto.ts';
+import { formatDateISO, parseStrictMoney, roundMoney } from '../utils/crypto.ts';
 import type { Db } from '../db/database.ts';
 import { type AuthUser, writeArabicAuditLog } from '../middleware/auth.ts';
 import { getAccountIdByRole, postJournalEntry } from './accountingService.ts';
@@ -266,7 +266,7 @@ export async function createSpendTx(
     user: AuthUser;
     guestId: number;
     bookingId?: number | null;
-    amount: number;
+    amount: unknown;
     serviceType: GuestCreditServiceType;
     serviceKind: GuestCreditServiceKind;
     serviceOrderId?: number | null;
@@ -275,8 +275,8 @@ export async function createSpendTx(
   }
 ): Promise<GuestCreditTx> {
   const { propertyId, user } = params;
-  const amount = roundMoney(Number(params.amount || 0));
-  if (!(amount > 0)) throw new GuestCreditError('INVALID_AMOUNT', 'مبلغ الصرف يجب أن يكون أكبر من صفر', 400);
+  const amount = parseStrictMoney(params.amount);
+  if (amount === null) throw new GuestCreditError('INVALID_AMOUNT', 'مبلغ الصرف يجب أن يكون رقمًا أكبر من صفر وبالقرش بالضبط', 400);
   await getGuestOrThrow(db, propertyId, params.guestId);
   const currency = await getBaseCurrency(db, propertyId);
 
@@ -364,11 +364,11 @@ export async function createSpendTx(
  */
 export async function createRefundTx(
   db: Db,
-  params: { propertyId: number; user: AuthUser; guestId: number; amount: number; containerId: number; notes?: string }
+  params: { propertyId: number; user: AuthUser; guestId: number; amount: unknown; containerId: number; notes?: string }
 ): Promise<GuestCreditTx> {
   const { propertyId, user } = params;
-  const amount = roundMoney(Number(params.amount || 0));
-  if (!(amount > 0)) throw new GuestCreditError('INVALID_AMOUNT', 'مبلغ الاسترداد يجب أن يكون أكبر من صفر', 400);
+  const amount = parseStrictMoney(params.amount);
+  if (amount === null) throw new GuestCreditError('INVALID_AMOUNT', 'مبلغ الاسترداد يجب أن يكون رقمًا أكبر من صفر وبالقرش بالضبط', 400);
   await getGuestOrThrow(db, propertyId, params.guestId);
   const currency = await getBaseCurrency(db, propertyId);
   const container = await getContainerOrThrow(db, propertyId, params.containerId);

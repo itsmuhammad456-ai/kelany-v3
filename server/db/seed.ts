@@ -900,13 +900,13 @@ export function seedDatabase(db: DatabaseSync): void {
 
     // Checked-in booking in 101 & 201
     const bk1 = Number(db.prepare(`
-      INSERT INTO bookings (property_id, booking_number, primary_guest_id, booking_source_id, rate_plan_id, status, currency, created_by)
-      VALUES (?, 'BK-2026-0001', ?, ?, ?, 'CHECKED_IN', 'EGP', ?)
+      INSERT INTO bookings (property_id, booking_number, primary_guest_id, booking_source_id, rate_plan_id, status, currency, created_by, collection_mode)
+      VALUES (?, 'BK-2026-0001', ?, ?, ?, 'CHECKED_IN', 'EGP', ?, 'PROPERTY_COLLECTED')
     `).run(propertyId, g1, srcDirect, rpBB, userIds.reception).lastInsertRowid);
 
     const stay1 = Number(db.prepare(`
-      INSERT INTO stays (property_id, booking_id, stay_number, room_id, room_type_id, rate_plan_id, meal_plan, check_in_date, check_out_date, actual_check_in_at, adults, nightly_rate, subtotal_room, tax_amount, service_charge_amount, total_room_amount, status)
-      VALUES (?, ?, 'ST-2026-0001-1', ?, ?, ?, 'BB', ?, ?, datetime('now','-1 day'), 2, 1800, 5400, 0, 0, 5400, 'CHECKED_IN')
+      INSERT INTO stays (property_id, booking_id, stay_number, room_id, room_type_id, rate_plan_id, meal_plan, check_in_date, check_out_date, actual_check_in_at, adults, nightly_rate, subtotal_room, tax_amount, service_charge_amount, total_room_amount, status, collection_mode)
+      VALUES (?, ?, 'ST-2026-0001-1', ?, ?, ?, 'BB', ?, ?, datetime('now','-1 day'), 2, 1800, 5400, 0, 0, 5400, 'CHECKED_IN', 'PROPERTY_COLLECTED')
     `).run(propertyId, bk1, roomIds['101'], rtStd, rpBB, yesterday, in3Days).lastInsertRowid);
     db.prepare('INSERT INTO stay_guests (stay_id, guest_id, is_primary) VALUES (?, ?, 1)').run(stay1, g1);
     db.prepare(`
@@ -916,25 +916,25 @@ export function seedDatabase(db: DatabaseSync): void {
 
     // Arrival today (Room 202)
     const bk2 = Number(db.prepare(`
-      INSERT INTO bookings (property_id, booking_number, primary_guest_id, booking_source_id, rate_plan_id, status, currency, created_by)
-      VALUES (?, 'BK-2026-0002', ?, ?, ?, 'CONFIRMED', 'EGP', ?)
+      INSERT INTO bookings (property_id, booking_number, primary_guest_id, booking_source_id, rate_plan_id, status, currency, created_by, collection_mode)
+      VALUES (?, 'BK-2026-0002', ?, ?, ?, 'CONFIRMED', 'EGP', ?, 'PROPERTY_COLLECTED')
     `).run(propertyId, g2, srcDirect, rpBB, userIds.reception).lastInsertRowid);
 
     const stay2 = Number(db.prepare(`
-      INSERT INTO stays (property_id, booking_id, stay_number, room_id, room_type_id, rate_plan_id, meal_plan, check_in_date, check_out_date, adults, nightly_rate, subtotal_room, tax_amount, service_charge_amount, total_room_amount, status)
-      VALUES (?, ?, 'ST-2026-0002-1', ?, ?, ?, 'BB', ?, ?, 2, 2600, 7800, 0, 0, 7800, 'CONFIRMED')
+      INSERT INTO stays (property_id, booking_id, stay_number, room_id, room_type_id, rate_plan_id, meal_plan, check_in_date, check_out_date, adults, nightly_rate, subtotal_room, tax_amount, service_charge_amount, total_room_amount, status, collection_mode)
+      VALUES (?, ?, 'ST-2026-0002-1', ?, ?, ?, 'BB', ?, ?, 2, 2600, 7800, 0, 0, 7800, 'CONFIRMED', 'PROPERTY_COLLECTED')
     `).run(propertyId, bk2, roomIds['202'], rtDlx, rpBB, today, in3Days).lastInsertRowid);
     db.prepare('INSERT INTO stay_guests (stay_id, guest_id, is_primary) VALUES (?, ?, 1)').run(stay2, g2);
 
     // Departure today (Room 201)
     const bk3 = Number(db.prepare(`
-      INSERT INTO bookings (property_id, booking_number, primary_guest_id, booking_source_id, corporate_account_id, rate_plan_id, status, currency, created_by)
-      VALUES (?, 'BK-2026-0003', ?, ?, ?, ?, 'CHECKED_IN', 'EGP', ?)
+      INSERT INTO bookings (property_id, booking_number, primary_guest_id, booking_source_id, corporate_account_id, rate_plan_id, status, currency, created_by, collection_mode)
+      VALUES (?, 'BK-2026-0003', ?, ?, ?, ?, 'CHECKED_IN', 'EGP', ?, 'PROPERTY_COLLECTED')
     `).run(propertyId, g3, srcDirect, corp1, rpBB, userIds.reception).lastInsertRowid);
 
     const stay3 = Number(db.prepare(`
-      INSERT INTO stays (property_id, booking_id, stay_number, room_id, room_type_id, rate_plan_id, meal_plan, check_in_date, check_out_date, actual_check_in_at, adults, nightly_rate, subtotal_room, tax_amount, service_charge_amount, total_room_amount, status)
-      VALUES (?, ?, 'ST-2026-0003-1', ?, ?, ?, 'BB', ?, ?, datetime('now','-2 day'), 1, 2600, 5200, 0, 0, 5200, 'CHECKED_IN')
+      INSERT INTO stays (property_id, booking_id, stay_number, room_id, room_type_id, rate_plan_id, meal_plan, check_in_date, check_out_date, actual_check_in_at, adults, nightly_rate, subtotal_room, tax_amount, service_charge_amount, total_room_amount, status, collection_mode)
+      VALUES (?, ?, 'ST-2026-0003-1', ?, ?, ?, 'BB', ?, ?, datetime('now','-2 day'), 1, 2600, 5200, 0, 0, 5200, 'CHECKED_IN', 'PROPERTY_COLLECTED')
     `).run(propertyId, bk3, roomIds['201'], rtDlx, rpBB, addDaysISO(today, -2), today).lastInsertRowid);
     db.prepare('INSERT INTO stay_guests (stay_id, guest_id, is_primary) VALUES (?, ?, 1)').run(stay3, g3);
     db.prepare(`

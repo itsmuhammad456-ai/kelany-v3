@@ -339,7 +339,22 @@ export async function computeMonthAttendance(
       let endMin = timeToMinutes(tpl.end);
       if (endMin <= startMin) endMin += 24 * 60;
       const inMin = cairoMinutesOfDay(sess.inEvent.event_at, s.timezone);
-      if (endMin > 24 * 60 && inMin < endMin - 24 * 60 && startMin >= 12 * 60) return addDays(date, -1);
+      // QA 2026-12-25: a shift crossing midnight is counted to its
+      // START day. EVENING 16:00-00:00 ends exactly at midnight
+      // (endMin == 1440), so an 00:10 punch-in is that shift starting
+      // late, not next-day presence. The 2h window after the wrapped
+      // end keeps a genuinely next-day early punch on its own day.
+      if (endMin >= 24 * 60 && startMin >= 12 * 60 && inMin < endMin - 24 * 60 + 2 * 60) {
+        return addDays(date, -1);
+      }
+      // SAHAR 00:00-08:00: punching in the evening before (23:58) is
+      // arriving early for tomorrow's shift — previously it landed
+      // on the evening day as 1423 late minutes AND absent on the
+      // real shift day. Within 4h before a near-midnight start, the
+      // session belongs to the next day.
+      if (startMin < 4 * 60 && inMin >= startMin + 20 * 60) {
+        return addDays(date, 1);
+      }
     }
     return date;
   };
@@ -354,7 +369,10 @@ export async function computeMonthAttendance(
     if (day < start || day > end) continue;
     const tpl = templateOn(day);
     const inMinRaw = cairoMinutesOfDay(sess.inEvent.event_at, s.timezone);
-    const dayOffset = sess.inEvent.event_date > day ? 24 * 60 : 0;
+    // Session attributed across midnight: after-midnight IN counts
+    // +1440 against yesterday's start; evening-before IN for a
+    // near-midnight (SAHAR) start counts negative (early, not late).
+    const dayOffset = sess.inEvent.event_date > day ? 24 * 60 : sess.inEvent.event_date < day ? -24 * 60 : 0;
     const inMin = inMinRaw + dayOffset;
     const existing = byDay.get(day);
     // Late: first session vs first period start; a split shift's
@@ -662,7 +680,7 @@ export async function recordAttendanceEvent(
   // Explicit board taps skip this (see ignoreDuplicateWindow above).
   if (latest && !opts.ignoreDuplicateWindow) {
     const gapMin = (Date.parse(eventAtIso) - Date.parse(latest.event_at)) / 60000;
-    if (gapMin >= 0 && gapMin < settings.duplicateWindowMinutes) {
+    if (gapMin >= 0 && gapMin <= settings.duplicateWindowMinutes) {
       return {
         event: latest,
         employee: { id: emp.id, fullName: emp.full_name, employeeCode: emp.employee_code },
@@ -844,6 +862,24 @@ export async function correctAttendance(
   }
   if (input.eventDate > cairoToday(hrSettings.timezone)) {
     throw attError('VALIDATION_ERROR', 'تاريخ التصحيح في المستقبل — اختر يومًا فات فعلًا', 400);
+  }
+  // QA 2026-12-25: eventDate and eventAt were independent — a
+  // correction could file today's punch under an absent day last
+  // month and manufacture presence. The work date must be the
+  // punch's own Cairo date, or the day before it (night shift
+  // crossing midnight counts to its start day).
+  const atDate = cairoDateString(at, hrSettings.timezone);
+  const dayBeforeAt = addDays(atDate, -1);
+  if (input.eventDate !== atDate && input.eventDate !== dayBeforeAt) {
+    throw attError('VALIDATION_ERROR', 'تاريخ التصحيح لا يطابق وقت التسجيل — التاريخ لازم يكون يوم التسجيل نفسه (أو اليوم اللي قبله لوردية ليلية عابرة منتصف الليل)', 400);
+  }
+  if (input.correctsEventId) {
+    const target = await db
+      .prepare('SELECT id FROM attendance_events WHERE id = ? AND property_id = ? AND employee_id = ?')
+      .get(Number(input.correctsEventId), propertyId, emp.id) as { id: number } | undefined;
+    if (!target) {
+      throw attError('VALIDATION_ERROR', 'الحدث المراد تصحيحه لا يخص هذا الموظف', 400);
+    }
   }
   const res = await db
     .prepare(

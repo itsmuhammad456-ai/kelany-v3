@@ -21,7 +21,7 @@ import type { AuthUser } from '../middleware/auth.ts';
 import { getMonthlyPnL, getTrialBalance } from './accountingService.ts';
 import { getChannelOutstanding } from './channelService.ts';
 import { leaderboard as hkLeaderboard } from './housekeepingService.ts';
-import { getBookingFinancialSummary } from './reservationService.ts';
+import { getBookingFinancialSummary, getBookingFinancialSummaries } from './reservationService.ts';
 import { getBaseCurrency, getSetting, storedRateOrNull, sumInBaseCurrency } from './fxService.ts';
 import { cairoMinutesOfDay, cairoTimeString, SHIFT_LABELS_AR } from './hrService.ts';
 import {
@@ -3605,11 +3605,23 @@ export async function getBoardData(db: Db, propertyId: number): Promise<BoardDat
     .filter((m) => m.count > 0)
     .sort((a, b) => b.amount - a.amount);
 
-  const receivablesItems: Array<{ amount: number; currency: string }> = await Promise.all(
-    (
-      await db.prepare('SELECT id, currency FROM bookings WHERE property_id = ?').all(propertyId) as Array<{ id: number; currency: string }>
-    ).map(async (b) => ({ amount: await balanceDueFor(b.id), currency: String(b.currency || baseCurrency) }))
-  );
+  // QA 2026-12-25 (perf): receivables over ALL bookings via the
+  // batched twin (was one full summary per booking ever made:
+  // 81k statements / 3.8s at 9k bookings on a dues question).
+  // Identical balanceDue values; cache filled the same way.
+  const allBookings = await db.prepare('SELECT id, currency FROM bookings WHERE property_id = ?').all(propertyId) as Array<{ id: number; currency: string }>;
+  const allFins = await getBookingFinancialSummaries(db, allBookings.map((b) => b.id));
+  const receivablesItems: Array<{ amount: number; currency: string }> = allBookings.map((b) => {
+    const fin = allFins.get(Number(b.id));
+    const v = {
+      balanceDue: Math.max(0, roundMoney(fin?.balanceDue ?? 0)),
+      guestDue: Math.max(0, roundMoney(fin?.guestDue ?? 0)),
+      pendingAmount: roundMoney(fin?.pendingApprovalAmount ?? 0),
+      pendingCoveredDue: roundMoney(fin?.pendingCoveredDue ?? 0)
+    };
+    if (!balanceCache.has(Number(b.id))) balanceCache.set(Number(b.id), v);
+    return { amount: balanceCache.get(Number(b.id))!.balanceDue, currency: String(b.currency || baseCurrency) };
+  });
   const receivablesConv = await sumInBaseCurrency(db, propertyId, receivablesItems);
 
   const pendingApprovalsCount = Number(
@@ -3695,16 +3707,25 @@ async function getBuffetToday(db: Db, propertyId: number): Promise<BuffetToday> 
     .all(propertyId, propertyId) as Array<{ booking_id: number; t: number }>;
   let dueGuests = 0;
   const unconverted = new Set<string>();
+  // QA 2026-12-25 (perf): batched twin + one rate lookup per distinct
+  // currency (was ~14 queries per booking with an open buffet order).
+  // Identical values; missing booking keeps old defaults ('EGP', 0).
+  const fins = await getBookingFinancialSummaries(db, guestRows.map((r) => Number(r.booking_id)));
+  const rateByCurrency = new Map<string, number | null>();
   for (const r of guestRows) {
-    const fin = await getBookingFinancialSummary(db, r.booking_id);
+    const fin = fins.get(Number(r.booking_id));
     const orderRemaining = Number(r.t || 0);
-    const rate = await storedRateOrNull(db, propertyId, String(fin.currency || baseCurrency), baseCurrency);
+    const finCurrency = fin ? String(fin.currency || baseCurrency) : 'EGP';
+    if (!rateByCurrency.has(finCurrency)) {
+      rateByCurrency.set(finCurrency, await storedRateOrNull(db, propertyId, finCurrency, baseCurrency));
+    }
+    const rate = rateByCurrency.get(finCurrency) ?? null;
     if (rate === null) {
-      unconverted.add(String(fin.currency || baseCurrency).toUpperCase());
+      unconverted.add(finCurrency.toUpperCase());
       dueGuests = roundMoney(dueGuests + orderRemaining);
       continue;
     }
-    dueGuests = roundMoney(dueGuests + Math.min(orderRemaining, roundMoney(Math.max(0, fin.guestDue) * rate)));
+    dueGuests = roundMoney(dueGuests + Math.min(orderRemaining, roundMoney(Math.max(0, fin?.guestDue ?? 0) * rate)));
   }
   const staffDueRow = await db
     .prepare(

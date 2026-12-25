@@ -5,7 +5,7 @@ import crypto from 'node:crypto';
 import { getDb, withTransaction } from '../db/database.ts';
 import { STORAGE_BUCKETS, StorageError, normalizeStoredKey, putObject } from '../db/storage.ts';
 import type { Db } from '../db/database.ts';
-import { formatDateISO, roundMoney } from '../utils/crypto.ts';
+import { formatDateISO, parseStrictMoney, roundMoney } from '../utils/crypto.ts';
 import { sniffUpload } from '../utils/uploadMagic.ts';
 import {
   type AuthedRequest,
@@ -164,7 +164,7 @@ async function insertExpenseRecord(
   input: {
     section: string;
     categoryId: number;
-    amount: number;
+    amount: unknown;
     containerId: number;
     payee: string;
     date: string;
@@ -188,15 +188,13 @@ async function insertExpenseRecord(
   if (category.section !== input.section) {
     throw new AccountingError('CATEGORY_SECTION_MISMATCH', `الفئة ${category.name_ar} لا تنتمي إلى قسم ${input.section}`, 400);
   }
-  if (!Number.isFinite(input.amount) || input.amount <= 0) {
-    throw new AccountingError('INVALID_AMOUNT', 'مبلغ المصروف يجب أن يكون رقمًا أكبر من صفر', 400);
+  // Strict money (QA 2026-12-25): true/[100]/'0x10'/'1e9' used to
+  // coerce into expense amounts; sub-piastre fractions are refused,
+  // never silently rounded into a different amount (10.999 -> 11.00).
+  const amount = parseStrictMoney(input.amount);
+  if (amount === null) {
+    throw new AccountingError('INVALID_AMOUNT', 'مبلغ المصروف يجب أن يكون رقمًا أكبر من صفر وبالقرش بالضبط (خانتان عشريتان كحد أقصى)', 400);
   }
-  // Money is piastre-exact: sub-piastre fractions are refused, never
-  // silently rounded into a different amount (10.999 -> 11.00).
-  if (Math.abs(input.amount * 100 - Math.round(input.amount * 100)) > 1e-6) {
-    throw new AccountingError('INVALID_AMOUNT', 'مبلغ المصروف يجب أن يكون بالقرش بالضبط (خانتان عشريتان كحد أقصى)', 400);
-  }
-  const amount = roundMoney(input.amount);
   if (amount <= 0 || amount > EXPENSE_MAX_AMOUNT) {
     throw new AccountingError('INVALID_AMOUNT', `مبلغ المصروف يجب أن يكون أكبر من صفر وبحد أقصى ${EXPENSE_MAX_AMOUNT.toLocaleString('en-US')} — راجع الرقم`, 400);
   }
@@ -444,7 +442,7 @@ expenseRouter.post('/expenses', requireAuth, requirePermission('expenses.record'
     const { expenseId, duplicateWarning } = await insertExpenseRecord(db, pid, user, {
       section: String(b.section || ''),
       categoryId: Number(b.categoryId),
-      amount: Number(b.amount),
+      amount: b.amount,
       containerId: Number(b.containerId),
       payee: String(b.payee || ''),
       date: String(b.date || b.expenseDate || formatDateISO()),
@@ -561,11 +559,10 @@ expenseRouter.get('/expenses/templates', requireAuth, requirePermission('expense
 async function validateTemplateInput(db: Db, pid: number, b: Record<string, unknown>) {
   const categoryId = Number(b.categoryId);
   const category = await getCategoryOrThrow(db, pid, categoryId);
-  const rawAmount = Number(b.amount);
-  if (!Number.isFinite(rawAmount) || rawAmount <= 0 || Math.abs(rawAmount * 100 - Math.round(rawAmount * 100)) > 1e-6) {
+  const amount = parseStrictMoney(b.amount);
+  if (amount === null) {
     throw new AccountingError('INVALID_AMOUNT', 'مبلغ القالب يجب أن يكون رقمًا أكبر من صفر وبالقرش بالضبط', 400);
   }
-  const amount = roundMoney(rawAmount);
   if (amount > EXPENSE_MAX_AMOUNT) {
     throw new AccountingError('INVALID_AMOUNT', `مبلغ القالب أكبر من الحد الأقصى للمصروف الواحد (${EXPENSE_MAX_AMOUNT.toLocaleString('en-US')})`, 400);
   }

@@ -14,6 +14,11 @@ import { computeCollections, todayInPropertyTimezone } from '../services/collect
 import { computeCashTotals, enrichCashBoxes } from './financeRoutes.ts';
 import { canViewFullNationalId, maskNationalId } from '../services/guestMergeService.ts';
 import { loginRateLimiter } from '../utils/loginRateLimit.ts';
+import { escapeLike } from '../../src/lib/guestSearch.ts';
+
+// QA 2026-12-25: unknown/inactive usernames compare against this dummy
+// hash so response time does not enumerate which usernames exist.
+const DUMMY_PASSWORD_HASH = hashPassword(`dummy-${Math.random()}-${Date.now()}`);
 
 export const authRouter = Router();
 
@@ -105,7 +110,7 @@ authRouter.post('/auth/login', async (req, res) => {
   // Bounded rate limit (10 failures / 15 min per IP+username -> 60s
   // pause, then reset): slows guessing, never locks the manager out
   // permanently.
-  const retryAfter = loginRateLimiter.retryAfterSeconds(req.ip || '', String(username));
+  const retryAfter = loginRateLimiter.tryBegin(req.ip || '', String(username));
   if (retryAfter > 0) {
     res.setHeader('Retry-After', String(retryAfter));
     res.status(429).json({ error: 'LOGIN_RATE_LIMITED', message: `محاولات دخول كتيرة غلط — استنى ${retryAfter} ثانية وحاول تاني.` });
@@ -134,7 +139,8 @@ authRouter.post('/auth/login', async (req, res) => {
       }
     | undefined;
 
-  if (!user || !verifyPassword(String(password), user.password_hash)) {
+  const passwordOk = verifyPassword(String(password), user ? user.password_hash : DUMMY_PASSWORD_HASH);
+  if (!user || !passwordOk) {
     loginRateLimiter.recordFailure(req.ip || '', String(username));
     res.status(401).json({ error: 'INVALID_LOGIN', message: 'اسم المستخدم أو كلمة المرور غير صحيحة — راجعهم وحاول تاني.' });
     return;
@@ -557,12 +563,13 @@ authRouter.get('/search', requireAuth, async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const perms = new Set(req.user!.permissions);
-  const like = `%${q}%`;
+  // QA 2026-12-25: escape LIKE wildcards — q='%%' enumerated guests.
+  const like = `%${escapeLike(q)}%`;
   const results: Array<{ type: string; id: number; title: string; subtitle: string; route: string }> = [];
 
   if (perms.has('guests.view')) {
     const guests = await db
-      .prepare('SELECT id, full_name, full_name_ar, phone, id_number FROM guests WHERE property_id = ? AND merged_into_guest_id IS NULL AND (lower(full_name) LIKE lower(?) OR lower(full_name_ar) LIKE lower(?) OR lower(phone) LIKE lower(?) OR lower(id_number) LIKE lower(?)) LIMIT 5')
+      .prepare('SELECT id, full_name, full_name_ar, phone, id_number FROM guests WHERE property_id = ? AND merged_into_guest_id IS NULL AND (lower(full_name) LIKE lower(?) ESCAPE \'\\\' OR lower(full_name_ar) LIKE lower(?) ESCAPE \'\\\' OR lower(phone) LIKE lower(?) ESCAPE \'\\\' OR lower(id_number) LIKE lower(?) ESCAPE \'\\\') LIMIT 5')
       .all(pid, like, like, like, like) as Array<{ id: number; full_name: string; full_name_ar: string; phone: string; id_number: string }>;
     for (const g of guests) {
       // Batch A: global search subtitle masks the national ID unless
@@ -578,7 +585,7 @@ authRouter.get('/search', requireAuth, async (req: AuthedRequest, res) => {
     // room number) so a phone or room number finds the booking too —
     // the home search (program item 13, GAP §13) searches all five keys.
     const bks = await db
-      .prepare('SELECT b.id, b.booking_number, b.status, g.full_name_ar, g.full_name FROM bookings b JOIN guests g ON g.id = b.primary_guest_id WHERE b.property_id = ? AND (lower(b.booking_number) LIKE lower(?) OR lower(g.full_name) LIKE lower(?) OR lower(g.full_name_ar) LIKE lower(?) OR lower(g.phone) LIKE lower(?) OR EXISTS (SELECT 1 FROM stays sq JOIN rooms rq ON rq.id = sq.room_id WHERE sq.booking_id = b.id AND lower(rq.room_number) LIKE lower(?))) LIMIT 5')
+      .prepare('SELECT b.id, b.booking_number, b.status, g.full_name_ar, g.full_name FROM bookings b JOIN guests g ON g.id = b.primary_guest_id WHERE b.property_id = ? AND (lower(b.booking_number) LIKE lower(?) ESCAPE \'\\\' OR lower(g.full_name) LIKE lower(?) ESCAPE \'\\\' OR lower(g.full_name_ar) LIKE lower(?) ESCAPE \'\\\' OR lower(g.phone) LIKE lower(?) ESCAPE \'\\\' OR EXISTS (SELECT 1 FROM stays sq JOIN rooms rq ON rq.id = sq.room_id WHERE sq.booking_id = b.id AND lower(rq.room_number) LIKE lower(?) ESCAPE \'\\\')) LIMIT 5')
       .all(pid, like, like, like, like, like) as Array<{ id: number; booking_number: string; status: string; full_name_ar: string; full_name: string }>;
     for (const b of bks) {
       results.push({ type: 'BOOKING', id: b.id, title: b.booking_number, subtitle: `${b.full_name_ar || b.full_name} (${b.status})`, route: '/reservations' });
@@ -587,7 +594,7 @@ authRouter.get('/search', requireAuth, async (req: AuthedRequest, res) => {
 
   if (perms.has('rooms.view')) {
     const rms = await db
-      .prepare('SELECT id, room_number, status FROM rooms WHERE property_id = ? AND lower(room_number) LIKE lower(?) LIMIT 5')
+      .prepare('SELECT id, room_number, status FROM rooms WHERE property_id = ? AND lower(room_number) LIKE lower(?) ESCAPE \'\\\' LIMIT 5')
       .all(pid, like) as Array<{ id: number; room_number: string; status: string }>;
     for (const r of rms) {
       results.push({ type: 'ROOM', id: r.id, title: `غرفة ${r.room_number}`, subtitle: r.status, route: '/rooms' });
@@ -596,7 +603,7 @@ authRouter.get('/search', requireAuth, async (req: AuthedRequest, res) => {
 
   if (perms.has('invoices.view')) {
     const invs = await db
-      .prepare('SELECT id, invoice_number, total_amount, status FROM invoices WHERE property_id = ? AND lower(invoice_number) LIKE lower(?) LIMIT 5')
+      .prepare('SELECT id, invoice_number, total_amount, status FROM invoices WHERE property_id = ? AND lower(invoice_number) LIKE lower(?) ESCAPE \'\\\' LIMIT 5')
       .all(pid, like) as Array<{ id: number; invoice_number: string; total_amount: number; status: string }>;
     for (const i of invs) {
       results.push({ type: 'INVOICE', id: i.id, title: i.invoice_number, subtitle: `${i.total_amount} (${i.status})`, route: '/accounting' });
@@ -605,7 +612,7 @@ authRouter.get('/search', requireAuth, async (req: AuthedRequest, res) => {
 
   if (perms.has('inventory.view')) {
     const items = await db
-      .prepare('SELECT id, sku, name_ar, name_en FROM inventory_items WHERE property_id = ? AND (lower(sku) LIKE lower(?) OR lower(name_ar) LIKE lower(?) OR lower(name_en) LIKE lower(?) OR lower(barcode) LIKE lower(?)) LIMIT 5')
+      .prepare('SELECT id, sku, name_ar, name_en FROM inventory_items WHERE property_id = ? AND (lower(sku) LIKE lower(?) ESCAPE \'\\\' OR lower(name_ar) LIKE lower(?) ESCAPE \'\\\' OR lower(name_en) LIKE lower(?) ESCAPE \'\\\' OR lower(barcode) LIKE lower(?) ESCAPE \'\\\') LIMIT 5')
       .all(pid, like, like, like, like) as Array<{ id: number; sku: string; name_ar: string; name_en: string }>;
     for (const it of items) {
       results.push({ type: 'ITEM', id: it.id, title: it.name_ar, subtitle: it.sku, route: '/inventory' });
@@ -784,7 +791,12 @@ authRouter.put('/settings', requireAuth, requirePermission('admin.settings', 'hr
     res.json(result);
   } catch (err) {
     const code = (err as Error).message || 'SETTINGS_ERROR';
-    res.status(400).json({ error: code.startsWith('INVALID_SETTING') ? code : 'SETTINGS_ERROR', message: code });
+    res.status(400).json({
+      error: code.startsWith('INVALID_SETTING') ? code : 'SETTINGS_ERROR',
+      message: code.startsWith('INVALID_SETTING')
+        ? `قيمة الإعداد غير صحيحة (${code.replace('INVALID_SETTING_', '')}) — راجع الرقم وحاول تاني`
+        : 'تعذّر حفظ الإعدادات — راجع القيم وحاول تاني'
+    });
   }
 });
 
@@ -919,6 +931,14 @@ authRouter.patch('/admin/users/:id', requireAuth, requirePermission('users.manag
     if (password) {
       await db.prepare('UPDATE users SET password_hash = ? WHERE id = ? AND property_id = ?').run(hashPassword(String(password)), targetId, pid);
     }
+    // QA 2026-12-25: a password reset / deactivation must kill live
+    // sessions — otherwise a stolen token kept working for 7 days
+    // after the reset, and a deactivated-then-reactivated user's old
+    // token resurrected. (Role changes need no revocation: permissions
+    // are re-read from the DB on every request.)
+    if (password || isActive === false) {
+      await db.prepare('UPDATE user_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL').run(nowSql(), targetId);
+    }
     await writeAuditLog(db, {
       propertyId: pid,
       userId: req.user!.id,
@@ -982,6 +1002,7 @@ authRouter.post('/admin/users/:id/deactivate', requireAuth, requirePermission('u
   await withTransaction(async () => {
     const db = getDb();
     await db.prepare('UPDATE users SET is_active = false WHERE id = ? AND property_id = ?').run(targetId, pid);
+    await db.prepare('UPDATE user_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL').run(nowSql(), targetId);
     await writeAuditLog(db, {
       propertyId: pid, userId: req.user!.id, username: req.user!.username,
       action: 'USER_UPDATED', entityType: 'USER', entityId: targetId,

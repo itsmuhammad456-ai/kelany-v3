@@ -9,7 +9,7 @@
 // when the manager approves. The route file keeps importing the four
 // helpers below, so every other handler is untouched.
 import type { Db } from '../db/database.ts';
-import { formatDateISO, roundMoney } from '../utils/crypto.ts';
+import { formatDateISO, parseStrictMoney, roundMoney } from '../utils/crypto.ts';
 import { type AuthUser, writeArabicAuditLog } from '../middleware/auth.ts';
 import { assertCashBoxBaseCurrency, getAccountIdByRole, getCostCenterIdByCode, nextSequenceNumber, postJournalEntry, type JournalLineInput } from './accountingService.ts';
 import { ReservationError } from './reservationService.ts';
@@ -423,9 +423,13 @@ export async function createFbOrder(
     });
   }
 
-  const disc = roundMoney(Number(discountAmount || 0));
-  if (disc < 0) throw new Error('الخصم لا يمكن أن يكون سالبًا.');
-  if (disc > subtotal) throw new Error('الخصم أكبر من إجمالي الطلب — قلّل الخصم.');
+  // Strict (QA 2026-12-25): a NaN discount slipped both comparisons
+  // below and poisoned the order total; true/[50] coerced to money.
+  const disc = discountAmount === undefined || discountAmount === null || discountAmount === ''
+    ? 0
+    : parseStrictMoney(discountAmount, { allowZero: true });
+  if (disc === null) throw new ReservationError('VALIDATION_ERROR', 'الخصم يجب أن يكون رقمًا صفرًا أو أكبر وبالقرش بالضبط.', 400);
+  if (disc > subtotal) throw new ReservationError('VALIDATION_ERROR', 'الخصم أكبر من إجمالي الطلب — قلّل الخصم.', 400);
   // Manager control on discounts: every discount needs a reason, and
   // a discount above 10% of the subtotal needs a manager (fb.manage
   // permission — the restaurant manager or the hotel manager). The

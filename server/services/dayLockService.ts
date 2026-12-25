@@ -1,5 +1,8 @@
 import type { NextFunction, Request, Response } from 'express';
 import { getDb, type Db } from '../db/database.ts';
+import { lockDayShared, runWithDayGuard } from '../db/dayLockGuard.ts';
+
+export { lockDayExclusive, DayClosedError } from '../db/dayLockGuard.ts';
 import { AccountingError } from './accountingService.ts';
 
 /**
@@ -63,6 +66,12 @@ export async function isDayLocked(db: Db, propertyId: number, date: string): Pro
 
 /** Throws 409 DAY_CLOSED when `date` falls inside a closed day. */
 export async function assertDayOpen(db: Db, propertyId: number, date: string): Promise<void> {
+  // Shared day lock BEFORE the check (QA 2026-12-25): inside a
+  // transaction this serializes against a concurrent night-audit
+  // close (exclusive lock) until commit; outside one it releases
+  // immediately and the check is only a fast fail — see
+  // db/dayLockGuard.ts for the full protocol.
+  await lockDayShared(db, propertyId);
   const lock = await lockingClose(db, propertyId, date);
   if (lock) {
     throw new AccountingError(
@@ -112,8 +121,14 @@ export async function requireBusinessDayOpen(req: Request, _res: Response, next:
   try {
     const user = (req as Request & { user?: { propertyId: number } }).user;
     if (!user) throw new AccountingError('UNAUTHORIZED', 'تسجيل الدخول مطلوب', 401);
-    await assertBusinessDayOpen(getDb(), user.propertyId);
-    next();
+    const db = getDb();
+    const date = await businessToday(db, user.propertyId);
+    await assertDayOpen(db, user.propertyId, date);
+    // Carry the verified-open date into the handler's transaction:
+    // withTransaction re-checks it under the shared day lock at
+    // BEGIN (QA 2026-12-25), closing the check-then-write race
+    // against a concurrent night-audit close.
+    runWithDayGuard({ propertyId: user.propertyId, date }, () => next());
   } catch (err) {
     next(err);
   }

@@ -1,5 +1,5 @@
 import type { Db } from '../db/database.ts';
-import { addDaysISO, diffDaysISO, formatDateISO, roundMoney } from '../utils/crypto.ts';
+import { addDaysISO, diffDaysISO, formatDateISO, parseStrictMoney, roundMoney } from '../utils/crypto.ts';
 import { type AuthUser, writeArabicAuditLog } from '../middleware/auth.ts';
 import { emitNotification } from './notificationService.ts';
 import { getAccountIdByRole, getCostCenterIdByCode, nextSequenceNumber, postJournalEntry, type JournalLineInput } from './accountingService.ts';
@@ -53,17 +53,14 @@ export function validateDateRange(checkInDate: string, checkOutDate: string): nu
 
 /** Money sanity bound shared by rate/fee overrides (per night / per fee). */
 export function assertSaneMoney(value: unknown, labelAr: string, max = 10_000_000): number {
-  if (typeof value !== 'number' && typeof value !== 'string') {
-    throw new ReservationError('INVALID_AMOUNT', `${labelAr} يجب أن يكون رقمًا صحيحًا`);
+  // Strict (QA 2026-12-25): '0x10'/'1e9'/'' used to coerce through
+  // Number(...) into prices; only a plain decimal number/string is
+  // money, piastre-exact, within the sane bound.
+  const n = parseStrictMoney(value, { allowZero: true, max });
+  if (n === null) {
+    throw new ReservationError('INVALID_AMOUNT', `${labelAr}: الرقم غير منطقي — اكتبه رقمًا بالقرش بالضبط (منزلتان عشريتان كحد أقصى، والحد الأقصى ${max.toLocaleString('en-US')})`);
   }
-  const n = Number(value);
-  if (!Number.isFinite(n) || n < 0 || n > max) {
-    throw new ReservationError('INVALID_AMOUNT', `${labelAr}: الرقم غير منطقي — راجعه (الحد الأقصى ${max.toLocaleString('en-US')})`);
-  }
-  if (Math.abs(n * 100 - Math.round(n * 100)) > 1e-6) {
-    throw new ReservationError('INVALID_AMOUNT', `${labelAr} لا يقبل كسورًا أصغر من قرش — اكتبه بمنزلتين عشريتين كحد أقصى`);
-  }
-  return roundMoney(n);
+  return n;
 }
 
 export type HalfDayMode = 'NONE' | 'BEFORE' | 'AFTER' | 'BOTH';
@@ -1304,15 +1301,12 @@ export function resolveExplicitHalfDayAmount(opts: {
   halfDayAfterAmount?: number;
 }): number {
   const derivedPerSlot = halfDayAmount(opts.nightlyRate, opts.percent, 1);
-  const explicit = (v: number | undefined) => v !== undefined && v !== null && Number.isFinite(Number(v));
-  if (explicit(opts.halfDayBeforeAmount) && Number(opts.halfDayBeforeAmount) < 0) {
-    throw new ReservationError('INVALID_HALF_DAY', 'مبلغ نصف اليوم لا يمكن أن يكون سالبًا', 400);
-  }
-  if (explicit(opts.halfDayAfterAmount) && Number(opts.halfDayAfterAmount) < 0) {
-    throw new ReservationError('INVALID_HALF_DAY', 'مبلغ نصف اليوم لا يمكن أن يكون سالبًا', 400);
-  }
-  if (explicit(opts.halfDayAmount) && Number(opts.halfDayAmount) < 0) {
-    throw new ReservationError('INVALID_HALF_DAY', 'مبلغ نصف اليوم لا يمكن أن يكون سالبًا', 400);
+  // Strict (QA 2026-12-25): NaN explicit half-day used to be treated
+  // as "not explicit" and silently replaced by the derived amount;
+  // true/[50] coerced. Explicit money must be real money.
+  const explicit = (v: number | undefined) => v !== undefined && v !== null;
+  for (const v of [opts.halfDayBeforeAmount, opts.halfDayAfterAmount, opts.halfDayAmount]) {
+    if (explicit(v)) assertSaneMoney(v, 'مبلغ نصف اليوم');
   }
   const total = opts.halfDayAmount !== undefined ? roundMoney(Number(opts.halfDayAmount)) : null;
   const beforeAmt = !opts.before
@@ -6569,11 +6563,24 @@ export async function updateBooking(
       403
     );
   }
-  if (params.discountValue !== undefined && params.discountValue < 0) {
-    throw new ReservationError('INVALID_DISCOUNT', 'قيمة الخصم لا يمكن أن تكون سالبة', 400);
+  // Same discount/deposit guards as createBooking (QA 2026-12-25):
+  // the edit path used to accept PERCENT 150 (discountAmount larger
+  // than the gross), NaN (stored as NULL) and sub-piastre values.
+  if (params.discountType !== undefined && !['NONE', 'PERCENT', 'FIXED'].includes(params.discountType)) {
+    throw new ReservationError('INVALID_DISCOUNT', 'نوع الخصم غير صحيح', 400);
   }
-  if (params.depositExpected !== undefined && params.depositExpected < 0) {
-    throw new ReservationError('INVALID_DEPOSIT', 'قيمة العربون لا يمكن أن تكون سالبة', 400);
+  if (params.discountValue !== undefined) {
+    const dv = assertSaneMoney(params.discountValue, 'قيمة الخصم');
+    const effectiveType = params.discountType ?? booking.discount_type;
+    if (effectiveType === 'PERCENT' && dv > 100) {
+      throw new ReservationError('INVALID_DISCOUNT', 'نسبة الخصم لا يمكن أن تتجاوز 100%', 400);
+    }
+    params = { ...params, discountValue: dv };
+  } else if (params.discountType === 'PERCENT' && Number(booking.discount_value || 0) > 100) {
+    throw new ReservationError('INVALID_DISCOUNT', 'نسبة الخصم لا يمكن أن تتجاوز 100%', 400);
+  }
+  if (params.depositExpected !== undefined) {
+    params = { ...params, depositExpected: assertSaneMoney(params.depositExpected, 'العربون المتوقع') };
   }
 
   const auditAr = async (

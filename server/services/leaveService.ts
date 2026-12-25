@@ -1,7 +1,7 @@
 import { type AuthUser } from '../middleware/auth.ts';
 import type { Db } from '../db/database.ts';
 import { AccountingError } from './accountingService.ts';
-import { getEmployeeOrThrow, hrError, logHrArabic } from './hrService.ts';
+import { getEmployeeOrThrow, hrError, isValidDateString, logHrArabic } from './hrService.ts';
 import { assertMonthOpen } from './monthCloseService.ts';
 import { syncAttendanceLogs } from './attendanceService.ts';
 import { emitNotification } from './notificationService.ts';
@@ -48,8 +48,15 @@ export async function requestLeave(
   if (!['ANNUAL', 'SICK', 'UNPAID', 'EMERGENCY'].includes(type)) {
     throw hrError('VALIDATION_ERROR', 'نوع الإجازة غير صالح (ANNUAL/SICK/UNPAID/EMERGENCY)', 400);
   }
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(input.startDate) || !/^\d{4}-\d{2}-\d{2}$/.test(input.endDate) || input.startDate > input.endDate) {
-    throw hrError('VALIDATION_ERROR', 'تواريخ الإجازة غير صالحة', 400);
+  // QA 2026-12-25: impossible dates (2026-02-31) and absurd spans
+  // (2020..9999, which made month computation iterate millennia of
+  // days) were accepted. Real dates, at most one year.
+  if (!isValidDateString(input.startDate) || !isValidDateString(input.endDate) || input.startDate > input.endDate) {
+    throw hrError('VALIDATION_ERROR', 'تواريخ الإجازة غير صالحة — اختر تواريخ حقيقية والنهاية بعد البداية', 400);
+  }
+  const spanDays = (Date.parse(`${input.endDate}T00:00:00Z`) - Date.parse(`${input.startDate}T00:00:00Z`)) / 86400000;
+  if (spanDays > 366) {
+    throw hrError('VALIDATION_ERROR', 'مدة الإجازة طويلة جدًا — الحد الأقصى سنة واحدة في الطلب الواحد', 400);
   }
   const overlap = await db
     .prepare(

@@ -128,6 +128,14 @@ export async function postJournalEntry(
   for (const line of params.lines) {
     const d = roundMoney(Number(line.debit || 0));
     const c = roundMoney(Number(line.credit || 0));
+    // QA 2026-12-25: NaN slipped every comparison below (d<0, d>0,
+    // d===0 all false) and Infinity "balanced" against itself
+    // (Infinity === Infinity), posting a journal with an infinite /
+    // NULL total. The ledger refuses non-finite money at the root,
+    // whatever surface produced it.
+    if (!Number.isFinite(d) || !Number.isFinite(c)) {
+      throw new AccountingError('INVALID_JOURNAL', 'قيمة القيد غير صحيحة — المبلغ يجب أن يكون رقمًا محدودًا بالقرش');
+    }
     if (d < 0 || c < 0) {
       throw new AccountingError('NEGATIVE_AMOUNT', 'Journal line debit/credit cannot be negative');
     }
@@ -147,6 +155,9 @@ export async function postJournalEntry(
     creditMinor += toMinorUnits(c);
   }
 
+  if (!Number.isSafeInteger(debitMinor) || !Number.isSafeInteger(creditMinor)) {
+    throw new AccountingError('INVALID_JOURNAL', 'قيمة القيد أكبر من أن تُسجَّل بدقة القرش — راجع المبلغ والأصفار');
+  }
   if (debitMinor === 0 || debitMinor !== creditMinor) {
     throw new AccountingError(
       'UNBALANCED_JOURNAL',

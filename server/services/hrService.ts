@@ -179,6 +179,18 @@ const SHIFT_DEFAULTS: Record<string, { start: string; end: string; secondStart: 
 };
 
 export async function getHrSettings(db: Db, propertyId: number): Promise<HrSettings> {
+  // QA 2026-12-25 (perf): ONE query for every hr_* setting instead of
+  // ~80 single-key getSetting round trips. getHrSettings is called
+  // per employee (advance eligibility, payroll, manager summary), so
+  // the old shape cost thousands of statements per screen (manager
+  // summary: 6,769 statements / 281ms at 64 employees). Same keys,
+  // same defaults, same values.
+  const settingRows = await db
+    .prepare('SELECT setting_key, setting_value FROM hotel_settings WHERE property_id = ?')
+    .all(propertyId) as Array<{ setting_key: string; setting_value: string }>;
+  const settingMap = new Map(settingRows.map((r) => [r.setting_key, r.setting_value]));
+  const getSetting = (_db: Db, _pid: number, key: string, defaultValue: string): Promise<string> =>
+    Promise.resolve(settingMap.has(key) ? String(settingMap.get(key)) : defaultValue);
   const num = async (key: string, def: number): Promise<number> => {
     const raw = Number(await getSetting(db, propertyId, key, String(def)));
     return Number.isFinite(raw) ? raw : def;
@@ -382,6 +394,15 @@ export function isValidPeriodMonth(v: string): boolean {
   return /^\d{4}-(0[1-9]|1[0-2])$/.test(v);
 }
 
+/** Real calendar date 'YYYY-MM-DD' (2026-02-31 is not a date). */
+export function isValidDateString(v: unknown): boolean {
+  const s = String(v ?? '');
+  const m = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return false;
+  const d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3]));
+  return d.getUTCFullYear() === +m[1] && d.getUTCMonth() === +m[2] - 1 && d.getUTCDate() === +m[3];
+}
+
 // ---------- vouchers ----------
 
 /** Sequential per property per year, MAX+1 (same pattern as expenses EXP-). */
@@ -566,6 +587,12 @@ export async function createEmployee(
   const devicePersonId = String(input.devicePersonId || '').trim();
   await assertDevicePersonFree(db, propertyId, devicePersonId);
   const allowances = parseAllowances(JSON.stringify(input.allowances || []));
+  // QA 2026-12-25: garbage/empty hire dates were stored as-is; an
+  // empty hire_date then disabled the device before-hire quarantine
+  // (a 1970 punch became attendance). A supplied date must be real.
+  if (input.hireDate !== undefined && input.hireDate !== null && input.hireDate !== '' && !isValidDateString(input.hireDate)) {
+    throw hrError('VALIDATION_ERROR', 'تاريخ التعيين غير صحيح — اختر تاريخًا حقيقيًا بصيغة سنة-شهر-يوم');
+  }
   const hireDate = input.hireDate || formatDateISO();
   const sched = normalizeSchedule(input, undefined, await getHrSettings(db, propertyId));
   const res = await db
@@ -619,6 +646,9 @@ export async function updateEmployee(
   actor: AuthUser
 ): Promise<EmployeeRow> {
   const before = await getEmployeeOrThrow(db, propertyId, employeeId);
+  if (input.hireDate !== undefined && !isValidDateString(input.hireDate)) {
+    throw hrError('VALIDATION_ERROR', 'تاريخ التعيين غير صحيح — لا يمكن مسحه أو كتابة تاريخ غير حقيقي');
+  }
   if (input.userId !== undefined) {
     const userId = input.userId === null ? null : Number(input.userId);
     await assertUserLinkFree(db, propertyId, userId, employeeId);
@@ -880,8 +910,14 @@ export function computeSalaryLine(input: SalaryLineInput): SalaryLineResult {
   let net = roundMoney(Math.max(0, afterAdvance - buffetDeduction));
   // Salary rounding policy: cent (default, old behaviour), whole
   // pound, or nearest 5 — applied once to the final net.
+  // QA 2026-12-25: rounding net alone broke the accrual identity
+  // gross = net + advance + buffet (1003 -> net 1005), so approval
+  // refused the whole run as unbalanced. The rounding difference is
+  // employer cost/benefit: gross absorbs it, identity holds exactly.
+  const unroundedNet = net;
   if (s.salaryRounding === 'pound') net = Math.round(net);
   else if (s.salaryRounding === 'five') net = Math.round(net / 5) * 5;
+  const grossRounded = roundMoney(gross + (net - unroundedNet));
   return {
     dailyRate,
     absenceDeduction,
@@ -893,7 +929,7 @@ export function computeSalaryLine(input: SalaryLineInput): SalaryLineResult {
     extraShiftsAmount,
     nightDifferentialAmount,
     allowances,
-    gross,
+    gross: grossRounded,
     advanceInstallment,
     buffetDeduction,
     buffetRemaining: roundMoney(Math.max(0, input.buffetBalance - buffetDeduction)),

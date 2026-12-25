@@ -62,6 +62,7 @@ import {
   waiveLateLine
 } from '../services/payrollRunService.ts';
 import { getHrSettings, monthStart, nextMonthStart } from '../services/hrService.ts';
+import { employeeSeesOwnSalary } from '../services/myBoardService.ts';
 import { getBaseCurrency } from '../services/fxService.ts';
 import {
   authenticateDevice,
@@ -146,7 +147,7 @@ hrRouter.get('/hr/employees/manager-summary', requireAuth, requirePermission('hr
   const settings = await getHrSettings(db, pid);
   const rows = await Promise.all(board.rows.map(async (r) => {
     const att = await computeMonthAttendance(db, pid, r.employeeId, month, settings);
-    const elig = await advanceEligibility(db, pid, r.employeeId, req.user!);
+    const elig = await advanceEligibility(db, pid, r.employeeId, req.user!, undefined, { att });
     const taken = elig.takenThisMonth;
     const earned = elig.earnedCap;
     return {
@@ -574,7 +575,7 @@ hrRouter.post('/hr/advances', requireAuth, requirePermission('hr.advances.reques
     const b = req.body || {};
     const adv = await requestAdvance(db, req.user!.propertyId, {
       employeeId: Number(b.employeeId),
-      amount: Number(b.amount),
+      amount: b.amount,
       installments: b.installments !== undefined ? Number(b.installments) : 1,
       reason: String(b.reason || ''),
       capOverrideReason: String(b.capOverrideReason || '')
@@ -825,21 +826,24 @@ hrRouter.post('/hr/payroll/runs/:id/lines/:lineId/waive-late', requireAuth, requ
 });
 
 hrRouter.get('/hr/payroll/runs/:id/payslip/:employeeId', requireAuth, async (req: AuthedRequest, res) => {
+  // Each employee sees ONLY his own salary (Muhammad's rule) — and
+  // his own in full. QA 2026-12-25: the own-line branch stripped
+  // every money field, so an employee could open his payslip and
+  // see no salary at all. The hr_employee_sees_own_salary setting
+  // (same as /board/me/payslip) still governs visibility.
   if (!canViewSalaries(req.user!)) {
     const own = await getDb().prepare('SELECT id FROM employees WHERE property_id = ? AND user_id = ?').get(req.user!.propertyId, req.user!.id) as { id: number } | undefined;
     if (!own || Number(own.id) !== Number(req.params.employeeId)) {
       res.status(403).json({ error: 'FORBIDDEN', message: 'لا يمكنك عرض كشف راتب موظف آخر — كشف راتبك أنت فقط' });
       return;
     }
+    if (!await employeeSeesOwnSalary(getDb(), req.user!.propertyId)) {
+      res.status(403).json({ error: 'SALARY_HIDDEN', message: 'عرض المرتب معطّل من الإدارة — راجع المدير أو الموارد البشرية' });
+      return;
+    }
   }
   const db = getDb();
   const slip = await getPayslip(db, req.user!.propertyId, Number(req.params.id), Number(req.params.employeeId));
-  if (!canViewSalaries(req.user!)) {
-    const line = { ...(slip.line as unknown as Record<string, unknown>) };
-    for (const k of ['base_salary', 'allowances', 'gross_salary', 'net_salary', 'overtime_amount', 'late_deduction', 'early_departure_deduction', 'absence_deduction', 'buffet_deduction', 'advance_installment', 'advance_allocations_json']) delete line[k];
-    res.json({ payslip: { ...slip, line } });
-    return;
-  }
   res.json({ payslip: slip });
 });
 

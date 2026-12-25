@@ -348,11 +348,11 @@ async function computeCreateRateCuts(
     const nights = Math.max(1, Math.round((Date.parse(checkOut) - Date.parse(checkIn)) / 86400000) || 0);
     // Rate ↔ total: either may be sent; both must agree (same tolerance
     // as the edit gate).
-    let requested =
-      st.nightlyRateOverride !== undefined && st.nightlyRateOverride !== null ? Number(st.nightlyRateOverride) : undefined;
+    let requested: number | undefined =
+      st.nightlyRateOverride !== undefined && st.nightlyRateOverride !== null ? (st.nightlyRateOverride as number) : undefined;
     if (requested !== undefined) requested = assertSaneMoney(requested, 'سعر الليلة', 1_000_000);
     const targetTotal =
-      st.totalRoomAmount !== undefined && st.totalRoomAmount !== null ? assertSaneMoney(Number(st.totalRoomAmount), 'إجمالي سعر الغرفة') : undefined;
+      st.totalRoomAmount !== undefined && st.totalRoomAmount !== null ? assertSaneMoney(st.totalRoomAmount, 'إجمالي سعر الغرفة') : undefined;
     if (targetTotal !== undefined && Number.isFinite(targetTotal)) {
       const derived = await deriveNightlyFromTotal(db, pid, {
         roomId,
@@ -3823,7 +3823,8 @@ pmsRouter.get('/reservations/bookings', requireAuth, requirePermission('reservat
   const db = getDb();
   const pid = req.user!.propertyId;
   const status = req.query.status ? String(req.query.status) : '';
-  const q = req.query.q ? `%${String(req.query.q).trim()}%` : '';
+  // QA 2026-12-25: escape LIKE wildcards in the bookings search.
+  const q = req.query.q ? `%${escapeLike(String(req.query.q).trim())}%` : '';
   // Speed batch B: TRUE server pagination. Default page = 25 enriched
   // bookings (was: limit=200 enriched, page ignored — 416KB). The old
   // `limit` param still works for archive/dropdown callers (cap 200);
@@ -3847,7 +3848,7 @@ pmsRouter.get('/reservations/bookings', requireAuth, requirePermission('reservat
     params.push(status);
   }
   if (q) {
-    where.push('(lower(bk.booking_number) LIKE lower(?) OR lower(g.full_name) LIKE lower(?) OR lower(g.full_name_ar) LIKE lower(?) OR lower(g.phone) LIKE lower(?) OR EXISTS (SELECT 1 FROM stays sq JOIN rooms rq ON rq.id = sq.room_id WHERE sq.booking_id = bk.id AND lower(rq.room_number) LIKE lower(?)))');
+    where.push("(lower(bk.booking_number) LIKE lower(?) ESCAPE '\\' OR lower(g.full_name) LIKE lower(?) ESCAPE '\\' OR lower(g.full_name_ar) LIKE lower(?) ESCAPE '\\' OR lower(g.phone) LIKE lower(?) ESCAPE '\\' OR EXISTS (SELECT 1 FROM stays sq JOIN rooms rq ON rq.id = sq.room_id WHERE sq.booking_id = bk.id AND lower(rq.room_number) LIKE lower(?) ESCAPE '\\'))");
     params.push(q, q, q, q, q);
   }
   if (req.query.sourceId) {
@@ -4444,15 +4445,15 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
         adults: s.adults !== undefined ? Number(s.adults) : undefined,
         children: s.children !== undefined ? Number(s.children) : undefined,
         extraBeds: s.extraBeds !== undefined && s.extraBeds !== null ? Number(s.extraBeds) : undefined,
-        nightlyRateOverride: s.nightlyRateOverride !== undefined ? Number(s.nightlyRateOverride) : undefined,
+        nightlyRateOverride: s.nightlyRateOverride !== undefined ? s.nightlyRateOverride : undefined,
         // Reference edit model: nightly ↔ total (either may be sent;
         // the other is derived) + half-day as an independent line.
-        totalRoomAmount: s.totalRoomAmount !== undefined && s.totalRoomAmount !== null ? Number(s.totalRoomAmount) : undefined,
-        halfDayAmount: s.halfDayAmount !== undefined && s.halfDayAmount !== null ? Number(s.halfDayAmount) : undefined,
+        totalRoomAmount: s.totalRoomAmount !== undefined && s.totalRoomAmount !== null ? s.totalRoomAmount : undefined,
+        halfDayAmount: s.halfDayAmount !== undefined && s.halfDayAmount !== null ? s.halfDayAmount : undefined,
         halfDayBeforeAmount:
-          s.halfDayBeforeAmount !== undefined && s.halfDayBeforeAmount !== null ? Number(s.halfDayBeforeAmount) : undefined,
+          s.halfDayBeforeAmount !== undefined && s.halfDayBeforeAmount !== null ? s.halfDayBeforeAmount : undefined,
         halfDayAfterAmount:
-          s.halfDayAfterAmount !== undefined && s.halfDayAfterAmount !== null ? Number(s.halfDayAfterAmount) : undefined,
+          s.halfDayAfterAmount !== undefined && s.halfDayAfterAmount !== null ? s.halfDayAfterAmount : undefined,
         guestIds: Array.isArray(s.guestIds) ? (s.guestIds as number[]) : undefined,
         notes: s.notes as string | undefined,
         channelId: s.channelId !== undefined && s.channelId !== null ? Number(s.channelId) : undefined,
@@ -4774,8 +4775,8 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
       guest: b.guest,
       currency: b.currency,
       discountType: b.discountType,
-      discountValue: b.discountValue !== undefined && b.discountValue !== null ? Number(b.discountValue) : undefined,
-      depositExpected: b.depositExpected !== undefined && b.depositExpected !== null ? Number(b.depositExpected) : undefined,
+      discountValue: b.discountValue !== undefined && b.discountValue !== null ? b.discountValue : undefined,
+      depositExpected: b.depositExpected !== undefined && b.depositExpected !== null ? b.depositExpected : undefined,
       taxExempt: b.taxExempt !== undefined ? Boolean(b.taxExempt) : undefined,
       notes: b.notes,
       paymentSchedule: b.paymentSchedule,
@@ -5032,7 +5033,7 @@ pmsRouter.post('/reservations/bookings', requireAuth, requirePermission('reserva
     const taxExempt = b.taxExempt !== undefined ? Boolean(b.taxExempt) : true;
     const currency = (b.currency || await getBaseCurrency(db, pid)).toUpperCase();
     const discountType = b.discountType || 'NONE';
-    const discountValue = Number(b.discountValue || 0);
+    const discountValue = b.discountValue === undefined || b.discountValue === null || b.discountValue === '' ? 0 : b.discountValue;
     const suiteMode = b.suiteMode || 'NONE';
     const normalizedStays: Array<Record<string, unknown>> = (b.stays || []).map((s: Record<string, unknown>) => ({
       ...s,
@@ -5079,7 +5080,7 @@ pmsRouter.post('/reservations/bookings', requireAuth, requirePermission('reserva
       discountValue,
       // Tax/service are opt-in: absent means no tax (taxExempt=true).
       taxExempt,
-      depositExpected: Number(b.depositExpected || 0),
+      depositExpected: b.depositExpected === undefined || b.depositExpected === null || b.depositExpected === '' ? 0 : b.depositExpected,
       notes: b.notes || '',
       halfDayMode: b.halfDayMode,
       suiteId: b.suiteId ? Number(b.suiteId) : null,

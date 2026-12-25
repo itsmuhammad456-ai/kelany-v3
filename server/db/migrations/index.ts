@@ -75,6 +75,7 @@ import { migration074 } from './074_maintenance_faults.ts';
 import { migration075 } from './075_room_photos_permission.ts';
 import { migration076 } from './076_guest_reviews.ts';
 import { migration077 } from './077_perf_journal_lines_index.ts';
+import { migration078 } from './078_direct_booking_collection_mode.ts';
 
 export const ALL_MIGRATIONS = [
   migration001,
@@ -153,5 +154,6 @@ export const ALL_MIGRATIONS = [
   migration074,
   migration075,
   migration076,
-  migration077
+  migration077,
+  migration078
 ];

@@ -134,7 +134,7 @@ guestCreditRouter.post('/guests/:id/credit/spend', requireAuth, requirePermissio
       user: req.user!,
       guestId,
       bookingId: b.bookingId ? Number(b.bookingId) : null,
-      amount: Number(b.amount || 0),
+      amount: b.amount,
       serviceType: (String(b.serviceType || 'OTHER') as GuestCreditServiceType) || 'OTHER',
       // No explicit kind: a spend tied to a booking settles its folio
       // (FOLIO); anything without a booking is a direct service — the
@@ -191,7 +191,7 @@ guestCreditRouter.post('/guests/:id/credit/refund', requireAuth, requirePermissi
       propertyId: pid,
       user: req.user!,
       guestId,
-      amount: Number(b.amount || 0),
+      amount: b.amount,
       containerId: Number(b.containerId || 0),
       notes: b.notes ? String(b.notes) : undefined
     });

@@ -663,7 +663,11 @@ export const REPORT_TABS: ReportTab[] = [
 ];
 
 function csvEscape(value: string | number): string {
-  const s = String(value ?? '');
+  let s = String(value ?? '');
+  // QA 2026-12-25: neutralise spreadsheet formula injection (staff /
+  // account / category names and transfer descriptions are user-entered;
+  // a cell starting = + - @ | executes in Excel). Numbers stay numbers.
+  if (typeof value === 'string' && (/^[ \t]*[=+\-@|]/.test(s) || /^[\t\r]/.test(s))) s = `'${s}`;
   if (/[",\n\r]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
   return s;
 }

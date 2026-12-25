@@ -1,5 +1,5 @@
 import { formatDateISO, roundMoney, toMinorUnits } from '../utils/crypto.ts';
-import type { Db } from '../db/database.ts';
+import { isPostgres, type Db } from '../db/database.ts';
 import { type AuthUser } from '../middleware/auth.ts';
 import { AccountingError, getAccountIdByRole, getCostCenterIdByCode, postJournalEntry } from './accountingService.ts';
 import {
@@ -13,6 +13,7 @@ import { getBaseCurrency } from './fxService.ts';
 import {
   allowancesTotal,
   assertBaseCurrencyContainer,
+  cairoToday,
   computeSalaryLine,
   getEmployeeOrThrow,
   getHrSettings,
@@ -99,6 +100,19 @@ export async function getRunOrThrow(db: Db, propertyId: number, runId: number): 
   const row = await db.prepare('SELECT * FROM payroll_runs WHERE id = ? AND property_id = ?').get(runId, propertyId) as PayrollRunRow | undefined;
   if (!row) throw hrError('NOT_FOUND', 'مسير الرواتب غير موجود', 404);
   return row;
+}
+
+/**
+ * QA 2026-12-25: on Postgres, recompute/correct/pay/reverse racing
+ * submit/approve could rewrite an approved run or pay it twice
+ * (SQLite serializes writers, PG does not). Lock the run row for
+ * the caller's transaction before any state check + write, same
+ * pattern as the advance employee-row lock.
+ */
+async function lockRun(db: Db, propertyId: number, runId: number): Promise<void> {
+  if (isPostgres()) {
+    await db.prepare('SELECT id FROM payroll_runs WHERE id = ? AND property_id = ? FOR UPDATE').get(runId, propertyId);
+  }
 }
 
 export async function getRunLines(db: Db, propertyId: number, runId: number): Promise<PayrollLineRow[]> {
@@ -223,13 +237,32 @@ export async function computeRunLines(
   run: PayrollRunRow,
   settings: HrSettings
 ): Promise<void> {
+  // QA 2026-12-25: ACTIVE-only dropped an employee terminated
+  // mid-month from a run created after his termination (final salary
+  // lost), while his stale draft line survived recompute if the run
+  // predated it. Eligible = active, or terminated during/after this
+  // period month; hired after the period ends never belongs.
   const employees = await db
     .prepare(
-      `SELECT * FROM employees WHERE property_id = ? AND is_active = true AND employment_status = 'ACTIVE' ORDER BY id ASC`
+      `SELECT * FROM employees WHERE property_id = ?
+         AND (employment_status = 'ACTIVE'
+              OR (employment_status = 'TERMINATED' AND terminated_at IS NOT NULL AND terminated_at >= ?))
+       ORDER BY id ASC`
     )
-    .all(propertyId) as Array<{ id: number }>;
+    .all(propertyId, monthStart(run.period_month)) as Array<{ id: number; hire_date?: string }>;
+  const eligible = employees.filter((e) => !e.hire_date || String(e.hire_date).slice(0, 10) <= monthEnd(run.period_month));
+  // Prune lines of employees no longer eligible for this run.
+  const eligibleIds = new Set(eligible.map((e) => e.id));
+  const existingLines = await db
+    .prepare('SELECT id, employee_id FROM payroll_entries WHERE property_id = ? AND run_id = ?')
+    .all(propertyId, run.id) as Array<{ id: number; employee_id: number }>;
+  for (const l of existingLines) {
+    if (!eligibleIds.has(l.employee_id)) {
+      await db.prepare('DELETE FROM payroll_entries WHERE id = ?').run(l.id);
+    }
+  }
   let seq = 0;
-  for (const emp of employees) {
+  for (const emp of eligible) {
     seq++;
     const salary = await salaryOnDate(db, propertyId, emp.id, monthStart(run.period_month));
     const att = await computeMonthAttendance(db, propertyId, emp.id, run.period_month, settings);
@@ -309,6 +342,13 @@ export async function createRun(
   notes?: string
 ): Promise<PayrollRunRow> {
   if (!isValidPeriodMonth(periodMonth)) throw hrError('VALIDATION_ERROR', 'الشهر لازم يكون بصيغة سنة-شهر', 400);
+  // QA 2026-12-25: a future-month run (2099-01) was creatable with
+  // paid rest days, then approvable/payable — future salaries,
+  // advance recoveries and buffet settlements moved today.
+  const settingsForMonth = await getHrSettings(db, propertyId);
+  if (periodMonth > cairoToday(settingsForMonth.timezone).slice(0, 7)) {
+    throw hrError('VALIDATION_ERROR', 'لا يمكن إنشاء مسير رواتب لشهر لم يبدأ بعد — المسير للشهر الحالي أو شهر فات', 400);
+  }
   // A closed month never gets a new run (migration 044): reopen it
   // first (manager, reason required, audited).
   await assertMonthOpen(db, propertyId, periodMonth);
@@ -340,12 +380,24 @@ export async function createRun(
   }
   const voucher = await nextHrVoucher(db, propertyId, 'payroll_runs', 'voucher_number', 'PAY');
   const settings = await getHrSettings(db, propertyId);
-  const res = await db
-    .prepare(
-      `INSERT INTO payroll_runs (property_id, period_month, voucher_number, status, notes, settings_snapshot, prepared_by)
-       VALUES (?, ?, ?, 'DRAFT', ?, ?, ?)`
-    )
-    .run(propertyId, periodMonth, voucher, String(notes || ''), await hrSettingsSnapshot(db, propertyId), preparedBy.id);
+  let res;
+  try {
+    res = await db
+      .prepare(
+        `INSERT INTO payroll_runs (property_id, period_month, voucher_number, status, notes, settings_snapshot, prepared_by)
+         VALUES (?, ?, ?, 'DRAFT', ?, ?, ?)`
+      )
+      .run(propertyId, periodMonth, voucher, String(notes || ''), await hrSettingsSnapshot(db, propertyId), preparedBy.id);
+  } catch (err) {
+    // Concurrent create on Postgres: the partial unique index
+    // (one open run per month) fires — refuse in Arabic, not a raw
+    // constraint 500 (QA 2026-12-25).
+    const msg = String((err as Error)?.message || '');
+    if (/unique|duplicate|idx_payrun_one_open/i.test(msg)) {
+      throw hrError('PAYROLL_RUN_EXISTS', `يوجد مسير رواتب مفتوح بالفعل لشهر ${periodMonth} — حدّث الصفحة لتراه`, 409);
+    }
+    throw err;
+  }
   const run = await getRunOrThrow(db, propertyId, Number(res.lastInsertRowid));
   try {
     await computeRunLines(db, propertyId, run, settings);
@@ -366,6 +418,7 @@ export async function createRun(
 }
 
 export async function recomputeRun(db: Db, propertyId: number, runId: number, actor: AuthUser): Promise<PayrollRunRow> {
+  await lockRun(db, propertyId, runId);
   const run = await getRunOrThrow(db, propertyId, runId);
   await assertMonthOpen(db, propertyId, run.period_month);
   if (run.status !== 'DRAFT') {
@@ -384,6 +437,7 @@ export async function recomputeRun(db: Db, propertyId: number, runId: number, ac
 
 /** DRAFT -> PENDING_APPROVAL data for the route to file the approval request. */
 export async function prepareSubmit(db: Db, propertyId: number, runId: number): Promise<{ run: PayrollRunRow; netTotal: number }> {
+  await lockRun(db, propertyId, runId);
   const run = await getRunOrThrow(db, propertyId, runId);
   if (run.status !== 'DRAFT') {
     throw hrError('INVALID_RUN_STATE', `لا يمكن إرسال مسير ${run.voucher_number} للاعتماد — حالته ${run.status}`, 409);
@@ -401,9 +455,11 @@ export async function markRunPendingApproval(db: Db, propertyId: number, runId: 
 
 /** Rejection side effect (called from approvalService): back to DRAFT-able REJECTED. */
 export async function rejectRun(db: Db, propertyId: number, runId: number, reason: string, user: AuthUser): Promise<void> {
+  await lockRun(db, propertyId, runId);
   const run = await getRunOrThrow(db, propertyId, runId);
   if (run.status !== 'PENDING_APPROVAL') return;
-  await db.prepare(`UPDATE payroll_runs SET status = 'REJECTED', updated_at = ? WHERE id = ? AND property_id = ?`).run(nowSql(), runId, propertyId);
+  const updReject = await db.prepare(`UPDATE payroll_runs SET status = 'REJECTED', updated_at = ? WHERE id = ? AND property_id = ? AND status = 'PENDING_APPROVAL'`).run(nowSql(), runId, propertyId);
+  if (updReject.changes !== 1) return;
   await logHrArabic(db, {
     propertyId, user, action: 'PAYROLL_RUN_REJECTED', entityType: 'PAYROLL_RUN', entityId: run.id,
     entityLabel: run.voucher_number,
@@ -423,10 +479,12 @@ export async function rejectRun(db: Db, propertyId: number, runId: number, reaso
 
 /** A REJECTED run goes back to DRAFT for correction (rejection is not terminal). */
 export async function reopenRejectedRun(db: Db, propertyId: number, runId: number, actor: AuthUser): Promise<PayrollRunRow> {
+  await lockRun(db, propertyId, runId);
   const run = await getRunOrThrow(db, propertyId, runId);
   await assertMonthOpen(db, propertyId, run.period_month);
   if (run.status !== 'REJECTED') throw hrError('INVALID_RUN_STATE', `المسير ${run.voucher_number} ليس مرفوضًا (${run.status})`, 409);
-  await db.prepare(`UPDATE payroll_runs SET status = 'DRAFT', approval_request_id = NULL, updated_at = ? WHERE id = ? AND property_id = ?`).run(nowSql(), runId, propertyId);
+  const updReopen = await db.prepare(`UPDATE payroll_runs SET status = 'DRAFT', approval_request_id = NULL, updated_at = ? WHERE id = ? AND property_id = ? AND status = 'REJECTED'`).run(nowSql(), runId, propertyId);
+  if (updReopen.changes !== 1) throw hrError('INVALID_RUN_STATE', 'تغيّرت حالة المسير أثناء إعادة الفتح', 409);
   return await getRunOrThrow(db, propertyId, runId);
 }
 
@@ -442,6 +500,7 @@ export async function executePayrollRunApproval(
   runId: number,
   approver: AuthUser
 ): Promise<{ journalEntryId: number | null; journalNumber: string | null }> {
+  await lockRun(db, propertyId, runId);
   const run = await getRunOrThrow(db, propertyId, runId);
   if (run.status === 'APPROVED' && run.journal_entry_id) {
     const je = await db.prepare('SELECT entry_number FROM journal_entries WHERE id = ?').get(run.journal_entry_id) as
@@ -605,6 +664,7 @@ export async function payRun(
   actor: AuthUser,
   lineContainers?: Record<number, number>
 ): Promise<{ paymentJournalEntryId: number | null; paymentJournalNumber: string | null; alreadyPaid: boolean }> {
+  await lockRun(db, propertyId, runId);
   const run = await getRunOrThrow(db, propertyId, runId);
   if (run.status === 'PAID') {
     const existing = await findPaymentJournal(db, propertyId, run.voucher_number);
@@ -709,9 +769,10 @@ export async function payRun(
       `UPDATE payroll_entries SET status = 'PAID', paid_container_id = ?, paid_at = ? WHERE id = ? AND property_id = ?`
     ).run(net > 0 ? cid : line.paid_container_id ?? null, nowSql(), line.id, propertyId);
   }
-  await db.prepare(
-    `UPDATE payroll_runs SET status = 'PAID', paid_by = ?, paid_at = ?, updated_at = ? WHERE id = ? AND property_id = ?`
+  const updPaid = await db.prepare(
+    `UPDATE payroll_runs SET status = 'PAID', paid_by = ?, paid_at = ?, updated_at = ? WHERE id = ? AND property_id = ? AND status = 'APPROVED'`
   ).run(actor.id, nowSql(), nowSql(), runId, propertyId);
+  if (updPaid.changes !== 1) throw hrError('INVALID_RUN_STATE', 'تغيّرت حالة المسير أثناء الصرف', 409);
   await logHrArabic(db, {
     propertyId, user: actor, action: 'PAYROLL_RUN_PAID', entityType: 'PAYROLL_RUN', entityId: run.id,
     entityLabel: run.voucher_number,
@@ -787,6 +848,7 @@ export async function reverseRun(
   actor: AuthUser,
   reason?: string
 ): Promise<{ reversalJournalEntryId: number | null; paymentReversalJournalEntryId: number | null }> {
+  await lockRun(db, propertyId, runId);
   const run = await getRunOrThrow(db, propertyId, runId);
   if (run.status === 'REVERSED') {
     const existing = await db
@@ -837,7 +899,8 @@ export async function reverseRun(
   }
   // Free the month + restore advances (recoveries of a REVERSED run
   // no longer count) and buffet settlements (per-order precise).
-  await db.prepare(`UPDATE payroll_runs SET status = 'REVERSED', updated_at = ? WHERE id = ? AND property_id = ?`).run(nowSql(), runId, propertyId);
+  const updReverse = await db.prepare(`UPDATE payroll_runs SET status = 'REVERSED', updated_at = ? WHERE id = ? AND property_id = ? AND status IN ('APPROVED','PAID')`).run(nowSql(), runId, propertyId);
+  if (updReverse.changes !== 1) throw hrError('INVALID_RUN_STATE', 'تغيّرت حالة المسير أثناء العكس', 409);
   const affectedAdvances = await db
     .prepare(`SELECT DISTINCT advance_id FROM employee_advance_recoveries WHERE payroll_run_id = ?`)
     .all(runId) as Array<{ advance_id: number }>;
@@ -898,6 +961,7 @@ export async function correctLine(
   },
   actor: AuthUser
 ): Promise<PayrollLineRow> {
+  await lockRun(db, propertyId, runId);
   const run = await getRunOrThrow(db, propertyId, runId);
   if (run.status !== 'DRAFT') {
     throw hrError('INVALID_RUN_STATE', `لا يمكن تصحيح سطر في مسير ${run.voucher_number} — حالته ${run.status} (التصحيح للمسودة فقط)`, 409);
@@ -982,6 +1046,7 @@ export async function waiveLateLine(
     throw hrError('FORBIDDEN', 'إعفاء خصم التأخير للمدير فقط', 403);
   }
   if (!String(reason || '').trim()) throw hrError('VALIDATION_ERROR', 'سبب إعفاء خصم التأخير مطلوب', 400);
+  await lockRun(db, propertyId, runId);
   const run = await getRunOrThrow(db, propertyId, runId);
   if (run.status !== 'DRAFT') {
     throw hrError('INVALID_RUN_STATE', `إعفاء التأخير قبل اعتماد المسير فقط — حالة ${run.voucher_number}: ${run.status}`, 409);

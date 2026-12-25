@@ -249,21 +249,26 @@ test('B20-6. Close-old closes yesterday’s OPEN shift through the same close pa
   const shiftId = await openShiftAs(reception, 5000);
   backdateShiftToYesterday(shiftId);
   // Independent expectation: opening count + posted FD cash movements
-  // inside the (backdated) window. The fresh seed posts the FD
-  // opening-balance transaction (+18000 shared cash) dated today,
-  // which falls inside the window; the seed's pending 2000 payment
-  // has no container, so it adds no pending cash. Expected is
-  // computed from the DB here, not hardcoded.
+  // inside the (backdated) window ABOVE the opening watermarks.
+  // Fixture updated QA 2026-12-25: opening watermarks (QA 2026-12-23
+  // track A) freeze max payment/expense/container-tx ids at shift
+  // open, so the seed's +18000 OPENING movement and pending payment —
+  // both created BEFORE this shift opened — are excluded even though
+  // backdating opened_at puts them inside the time window. That is
+  // correct: the opening count already reflects the drawer cash;
+  // adding the opening balance again would double-count it. Expected
+  // is computed from the DB here, not hardcoded.
   const opened = shiftRow(shiftId);
+  const watermarks = JSON.parse(String(opened.method_breakdown_json || '{}')).openingWatermarks || {};
   const posted = Number(
     (getDb().prepare(
       `SELECT COALESCE(SUM(cct.signed_amount), 0) AS t
        FROM cash_container_transactions cct
        JOIN cash_containers cc ON cc.id = cct.container_id
        WHERE cct.property_id = ? AND cct.cash_box_id = (SELECT id FROM cash_boxes WHERE code = 'CB-FD' AND property_id = ?)
-         AND cct.created_at >= ? AND cct.created_at <= datetime('now')
+         AND cct.created_at >= ? AND cct.created_at <= datetime('now') AND cct.id > ?
          AND cc.kind = 'CASH' AND UPPER(cc.currency) = 'EGP'`
-    ).get(opened.property_id, opened.property_id, opened.opened_at) as { t: number }).t
+    ).get(opened.property_id, opened.property_id, opened.opened_at, Number(watermarks.containerTxId || 0)) as { t: number }).t
   );
   const expectedPre = 5000 + posted;
   const res = await api('/api/shifts/close-old', {
@@ -284,11 +289,12 @@ test('B20-6. Close-old closes yesterday’s OPEN shift through the same close pa
   assert.equal(row.variance, 0);
   assert.ok(row.method_breakdown_json, 'envelope snapshot frozen at close');
   assert.equal(auditCount('SHIFT_CLOSED', shiftId), 1, 'same SHIFT_CLOSED audit as the single close button');
-  // The envelope snapshot froze the seed's pending payment as one op.
+  // The envelope snapshot holds only ops above the opening
+  // watermarks — the seed payment predates this shift, so none.
   const ops = Number(
     (getDb().prepare('SELECT COUNT(*) AS c FROM fd_shift_operations WHERE shift_id = ?').get(shiftId) as { c: number }).c
   );
-  assert.equal(ops, 1, 'envelope snapshot holds the one payment in the window');
+  assert.equal(ops, 0, 'envelope snapshot excludes pre-open seed payment (watermark)');
 });
 
 test('B20-7. Close-old refuses today’s OPEN shift (409 SHIFT_NOT_OLD) and leaves it open', async () => {

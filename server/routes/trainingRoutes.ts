@@ -187,7 +187,9 @@ export async function trainingWriteGuard(req: AuthedRequest, res: Response, next
     const p = req.path || '';
     // Exports/downloads are GETs but exfiltrate real data (official
     // guest register, backups, reports) — blocked while training too.
-    const isExport = /export|download|\.csv$|\.xlsx$/.test(p);
+    // QA 2026-12-25: /reports/:tab/csv and the official guest
+    // register slipped past the old regex (no 'export' in the path).
+    const isExport = /export|download|guest-register\/export|\/csv$|\.csv$|\.xlsx$/.test(p); // view stays per 2026-12-24 matrix; trainee-read policy is Muhammad's pending decision
     if ((req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') && !isExport) return next();
     if (p === '/training' || p.startsWith('/training/') || p.startsWith('/auth/')) return next();
     const header = req.headers.authorization;

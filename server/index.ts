@@ -39,6 +39,7 @@ import { guestRegisterRouter } from './routes/guestRegisterRoutes.ts';
 import { ReservationError, startTentativeDeadlineScheduler } from './services/reservationService.ts';
 import { ApprovalError } from './services/approvalService.ts';
 import { AccountingError } from './services/accountingService.ts';
+import { DayClosedError } from './db/dayLockGuard.ts';
 import { GuestCreditError } from './services/guestCreditService.ts';
 import { ProfitDistributionError } from './services/profitDistributionService.ts';
 import { InventoryError } from './services/inventoryService.ts';
@@ -189,6 +190,7 @@ export function buildApp() {
       err instanceof ReservationError ||
       err instanceof ApprovalError ||
       err instanceof AccountingError ||
+      err instanceof DayClosedError ||
       err instanceof GuestCreditError ||
       err instanceof ProfitDistributionError ||
       err instanceof InventoryError ||

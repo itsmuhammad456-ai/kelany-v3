@@ -118,16 +118,16 @@ async function detail(api: Api, token: string, approvalId: number) {
   return api(`/api/approvals/${approvalId}/detail`, { token });
 }
 
-function bookingDue(api: Api, token: string) {
-  return api('/api/reservations/bookings/1', { token }).then(
+function bookingDue(api: Api, token: string, bookingId = 1) {
+  return api(`/api/reservations/bookings/${bookingId}`, { token }).then(
     (r) => Number((r.json.financials as { balanceDue: number }).balanceDue)
   );
 }
 
-async function checkedInBooking(api: Api, recToken: string, roomIndex = 0) {
+async function checkedInBooking(api: Api, recToken: string, roomIndex = 0, nights = 2) {
   const base = Date.now();
   const today = new Date(base).toISOString().slice(0, 10);
-  const d2 = new Date(base + 2 * 86400000).toISOString().slice(0, 10);
+  const d2 = new Date(base + nights * 86400000).toISOString().slice(0, 10);
   const avail = await api(`/api/reservations/availability?checkInDate=${today}&checkOutDate=${d2}`, { token: recToken });
   assert.equal(avail.status, 200);
   const rooms = avail.json.rooms as Array<{ id: number }>;
@@ -196,11 +196,21 @@ test('BOOKING_PAYMENT with FX: USD 100 @ 50 → 5000 EGP, due drops by the booki
     const admin = await loginAs(api, 'admin');
     const rec = await loginAs(api, 'reception');
     seedFxRate('USD', 'EGP', 50);
-    const dueBefore = await bookingDue(api, admin);
+    // Fixture updated QA 2026-12-25: seed booking 1 is CHANNEL_COLLECTED
+    // and the double-collect guard (Batch A, 2026-12-22) rightly caps a
+    // guest payment there at guestDue (3400: direct extension + services)
+    // — a 5000 guest payment on it is now refused 409
+    // CHANNEL_COLLECTED_DOUBLE_COLLECT, by design. The FX detail flow
+    // therefore runs on a fresh DIRECT booking (4 nights, due > 5000);
+    // the guard itself is covered in critical_guards_batch_a.test.ts.
+    const { bookingId } = await checkedInBooking(api, rec, 0, 4);
+    const dueBefore = await bookingDue(api, admin, bookingId);
+    assert.ok(dueBefore > 5000, `direct booking due ${dueBefore} must exceed the 5000 payment`);
     // A manual FX rate needs the fx-override permission (manager/admin) —
     // reception cannot pass exchangeRate explicitly.
     const mgr = await loginAs(api, 'manager');
     const approvalId = await recordPayment(api, mgr, 5000, 'det-fx-1', {
+      bookingId,
       currency: 'USD',
       originalAmount: 100,
       exchangeRate: 50
@@ -212,11 +222,11 @@ test('BOOKING_PAYMENT with FX: USD 100 @ 50 → 5000 EGP, due drops by the booki
     assert.equal((d.payment as Record<string, unknown>).currency, 'USD');
     assert.equal((d.payment as Record<string, unknown>).fx_rate, 50);
     assert.equal((d.payment as Record<string, unknown>).amount, 5000);
-    assert.equal((d.booking as Record<string, unknown>).number, 'BK-2026-0001');
+    assert.match(String((d.booking as Record<string, unknown>).number), /^BK-/);
     assert.ok(Number((d.booking as Record<string, unknown>).due) > 0);
     const dec = await decide(api, admin, approvalId, 'APPROVED', 'FX verified');
     assert.equal(dec.status, 200, JSON.stringify(dec.json));
-    assert.equal(await bookingDue(api, admin), dueBefore - 5000, 'due must drop by the frozen booking amount 5000');
+    assert.equal(await bookingDue(api, admin, bookingId), dueBefore - 5000, 'due must drop by the frozen booking amount 5000');
   } finally {
     await close();
   }

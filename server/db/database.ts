@@ -36,6 +36,7 @@ import {
 } from './connection.ts';
 import type { SQLInputValue } from 'node:sqlite';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { assertDayStillOpenInTx, currentDayGuard } from './dayLockGuard.ts';
 
 export interface RunResult {
   changes: number;
@@ -192,8 +193,22 @@ async function withSqliteTransaction<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 export async function withTransaction<T>(fn: () => Promise<T>): Promise<T> {
-  if (isPostgres()) return await withPgTransaction(null, fn);
-  return await withSqliteTransaction(fn);
+  // Day-close race guard (QA 2026-12-25, see dayLockGuard.ts): a
+  // middleware-guarded money route carries a day-guard context; the
+  // first statement of its transaction takes the shared advisory
+  // lock (Postgres) and re-checks the day is still open, so a close
+  // that committed after the middleware check refuses the movement
+  // instead of letting it land in a closed day. Nested calls
+  // re-check cheaply (same transaction already holds the lock).
+  const guard = currentDayGuard();
+  const wrapped = guard
+    ? async (): Promise<T> => {
+        await assertDayStillOpenInTx(getDb(), guard);
+        return await fn();
+      }
+    : fn;
+  if (isPostgres()) return await withPgTransaction(null, wrapped);
+  return await withSqliteTransaction(wrapped);
 }
 
 /**

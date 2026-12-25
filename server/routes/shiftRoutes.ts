@@ -94,7 +94,9 @@ function serveUploadFile(bucket: string, allowedExts: string[]) {
     const name = String(req.params.name || '');
     // Bare filename only: reject traversal, absolute paths and
     // unexpected extensions before touching storage.
-    if (!name || name.includes('/') || name.includes('\\') || name.includes('..')) {
+    // QA 2026-12-25: quotes/control chars would break out of the
+    // Content-Disposition filename (header injection attempt).
+    if (!name || name.includes('/') || name.includes('\\') || name.includes('..') || /["\u0000-\u001f\u007f]/.test(name)) {
       res.status(404).json({ error: 'NOT_FOUND', message: 'File not found' });
       return;
     }
@@ -119,6 +121,8 @@ function serveUploadFile(bucket: string, allowedExts: string[]) {
     }
     res.set('Content-Type', obj.contentType);
     res.set('X-Content-Type-Options', 'nosniff');
+    // Polyglot defence: even if bytes render as a document, no script.
+    res.set('Content-Security-Policy', "default-src 'none'; sandbox");
     res.set('Content-Disposition', `inline; filename="${name}"`);
     res.send(obj.buffer);
   };

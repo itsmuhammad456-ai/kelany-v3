@@ -1,7 +1,7 @@
 import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { getBaseCurrency, storedRateOrNull } from './fxService.ts';
-import { getBookingFinancialSummary } from './reservationService.ts';
+import { getBookingFinancialSummary, getBookingFinancialSummaries } from './reservationService.ts';
 import { addDaysISO, formatDateISO, roundMoney } from '../utils/crypto.ts';
 
 
@@ -250,16 +250,25 @@ async function buffetDueSplit(db: Db, propertyId: number) {
     .all(propertyId, propertyId) as Array<{ booking_id: number; t: number }>;
   let dueGuests = 0;
   const unconverted = new Set<string>();
+  // QA 2026-12-25 (perf): batched twin + one rate lookup per distinct
+  // currency (was ~14 queries per booking with an open buffet order).
+  // Identical values; missing booking keeps old defaults ('EGP', 0).
+  const fins = await getBookingFinancialSummaries(db, guestRows.map((r) => Number(r.booking_id)));
+  const rateByCurrency = new Map<string, number | null>();
   for (const r of guestRows) {
-    const fin = await getBookingFinancialSummary(db, r.booking_id);
+    const fin = fins.get(Number(r.booking_id));
     const orderRemaining = Number(r.t || 0);
-    const rate = await storedRateOrNull(db, propertyId, String(fin.currency || baseCurrency), baseCurrency);
+    const finCurrency = fin ? String(fin.currency || baseCurrency) : 'EGP';
+    if (!rateByCurrency.has(finCurrency)) {
+      rateByCurrency.set(finCurrency, await storedRateOrNull(db, propertyId, finCurrency, baseCurrency));
+    }
+    const rate = rateByCurrency.get(finCurrency) ?? null;
     if (rate === null) {
-      unconverted.add(String(fin.currency || baseCurrency).toUpperCase());
+      unconverted.add(finCurrency.toUpperCase());
       dueGuests = roundMoney(dueGuests + orderRemaining);
       continue;
     }
-    dueGuests = roundMoney(dueGuests + Math.min(orderRemaining, roundMoney(Math.max(0, fin.guestDue) * rate)));
+    dueGuests = roundMoney(dueGuests + Math.min(orderRemaining, roundMoney(Math.max(0, fin?.guestDue ?? 0) * rate)));
   }
   const staffDueRow = await db
     .prepare(

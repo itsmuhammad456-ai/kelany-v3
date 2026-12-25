@@ -3,9 +3,11 @@ import type { Db } from '../db/database.ts';
 import { type AuthUser } from '../middleware/auth.ts';
 import {
   cairoMinutesOfDay,
+  cairoToday,
   getEmployeeOrThrow,
   getHrSettings,
   hrError,
+  isValidDateString,
   logHrArabic,
   monthEnd,
   monthStart,
@@ -122,13 +124,25 @@ export async function createManualExtraShift(
   actor: AuthUser,
   input: { employeeId: number; coveredForEmployeeId?: number | null; workDate: string; shiftCode: string; reason: string }
 ): Promise<ExtraShiftRow> {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(input.workDate || '')) throw hrError('VALIDATION_ERROR', 'التاريخ مطلوب بصيغة YYYY-MM-DD', 400);
+  // QA 2026-12-25: impossible (2026-02-31) and future coverage dates
+  // were accepted and approvable into payroll money.
+  if (!isValidDateString(input.workDate || '')) throw hrError('VALIDATION_ERROR', 'تاريخ الوردية الإضافية غير صحيح — اختر تاريخًا حقيقيًا', 400);
+  const settings0 = await getHrSettings(db, propertyId);
+  if (input.workDate > cairoToday(settings0.timezone)) {
+    throw hrError('VALIDATION_ERROR', 'الوردية الإضافية تُسجَّل بعد حدوثها — لا يمكن تسجيل تغطية في المستقبل', 400);
+  }
   if (!(SHIFT_CODES as readonly string[]).includes(input.shiftCode) || input.shiftCode === 'FLEXIBLE') {
     throw hrError('VALIDATION_ERROR', 'وردية التغطية غير صالحة', 400);
   }
   const reason = String(input.reason || '').trim();
   if (!reason) throw hrError('VALIDATION_ERROR', 'سبب التغطية مطلوب (مين غاب وليه)', 400);
   const emp = await getEmployeeOrThrow(db, propertyId, input.employeeId);
+  if (emp.employment_status !== 'ACTIVE' || !emp.is_active) {
+    throw hrError('EMPLOYEE_INACTIVE', 'الموظف غير نشط — لا يمكن تسجيل وردية إضافية له', 409);
+  }
+  if (isValidDateString(String(emp.hire_date || '').slice(0, 10)) && input.workDate < String(emp.hire_date).slice(0, 10)) {
+    throw hrError('VALIDATION_ERROR', 'تاريخ الوردية الإضافية قبل تاريخ تعيين الموظف', 400);
+  }
   let coveredFor: number | null = null;
   if (input.coveredForEmployeeId) {
     if (Number(input.coveredForEmployeeId) === emp.id) {
@@ -191,6 +205,19 @@ export async function decideExtraShift(
   }
   const decisionReason = String(reason || '').trim();
   if (!approve && !decisionReason) throw hrError('VALIDATION_ERROR', 'سبب الرفض مطلوب', 400);
+  // QA 2026-12-25 SoD: coverage is payroll money — its BENEFICIARY
+  // must not approve it himself (fd_manager created + approved his
+  // own coverage). A manager assigning coverage to others and
+  // approving it is the normal flow and stays open. SYSTEM_ADMIN
+  // exempt, same rule as approval requests; rejection stays open.
+  if (approve && actor.roleCode !== 'SYSTEM_ADMIN') {
+    const beneficiary = await db
+      .prepare('SELECT user_id FROM employees WHERE id = ? AND property_id = ?')
+      .get(row.employee_id, propertyId) as { user_id: number | null } | undefined;
+    if (Number(beneficiary?.user_id || 0) === actor.id) {
+      throw hrError('SOD_VIOLATION', 'فصل المهام: لا يمكنك اعتماد وردية إضافية تخصك — يحتاج مديرًا آخر', 403);
+    }
+  }
   const status = approve ? 'APPROVED' : 'REJECTED';
   const upd = await db
     .prepare(

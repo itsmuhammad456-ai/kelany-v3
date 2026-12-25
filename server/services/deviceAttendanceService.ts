@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import type { Db } from '../db/database.ts';
 import { type AuthUser, writeAuditLog } from '../middleware/auth.ts';
 import { AccountingError } from './accountingService.ts';
-import { cairoDateString, getEmployeeOrThrow, getHrSettings } from './hrService.ts';
+import { cairoDateString, getEmployeeOrThrow, getHrSettings, isValidDateString } from './hrService.ts';
 import { syncAttendanceLogs } from './attendanceService.ts';
 
 /**
@@ -95,6 +95,9 @@ export async function createDevice(
 ): Promise<{ device: Record<string, unknown>; token: string }> {
   const name = String(input.name || '').trim();
   if (!name) throw devError('VALIDATION_ERROR', 'اسم الجهاز مطلوب (مثال: جهاز بصمة الاستقبال)');
+  if (name.length > 120 || String(input.model || '').length > 120 || String(input.serial || '').length > 120) {
+    throw devError('VALIDATION_ERROR', 'بيانات الجهاز طويلة جدًا — الاسم والموديل والرقم التسلسلي بحد أقصى 120 حرفًا');
+  }
   const token = newDeviceToken();
   const res = await db
     .prepare(
@@ -178,7 +181,8 @@ interface PrevEvent {
  * instead of closing a 30-hour "session").
  *
  * A punch inside the HR duplicate window after the previous event
- * (duplicate-punch window) is a double-tap: no new event, the
+ * (duplicate-punch window, boundary inclusive — QA 2026-12-25: a
+ * punch exactly 15:00 after IN flipped to OUT) is a double-tap: no new event, the
  * inbox row points at the existing one. This stops an accidental
  * second punch flipping IN→OUT two minutes after arrival.
  */
@@ -203,7 +207,7 @@ async function insertDevicePunch(
     )
     .get(propertyId, employeeId, punchIso) as PrevEvent | undefined;
   const gapMs = prev ? punchAt.getTime() - new Date(prev.event_at).getTime() : Number.POSITIVE_INFINITY;
-  if (prev && gapMs >= 0 && gapMs < duplicateWindowMinutes * 60000) {
+  if (prev && gapMs >= 0 && gapMs <= duplicateWindowMinutes * 60000) {
     return { eventId: prev.id, eventType: prev.event_type === 'OUT' ? 'OUT' : 'IN', isDuplicate: true };
   }
   // Out-of-order arrival (agent backlog / clock fix / late mapping):
@@ -216,7 +220,7 @@ async function insertDevicePunch(
        ORDER BY event_at ASC, id ASC LIMIT 1`
     )
     .get(propertyId, employeeId, punchIso) as PrevEvent | undefined;
-  if (next && new Date(next.event_at).getTime() - punchAt.getTime() < duplicateWindowMinutes * 60000) {
+  if (next && new Date(next.event_at).getTime() - punchAt.getTime() <= duplicateWindowMinutes * 60000) {
     return { eventId: next.id, eventType: next.event_type === 'OUT' ? 'OUT' : 'IN', isDuplicate: true };
   }
   const eventType: 'IN' | 'OUT' =
@@ -300,17 +304,29 @@ export async function ingestDevicePunches(
   const syncCollector = new Set<string>();
   const settings = await getHrSettings(db, device.property_id);
 
+  // QA 2026-12-25: malformed types were coerced into punches
+  // (['8105'] -> '8105', result:true -> success, 100k-char personId /
+  // authType stored verbatim). The agent sends plain strings; anything
+  // else is a broken/hostile client — count failed, store nothing.
   const parsed = list
-    .map((e) => ({
-      personId: String(e?.personId ?? '').trim(),
-      at: new Date(String(e?.timestamp ?? '')),
-      authType: String(e?.authType ?? '').trim(),
-      result: String(e?.result ?? '').trim()
-    }))
+    .map((e) => {
+      const okPerson = (typeof e?.personId === 'string' || typeof e?.personId === 'number')
+        && String(e.personId).trim().length >= 1 && String(e.personId).trim().length <= 64;
+      const okTs = typeof e?.timestamp === 'string' && e.timestamp.length <= 64;
+      const okAuth = e?.authType === undefined || (typeof e.authType === 'string' && e.authType.length <= 32);
+      const okResult = typeof e?.result === 'string' && e.result.length <= 32;
+      return {
+        personId: okPerson ? String(e!.personId).trim() : '',
+        at: okTs ? new Date(String(e!.timestamp)) : new Date(NaN),
+        authType: okAuth ? String(e?.authType ?? '').trim() : '',
+        result: okResult ? String(e!.result).trim() : '',
+        malformed: !(okPerson && okTs && okAuth && okResult)
+      };
+    })
     .sort((a, b) => a.at.getTime() - b.at.getTime());
 
   for (const p of parsed) {
-    if (!p.personId || Number.isNaN(p.at.getTime())) {
+    if (p.malformed || !p.personId || Number.isNaN(p.at.getTime())) {
       counts.failed += 1;
       continue;
     }
@@ -349,7 +365,10 @@ export async function ingestDevicePunches(
     // the manager can re-map/retry once the clock/hire date is right.
     const punchDate = cairoDateString(p.at, settings.timezone);
     const isFuture = p.at.getTime() > Date.now() + 15 * 60000;
-    const beforeHire = !!emp && !!emp.hire_date && punchDate < String(emp.hire_date).slice(0, 10);
+    // An empty/garbage hire_date cannot prove the punch is after
+    // hiring — quarantine instead of trusting it (QA 2026-12-25).
+    const beforeHire = !!emp && (!isValidDateString(String(emp.hire_date || '').slice(0, 10))
+      || punchDate < String(emp.hire_date).slice(0, 10));
     if (!emp || emp.employment_status !== 'ACTIVE' || !emp.is_active || isFuture || beforeHire) {
       // Unmapped (or mapped to an inactive employee): kept, visible
       // in «بصمات غير مرتبطة», backfilled on mapping. Never dropped.
@@ -467,7 +486,7 @@ export async function mapDevicePerson(
     // punches stay UNMAPPED instead of becoming attendance.
     const rowAt = new Date(row.event_at);
     const rowDate = cairoDateString(rowAt, settings.timezone);
-    if (rowAt.getTime() > Date.now() + 15 * 60000 || (emp.hire_date && rowDate < String(emp.hire_date).slice(0, 10))) {
+    if (rowAt.getTime() > Date.now() + 15 * 60000 || !isValidDateString(String(emp.hire_date || '').slice(0, 10)) || rowDate < String(emp.hire_date).slice(0, 10)) {
       skipped += 1;
       continue;
     }

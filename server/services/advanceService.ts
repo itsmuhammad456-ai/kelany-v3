@@ -1,4 +1,4 @@
-import { formatDateISO, roundMoney } from '../utils/crypto.ts';
+import { formatDateISO, parseStrictMoney, roundMoney } from '../utils/crypto.ts';
 import { isPostgres, type Db } from '../db/database.ts';
 import { type AuthUser } from '../middleware/auth.ts';
 import { AccountingError, getAccountIdByRole, postJournalEntry } from './accountingService.ts';
@@ -22,7 +22,7 @@ import {
   nowSql,
   salaryOnDate
 } from './hrService.ts';
-import { computeMonthAttendance } from './attendanceService.ts';
+import { computeMonthAttendance, type MonthAttendance } from './attendanceService.ts';
 import { emitNotification } from './notificationService.ts';
 import { broadcastEvent } from '../ws.ts';
 
@@ -134,7 +134,11 @@ export async function advanceEligibility(
   propertyId: number,
   employeeId: number,
   user?: AuthUser,
-  asOfDate?: string
+  asOfDate?: string,
+  // QA 2026-12-25 (perf): callers that already computed this
+  // employee's month attendance (manager summary) pass it in instead
+  // of paying a second identical computation per employee.
+  precomputed?: { att: MonthAttendance }
 ): Promise<AdvanceEligibility> {
   const emp = await getEmployeeOrThrow(db, propertyId, employeeId);
   const settings = await getHrSettings(db, propertyId);
@@ -144,7 +148,9 @@ export async function advanceEligibility(
   const baseSalary = roundMoney(salary.baseSalary || Number(emp.base_salary || 0));
   const divisor = Math.max(1, settings.advanceEarnedDayDivisor || 30);
   const dailyRate = roundMoney(baseSalary / divisor);
-  const att = await computeMonthAttendance(db, propertyId, employeeId, periodMonth, settings);
+  const att = precomputed && precomputed.att.periodMonth === periodMonth && precomputed.att.employeeId === employeeId
+    ? precomputed.att
+    : await computeMonthAttendance(db, propertyId, employeeId, periodMonth, settings);
   const attendedDays = att.days.filter(
     (d) => d.date <= today && !!d.checkInAt && (d.status === 'PRESENT' || d.status === 'LATE')
   ).length;
@@ -229,7 +235,7 @@ export async function recordRecovery(
 export async function requestAdvance(
   db: Db,
   propertyId: number,
-  input: { employeeId: number; amount: number; installments?: number; reason?: string; capOverrideReason?: string; asOfDate?: string },
+  input: { employeeId: number; amount: unknown; installments?: number; reason?: string; capOverrideReason?: string; asOfDate?: string },
   requester: AuthUser
 ): Promise<AdvanceRow> {
   const emp = await getEmployeeOrThrow(db, propertyId, input.employeeId);
@@ -248,8 +254,8 @@ export async function requestAdvance(
     throw hrError('VALIDATION_ERROR', 'عدد الأقساط يجب أن يكون رقمًا صحيحًا أكبر من صفر');
   }
   const settings = await getHrSettings(db, propertyId);
-  const amount = roundMoney(Number(input.amount));
-  if (!Number.isFinite(amount) || amount <= 0) throw hrError('VALIDATION_ERROR', 'مبلغ السلفة يجب أن يكون أكبر من صفر');
+  const amount = parseStrictMoney(input.amount);
+  if (amount === null) throw hrError('VALIDATION_ERROR', 'مبلغ السلفة يجب أن يكون رقمًا أكبر من صفر وبالقرش بالضبط');
   const cap = roundMoney(settings.advanceMaxMonths * Number(emp.base_salary));
   if (amount > cap) {
     throw hrError(
@@ -410,6 +416,11 @@ export async function disburseAdvance(
     );
   }
   const emp = await getEmployeeOrThrow(db, propertyId, adv.employee_id);
+  // QA 2026-12-25: an advance approved before termination was still
+  // disbursable after it — money out with no salary to recover from.
+  if (emp.employment_status !== 'ACTIVE' || !emp.is_active) {
+    throw hrError('EMPLOYEE_INACTIVE', `الموظف ${emp.full_name} غير نشط (منتهية خدمته) — لا يمكن صرف السلفة، ألغها وسوِّ مستحقاته نهائيًا`, 409);
+  }
   const je = await postJournalEntry(db, {
     propertyId,
     entryDate: formatDateISO(),
@@ -493,9 +504,13 @@ export async function settleAdvanceEarly(
     referenceId: String(adv.id),
     userId: actor.id
   });
-  await db.prepare(
-    `UPDATE employee_advances SET status = 'SETTLED', remaining = 0, installments_paid = installments WHERE id = ? AND property_id = ?`
+  // Guarded claim (QA 2026-12-25): concurrent settle/cancel on
+  // Postgres both read the old status; the loser must roll back
+  // its journal instead of overwriting the winner's state.
+  const updSettle = await db.prepare(
+    `UPDATE employee_advances SET status = 'SETTLED', remaining = 0, installments_paid = installments WHERE id = ? AND property_id = ? AND status IN ('DISBURSED','RECOVERING')`
   ).run(adv.id, propertyId);
+  if (updSettle.changes !== 1) throw new AccountingError('CONCURRENT_APPROVAL', 'تغيّرت حالة السلفة أثناء التسوية', 409);
   await logHrArabic(db, {
     propertyId, user: actor, action: 'ADVANCE_SETTLED_EARLY', entityType: 'EMPLOYEE_ADVANCE', entityId: adv.id,
     entityLabel: adv.voucher_number,
@@ -518,9 +533,10 @@ export async function cancelAdvance(
     throw hrError('INVALID_ADVANCE_STATE', `لا يمكن إلغاء سلفة ${adv.voucher_number} في حالتها الحالية (${adv.status}) — الإلغاء فقط قبل الصرف`, 409);
   }
   if (!reason || !String(reason).trim()) throw hrError('VALIDATION_ERROR', 'سبب الإلغاء مطلوب', 400);
-  await db.prepare(`UPDATE employee_advances SET status = 'CANCELLED', rejection_reason = ? WHERE id = ? AND property_id = ?`).run(
+  const updCancel = await db.prepare(`UPDATE employee_advances SET status = 'CANCELLED', rejection_reason = ? WHERE id = ? AND property_id = ? AND status = 'APPROVED'`).run(
     String(reason).trim(), advanceId, propertyId
   );
+  if (updCancel.changes !== 1) throw new AccountingError('CONCURRENT_APPROVAL', 'تغيّرت حالة السلفة أثناء الإلغاء', 409);
   await logHrArabic(db, {
     propertyId, user: actor, action: 'ADVANCE_CANCELLED', entityType: 'EMPLOYEE_ADVANCE', entityId: adv.id,
     entityLabel: adv.voucher_number, messageAr: `تم إلغاء سلفة ${adv.voucher_number} قبل صرفها — السبب: ${reason}`,

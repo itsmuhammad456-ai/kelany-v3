@@ -3,7 +3,7 @@ import { HelpTip } from '../components/HelpTip';
 import { HELP } from '../lib/helpTexts';
 import { BarChart3, Download, Printer, FileSpreadsheet } from 'lucide-react';
 import type { HotelProperty, Lang } from '../types';
-import { apiFetch, getStoredToken } from '../lib/api';
+import { apiFetch, apiUrl, getStoredToken } from '../lib/api';
 import { fmtMoney } from '../i18n';
 import { PrintModal } from '../components/PrintModal';
 import { errMessage } from '../lib/errors';
@@ -229,15 +229,36 @@ export const ReportsPage: React.FC<{ lang: Lang; property: HotelProperty | null;
     load();
   }, [query, refreshSignal]);
 
-  const downloadCsv = () => {
-    const token = getStoredToken() || '';
-    window.open(`/api/reports/${tab}/csv?${query}&token=${encodeURIComponent(token)}`, '_blank');
+  // QA 2026-12-25: authenticated blob download — the session token
+  // never rides in a URL (history/logs/referrer leak; the server only
+  // accepts the Authorization header anyway, so the old link 401'd).
+  const downloadFile = async (path: string, filename: string) => {
+    try {
+      const res = await fetch(apiUrl(path), {
+        headers: { Authorization: `Bearer ${getStoredToken() || ''}` },
+      });
+      if (!res.ok) {
+        let message = 'تعذّر تنزيل التقرير — حاول تاني.';
+        try {
+          const j = (await res.json()) as { message?: string };
+          if (j.message) message = j.message;
+        } catch { /* keep Arabic fallback */ }
+        throw new Error(message);
+      }
+      const url = URL.createObjectURL(await res.blob());
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (e) {
+      setError(errMessage(e));
+    }
   };
-
-  const downloadExcel = () => {
-    const token = getStoredToken() || '';
-    window.open(`/api/reports/export?token=${encodeURIComponent(token)}`, '_blank');
-  };
+  const downloadCsv = () => void downloadFile(`/api/reports/${tab}/csv?${query}`, `kelany-report-${tab}.csv`);
+  const downloadExcel = () => void downloadFile('/api/reports/export', 'kelany-hms-report.xlsx');
 
   const activeTab = TABS.find((t) => t.id === tab)!;
   const money = (n: number) => fmtMoney(n, cur);

@@ -3,7 +3,8 @@ import { getDb, withTransaction } from '../db/database.ts';
 import { requireAuth, requirePermission, type AuthedRequest } from '../middleware/auth.ts';
 import { requireBusinessDayOpen } from '../services/dayLockService.ts';
 import { ChannelError, assertChannelCollected, buildExportIcal, fetchFeedText, generateMonthlySettlement, generatePerReservationSettlement, getChannelById, getChannelOutstanding, importListingFeed, newExportToken, parseIcal, recordPayout, releaseBlockManually, resolveConflict, writeOffVariance } from '../services/channelService.ts';
-import { getBaseCurrency } from '../services/fxService.ts';
+import { getActiveCurrencies, getBaseCurrency } from '../services/fxService.ts';
+import { parseStrictMoney } from '../utils/crypto.ts';
 
 export const channelRouter = Router();
 
@@ -78,10 +79,10 @@ channelRouter.patch('/channels/:id', requireAuth, requirePermission('admin.setti
   const b = req.body || {};
   const sets: string[] = [];
   const vals: Array<string | number | boolean | null> = [];
-  const num = (v: unknown) => (v === undefined || v === null ? undefined : Number(v));
   if (b.commissionRate !== undefined) {
-    const r = num(b.commissionRate);
-    if (r === undefined || Number.isNaN(r) || r < 0 || r > 100) { res.status(400).json({ error: 'INVALID_RATE', message: 'Commission rate must be 0–100' }); return; }
+    // Strict (QA 2026-12-25): true/[15] used to coerce into a rate.
+    const r = parseStrictMoney(b.commissionRate, { allowZero: true, max: 100 });
+    if (r === null) { res.status(400).json({ error: 'INVALID_RATE', message: 'نسبة العمولة يجب أن تكون رقمًا بين 0 و 100' }); return; }
     sets.push('commission_rate = ?'); vals.push(r);
   }
   if (b.settlementMode !== undefined) {
@@ -115,8 +116,24 @@ channelRouter.post('/channels/rates', requireAuth, requirePermission('admin.sett
   const b = req.body || {};
   const channelId = Number(b.channelId);
   const roomTypeId = Number(b.roomTypeId);
-  const rate = Number(b.nightlyRate);
-  if (!channelId || !roomTypeId || !(rate >= 0)) { res.status(400).json({ error: 'INVALID_RATE', message: 'channelId, roomTypeId and nightlyRate >= 0 are required' }); return; }
+  // Strict (QA 2026-12-25): Infinity/1e12/sub-piastre/true rates and
+  // unknown currencies / impossible validity dates were stored as-is
+  // and later priced bookings.
+  const rate = parseStrictMoney(b.nightlyRate, { allowZero: true, max: 1_000_000 });
+  if (!channelId || !roomTypeId || rate === null) { res.status(400).json({ error: 'INVALID_RATE', message: 'سعر الليلة في القناة يجب أن يكون رقمًا صفرًا أو أكبر وبالقرش بالضبط' }); return; }
+  const rateCurrency = String(b.currency || await getBaseCurrency(db, pid)).toUpperCase();
+  if (!(await getActiveCurrencies(db, pid)).includes(rateCurrency)) {
+    res.status(400).json({ error: 'INVALID_CURRENCY', message: `العملة ${rateCurrency} غير مفعّلة في إعدادات الفندق` }); return;
+  }
+  const isRealDate = (v: unknown): v is string => {
+    if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(v)) return false;
+    const d = new Date(`${v}T00:00:00Z`);
+    return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === v;
+  };
+  if ((b.validFrom && !isRealDate(b.validFrom)) || (b.validTo && !isRealDate(b.validTo)) ||
+      (b.validFrom && b.validTo && String(b.validFrom) > String(b.validTo))) {
+    res.status(400).json({ error: 'INVALID_DATES', message: 'تواريخ صلاحية سعر القناة غير صحيحة — راجع البداية والنهاية' }); return;
+  }
   const channel = await getChannelById(db, pid, channelId);
   if (!channel) { res.status(404).json({ error: 'CHANNEL_NOT_FOUND', message: 'Channel not found' }); return; }
   const roomType = await db.prepare('SELECT id FROM room_types WHERE id = ? AND property_id = ?').get(roomTypeId, pid);
@@ -127,7 +144,7 @@ channelRouter.post('/channels/rates', requireAuth, requirePermission('admin.sett
   ).get(pid, channelId, roomTypeId, validFrom, validFrom) as { id: number } | undefined;
   if (existing) {
     await db.prepare('UPDATE channel_room_rates SET nightly_rate = ?, currency = ?, valid_to = ?, is_active = true WHERE id = ?').run(
-      rate, String(b.currency || 'EGP').toUpperCase(), b.validTo ? String(b.validTo) : null, existing.id
+      rate, rateCurrency, b.validTo ? String(b.validTo) : null, existing.id
     );
     res.json({ ok: true, id: existing.id });
     return;
@@ -135,7 +152,7 @@ channelRouter.post('/channels/rates', requireAuth, requirePermission('admin.sett
   const r = await db.prepare(
     `INSERT INTO channel_room_rates (property_id, channel_id, room_type_id, nightly_rate, currency, valid_from, valid_to)
      VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run(pid, channelId, roomTypeId, rate, String(b.currency || 'EGP').toUpperCase(), validFrom, b.validTo ? String(b.validTo) : null);
+  ).run(pid, channelId, roomTypeId, rate, rateCurrency, validFrom, b.validTo ? String(b.validTo) : null);
   res.json({ ok: true, id: Number(r.lastInsertRowid) });
 });
 

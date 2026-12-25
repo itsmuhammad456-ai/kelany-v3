@@ -6,7 +6,7 @@ import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, writ
 import { requireBusinessDayOpen } from '../services/dayLockService.ts';
 import { assertCashBoxBaseCurrency, getAccountIdByRole, getCostCenterIdByCode, getFinancialStatements, getTrialBalance, nextSequenceNumber, postJournalEntry, reverseJournalEntry, type JournalLineInput } from '../services/accountingService.ts';
 import { buildReportCsv, getReportsData, parseReportRange, REPORT_TABS, ReportRangeError, type ReportTab } from '../services/reportsService.ts';
-import { getBookingFinancialSummary, ReservationError } from '../services/reservationService.ts';
+import { getBookingFinancialSummary, getBookingFinancialSummaries, ReservationError } from '../services/reservationService.ts';
 import { getBaseCurrency, storedRateOrNull, sumInBaseCurrency } from '../services/fxService.ts';
 import { InventoryError, evaluateLowStock, recordStockMovement } from '../services/inventoryService.ts';
 import { cancelPurchaseRequest, createPurchaseRequest, decidePurchaseRequest, receivePurchaseOrder } from '../services/purchaseRequestService.ts';
@@ -105,12 +105,24 @@ async function openRoomBuffetDue(db: Db, pid: number): Promise<{ due: number; fx
     .all(pid, pid) as Array<{ booking_id: number; t: number }>;
   let due = 0;
   const unconverted = new Set<string>();
+  // QA 2026-12-25 (perf): batched twin + one rate lookup per distinct
+  // currency. The per-booking loop ran ~14 queries x every booking
+  // with an open buffet order (48k statements / 2.7s at 8k orders).
+  // Values identical: getBookingFinancialSummaries is the documented
+  // batched twin; a missing booking keeps the old defaults
+  // (currency 'EGP', guestDue 0).
+  const fins = await getBookingFinancialSummaries(db, rows.map((r) => Number(r.booking_id)));
+  const rateByCurrency = new Map<string, number | null>();
   for (const r of rows) {
-    const fin = await getBookingFinancialSummary(db, r.booking_id);
+    const fin = fins.get(Number(r.booking_id));
     const orderRemaining = Number(r.t || 0);
-    const rate = await storedRateOrNull(db, pid, String(fin.currency || baseCurrency), baseCurrency);
+    const finCurrency = fin ? String(fin.currency || baseCurrency) : 'EGP';
+    if (!rateByCurrency.has(finCurrency)) {
+      rateByCurrency.set(finCurrency, await storedRateOrNull(db, pid, finCurrency, baseCurrency));
+    }
+    const rate = rateByCurrency.get(finCurrency) ?? null;
     if (rate === null) {
-      unconverted.add(String(fin.currency || baseCurrency).toUpperCase());
+      unconverted.add(finCurrency.toUpperCase());
       due = roundMoney(due + orderRemaining);
       continue;
     }
@@ -118,7 +130,7 @@ async function openRoomBuffetDue(db: Db, pid: number): Promise<{ due: number; fx
     // is only chargeable against what the guest still owes on his
     // account — money already recorded as pending counts as paid there,
     // so it must not inflate the chargeable buffet due.
-    const folioDueBase = roundMoney(Math.max(0, fin.guestDue) * rate);
+    const folioDueBase = roundMoney(Math.max(0, fin?.guestDue ?? 0) * rate);
     due = roundMoney(due + Math.min(orderRemaining, folioDueBase));
   }
   return { due, fxUnconvertedCurrencies: [...unconverted].sort() };
@@ -490,11 +502,11 @@ opsRouter.get('/fb/buffet', requireAuth, requirePermission('fb.view'), async (re
 opsRouter.post('/fb/buffet', requireAuth, requirePermission('fb.operate'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
   const db = getDb();
   const { sessionDate, mealType, includedCount, extraCount, notes } = req.body || {};
-  const r = await db
+  const r = await withTransaction(async () => await db
     .prepare(
       'INSERT INTO buffet_sessions (property_id, session_date, meal_type, included_count, extra_count, notes, recorded_by) VALUES (?, ?, ?, ?, ?, ?, ?)'
     )
-    .run(req.user!.propertyId, sessionDate || formatDateISO(), mealType || 'BREAKFAST', Number(includedCount || 0), Number(extraCount || 0), notes || '', req.user!.id);
+    .run(req.user!.propertyId, sessionDate || formatDateISO(), mealType || 'BREAKFAST', Number(includedCount || 0), Number(extraCount || 0), notes || '', req.user!.id));
   res.status(201).json({ id: Number(r.lastInsertRowid) });
 });
 
@@ -787,10 +799,12 @@ opsRouter.post('/fb/cards/:bookingId/close', requireAuth, requirePermission('fb.
     res.status(409).json({ error: 'CARD_HAS_REMAINING', message: `لا يمكن إغلاق كارت البوفيه — ما زال عليه متبقٍ ${cardRemaining} ${fin.currency} — حصّل المتبقي أولاً`, remaining: cardRemaining });
     return;
   }
-  await db.prepare(
-    `UPDATE pos_orders SET is_archived = true, archived_at = ?
-     WHERE booking_id = ? AND property_id = ? AND order_type = 'ROOM_CHARGE' AND is_archived = false AND payment_status != 'VOIDED'`
-  ).run(new Date().toISOString(), bookingId, pid);
+  await withTransaction(async () => {
+    await db.prepare(
+      `UPDATE pos_orders SET is_archived = true, archived_at = ?
+       WHERE booking_id = ? AND property_id = ? AND order_type = 'ROOM_CHARGE' AND is_archived = false AND payment_status != 'VOIDED'`
+    ).run(new Date().toISOString(), bookingId, pid);
+  });
   broadcastEvent(pid, 'FB_CARD_CLOSED', { bookingId, closedOrders: openCount });
   res.json({ ok: true, closedOrders: openCount });
 });
@@ -804,12 +818,12 @@ opsRouter.post('/fb/cards/:bookingId/reopen', requireAuth, requirePermission('fb
     res.status(404).json({ error: 'NOT_FOUND', message: 'الحجز غير موجود — حدّث الصفحة وحاول تاني.' });
     return;
   }
-  const r = await db
+  const r = await withTransaction(async () => await db
     .prepare(
       `UPDATE pos_orders SET is_archived = false, archived_at = NULL
        WHERE booking_id = ? AND property_id = ? AND order_type = 'ROOM_CHARGE' AND is_archived = true AND payment_status != 'VOIDED'`
     )
-    .run(bookingId, pid);
+    .run(bookingId, pid));
   broadcastEvent(pid, 'FB_CARD_REOPENED', { bookingId, reopenedOrders: r.changes });
   res.json({ ok: true, reopenedOrders: r.changes });
 });
@@ -2815,9 +2829,14 @@ opsRouter.get('/fb/treasury', requireAuth, requirePermission('fb.view'), async (
   // pending is not part of it; see the buffet due split below).
   const baseCurrency = await getBaseCurrency(db, pid);
   const bookingIds = await db.prepare('SELECT id, currency FROM bookings WHERE property_id = ?').all(pid) as Array<{ id: number; currency: string }>;
-  const hotelDueItems = await Promise.all(
-    bookingIds.map(async (b) => ({ amount: Math.max(0, (await getBookingFinancialSummary(db, b.id)).balanceDue), currency: String(b.currency || baseCurrency) }))
-  );
+  // QA 2026-12-25 (perf): batched twin instead of one full summary
+  // (~14 queries) per booking ever made — 129k statements / 10.6s
+  // at 9k bookings. Identical balanceDue values.
+  const hotelFins = await getBookingFinancialSummaries(db, bookingIds.map((b) => b.id));
+  const hotelDueItems = bookingIds.map((b) => ({
+    amount: Math.max(0, hotelFins.get(Number(b.id))?.balanceDue ?? 0),
+    currency: String(b.currency || baseCurrency)
+  }));
   const { total: hotelDue, unconvertedCurrencies: hotelDueFxUnconverted } = await sumInBaseCurrency(
     db,
     pid,
@@ -5969,6 +5988,12 @@ opsRouter.get('/reports/:tab/csv', requireAuth, requirePermission('reports.expor
     return res.status(403).json({ error: 'FORBIDDEN', message: 'تقارير المال للمحاسبة أو المالك فقط' });
   }
   const data = await getReportsData(getDb(), req.user!.propertyId, range);
+  // QA 2026-12-25: the staff CSV bypassed the summary route's money
+  // scoping — reports.export alone (fd/restaurant manager) received
+  // open-advance remaining totals. Same rule as /reports/summary.
+  if (!(canMoney || perms.includes('hr.view'))) {
+    data.staff = { attendance: data.staff.attendance, payrollRuns: [], openAdvances: { count: 0, remainingTotal: 0 } };
+  }
   const csv = buildReportCsv(tab as ReportTab, data);
   const fileName = `kelany-report-${tab}-${range.startDate}_${range.endDate}.csv`;
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');

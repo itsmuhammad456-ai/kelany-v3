@@ -18,7 +18,83 @@ export function sha256(value: string): string {
 }
 
 export function roundMoney(val: number): number {
-  return Math.round((val + Number.EPSILON) * 100) / 100;
+  // Sign-symmetric half-up to the piastre: roundMoney(-1.005) must be
+  // -1.01, not -1.00 (the old val+EPSILON shrank negative magnitudes,
+  // so a refund/reversal rounded differently from the original charge
+  // and a piastre appeared or vanished between the two legs).
+  const sign = val < 0 ? -1 : 1;
+  return (sign * Math.round((Math.abs(val) + Number.EPSILON) * 100)) / 100;
+}
+
+/**
+ * Impossibility bound for any single money amount: beyond this the
+ * piastre minor units exceed Number.MAX_SAFE_INTEGER and amounts stop
+ * being exactly representable — money would silently change value.
+ * This is NOT a commercial cap (Muhammad has not set one); it only
+ * refuses what cannot be represented without corrupting the ledger.
+ */
+export const MAX_MONEY_AMOUNT = 90_000_000_000_000; // 9e13, minor units 9e15 < 2^53
+
+const PLAIN_DECIMAL = /^[+-]?\d+(\.\d+)?$/;
+
+function normalizeNumericText(raw: string): string {
+  return raw
+    .trim()
+    .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+    .replace('٫', '.');
+}
+
+/**
+ * Strict money parsing for client-supplied amounts (QA 2026-12-25).
+ * Only a JSON number or a plain decimal string is money. Booleans,
+ * arrays, objects, null, 'NaN'/'Infinity'/'1e9'/'0x10' strings used
+ * to coerce through Number(...) into real amounts (true -> 1,
+ * [100] -> 100) on transfer/deposit/expense/advance surfaces, and
+ * sub-piastre fractions were silently rounded into a different
+ * amount. Returns the piastre-exact amount, or null when the input
+ * is not valid money — the caller throws its Arabic error.
+ */
+export function parseStrictMoney(
+  raw: unknown,
+  options: { allowZero?: boolean; max?: number } = {}
+): number | null {
+  let n: number;
+  if (typeof raw === 'number') {
+    n = raw;
+  } else if (typeof raw === 'string') {
+    const text = normalizeNumericText(raw);
+    if (!PLAIN_DECIMAL.test(text)) return null;
+    n = Number(text);
+  } else {
+    return null;
+  }
+  if (!Number.isFinite(n)) return null;
+  if (options.allowZero ? n < 0 : n <= 0) return null;
+  if (n > (options.max ?? MAX_MONEY_AMOUNT)) return null;
+  // Piastre-exact: refuse fractions smaller than a piastre instead of
+  // silently rounding them into money that was never entered.
+  if (Math.abs(n * 100 - Math.round(n * 100)) > 1e-6) return null;
+  return roundMoney(n);
+}
+
+/**
+ * Strict FX-rate parsing: a positive plain decimal number/string.
+ * Rates legitimately carry more than 2 decimals, so no piastre rule;
+ * the 1e9 ceiling only stops overflow products (amount × rate).
+ */
+export function parseStrictRate(raw: unknown): number | null {
+  let n: number;
+  if (typeof raw === 'number') {
+    n = raw;
+  } else if (typeof raw === 'string') {
+    const text = normalizeNumericText(raw);
+    if (!PLAIN_DECIMAL.test(text)) return null;
+    n = Number(text);
+  } else {
+    return null;
+  }
+  if (!Number.isFinite(n) || n <= 0 || n > 1_000_000_000) return null;
+  return n;
 }
 
 export function toMinorUnits(val: number): number {

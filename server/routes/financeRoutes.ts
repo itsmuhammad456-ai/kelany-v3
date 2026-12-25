@@ -2,7 +2,7 @@ import { Router } from 'express';
 import type { Response } from 'express';
 import { getDb, withTransaction } from '../db/database.ts';
 import type { Db } from '../db/database.ts';
-import { addDaysISO, formatDateISO, roundMoney } from '../utils/crypto.ts';
+import { addDaysISO, formatDateISO, parseStrictMoney, parseStrictRate, roundMoney } from '../utils/crypto.ts';
 import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, writeArabicAuditLog, writeAuditLog } from '../middleware/auth.ts';
 
 // CONV-MONEY: runIdempotent's callback becomes async when auth.ts converts
@@ -196,8 +196,8 @@ export async function resolvePaymentFx(
     if (!user.permissions.includes('payments.fx_override')) {
       throw new AccountingError('FX_OVERRIDE_FORBIDDEN', 'ليس لديك صلاحية تعديل سعر الصرف يدويًا', 403);
     }
-    const rate = Number(body.exchangeRate);
-    if (!Number.isFinite(rate) || rate <= 0) {
+    const rate = parseStrictRate(body.exchangeRate);
+    if (rate === null) {
       throw new AccountingError('FX_INVALID_RATE', 'سعر الصرف اليدوي يجب أن يكون رقمًا موجبًا');
     }
     const lastKnown = await getStoredRate(db, propertyId, currency, base);
@@ -433,6 +433,56 @@ export async function createPaymentRecord(db: Db, input: CreatePaymentInput) {
   if (b.posOrderId && bookingId) {
     const po = await db.prepare('SELECT booking_id FROM pos_orders WHERE id=? AND property_id=?').get(Number(b.posOrderId), pid) as {booking_id:number|null}|undefined;
     if (!po || Number(po.booking_id||0) !== Number(bookingId)) throw new AccountingError('ORDER_BOOKING_MISMATCH', 'طلب البوفيه المختار لا يخص هذا الحجز', 409);
+  }
+  // Buffet order cap INSIDE the recording transaction (QA
+  // 2026-12-25): the fb pay/refund/card routes check the remaining
+  // BEFORE runIdempotent opens its transaction, so on Postgres two
+  // concurrent full payments/refunds of one order both pass the
+  // pre-check and both record. This is the authoritative re-check,
+  // at the one place every per-order payment is created: approved +
+  // pending inbound and credit spends reduce what may still be
+  // collected; approved + pending refunds reduce what may still be
+  // returned (PAID_DIRECT walk-ins collected the order total).
+  if (b.posOrderId && (direction === 'INBOUND' || direction === 'REFUND')) {
+    const po = await db.prepare(
+      'SELECT order_number, total_amount, payment_status FROM pos_orders WHERE id = ? AND property_id = ?'
+    ).get(Number(b.posOrderId), pid) as { order_number: string; total_amount: number; payment_status: string } | undefined;
+    if (!po) throw new AccountingError('ORDER_NOT_FOUND', 'طلب البوفيه غير موجود — حدّث الصفحة وحاول تاني', 404);
+    const sums = await db.prepare(
+      `SELECT
+         COALESCE(SUM(CASE WHEN status = 'APPROVED' AND direction = 'INBOUND' THEN amount ELSE 0 END), 0) AS approved_in,
+         COALESCE(SUM(CASE WHEN status = 'PENDING_APPROVAL' AND direction = 'INBOUND' THEN amount ELSE 0 END), 0) AS pending_in,
+         COALESCE(SUM(CASE WHEN status = 'APPROVED' AND direction = 'REFUND' THEN amount ELSE 0 END), 0) AS approved_ref,
+         COALESCE(SUM(CASE WHEN status = 'PENDING_APPROVAL' AND direction = 'REFUND' THEN amount ELSE 0 END), 0) AS pending_ref
+       FROM payments WHERE pos_order_id = ? AND property_id = ?`
+    ).get(Number(b.posOrderId), pid) as { approved_in: number; pending_in: number; approved_ref: number; pending_ref: number };
+    if (direction === 'INBOUND') {
+      const creditSpend = await db.prepare(
+        `SELECT COALESCE(SUM(amount), 0) AS t FROM guest_credit_transactions
+         WHERE service_type = 'FB' AND service_order_id = ? AND property_id = ? AND type = 'SPEND'
+           AND status IN ('PENDING_APPROVAL', 'APPROVED')`
+      ).get(Number(b.posOrderId), pid) as { t: number };
+      const remaining = roundMoney(Number(po.total_amount || 0)
+        - (Number(sums.approved_in || 0) - Number(sums.approved_ref || 0))
+        - Number(sums.pending_in || 0) - Number(creditSpend.t || 0));
+      if (amount > remaining + 0.005) {
+        throw new AccountingError(
+          'PAYMENT_EXCEEDS_REMAINING',
+          `المبلغ ${amount} أكبر من المتبقي على الطلب ${po.order_number} (${remaining}) — لا يمكن تحصيل أكثر من المتبقي`,
+          409
+        );
+      }
+    } else {
+      const collected = po.payment_status === 'PAID_DIRECT' ? Number(po.total_amount || 0) : Number(sums.approved_in || 0);
+      const refundable = roundMoney(collected - Number(sums.approved_ref || 0) - Number(sums.pending_ref || 0));
+      if (amount > refundable + 0.005) {
+        throw new AccountingError(
+          'REFUND_EXCEEDS_COLLECTED',
+          `المبلغ ${amount} أكبر من المبلغ القابل للاسترداد على الطلب ${po.order_number} (${refundable}) — لا يمكن استرداد أكثر مما تم تحصيله`,
+          409
+        );
+      }
+    }
   }
   const paymentNumber = await nextSequenceNumber(db, 'payments', 'payment_number', 'PAY', pid);
   const opType =
@@ -796,8 +846,8 @@ financeRouter.post('/fx/rates', requireAuth, requirePermission('payments.fx_over
   const to = String(b.to || base).trim().toUpperCase();
   if (!from) throw new AccountingError('VALIDATION_ERROR', 'حدد العملة الأجنبية');
   if (from === to) throw new AccountingError('FX_INVALID_RATE', 'سعر الصرف بين عملة ونفسها هو 1 دائمًا — لا حاجة لإدخاله');
-  const rate = Number(b.rate);
-  if (!Number.isFinite(rate) || rate <= 0) {
+  const rate = parseStrictRate(b.rate);
+  if (rate === null) {
     throw new AccountingError('FX_INVALID_RATE', 'سعر الصرف اليدوي يجب أن يكون رقمًا موجبًا');
   }
   let boundRate = (await getStoredRate(db, pid, from, to))?.rate ?? null;
@@ -1416,7 +1466,10 @@ financeRouter.post('/invoices/:id/credit-note', requireAuth, requirePermission('
       "SELECT COALESCE(SUM(total_amount),0) AS s FROM invoices WHERE related_invoice_id = ? AND document_type = 'c' AND status != 'VOIDED'"
     ).get(invId) as { s: number };
     const remaining = roundPiastre(Number(inv.total_amount) - Number(creditedRow.s || 0));
-    const requested = req.body?.amount === undefined || req.body?.amount === '' ? remaining : roundPiastre(Number(req.body.amount));
+    const requested = req.body?.amount === undefined || req.body?.amount === ''
+      ? remaining
+      : parseStrictMoney(req.body.amount);
+    if (requested === null) throw new AccountingError('INVALID_AMOUNT', 'قيمة الإشعار الدائن يجب أن تكون رقمًا أكبر من صفر وبالقرش بالضبط');
     if (!(requested > 0)) throw new AccountingError('INVALID_AMOUNT', 'قيمة الإشعار الدائن يجب أن تكون أكبر من صفر');
     if (requested > remaining + 0.005)
       throw new AccountingError('CREDIT_EXCEEDS_INVOICE', `قيمة الإشعار (${requested}) أكبر من المتبقي من الفاتورة (${remaining})`, 409);
@@ -2285,13 +2338,13 @@ financeRouter.post('/accounting/commission-payable/settle', requireAuth, require
   const pid = req.user!.propertyId;
   const base = await getBaseCurrency(db, pid);
   const b = (req.body || {}) as Record<string, unknown>;
-  const amount = roundMoney(Number(b.amount || 0));
+  const amount = parseStrictMoney(b.amount);
   const containerId = Number(b.containerId || 0);
   const channelId = b.channelId ? Number(b.channelId) : null;
   const reference = String(b.reference || '').trim();
   const notes = String(b.notes || '').trim();
-  if (!Number.isFinite(amount) || amount <= 0) {
-    throw new AccountingError('AMOUNT_INVALID', 'مبلغ التسوية يجب أن يكون أكبر من صفر', 400);
+  if (amount === null) {
+    throw new AccountingError('AMOUNT_INVALID', 'مبلغ التسوية يجب أن يكون أكبر من صفر وبالقرش بالضبط', 400);
   }
   if (!containerId) throw new AccountingError('VALIDATION_ERROR', 'اختر الحاوية التي ستُدفع منها العمولة', 400);
   if (!reference) throw new AccountingError('VALIDATION_ERROR', 'المرجع (رقم كشف القناة / التحويل) مطلوب', 400);
@@ -2841,12 +2894,14 @@ financeRouter.post('/cash/transfer', requireAuth, requirePermission('cash.operat
     const fromBoxId = (req.body || {}).fromBoxId ?? (req.body || {}).fromCashBoxId;
     const toBoxId = (req.body || {}).toBoxId ?? (req.body || {}).toCashBoxId;
     const { amount, notes } = req.body || {};
-    const amt = roundMoney(Number(amount || 0));
+    const amt = parseStrictMoney(amount);
     // Number() both sides: "5" vs 5 used to bypass the same-box check
     // (strict ===), then the second write overwrote the first and the
-    // box ended up +amt — money created from nothing.
-    if (amt <= 0 || Number(fromBoxId) === Number(toBoxId)) {
-      throw new AccountingError('INVALID_TRANSFER', 'Valid positive amount and distinct cash boxes required');
+    // box ended up +amt — money created from nothing. Strict parsing
+    // (QA 2026-12-25): NaN used to slip `amt <= 0` entirely, and
+    // true/[100] coerced into money.
+    if (amt === null || Number(fromBoxId) === Number(toBoxId)) {
+      throw new AccountingError('INVALID_TRANSFER', 'مبلغ التحويل يجب أن يكون رقمًا أكبر من صفر وبالقرش بالضبط، والخزنتان مختلفتين');
     }
 
     const fromBox = await db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(Number(fromBoxId), pid) as
@@ -3205,14 +3260,27 @@ async function resolveContainerFxRate(
   propertyId: number,
   from: string,
   to: string,
-  providedRate?: number | null
+  providedRate?: unknown
 ): Promise<{ rate: number; source: string }> {
   const stored = await getStoredRate(db, propertyId, from, to);
   if (providedRate !== null && providedRate !== undefined) {
-    const r = Number(providedRate);
-    if (!Number.isFinite(r) || r <= 0) throw new AccountingError('INVALID_FX_RATE', 'سعر الصرف اليدوي يجب أن يكون أكبر من صفر');
-    if (stored && (r < stored.rate * 0.2 || r > stored.rate * 5)) {
-      throw new AccountingError('FX_RATE_OUT_OF_RANGE', `سعر الصرف اليدوي (${r}) بعيد جدًا عن آخر سعر معروف (${stored.rate}) — المسموح من 0.2× إلى 5×`, 409);
+    const r = parseStrictRate(providedRate);
+    if (r === null) throw new AccountingError('INVALID_FX_RATE', 'سعر الصرف اليدوي يجب أن يكون رقمًا موجبًا');
+    // QA 2026-12-25: with no stored rate the range check used to be
+    // skipped and ANY manual rate was accepted — a first transfer in
+    // a pair could convert 10 USD into billions of EGP and create
+    // money. Same rule as payment FX: bound against stored, else
+    // live, else refuse.
+    let boundRate = stored ? stored.rate : null;
+    if (boundRate === null) {
+      const live = await getExchangeRate(db, propertyId, from, to);
+      if (live.rate) boundRate = live.rate;
+    }
+    if (boundRate === null) {
+      throw new AccountingError('FX_RATE_UNKNOWN', `لا يوجد سعر صرف مرجعي من ${from} إلى ${to} — لا يمكن قبول سعر يدوي بدون مرجع، حدّث الأسعار أولاً`, 400);
+    }
+    if (r < boundRate * 0.2 || r > boundRate * 5) {
+      throw new AccountingError('FX_RATE_OUT_OF_RANGE', `سعر الصرف اليدوي (${r}) بعيد جدًا عن آخر سعر معروف (${boundRate}) — المسموح من 0.2× إلى 5×`, 409);
     }
     return { rate: r, source: 'MANUAL' };
   }
@@ -3810,10 +3878,10 @@ financeRouter.post('/cash/containers/:id/deposit', requireAuth, requirePermissio
   await runIdempotent(req, res, async (db) => {
     const pid = req.user!.propertyId;
     const c = await getContainerOrThrow(db, pid, Number(req.params.id));
-    const { amount, notes } = (req.body || {}) as { amount?: number; notes?: string };
+    const { amount, notes } = (req.body || {}) as { amount?: unknown; notes?: string };
     const boxId = cashBoxIdFromBody(req.body || {});
-    const amt = roundMoney(Number(amount || 0));
-    if (amt <= 0) throw new AccountingError('INVALID_AMOUNT', 'مبلغ الإيداع يجب أن يكون أكبر من صفر');
+    const amt = parseStrictMoney(amount);
+    if (amt === null) throw new AccountingError('INVALID_AMOUNT', 'مبلغ الإيداع يجب أن يكون رقمًا أكبر من صفر وبالقرش بالضبط — راجع المبلغ والأصفار');
     const capitalId = await getAccountIdByRole(db, pid, 'CAPITAL');
     const je = await postJournalEntry(db, {
       propertyId: pid,
@@ -3855,10 +3923,10 @@ financeRouter.post('/cash/containers/:id/withdraw', requireAuth, requirePermissi
   await runIdempotent(req, res, async (db) => {
     const pid = req.user!.propertyId;
     const c = await getContainerOrThrow(db, pid, Number(req.params.id));
-    const { amount, counterAccountId, notes } = (req.body || {}) as { amount?: number; counterAccountId?: number; notes?: string };
+    const { amount, counterAccountId, notes } = (req.body || {}) as { amount?: unknown; counterAccountId?: number; notes?: string };
     const boxId = cashBoxIdFromBody(req.body || {});
-    const amt = roundMoney(Number(amount || 0));
-    if (amt <= 0) throw new AccountingError('INVALID_AMOUNT', 'مبلغ السحب يجب أن يكون أكبر من صفر');
+    const amt = parseStrictMoney(amount);
+    if (amt === null) throw new AccountingError('INVALID_AMOUNT', 'مبلغ السحب يجب أن يكون رقمًا أكبر من صفر وبالقرش بالضبط — راجع المبلغ والأصفار');
     if (!counterAccountId) throw new AccountingError('VALIDATION_ERROR', 'اختر الحساب المقابل للسحب (مصروف / التزام / حقوق ملكية)');
     const counter = await db.prepare('SELECT id, code, name_ar, is_postable, is_active FROM chart_of_accounts WHERE id = ? AND property_id = ?').get(Number(counterAccountId), pid) as
       | { id: number; code: string; name_ar: string; is_postable: number; is_active: number }
@@ -3908,10 +3976,10 @@ financeRouter.post('/cash/containers/:id/profit-withdrawal', requireAuth, requir
   await runIdempotent(req, res, async (db) => {
     const pid = req.user!.propertyId;
     const c = await getContainerOrThrow(db, pid, Number(req.params.id));
-    const { amount, recipient, reason } = (req.body || {}) as { amount?: number; recipient?: string; reason?: string };
+    const { amount, recipient, reason } = (req.body || {}) as { amount?: unknown; recipient?: string; reason?: string };
     const boxId = cashBoxIdFromBody(req.body || {});
-    const amt = roundMoney(Number(amount || 0));
-    if (amt <= 0) throw new AccountingError('INVALID_AMOUNT', 'مبلغ سحب الأرباح يجب أن يكون أكبر من صفر');
+    const amt = parseStrictMoney(amount);
+    if (amt === null) throw new AccountingError('INVALID_AMOUNT', 'مبلغ سحب الأرباح يجب أن يكون رقمًا أكبر من صفر وبالقرش بالضبط — راجع المبلغ والأصفار');
     const who = String(recipient || '').trim();
     const why = String(reason || '').trim();
     if (!who) throw new AccountingError('VALIDATION_ERROR', 'اسم المستلم (المالك) مطلوب لسحب الأرباح');
@@ -4174,10 +4242,10 @@ financeRouter.post('/cash/containers/transfer/preview', requireAuth, requirePerm
   const body = (req.body || {}) as Record<string, unknown>;
   const issues: TransferPreviewIssue[] = [];
 
-  const amtRaw = Number(body.amount);
-  const amt = Number.isFinite(amtRaw) ? roundMoney(amtRaw) : 0;
-  if (!Number.isFinite(amtRaw) || amt <= 0) {
-    issues.push({ code: 'AMOUNT_INVALID', message: 'مبلغ التحويل يجب أن يكون رقمًا أكبر من صفر' });
+  const amtParsed = parseStrictMoney(body.amount);
+  const amt = amtParsed ?? 0;
+  if (amtParsed === null) {
+    issues.push({ code: 'AMOUNT_INVALID', message: 'مبلغ التحويل يجب أن يكون رقمًا أكبر من صفر وبالقرش بالضبط' });
   }
 
   const from = await getContainerOrThrow(db, pid, Number(body.fromContainerId));
@@ -4202,8 +4270,12 @@ financeRouter.post('/cash/containers/transfer/preview', requireAuth, requirePerm
     });
   }
 
-  const manualRate =
-    body.fxRate !== undefined && body.fxRate !== null && body.fxRate !== '' ? Number(body.fxRate) : null;
+  const manualRateRaw =
+    body.fxRate !== undefined && body.fxRate !== null && body.fxRate !== '' ? body.fxRate : null;
+  const manualRate = manualRateRaw === null ? null : parseStrictRate(manualRateRaw);
+  if (manualRateRaw !== null && manualRate === null) {
+    issues.push({ code: 'FX_RATE_INVALID', message: 'سعر الصرف اليدوي يجب أن يكون رقمًا موجبًا' });
+  }
   const canOverrideFx = req.user!.permissions.includes('payments.fx_override');
   const fx = await resolvePreviewFx(db, pid, from.currency, to.currency, manualRate, canOverrideFx);
   issues.push(...fx.issues);
@@ -4361,9 +4433,9 @@ financeRouter.post('/cash/containers/transfer', requireAuth, requirePermission('
     const autoCover = rb.autoCover === true;
     const fromBoxIdExplicit = optBox(rb.fromCashBoxId ?? rb.from_cash_box_id);
     const toBoxIdExplicit = optBox(rb.toCashBoxId ?? rb.to_cash_box_id);
-    const amt = roundMoney(Number(amount || 0));
-    if (amt <= 0) {
-      throw new AccountingError('INVALID_TRANSFER', 'مبلغ صحيح أكبر من صفر وحاويتان مختلفتان مطلوبان للتحويل');
+    const amt = parseStrictMoney(amount);
+    if (amt === null) {
+      throw new AccountingError('INVALID_TRANSFER', 'مبلغ التحويل يجب أن يكون رقمًا أكبر من صفر وبالقرش بالضبط — راجع المبلغ والأصفار');
     }
     const from = await getContainerOrThrow(db, pid, Number(fromContainerId));
     const to = await getContainerOrThrow(db, pid, Number(toContainerId));
@@ -4418,12 +4490,17 @@ financeRouter.post('/cash/containers/transfer', requireAuth, requirePermission('
       // FX): it needs payments.fx_override; the range check itself
       // lives in resolveContainerFxRate (0.2×–5× of last known rate).
       const manualRaw = (req.body as Record<string, unknown>).fxRate;
-      const manual = manualRaw !== undefined && manualRaw !== null && manualRaw !== '' ? Number(manualRaw) : null;
+      const manual = manualRaw !== undefined && manualRaw !== null && manualRaw !== '' ? manualRaw : null;
       if (manual !== null && !req.user!.permissions.includes('payments.fx_override')) {
         throw new AccountingError('FX_OVERRIDE_FORBIDDEN', 'ليس لديك صلاحية تعديل سعر الصرف يدويًا', 403);
       }
       fx = await resolveContainerFxRate(db, pid, from.currency, to.currency, fxRate ?? null);
       converted = roundMoney(amt * fx.rate);
+      // A converted amount that rounds to 0.00 destroys the source
+      // money (deducted, never arrives); a non-finite one corrupts it.
+      if (!Number.isFinite(converted) || converted <= 0) {
+        throw new AccountingError('INVALID_TRANSFER', `قيمة التحويل بعد الصرف (${converted} ${to.currency}) غير منطقية — المبلغ أصغر من أن يُحوَّل بهذا السعر، راجع المبلغ وسعر الصرف`);
+      }
     }
     // The journal is posted in the base currency when the transfer
     // crosses currencies, so debit == credit exactly; same-currency

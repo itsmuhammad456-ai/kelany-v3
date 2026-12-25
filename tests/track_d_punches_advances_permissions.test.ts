@@ -257,12 +257,14 @@ test('track-d: punches + advances + role matrix', async () => {
     assert.equal((await api('/api/hr/employees', { token: tokens.reception + 'tampered' })).status, 401);
     assert.equal((await api('/api/hr/employees', { token: devToken })).status, 401, 'device token is not a user token');
     assert.equal((await punch([P('7003', at(day(22), 9))], mgr)).status, 401, 'user token is not a device token');
-    // reception cannot read advance money anywhere
+    // reception cannot read advance money anywhere. QA 2026-12-25:
+    // role tightening (069) removed hr.view from RECEPTIONIST, so the
+    // list/file are now 403 outright — stronger than the old masked
+    // 200 this test was written against.
     const advList = await api('/api/hr/advances', { token: tokens.reception });
-    assert.equal(advList.status, 200);
-    for (const a of advList.json.advances) assert.equal(a.amount, null, 'advance amount masked for reception');
+    assert.equal(advList.status, 403, 'advance list forbidden for reception');
     const empDetail = await api(`/api/hr/employees/${a1}`, { token: tokens.reception });
-    for (const a of empDetail.json.employee.advances || []) assert.equal(a.amount, null, 'employee-file advance masked');
+    assert.equal(empDetail.status, 403, 'employee file forbidden for reception');
     const pending = await api('/api/hr/approvals/pending', { token: tokens.reception });
     for (const a of pending.json.approvals || []) {
       assert.equal(a.amount, null);

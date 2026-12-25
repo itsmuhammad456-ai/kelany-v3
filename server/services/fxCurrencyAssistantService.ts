@@ -126,7 +126,11 @@ export interface FxDetected {
  * manager / accountant / reception all hold `cash.view`;
  * housekeeping does not. */
 export function canSeeFx(user: AuthUser): boolean {
-  return user.permissions.includes('cash.view');
+  // QA 2026-12-25: migration 069 removed cash.view from RECEPTIONIST
+  // (balances stay manager/accountant), but reception collects foreign
+  // currency and the top bar shows live FX — rates are not balances.
+  // payments.record holders may read rates; nobody gains cash access.
+  return user.permissions.includes('cash.view') || user.permissions.includes('payments.record');
 }
 
 /* ------------------------------------------------------------------ */

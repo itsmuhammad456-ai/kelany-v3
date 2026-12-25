@@ -912,16 +912,30 @@ test('S1b — proof photo serving: gated GET, 401 without login, 404 on traversa
 });
 
 
-test('S9b — receptionist can list cash containers (migration 035): the payment picker needs cash.view', async () => {
+test('S9b — receptionist lists containers via the scoped picker (migration 069): no cash.view, no balances', async () => {
   const { baseUrl, close } = await bootFresh();
   try {
     const ctx = await setupCtx(baseUrl);
-    const res = await ctx.api('/api/cash/containers', { token: ctx.rec });
+    // Fixture updated QA 2026-12-25: migration 035 granted the
+    // receptionist cash.view because the picker loaded the full
+    // GET /api/cash/containers. Migration 069 (role tightening,
+    // 2026-12-23/24) deliberately revoked cash.view from RECEPTIONIST
+    // and the picker moved to GET /api/cash/containers/picker
+    // (payments.record suffices, names/currencies/boxes only — the
+    // current UI in src/lib/containers.ts uses it). The full list
+    // (balances + transactions + totals) must stay 403 for reception.
+    const full = await ctx.api('/api/cash/containers', { token: ctx.rec });
+    assert.equal(full.status, 403, `full container list must stay cash.view-only: ${JSON.stringify(full.json)}`);
+    const res = await ctx.api('/api/cash/containers/picker', { token: ctx.rec });
     assert.equal(res.status, 200, JSON.stringify(res.json));
-    const containers = (res.json as { containers: Array<{ code: string }> }).containers;
+    const containers = (res.json as { containers: Array<Record<string, unknown>> }).containers;
     assert.ok(Array.isArray(containers) && containers.length > 0, 'receptionist must see containers');
     assert.ok(containers.some((c) => c.code === 'CNT-CB-FB'), 'shared cash container visible');
     assert.ok(containers.some((c) => c.code === 'CNT-CB-INSTAPAY'), 'InstaPay container visible');
+    for (const c of containers) {
+      assert.ok(!('current_balance' in c) && !('balance' in c) && !('portions' in c),
+        `picker must not leak balances: ${JSON.stringify(c)}`);
+    }
   } finally {
     await close();
   }

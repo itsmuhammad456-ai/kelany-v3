@@ -406,16 +406,27 @@ export async function applyContainerDelta(
   // (c) Move the portion — the sufficiency check is against the
   // portion, not the container total.
   const portionBefore = await getPortionBalance(db, propertyId, c.id, portionBoxId);
-  const portionAfter = roundMoney(portionBefore + delta);
-  if (portionAfter < 0) {
+  // Atomic conditional move (QA 2026-12-25): read-modify-write let
+  // two concurrent Postgres transfers both pass the sufficiency
+  // check from the same snapshot and overwrite each other (lost
+  // update / negative portion). The UPDATE itself now carries the
+  // floor: it only lands while the portion still covers the delta,
+  // and the row lock serializes contenders on the same portion.
+  const moved = await db.prepare(
+    `UPDATE cash_box_containers
+     SET balance = ROUND(balance + ?, 2)
+     WHERE property_id = ? AND container_id = ? AND cash_box_id = ?
+       AND ROUND(balance + ?, 2) >= 0`
+  ).run(delta, propertyId, c.id, portionBoxId, delta);
+  if (moved.changes !== 1) {
+    const now = await getPortionBalance(db, propertyId, c.id, portionBoxId);
     throw new AccountingError(
       'INSUFFICIENT_CASH',
-      `رصيد ${c.name_ar} في خزنة ${portionBox.name_ar} غير كافٍ (${portionBefore} ${c.currency})`,
+      `رصيد ${c.name_ar} في خزنة ${portionBox.name_ar} غير كافٍ (${now} ${c.currency})`,
       409
     );
   }
-  await db.prepare('UPDATE cash_box_containers SET balance = ? WHERE property_id = ? AND container_id = ? AND cash_box_id = ?')
-    .run(portionAfter, propertyId, c.id, portionBoxId);
+  void portionBefore;
 
   // (d) The container total is the sum of its portions — recomputed,
   // never incremented, so it cannot drift from them.
@@ -427,8 +438,12 @@ export async function applyContainerDelta(
   // never moves a base-currency box balance 1:1).
   let boxBalanceAfter: number | null = null;
   if (String(portionBox.currency || '').toUpperCase() === String(c.currency || '').toUpperCase()) {
-    boxBalanceAfter = roundMoney(Number(portionBox.current_balance || 0) + delta);
-    await db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(boxBalanceAfter, portionBoxId);
+    // Atomic increment (same race as the portion above): never
+    // read-modify-write a box balance under concurrency.
+    await db.prepare('UPDATE cash_boxes SET current_balance = ROUND(current_balance + ?, 2) WHERE id = ?').run(delta, portionBoxId);
+    boxBalanceAfter = roundMoney(Number(
+      (await db.prepare('SELECT current_balance FROM cash_boxes WHERE id = ?').get(portionBoxId) as { current_balance: number }).current_balance
+    ));
     if (opts.boxTxType) {
       await db.prepare(
         `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, journal_entry_id, created_by)

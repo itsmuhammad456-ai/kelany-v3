@@ -253,11 +253,79 @@ export async function runIdempotent<T>(
   const idemKey = (req.headers['idempotency-key'] as string | undefined)?.trim();
 
   if (!idemKey) {
-    const result = await withTransaction(async () => {
-      const db = getDb();
-      return await fn(db);
-    });
-    res.status(result.statusCode || 200).json(result.body);
+    // No-key duplicate guard (QA 2026-12-25): the UI/offline queue
+    // always sends a stable Idempotency-Key, but a client that
+    // re-sends an identical money request WITHOUT one (drop
+    // mid-transaction, result never learned) duplicated the money —
+    // 10 identical resends recorded 10 extra payments. For the
+    // guest-money entry points only, an identical payload from the
+    // same user inside a short window is refused with a specific
+    // Arabic 409 (never silently replayed: without a key the server
+    // cannot prove it is the same operation, and a genuinely second
+    // identical installment must change its note/amount or wait).
+    // The fingerprint rides the existing idempotency_keys table;
+    // check + record happen inside the execution transaction, and
+    // the unique key makes concurrent resends safe on Postgres too
+    // (loser rolls back, then gets the same 409).
+    const routePath0 = req.baseUrl + req.path;
+    const moneyEntry = req.method.toUpperCase() === 'POST' && (
+      routePath0 === '/api/payments' ||
+      routePath0 === '/api/payments/split' ||
+      /^\/api\/fb\/orders\/\d+\/(pay|refund)$/.test(routePath0) ||
+      /^\/api\/fb\/cards\/\d+\/pay$/.test(routePath0) ||
+      /^\/api\/fb\/credit-customers\/\d+\/pay$/.test(routePath0) ||
+      /^\/api\/fb\/staff\/\d+\/pay$/.test(routePath0)
+    );
+    if (!moneyEntry) {
+      const result = await withTransaction(async () => {
+        const db = getDb();
+        return await fn(db);
+      });
+      res.status(result.statusCode || 200).json(result.body);
+      return;
+    }
+    const WINDOW_MS = 60_000;
+    const fingerprint = `auto:${sha256(JSON.stringify(req.body || {}))}`;
+    const duplicateBody = {
+      error: 'DUPLICATE_SUSPECTED',
+      message: 'يبدو أن نفس العملية أُرسلت قبل قليل بنفس البيانات — لم تُسجَّل مرة ثانية حتى لا يتكرر المال. تأكد من قائمة الدفعات أولًا، وإن كانت عملية ثانية فعلًا غيّر الملاحظة أو انتظر دقيقة'
+    };
+    try {
+      const outcome = await withTransaction(async () => {
+        const db = getDb();
+        const existing = await db.prepare(
+          `SELECT created_at FROM idempotency_keys
+           WHERE property_id = ? AND user_id = ? AND idem_key = ? AND method = ? AND path = ?`
+        ).get(user.propertyId, user.id, fingerprint, req.method.toUpperCase(), routePath0) as
+          | { created_at: string } | undefined;
+        if (existing) {
+          const at = Date.parse(String(existing.created_at).replace(' ', 'T') + (String(existing.created_at).includes('T') ? '' : 'Z'));
+          if (Number.isFinite(at) && Date.now() - at < WINDOW_MS) {
+            return { statusCode: 409, body: duplicateBody };
+          }
+          await db.prepare(
+            `DELETE FROM idempotency_keys
+             WHERE property_id = ? AND user_id = ? AND idem_key = ? AND method = ? AND path = ?`
+          ).run(user.propertyId, user.id, fingerprint, req.method.toUpperCase(), routePath0);
+        }
+        const fresh = await fn(db);
+        const status = fresh.statusCode || 200;
+        if (status < 300) {
+          await db.prepare(
+            `INSERT INTO idempotency_keys (property_id, user_id, idem_key, method, path, request_hash, status_code, response_json)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+          ).run(user.propertyId, user.id, fingerprint, req.method.toUpperCase(), routePath0,
+            sha256(JSON.stringify(req.body || {})), status, JSON.stringify(fresh.body));
+        }
+        return { statusCode: status, body: fresh.body };
+      });
+      res.status(outcome.statusCode).json(outcome.body);
+    } catch (err) {
+      const code = (err as { code?: string }).code || '';
+      const msg = err instanceof Error ? err.message : '';
+      if (code !== '23505' && !msg.includes('idempotency_keys')) throw err;
+      res.status(409).json(duplicateBody);
+    }
     return;
   }
 

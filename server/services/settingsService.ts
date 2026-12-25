@@ -505,6 +505,19 @@ function clamp(n: number, min: number, max: number, field: string): number {
   return n;
 }
 
+/**
+ * Strict numeric setting (QA 2026-12-25): tax_rate=true used to store
+ * 1% and [14] stored 14% through Number(...). Money/percent settings
+ * accept only a plain decimal number/string.
+ */
+function strictSettingNumber(raw: unknown, min: number, max: number, field: string): number {
+  const text = typeof raw === 'string' ? raw.trim() : raw;
+  if (typeof text !== 'number' && !(typeof text === 'string' && /^[+-]?\d+(\.\d+)?$/.test(text))) {
+    throw new Error(`INVALID_SETTING_${field}`);
+  }
+  return clamp(Number(text), min, max, field);
+}
+
 function validateTime(v: string, field: string): string {
   if (!/^\d{2}:\d{2}$/.test(v)) throw new Error(`INVALID_SETTING_${field}`);
   const [h, m] = v.split(':').map(Number);
@@ -530,10 +543,10 @@ export async function updateEffectiveSettings(
     updates[f] = body[f];
   }
   // --- validation ---
-  if (updates.tax_rate !== undefined) updates.tax_rate = clamp(Number(updates.tax_rate), 0, 100, 'tax_rate');
-  if (updates.service_charge_rate !== undefined) updates.service_charge_rate = clamp(Number(updates.service_charge_rate), 0, 100, 'service_charge_rate');
-  if (updates.city_tax_rate !== undefined) updates.city_tax_rate = clamp(Number(updates.city_tax_rate), 0, 100, 'city_tax_rate');
-  if (updates.deposit_percent !== undefined) updates.deposit_percent = clamp(Number(updates.deposit_percent), 0, 100, 'deposit_percent');
+  if (updates.tax_rate !== undefined) updates.tax_rate = strictSettingNumber(updates.tax_rate, 0, 100, 'tax_rate');
+  if (updates.service_charge_rate !== undefined) updates.service_charge_rate = strictSettingNumber(updates.service_charge_rate, 0, 100, 'service_charge_rate');
+  if (updates.city_tax_rate !== undefined) updates.city_tax_rate = strictSettingNumber(updates.city_tax_rate, 0, 100, 'city_tax_rate');
+  if (updates.deposit_percent !== undefined) updates.deposit_percent = strictSettingNumber(updates.deposit_percent, 0, 100, 'deposit_percent');
   if (updates.cancel_free_days !== undefined) updates.cancel_free_days = clamp(Math.round(Number(updates.cancel_free_days)), 0, 365, 'cancel_free_days');
   if (updates.cancel_fee_nights !== undefined) updates.cancel_fee_nights = clamp(Number(updates.cancel_fee_nights), 0, 30, 'cancel_fee_nights');
   if (updates.no_show_fee_nights !== undefined) updates.no_show_fee_nights = clamp(Number(updates.no_show_fee_nights), 0, 30, 'no_show_fee_nights');
@@ -574,8 +587,8 @@ export async function updateEffectiveSettings(
     else if (['0', 'false'].includes(v)) kv.tax_default_on = '0';
     else throw new Error('INVALID_SETTING_tax_default_on');
   }
-  if (kv.half_day_percent !== undefined) kv.half_day_percent = String(clamp(Number(kv.half_day_percent), 0, 100, 'half_day_percent'));
-  if (kv.extra_bed_price !== undefined) kv.extra_bed_price = String(clamp(Number(kv.extra_bed_price), 0, 1000000000, 'extra_bed_price'));
+  if (kv.half_day_percent !== undefined) kv.half_day_percent = String(strictSettingNumber(kv.half_day_percent, 0, 100, 'half_day_percent'));
+  if (kv.extra_bed_price !== undefined) kv.extra_bed_price = String(strictSettingNumber(kv.extra_bed_price, 0, 1000000, 'extra_bed_price'));
   // Tentative deadline (batch C): whole hours, each >= 1 — there is
   // deliberately no 0/disabled value (a tentative booking always
   // expires). The warning must be strictly before the hold ends, or

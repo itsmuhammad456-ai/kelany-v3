@@ -12,7 +12,7 @@ export const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 export const LOGIN_BLOCK_MS = 60 * 1000;
 const MAX_KEYS = 10000;
 
-interface Entry { failures: number[]; blockedUntil: number }
+interface Entry { failures: number[]; blockedUntil: number; inFlight: number[] }
 
 export class LoginRateLimiter {
   private map = new Map<string, Entry>();
@@ -27,7 +27,37 @@ export class LoginRateLimiter {
     if (!e) return 0;
     if (e.blockedUntil > now) return Math.ceil((e.blockedUntil - now) / 1000);
     e.failures = e.failures.filter((t) => now - t < LOGIN_WINDOW_MS);
-    if (e.failures.length === 0) this.map.delete(this.key(ip, username));
+    e.inFlight = e.inFlight.filter((t) => now - t < LOGIN_BLOCK_MS);
+    if (e.failures.length === 0 && e.inFlight.length === 0) this.map.delete(this.key(ip, username));
+    return 0;
+  }
+
+  /**
+   * QA 2026-12-25: reserve the attempt SYNCHRONOUSLY before any await.
+   * The old check-then-record flow let a parallel burst all pass the
+   * gate before the first failure was recorded (50 guesses at once
+   * against a limit of 10). In-flight reservations count toward the
+   * cap; recordFailure/recordSuccess settle one reservation. A
+   * reservation abandoned by a crashed request expires after 60s.
+   * Returns seconds to wait (attempt refused, nothing reserved) or 0.
+   */
+  tryBegin(ip: string, username: string, now = Date.now()): number {
+    const wait = this.retryAfterSeconds(ip, username, now);
+    if (wait > 0) return wait;
+    const k = this.key(ip, username);
+    if (this.map.size >= MAX_KEYS && !this.map.has(k)) {
+      const oldest = this.map.keys().next().value;
+      if (oldest !== undefined) this.map.delete(oldest);
+    }
+    const e = this.map.get(k) || { failures: [], blockedUntil: 0, inFlight: [] };
+    e.failures = e.failures.filter((t) => now - t < LOGIN_WINDOW_MS);
+    e.inFlight = e.inFlight.filter((t) => now - t < LOGIN_BLOCK_MS);
+    if (e.failures.length + e.inFlight.length >= LOGIN_MAX_FAILURES) {
+      this.map.set(k, e);
+      return Math.ceil(LOGIN_BLOCK_MS / 1000);
+    }
+    e.inFlight.push(now);
+    this.map.set(k, e);
     return 0;
   }
 
@@ -38,7 +68,8 @@ export class LoginRateLimiter {
       const oldest = this.map.keys().next().value;
       if (oldest !== undefined) this.map.delete(oldest);
     }
-    const e = this.map.get(k) || { failures: [], blockedUntil: 0 };
+    const e = this.map.get(k) || { failures: [], blockedUntil: 0, inFlight: [] };
+    e.inFlight.shift();
     e.failures = e.failures.filter((t) => now - t < LOGIN_WINDOW_MS);
     e.failures.push(now);
     if (e.failures.length >= LOGIN_MAX_FAILURES) {

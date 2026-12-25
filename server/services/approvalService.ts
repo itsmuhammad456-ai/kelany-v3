@@ -262,8 +262,30 @@ export async function decideApprovalRequest(
     reqRow.current_level === 2 && rule.second_approver_role_code
       ? rule.second_approver_role_code
       : rule.approver_role_code;
-  const elevatedRoles = new Set(['SYSTEM_ADMIN', 'HOTEL_MANAGER', requiredRole]);
+  // QA 2026-12-25: on a TWO-LEVEL request the second level is a
+  // different pair of eyes by design (REFUND: front-desk manager,
+  // then accounting manager). The old blanket HOTEL_MANAGER
+  // elevation let the hotel manager sign BOTH levels — a concurrent
+  // double-approve executed a refund with one person. Level 2 now
+  // admits only the rule's second role (+ SYSTEM_ADMIN override).
+  const isSecondLevel = reqRow.current_level >= 2 && Boolean(rule.second_approver_role_code);
+  const elevatedRoles = isSecondLevel
+    ? new Set(['SYSTEM_ADMIN', requiredRole])
+    : new Set(['SYSTEM_ADMIN', 'HOTEL_MANAGER', requiredRole]);
   if (requiredRole === 'ACCOUNTING_MANAGER') elevatedRoles.add('ACCOUNTING_MANAGER');
+  if (isSecondLevel && !isSystemAdmin) {
+    const prior = await db.prepare(
+      `SELECT decided_by FROM approval_decisions
+       WHERE approval_request_id = ? AND decision = 'APPROVED' AND level < ?`
+    ).all(reqRow.id, reqRow.current_level) as Array<{ decided_by: number }>;
+    if (prior.some((d) => Number(d.decided_by) === params.user.id)) {
+      throw new ApprovalError(
+        'SOD_VIOLATION',
+        'فصل المهام: اعتمدتَ المستوى الأول بنفسك — المستوى الثاني يحتاج شخصًا آخر',
+        403
+      );
+    }
+  }
   if (!elevatedRoles.has(params.user.roleCode) && !hasSpecific) {
     throw new ApprovalError(
       'ROLE_NOT_AUTHORIZED',
@@ -323,11 +345,18 @@ export async function decideApprovalRequest(
        VALUES (?, ?, 'REJECTED', ?, ?)`
     ).run(reqRow.id, reqRow.current_level, decisionReason, params.user.id);
 
-    await db.prepare(
+    // Claim first (QA 2026-12-25): on Postgres an approve and a
+    // reject racing the same request both passed the status read;
+    // the loser's UPDATE matched 0 rows but its side effects and
+    // 200 response still ran. The CAS result is the decision.
+    const claim = await db.prepare(
       `UPDATE approval_requests
        SET status = 'REJECTED', final_decision_by = ?, final_decision_at = ?, rejection_reason = ?
-       WHERE id = ? AND status = 'PENDING_APPROVAL'`
-    ).run(params.user.id, new Date().toISOString(), rejectReason, reqRow.id);
+       WHERE id = ? AND status = 'PENDING_APPROVAL' AND current_level = ?`
+    ).run(params.user.id, new Date().toISOString(), rejectReason, reqRow.id, reqRow.current_level);
+    if (claim.changes !== 1) {
+      throw new ApprovalError('ALREADY_DECIDED', `طلب الاعتماد ${reqRow.request_number} تم البت فيه بالفعل ولا يمكن تعديله — حدّث الصفحة لترى القرار`, 409);
+    }
 
     await handleRejectionSideEffects(db, reqRow, params.user, rejectReason);
 
@@ -560,6 +589,29 @@ export async function decideApprovalRequest(
   const approveReason = selfDecisionBySystemAdmin
     ? `${params.reason || 'تم الاعتماد'} [SELF_APPROVAL_BY_SYSTEM_ADMIN]`
     : params.reason || 'تم الاعتماد';
+  // Claim the level BEFORE recording/executing (QA 2026-12-25):
+  // concurrent approvers on Postgres both read PENDING at the same
+  // level; only the CAS winner may record a decision or move money,
+  // the loser rolls back with a specific Arabic 409. A failed
+  // execution rolls the claim back with the whole transaction.
+  if (reqRow.current_level < reqRow.required_levels) {
+    const claim = await db.prepare(
+      `UPDATE approval_requests SET current_level = ?
+       WHERE id = ? AND status = 'PENDING_APPROVAL' AND current_level = ?`
+    ).run(reqRow.current_level + 1, reqRow.id, reqRow.current_level);
+    if (claim.changes !== 1) {
+      throw new ApprovalError('ALREADY_DECIDED', `طلب الاعتماد ${reqRow.request_number} تم البت فيه بالفعل ولا يمكن تعديله — حدّث الصفحة لترى القرار`, 409);
+    }
+  } else {
+    const claim = await db.prepare(
+      `UPDATE approval_requests
+       SET status = 'APPROVED', final_decision_by = ?, final_decision_at = ?, executed_at = ?
+       WHERE id = ? AND status = 'PENDING_APPROVAL' AND current_level = ? AND executed_at IS NULL`
+    ).run(params.user.id, new Date().toISOString(), new Date().toISOString(), reqRow.id, reqRow.current_level);
+    if (claim.changes !== 1) {
+      throw new ApprovalError('ALREADY_DECIDED', `طلب الاعتماد ${reqRow.request_number} تم البت فيه بالفعل ولا يمكن تعديله — حدّث الصفحة لترى القرار`, 409);
+    }
+  }
   await db.prepare(
     `INSERT INTO approval_decisions (approval_request_id, level, decision, reason, decided_by)
      VALUES (?, ?, 'APPROVED', ?, ?)`
@@ -580,7 +632,6 @@ export async function decideApprovalRequest(
 
   if (reqRow.current_level < reqRow.required_levels) {
     const nextLevel = reqRow.current_level + 1;
-    await db.prepare('UPDATE approval_requests SET current_level = ? WHERE id = ?').run(nextLevel, reqRow.id);
 
     const nextRole = rule.second_approver_role_code || 'ACCOUNTING_MANAGER';
     await emitNotification(db, {
@@ -606,15 +657,6 @@ export async function decideApprovalRequest(
   const payload = JSON.parse(reqRow.payload_json || '{}');
   const executionResult = await executeApprovedOperation(db, reqRow, payload, params.user, Boolean(prop.require_gateway_settlement_for_card));
 
-  const upd = await db.prepare(
-    `UPDATE approval_requests
-     SET status = 'APPROVED', final_decision_by = ?, final_decision_at = ?, executed_at = ?
-     WHERE id = ? AND status = 'PENDING_APPROVAL' AND executed_at IS NULL`
-  ).run(params.user.id, new Date().toISOString(), new Date().toISOString(), reqRow.id);
-
-  if (upd.changes !== 1) {
-    throw new ApprovalError('CONCURRENT_APPROVAL', 'تغيّرت حالة الطلب أثناء الاعتماد — حدّث الصفحة', 409);
-  }
 
   await writeAuditLog(db, {
     propertyId: params.propertyId,

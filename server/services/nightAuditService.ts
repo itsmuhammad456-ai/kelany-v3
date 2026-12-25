@@ -5,7 +5,7 @@ import { AccountingError } from './accountingService.ts';
 import { getBaseCurrency } from './fxService.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { getBookingFinancialSummary } from './reservationService.ts';
-import { latestClose, lockingClose } from './dayLockService.ts';
+import { latestClose, lockingClose, lockDayExclusive } from './dayLockService.ts';
 
 /**
  * Night audit / day close (إقفال اليوم الليلي, migration 071).
@@ -439,6 +439,13 @@ export async function closeNightAudit(
   actor: AuthUser
 ): Promise<{ close: NightAuditRow; review: NightAuditReview }> {
   assertValidAuditDate(input.date);
+  // Exclusive day lock FIRST (QA 2026-12-25): wait out in-flight
+  // money transactions (shared lock) before freezing the review, and
+  // hold money arriving during the close until commit — it then
+  // re-checks and is refused DAY_CLOSED. Must precede any shared
+  // lock in this transaction (lock-order rule, db/dayLockGuard.ts).
+  // Effective inside the caller's transaction (runIdempotent route).
+  await lockDayExclusive(db, propertyId);
   const review = await nightAuditReview(db, propertyId, input.date);
   const missing = NIGHT_AUDIT_CONFIRMATIONS.filter((k) => input.confirmations?.[k] !== true);
   if (missing.length > 0) {
@@ -535,6 +542,9 @@ export async function reopenNightAudit(
   if (reason.length < 10 || reason.length > 2000) {
     throw naError('VALIDATION_ERROR', 'سبب إعادة الفتح مطلوب وواضح (10 أحرف على الأقل وبحد أقصى 2000 حرف) — يُسجَّل في التدقيق', 400);
   }
+  // Exclusive day lock first, same protocol as close: a reopen must
+  // not interleave with money movements checking the closed day.
+  await lockDayExclusive(db, propertyId);
   const row = await getNightAudit(db, propertyId, input.date);
   if (!row || row.status !== 'CLOSED') {
     throw naError('NOT_CLOSED', `يوم ${input.date} ليس مقفولًا — لا شيء يُعاد فتحه`, 409);
