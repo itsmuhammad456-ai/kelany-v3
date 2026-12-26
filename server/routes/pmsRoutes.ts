@@ -4,6 +4,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { getDb, withTransaction } from '../db/database.ts';
 import { kelanyUploadDir, ensureDir } from '../utils/paths.ts';
+import { sanitizeImageUpload } from '../utils/uploadMagic.ts';
 import {
   STORAGE_BUCKETS,
   StorageError,
@@ -14,8 +15,8 @@ import {
   parseStoredKey,
   putObject
 } from '../db/storage.ts';
-import { addDaysISO, formatDateISO, roundMoney } from '../utils/crypto.ts';
-import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, writeAuditLog } from '../middleware/auth.ts';
+import { addDaysISO, formatDateISO, parseStrictMoney, parseStrictRate, roundMoney } from '../utils/crypto.ts';
+import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, tryIdempotentReplay, writeAuditLog } from '../middleware/auth.ts';
 import { latestClose, requireBusinessDayOpen } from '../services/dayLockService.ts';
 import {
   assertSaneMoney,
@@ -135,7 +136,9 @@ const uploadDir = kelanyUploadDir();
 ensureDir(uploadDir);
 const upload = multer({
   dest: path.join(uploadDir, 'ocr'),
-  limits: { fileSize: 10 * 1024 * 1024 },
+  // QA 2026-12-26: bound fields/parts too — zones/perspective are
+  // small JSON; unbounded multipart fields are a memory DoS.
+  limits: { fileSize: 10 * 1024 * 1024, files: 1, fields: 16, parts: 24, fieldSize: 64 * 1024 },
   // Images only. HEIC (iPhone default) is rejected with a clear message —
   // this build cannot decode it server-side; the user retakes as JPEG/PNG.
   fileFilter: (req, file, cb) => {
@@ -745,6 +748,7 @@ pmsRouter.get('/rooms/:id/image/:index', requireAuth, requirePermission('rooms.v
   // HTML/script, and sandbox any document interpretation.
   res.set('X-Content-Type-Options', 'nosniff');
   res.set('Content-Security-Policy', "default-src 'none'; sandbox");
+  res.set('Cache-Control', 'private, no-store');
   res.set('Content-Disposition', `inline; filename="room-${roomId}-${index}.${fmt === 'jpeg' ? 'jpg' : fmt}"`);
   res.send(imageBytes);
 });
@@ -757,13 +761,18 @@ pmsRouter.post('/rooms', requireAuth, requirePermission('rooms.manage'), async (
     res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Missing required room fields' });
     return;
   }
+  const baseRateOverrideN = baseRateOverride === undefined || baseRateOverride === null || baseRateOverride === '' ? null : parseStrictMoney(baseRateOverride, { allowZero: true });
+  if (baseRateOverride !== undefined && baseRateOverride !== null && baseRateOverride !== '' && baseRateOverrideN === null) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'سعر الغرفة يجب أن يكون رقمًا عاديًا صفرًا أو أكبر وبالقرش بالضبط' });
+    return;
+  }
   const bt = ['PRIVATE', 'SHARED', 'EXTERNAL'].includes(String(bathroomType || '')) ? String(bathroomType) : 'PRIVATE';
   const r = await db
     .prepare(
       `INSERT INTO rooms (property_id, building_id, floor_id, room_type_id, room_number, base_rate_override, notes, bathroom_type)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
     )
-    .run(pid, Number(buildingId), Number(floorId), Number(roomTypeId), String(roomNumber).trim(), baseRateOverride ?? null, notes || '', bt);
+    .run(pid, Number(buildingId), Number(floorId), Number(roomTypeId), String(roomNumber).trim(), baseRateOverrideN, notes || '', bt);
   broadcastEvent(pid, 'ROOMS_CHANGED', { roomId: Number(r.lastInsertRowid) });
   res.status(201).json({ id: Number(r.lastInsertRowid) });
 });
@@ -863,9 +872,9 @@ pmsRouter.post('/rooms/bulk', requireAuth, requirePermission('rooms.manage'), as
   if (action === 'price') {
     if (b.baseRateOverride === null || b.baseRateOverride === undefined || b.baseRateOverride === '') price = null;
     else {
-      price = Number(b.baseRateOverride);
-      if (!Number.isFinite(price) || price < 0) {
-        res.status(400).json({ error: 'VALIDATION_ERROR', message: 'سعر الغرفة لا يمكن أن يكون سالباً' });
+      price = parseStrictMoney(b.baseRateOverride, { allowZero: true });
+      if (price === null) {
+        res.status(400).json({ error: 'VALIDATION_ERROR', message: 'سعر الغرفة يجب أن يكون رقمًا عاديًا صفرًا أو أكبر وبالقرش بالضبط' });
         return;
       }
     }
@@ -950,8 +959,9 @@ pmsRouter.post('/rooms/types', requireAuth, requirePermission('rooms.manage'), a
     res.status(400).json({ error: 'VALIDATION_ERROR', message: 'اسم نوع الغرفة مطلوب بالعربية والإنجليزية' });
     return;
   }
-  if (Number(baseRate) < 0) {
-    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'السعر الأساسي لا يمكن أن يكون سالباً' });
+  const baseRateN = baseRate === undefined || baseRate === null || baseRate === '' ? 0 : parseStrictMoney(baseRate, { allowZero: true });
+  if (baseRateN === null) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'السعر الأساسي يجب أن يكون رقمًا عاديًا صفرًا أو أكبر وبالقرش بالضبط' });
     return;
   }
   const typeCode = String(code || `RT${Date.now() % 100000}`).trim();
@@ -965,7 +975,7 @@ pmsRouter.post('/rooms/types', requireAuth, requirePermission('rooms.manage'), a
       typeCode,
       nameAr,
       nameEn,
-      Number(baseRate || 0),
+      baseRateN,
       Number(maxAdults || 2),
       Number(maxChildren || 1),
       JSON.stringify(Array.isArray(amenities) ? amenities : []),
@@ -980,7 +990,7 @@ pmsRouter.post('/rooms/types', requireAuth, requirePermission('rooms.manage'), a
     entityType: 'ROOM_TYPE',
     entityId: Number(r.lastInsertRowid),
     entityLabel: String(nameAr),
-    messageAr: `تم إنشاء نوع غرفة جديد: ${nameAr} بسعر أساسي ${Number(baseRate || 0)}`
+    messageAr: `تم إنشاء نوع غرفة جديد: ${nameAr} بسعر أساسي ${baseRateN}`
   });
   res.status(201).json({ id: Number(r.lastInsertRowid) });
 });
@@ -1093,15 +1103,16 @@ pmsRouter.patch('/rooms/types/:id', requireAuth, requirePermission('rooms.manage
     | { name_ar: string; base_rate: number }
     | undefined;
   if (!old) { res.status(404).json({ error: 'NOT_FOUND', message: 'نوع الغرفة غير موجود' }); return; }
-  if (baseRate !== undefined && Number(baseRate) < 0) {
-    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'السعر الأساسي لا يمكن أن يكون سالباً' });
+  const baseRateN = baseRate === undefined ? undefined : parseStrictMoney(baseRate, { allowZero: true });
+  if (baseRateN === null) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'السعر الأساسي يجب أن يكون رقمًا عاديًا صفرًا أو أكبر وبالقرش بالضبط' });
     return;
   }
   const sets: string[] = [];
   const vals: Array<string | number> = [];
   if (nameAr !== undefined) { sets.push('name_ar = ?'); vals.push(nameAr); }
   if (nameEn !== undefined) { sets.push('name_en = ?'); vals.push(nameEn); }
-  if (baseRate !== undefined) { sets.push('base_rate = ?'); vals.push(Number(baseRate)); }
+  if (baseRateN !== undefined) { sets.push('base_rate = ?'); vals.push(baseRateN); }
   if (maxAdults !== undefined) { sets.push('max_adults = ?'); vals.push(Number(maxAdults)); }
   if (maxChildren !== undefined) { sets.push('max_children = ?'); vals.push(Number(maxChildren)); }
   if (amenities !== undefined) { sets.push('amenities_json = ?'); vals.push(JSON.stringify(Array.isArray(amenities) ? amenities : [])); }
@@ -1109,14 +1120,14 @@ pmsRouter.patch('/rooms/types/:id', requireAuth, requirePermission('rooms.manage
   if (descriptionEn !== undefined) { sets.push('description_en = ?'); vals.push(descriptionEn); }
   if (sets.length > 0) await db.prepare(`UPDATE room_types SET ${sets.join(', ')} WHERE id = ?`).run(...vals, id);
   const priceNote =
-    baseRate !== undefined && Number(baseRate) !== old.base_rate
-      ? ` — تم تعديل السعر الأساسي من ${old.base_rate} إلى ${Number(baseRate)} (يطبَّق على الحجوزات الجديدة فقط، ولا يغيّر حجوزات أو دفعات سابقة)`
+    baseRateN !== undefined && baseRateN !== old.base_rate
+      ? ` — تم تعديل السعر الأساسي من ${old.base_rate} إلى ${baseRateN} (يطبَّق على الحجوزات الجديدة فقط، ولا يغيّر حجوزات أو دفعات سابقة)`
       : '';
   await roomAudit(
     db, pid, req.user!, 'ROOM_TYPE_UPDATED', 'ROOM_TYPE', id, old.name_ar,
     `تم تعديل نوع الغرفة: ${old.name_ar}${priceNote}`,
     { name_ar: old.name_ar, base_rate: old.base_rate },
-    { name_ar: nameAr ?? old.name_ar, base_rate: baseRate !== undefined ? Number(baseRate) : old.base_rate }
+    { name_ar: nameAr ?? old.name_ar, base_rate: baseRateN !== undefined ? baseRateN : old.base_rate }
   );
   res.json({ ok: true });
 });
@@ -1149,8 +1160,9 @@ pmsRouter.patch('/rooms/:id', requireAuth, requirePermission('rooms.manage'), as
     const t = await db.prepare('SELECT id FROM room_types WHERE id = ? AND property_id = ?').get(Number(roomTypeId), pid);
     if (!t) { res.status(404).json({ error: 'NOT_FOUND', message: 'نوع الغرفة غير موجود' }); return; }
   }
-  if (baseRateOverride !== undefined && baseRateOverride !== null && Number(baseRateOverride) < 0) {
-    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'سعر الغرفة لا يمكن أن يكون سالباً' });
+  const baseRateOverrideN = baseRateOverride === undefined || baseRateOverride === null || baseRateOverride === '' ? baseRateOverride : parseStrictMoney(baseRateOverride, { allowZero: true });
+  if (baseRateOverrideN === null && baseRateOverride !== null && baseRateOverride !== '') {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'سعر الغرفة يجب أن يكون رقمًا عاديًا صفرًا أو أكبر وبالقرش بالضبط' });
     return;
   }
   const allowedStatus = ['AVAILABLE', 'RESERVED', 'OCCUPIED', 'DIRTY', 'CLEANING', 'MAINTENANCE', 'OUT_OF_SERVICE'];
@@ -1164,7 +1176,7 @@ pmsRouter.patch('/rooms/:id', requireAuth, requirePermission('rooms.manage'), as
   if (floorId !== undefined) { sets.push('floor_id = ?'); vals.push(Number(floorId)); }
   if (roomTypeId !== undefined) { sets.push('room_type_id = ?'); vals.push(Number(roomTypeId)); }
   if (roomNumber !== undefined) { sets.push('room_number = ?'); vals.push(String(roomNumber).trim()); }
-  if (baseRateOverride !== undefined) { sets.push('base_rate_override = ?'); vals.push(baseRateOverride === null || baseRateOverride === '' ? null : Number(baseRateOverride)); }
+  if (baseRateOverride !== undefined) { sets.push('base_rate_override = ?'); vals.push(baseRateOverride === null || baseRateOverride === '' ? null : (baseRateOverrideN as number)); }
   // Bathroom: PRIVATE (inside the room), SHARED, or EXTERNAL (outside the
   // room — the composite-suite case, e.g. a corridor bathroom).
   if ((req.body || {}).bathroomType !== undefined) {
@@ -1192,14 +1204,14 @@ pmsRouter.patch('/rooms/:id', requireAuth, requirePermission('rooms.manage'), as
     ).run(pid, id, old.status, status, 'تعديل من إدارة الغرف', req.user!.id);
   }
   const priceNote =
-    baseRateOverride !== undefined && Number(baseRateOverride ?? old.base_rate_override) !== Number(old.base_rate_override ?? NaN)
+    baseRateOverride !== undefined && (baseRateOverrideN ?? old.base_rate_override) !== (old.base_rate_override ?? NaN)
       ? ` — تم تعديل سعر الغرفة (يطبَّق على الحجوزات الجديدة فقط)`
       : '';
   await roomAudit(
     db, pid, req.user!, 'ROOM_UPDATED', 'ROOM', id, old.room_number,
     `تم تعديل الغرفة ${old.room_number}${roomNumber !== undefined && roomNumber !== old.room_number ? ` إلى ${roomNumber}` : ''}${priceNote}`,
     { room_number: old.room_number, base_rate_override: old.base_rate_override },
-    { room_number: roomNumber ?? old.room_number, base_rate_override: baseRateOverride ?? old.base_rate_override }
+    { room_number: roomNumber ?? old.room_number, base_rate_override: baseRateOverrideN ?? old.base_rate_override }
   );
   broadcastEvent(pid, 'ROOMS_CHANGED', { roomId: id });
   res.json({ ok: true });
@@ -1243,12 +1255,14 @@ pmsRouter.post('/rooms/rate-plans', requireAuth, requirePermission('rooms.manage
     res.status(400).json({ error: 'VALIDATION_ERROR', message: 'تاريخ نهاية الخطة يجب أن يكون بعد تاريخ البداية' });
     return;
   }
-  if (multiplier !== undefined && multiplier !== null && Number(multiplier) <= 0) {
-    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'معامل السعر يجب أن يكون أكبر من صفر' });
+  const multiplierN = multiplier === undefined || multiplier === null || multiplier === '' ? 1.0 : parseStrictRate(multiplier);
+  if (multiplierN === null) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'معامل السعر يجب أن يكون رقمًا عاديًا أكبر من صفر' });
     return;
   }
-  if (fixedRate !== undefined && fixedRate !== null && Number(fixedRate) < 0) {
-    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'السعر الثابت لا يمكن أن يكون سالباً' });
+  const fixedRateN = fixedRate === undefined || fixedRate === null || fixedRate === '' ? null : parseStrictMoney(fixedRate, { allowZero: true });
+  if (fixedRate !== undefined && fixedRate !== null && fixedRate !== '' && fixedRateN === null) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'السعر الثابت يجب أن يكون رقمًا عاديًا صفرًا أو أكبر وبالقرش بالضبط' });
     return;
   }
   const planCode = String(code || `RP${Date.now() % 100000}`).trim();
@@ -1262,8 +1276,8 @@ pmsRouter.post('/rooms/rate-plans', requireAuth, requirePermission('rooms.manage
         pid, planCode, nameAr, nameEn, mealPlan || 'RO',
         roomTypeId ? Number(roomTypeId) : null,
         corporateAccountId ? Number(corporateAccountId) : null,
-        multiplier !== undefined && multiplier !== null && multiplier !== '' ? Number(multiplier) : 1.0,
-        fixedRate !== undefined && fixedRate !== null && fixedRate !== '' ? Number(fixedRate) : null,
+        multiplierN,
+        fixedRateN,
         startDate || null, endDate || null
       );
     const id = Number(r.lastInsertRowid);
@@ -1296,8 +1310,16 @@ pmsRouter.patch('/rooms/rate-plans/:id', requireAuth, requirePermission('rooms.m
   if (mealPlan !== undefined) { sets.push('meal_plan = ?'); vals.push(mealPlan); }
   if (roomTypeId !== undefined) { sets.push('room_type_id = ?'); vals.push(roomTypeId ? Number(roomTypeId) : null); }
   if (corporateAccountId !== undefined) { sets.push('corporate_account_id = ?'); vals.push(corporateAccountId ? Number(corporateAccountId) : null); }
-  if (multiplier !== undefined) { sets.push('multiplier = ?'); vals.push(Number(multiplier)); }
-  if (fixedRate !== undefined) { sets.push('fixed_rate = ?'); vals.push(fixedRate === null || fixedRate === '' ? null : Number(fixedRate)); }
+  if (multiplier !== undefined) {
+    const m = parseStrictRate(multiplier);
+    if (m === null) { res.status(400).json({ error: 'VALIDATION_ERROR', message: 'معامل السعر يجب أن يكون رقمًا عاديًا أكبر من صفر' }); return; }
+    sets.push('multiplier = ?'); vals.push(m);
+  }
+  if (fixedRate !== undefined) {
+    const fr = fixedRate === null || fixedRate === '' ? null : parseStrictMoney(fixedRate, { allowZero: true });
+    if (fixedRate !== null && fixedRate !== '' && fr === null) { res.status(400).json({ error: 'VALIDATION_ERROR', message: 'السعر الثابت يجب أن يكون رقمًا عاديًا صفرًا أو أكبر وبالقرش بالضبط' }); return; }
+    sets.push('fixed_rate = ?'); vals.push(fr);
+  }
   if (startDate !== undefined) { sets.push('start_date = ?'); vals.push(startDate || null); }
   if (endDate !== undefined) { sets.push('end_date = ?'); vals.push(endDate || null); }
   if (isActive !== undefined) { sets.push('is_active = ?'); vals.push(isActive ? true : false); }
@@ -1348,8 +1370,9 @@ pmsRouter.post('/rooms/suites', requireAuth, requirePermission('rooms.manage'), 
     res.status(400).json({ error: 'VALIDATION_ERROR', message: 'اسم السويت مطلوب بالعربية والإنجليزية' });
     return;
   }
-  if (wholeRate === undefined || Number(wholeRate) <= 0) {
-    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'سعر السويت الكامل يجب أن يكون أكبر من صفر' });
+  const wholeRateN = parseStrictMoney(wholeRate);
+  if (wholeRateN === null) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'سعر السويت الكامل يجب أن يكون رقمًا عاديًا أكبر من صفر وبالقرش بالضبط' });
     return;
   }
   const rooms: number[] = Array.isArray(roomIds) ? roomIds.map(Number).filter(Boolean) : [];
@@ -1376,7 +1399,7 @@ pmsRouter.post('/rooms/suites', requireAuth, requirePermission('rooms.manage'), 
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(pid, codeVal, nameAr, nameEn, buildingId ? Number(buildingId) : null, floorId ? Number(floorId) : null,
-        Number(wholeRate), Number(maxAdults || 0), Number(maxChildren || 0), descriptionAr || '', descriptionEn || '');
+        wholeRateN, Number(maxAdults || 0), Number(maxChildren || 0), descriptionAr || '', descriptionEn || '');
     const id = Number(r.lastInsertRowid);
     for (const [idx, roomId] of rooms.entries()) {
       await db.prepare('INSERT INTO suite_rooms (property_id, suite_id, room_id, sort_order) VALUES (?, ?, ?, ?)')
@@ -1398,8 +1421,9 @@ pmsRouter.patch('/rooms/suites/:id', requireAuth, requirePermission('rooms.manag
     | { name_ar: string; whole_rate: number }
     | undefined;
   if (!old) { res.status(404).json({ error: 'NOT_FOUND', message: 'السويت غير موجود' }); return; }
-  if (wholeRate !== undefined && Number(wholeRate) <= 0) {
-    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'سعر السويت الكامل يجب أن يكون أكبر من صفر' });
+  const wholeRateN = wholeRate === undefined ? undefined : parseStrictMoney(wholeRate);
+  if (wholeRateN === null) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'سعر السويت الكامل يجب أن يكون رقمًا عاديًا أكبر من صفر وبالقرش بالضبط' });
     return;
   }
   const sets: string[] = [];
@@ -1408,17 +1432,17 @@ pmsRouter.patch('/rooms/suites/:id', requireAuth, requirePermission('rooms.manag
   if (nameEn !== undefined) { sets.push('name_en = ?'); vals.push(nameEn); }
   if (buildingId !== undefined) { sets.push('building_id = ?'); vals.push(buildingId ? Number(buildingId) : null); }
   if (floorId !== undefined) { sets.push('floor_id = ?'); vals.push(floorId ? Number(floorId) : null); }
-  if (wholeRate !== undefined) { sets.push('whole_rate = ?'); vals.push(Number(wholeRate)); }
+  if (wholeRateN !== undefined) { sets.push('whole_rate = ?'); vals.push(wholeRateN); }
   if (maxAdults !== undefined) { sets.push('max_adults = ?'); vals.push(Number(maxAdults)); }
   if (maxChildren !== undefined) { sets.push('max_children = ?'); vals.push(Number(maxChildren)); }
   if (descriptionAr !== undefined) { sets.push('description_ar = ?'); vals.push(descriptionAr); }
   if (descriptionEn !== undefined) { sets.push('description_en = ?'); vals.push(descriptionEn); }
   if (isActive !== undefined) { sets.push('is_active = ?'); vals.push(isActive ? true : false); }
   if (sets.length > 0) await db.prepare(`UPDATE suites SET ${sets.join(', ')} WHERE id = ?`).run(...vals, id);
-  if (wholeRate !== undefined && Number(wholeRate) !== old.whole_rate) {
+  if (wholeRateN !== undefined && wholeRateN !== old.whole_rate) {
     await roomAudit(db, pid, req.user!, 'SUITE_PRICE_UPDATED', 'SUITE', id, old.name_ar,
       `تم تعديل سعر السويت الكامل "${old.name_ar}" من ${old.whole_rate} إلى ${Number(wholeRate)} / ليلة — يطبَّق على الحجوزات الجديدة فقط، ولا يغيّر أي حجز أو دفعة سابقة`,
-      { wholeRate: old.whole_rate }, { wholeRate: Number(wholeRate) });
+      { wholeRate: old.whole_rate }, { wholeRate: wholeRateN });
   } else {
     await roomAudit(db, pid, req.user!, 'SUITE_UPDATED', 'SUITE', id, old.name_ar, `تم تعديل السويت: ${old.name_ar}`);
   }
@@ -2255,8 +2279,19 @@ pmsRouter.get('/ocr/image/:id', requireAuth, requirePermission('ocr.view_pii'), 
   // a real image. The ocr.view_pii gate above is unchanged.
   const imageBytes = storedObj.buffer;
   const fmt = detectImageFormat(imageBytes.subarray(0, 12));
-  res.set('Content-Type', fmt ? `image/${fmt}` : storedObj.contentType);
-  res.set('Content-Disposition', `inline; filename="ocr-${Number(req.params.id)}.${fmt === 'jpeg' ? 'jpg' : fmt ?? 'bin'}"`);
+  // QA 2026-12-26: this was the one file serve WITHOUT nosniff/CSP,
+  // and non-image bytes fell back to the stored content type — a
+  // legacy/planted HTML payload could render inline on our origin.
+  // Bytes decide: not a JPEG/PNG/WebP means 404, never a sniff.
+  if (!fmt) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'OCR image not found' });
+    return;
+  }
+  res.set('Content-Type', `image/${fmt}`);
+  res.set('X-Content-Type-Options', 'nosniff');
+  res.set('Content-Security-Policy', "default-src 'none'; sandbox");
+  res.set('Cache-Control', 'private, no-store');
+  res.set('Content-Disposition', `inline; filename="ocr-${Number(req.params.id)}.${fmt === 'jpeg' ? 'jpg' : fmt}"`);
   res.send(imageBytes);
 });
 
@@ -2475,14 +2510,28 @@ pmsRouter.post('/ocr/scan', requireAuth, requirePermission('ocr.scan'), upload.s
   // never recorded pointing at a file that was not saved.
   const finalBytes = fs.readFileSync(file.path);
   const finalFmt = detectImageFormat(finalBytes.subarray(0, 12));
-  const storedName = `${path.basename(file.path)}.${finalFmt === 'jpeg' ? 'jpg' : finalFmt ?? 'bin'}`;
+  // QA 2026-12-26: store a clean re-encode, not the raw upload —
+  // an ID-card photo's EXIF (GPS/device) and any appended polyglot
+  // payload must not persist in the document store. The engine has
+  // already decoded these bytes, so a sanitize failure here means
+  // the file is not a sound image: honest Arabic refusal, no row.
+  const cleanBytes = finalFmt ? await sanitizeImageUpload(finalBytes, finalFmt) : null;
+  if (!finalFmt || !cleanBytes) {
+    try { fs.unlinkSync(file.path); } catch { /* best effort */ }
+    res.status(400).json({
+      error: 'UNSUPPORTED_FILE_TYPE',
+      message: 'صورة البطاقة مش سليمة — صوّرها من جديد بصيغة JPEG أو PNG وحاول تاني.'
+    });
+    return;
+  }
+  const storedName = `${path.basename(file.path)}.${finalFmt === 'jpeg' ? 'jpg' : finalFmt}`;
   let storedPath: string;
   try {
     storedPath = await putObject(
       STORAGE_BUCKETS.ocrDocuments,
       storedName,
-      finalBytes,
-      finalFmt ? `image/${finalFmt}` : 'application/octet-stream'
+      cleanBytes,
+      `image/${finalFmt}`
     );
   } catch (err) {
     try { fs.unlinkSync(file.path); } catch { /* best effort */ }
@@ -3173,8 +3222,8 @@ pmsRouter.get('/reservations/groups', requireAuth, requirePermission('reservatio
   const where: string[] = ['bg.property_id = ?'];
   const params: Array<string | number> = [pid];
   if (q) {
-    where.push('(lower(bg.group_name) LIKE lower(?) OR lower(bg.group_code) LIKE lower(?) OR lower(ca.name) LIKE lower(?))');
-    const like = `%${q}%`;
+    where.push("(lower(bg.group_name) LIKE lower(?) ESCAPE '\\' OR lower(bg.group_code) LIKE lower(?) ESCAPE '\\' OR lower(ca.name) LIKE lower(?) ESCAPE '\\')");
+    const like = `%${escapeLike(q)}%`;
     params.push(like, like, like);
   }
   if (statusFilter) {
@@ -3418,9 +3467,9 @@ pmsRouter.post('/reservations/groups/:id/pay', requireAuth, requirePermission('p
   const b = req.body || {};
   const summary = await getGroupFinancialSummary(db, pid, groupId);
   const base = summary.baseCurrency;
-  const amountBase = roundMoney(Number(b.amountBase ?? b.amount ?? 0));
-  if (!(amountBase > 0)) {
-    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'مبلغ الدفعة الجماعية يجب أن يكون أكبر من صفر' });
+  const amountBase = parseStrictMoney(b.amountBase ?? b.amount);
+  if (amountBase === null) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'مبلغ الدفعة الجماعية يجب أن يكون رقمًا عاديًا أكبر من صفر وبالقرش بالضبط' });
     return;
   }
   if (amountBase > summary.totalsBase.guestDue + 0.01) {
@@ -5020,6 +5069,10 @@ pmsRouter.patch('/reservations/bookings/:id', requireAuth, requirePermission('re
 });
 
 pmsRouter.post('/reservations/bookings', requireAuth, requirePermission('reservations.create'), async (req: AuthedRequest, res) => {
+  // Replay before FX resolution (QA 2026-12-26): an offline booking
+  // that already landed must answer from its stored response even
+  // if the FX rate went stale while it sat in the queue.
+  if (await tryIdempotentReplay(req, res)) return;
   const db = getDb();
   const b = req.body || {};
   // FX is resolved BEFORE the idempotent transaction: the live fetch is
@@ -6224,8 +6277,7 @@ pmsRouter.get('/frontdesk/exchange/quote', requireAuth, requirePermission('front
   const pid = req.user!.propertyId;
   const direction = String(req.query.direction || 'FOREIGN_TO_BASE').toUpperCase();
   const foreignCurrency = String(req.query.foreignCurrency || '').toUpperCase();
-  const foreignAmountRaw = Number(req.query.foreignAmount);
-  const foreignAmount = Number.isFinite(foreignAmountRaw) ? roundMoney(foreignAmountRaw) : 0;
+  const foreignAmount = parseStrictMoney(req.query.foreignAmount) ?? 0;
   const base = await getBaseCurrency(db, pid);
   const issues: Array<{ code: string; message: string; maxAvailable?: number }> = [];
 
@@ -6235,8 +6287,8 @@ pmsRouter.get('/frontdesk/exchange/quote', requireAuth, requirePermission('front
   if (!foreignCurrency || foreignCurrency === base || !(ACTIVE_CURRENCIES as readonly string[]).includes(foreignCurrency)) {
     issues.push({ code: 'CURRENCY_INVALID', message: `عملة الصرافة غير صحيحة — اختر عملة أجنبية من العملات النشطة وليست العملة الأساسية (${base})` });
   }
-  if (!Number.isFinite(foreignAmountRaw) || foreignAmount <= 0) {
-    issues.push({ code: 'AMOUNT_INVALID', message: 'مبلغ الصرافة يجب أن يكون رقمًا أكبر من صفر' });
+  if (foreignAmount <= 0) {
+    issues.push({ code: 'AMOUNT_INVALID', message: 'مبلغ الصرافة يجب أن يكون رقمًا عاديًا أكبر من صفر وبالقرش بالضبط' });
   }
 
   // Containers resolve nullable here (a quote must report problems,
@@ -6342,8 +6394,7 @@ pmsRouter.post('/frontdesk/exchange', requireAuth, requirePermission('frontdesk.
     const guestName = String(b.guestName || '').trim();
     const direction = String(b.direction || '').toUpperCase();
     const foreignCurrency = String(b.foreignCurrency || '').toUpperCase();
-    const foreignAmountRaw = Number(b.foreignAmount);
-    const foreignAmount = Number.isFinite(foreignAmountRaw) ? roundMoney(foreignAmountRaw) : 0;
+    const foreignAmount = parseStrictMoney(b.foreignAmount) ?? 0;
     const approvalMethod = String(b.approvalMethod || '').toUpperCase();
     const approverName = String(b.approverName || '').trim();
     const notes = String(b.notes || '').trim() || null;
@@ -6356,8 +6407,8 @@ pmsRouter.post('/frontdesk/exchange', requireAuth, requirePermission('frontdesk.
     if (!foreignCurrency || foreignCurrency === base || !(ACTIVE_CURRENCIES as readonly string[]).includes(foreignCurrency)) {
       throw new AccountingError('CURRENCY_INVALID', `عملة الصرافة غير صحيحة — اختر عملة أجنبية من العملات النشطة وليست العملة الأساسية (${base})`, 400);
     }
-    if (!Number.isFinite(foreignAmountRaw) || foreignAmount <= 0) {
-      throw new AccountingError('AMOUNT_INVALID', 'مبلغ الصرافة يجب أن يكون رقمًا أكبر من صفر', 400);
+    if (foreignAmount <= 0) {
+      throw new AccountingError('AMOUNT_INVALID', 'مبلغ الصرافة يجب أن يكون رقمًا عاديًا أكبر من صفر وبالقرش بالضبط', 400);
     }
     if (!['SYSTEM', 'PHONE'].includes(approvalMethod)) {
       throw new AccountingError('APPROVAL_METHOD_INVALID', 'طريقة الاعتماد غير صحيحة — SYSTEM أو PHONE', 400);
@@ -6572,7 +6623,8 @@ pmsRouter.post('/frontdesk/handovers', requireAuth, requirePermission('frontdesk
     ? (await db.prepare('SELECT current_balance FROM cash_boxes WHERE id = ? AND property_id = ?').get(Number(cashBoxId), pid) as { current_balance: number } | undefined)
     : undefined;
   const expected = cb ? cb.current_balance : 0;
-  const counted = Number(countedCash || 0);
+  const counted = countedCash === undefined || countedCash === null || countedCash === '' ? 0 : parseStrictMoney(countedCash, { allowZero: true });
+  if (counted === null) { res.status(400).json({ error: 'VALIDATION_ERROR', message: 'النقدية المعدودة يجب أن تكون رقمًا عاديًا صفرًا أو أكبر وبالقرش بالضبط' }); return; }
   const variance = Math.round((counted - expected) * 100) / 100;
 
   const r = await db

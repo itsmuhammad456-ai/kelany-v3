@@ -191,21 +191,31 @@ test('expense receipt uploads: disguised SVG, polyglot, traversal, oversize', as
     const html = Buffer.from('<!DOCTYPE html><script>alert(1)</script>');
     assert.equal((await upload(html, 'receipt.pdf', 'application/pdf')).status, 400, 'HTML disguised as pdf');
 
-    // JPEG/HTML polyglot: stored only under a sniffed .jpg name and
-    // served as image/jpeg + nosniff + CSP sandbox (never as HTML).
-    const poly = Buffer.concat([
+    // Fake JPEG header + HTML (QA 2026-12-26): no longer stored at
+    // all — receipts must decode as a real image.
+    const fakePoly = Buffer.concat([
       Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(1024), html
     ]);
+    assert.equal((await upload(fakePoly, 'evil.html', 'text/html')).status, 400, 'fake JPEG polyglot');
+    // Real PNG + appended HTML polyglot: re-encoded on upload, so the
+    // HTML tail never reaches storage; served image/png + nosniff +
+    // CSP sandbox (never as HTML).
+    const realPng = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+      'base64'
+    );
+    const poly = Buffer.concat([realPng, html]);
     const ok = await upload(poly, 'evil.html', 'text/html');
     assert.equal(ok.status, 201, ok.text);
     const storedPath = JSON.parse(ok.text).path as string;
-    assert.match(storedPath, /\.jpg$/);
+    assert.match(storedPath, /\.png$/);
     const name = storedPath.split('/').pop()!;
     const served = await fetch(`${base}/api/files/expense-receipts/${name}`, {
       headers: { Authorization: `Bearer ${manager}` }
     });
     assert.equal(served.status, 200);
-    assert.match(served.headers.get('content-type') || '', /image\/jpeg/);
+    assert.ok(!Buffer.from(await served.clone().arrayBuffer()).includes('<script>'), 'polyglot tail stripped');
+    assert.match(served.headers.get('content-type') || '', /image\/png/);
     assert.equal(served.headers.get('x-content-type-options'), 'nosniff');
     assert.match(served.headers.get('content-security-policy') || '', /sandbox/);
 

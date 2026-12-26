@@ -161,6 +161,7 @@ export const ATT_STATUS_AR: Record<string, string> = {
   LEAVE: 'إجازة',
   REST: 'راحة أسبوعية',
   NOT_STARTED: 'لسه ما بدأش',
+  NOT_EMPLOYED: 'خارج الخدمة',
   NOT_CHECKED_OUT: 'نسي الخروج'
 };
 export const ATT_STATUS_EN: Record<string, string> = {
@@ -177,6 +178,7 @@ export const ATT_STATUS_CLS: Record<string, string> = {
   LEAVE: 'bg-sky-100 text-sky-800 border-sky-200',
   REST: 'bg-teal-100 text-teal-800 border-teal-200',
   NOT_STARTED: 'bg-slate-100 text-slate-600 border-slate-200',
+  NOT_EMPLOYED: 'bg-slate-100 text-slate-400 border-slate-200',
   NOT_CHECKED_OUT: 'bg-violet-100 text-violet-800 border-violet-200'
 };
 export interface MonthDay {

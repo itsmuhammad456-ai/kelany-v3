@@ -1,7 +1,9 @@
 import { Router } from 'express';
 import * as XLSX from 'xlsx';
 import { getDb, withTransaction, type Db } from '../db/database.ts';
-import { formatDateISO, roundMoney } from '../utils/crypto.ts';
+import { formatDateISO, parseStrictDecimal, parseStrictInteger, parseStrictMoney, parseStrictRate, roundMoney } from '../utils/crypto.ts';
+import { sniffUpload } from '../utils/uploadMagic.ts';
+import { escapeLike } from '../../src/lib/guestSearch.ts';
 import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, writeArabicAuditLog } from '../middleware/auth.ts';
 import { requireBusinessDayOpen } from '../services/dayLockService.ts';
 import { assertCashBoxBaseCurrency, getAccountIdByRole, getCostCenterIdByCode, getFinancialStatements, getTrialBalance, nextSequenceNumber, postJournalEntry, reverseJournalEntry, type JournalLineInput } from '../services/accountingService.ts';
@@ -69,6 +71,34 @@ function assertDeptContainer(container: { is_active?: unknown; is_shared?: unkno
   }
 }
 const isManagerRole = (u: { roleCode?: string }) => u.roleCode === 'HOTEL_MANAGER' || u.roleCode === 'SYSTEM_ADMIN';
+
+// QA 2026-12-26 — strict client money (closes the 2026-12-25 open
+// item): '0x10'/true/[50]/'1e9'/blank/Arabic-thousands used to
+// coerce through Number(...) into buffet/laundry/tour money.
+// Only a plain decimal number/string, piastre-exact, is money.
+function strictMoneyOrThrow(v: unknown, labelAr: string, allowZero = false): number {
+  const n = parseStrictMoney(v, { allowZero });
+  if (n === null) {
+    throw new ReservationError('VALIDATION_ERROR', `${labelAr} يجب أن يكون رقمًا ${allowZero ? 'صفرًا أو أكبر' : 'أكبر من صفر'} وبالقرش بالضبط — اكتبه رقمًا عاديًا (مثال: 100.50)`, 400);
+  }
+  return n;
+}
+function strictDecimalOrThrow(v: unknown, labelAr: string, max = 10_000_000): number {
+  // Unit costs may carry sub-piastre precision; type strictness is
+  // the same (no true/[5]/'0x5'/'1e9'), zero is allowed.
+  const n = parseStrictDecimal(v, { allowZero: true, max });
+  if (n === null) {
+    throw new ReservationError('VALIDATION_ERROR', `${labelAr} يجب أن يكون رقمًا صفرًا أو أكبر — اكتبه رقمًا عاديًا`, 400);
+  }
+  return n;
+}
+function strictQtyOrThrow(v: unknown, labelAr = 'الكمية', allowZero = false): number {
+  const n = allowZero ? parseStrictDecimal(v, { allowZero: true, max: 100_000 }) : parseStrictRate(v);
+  if (n === null || n > 100_000) {
+    throw new ReservationError('VALIDATION_ERROR', `${labelAr} يجب أن تكون رقمًا ${allowZero ? 'صفرًا أو أكبر' : 'أكبر من صفر'} — اكتبها رقمًا عاديًا`, 400);
+  }
+  return n;
+}
 
 
 // ===== EXPANDED BUFFET HELPERS (migration 012) =====
@@ -289,8 +319,8 @@ opsRouter.post('/fb/menu', requireAuth, requirePermission('fb.manage'), async (r
         nameAr,
         nameEn,
         mealPeriod || 'ALL',
-        Number(salePrice),
-        Number(costPrice || 0),
+        strictMoneyOrThrow(salePrice, 'سعر البيع', true),
+        costPrice === undefined || costPrice === null || costPrice === '' ? 0 : strictMoneyOrThrow(costPrice, 'سعر التكلفة', true),
         warehouseId ? Number(warehouseId) : null,
         type,
         type === 'STOCK' && inventoryItemId ? Number(inventoryItemId) : null,
@@ -439,8 +469,8 @@ opsRouter.patch('/fb/menu/:id', requireAuth, requirePermission('fb.manage'), asy
       nameEn ?? null,
       categoryId ? Number(categoryId) : null,
       mealPeriod ?? null,
-      salePrice !== undefined ? Number(salePrice) : null,
-      costPrice !== undefined ? Number(costPrice) : null,
+      salePrice !== undefined ? strictMoneyOrThrow(salePrice, 'سعر البيع', true) : null,
+      costPrice !== undefined ? strictMoneyOrThrow(costPrice, 'سعر التكلفة', true) : null,
       type,
       type === 'STOCK' && inventoryItemId ? Number(inventoryItemId) : null,
       type === 'STOCK' ? Number(stockQtyPerSale || 1) : 1,
@@ -845,7 +875,7 @@ opsRouter.post('/fb/credit-customers', requireAuth, requirePermission('fb.operat
     const { name, phone, notes, creditLimit } = req.body || {};
     const nameAr = String(name || '').trim();
     if (!nameAr) throw new ReservationError('VALIDATION_ERROR', 'اسم العميل مطلوب لفتح الكارت', 400);
-    const limit = Math.max(0, roundMoney(Number(creditLimit || 0)));
+    const limit = creditLimit === undefined || creditLimit === null || creditLimit === '' ? 0 : strictMoneyOrThrow(creditLimit, 'حد الائتمان', true);
     const r = await db
       .prepare(
         `INSERT INTO fb_credit_customers (property_id, name_ar, phone, notes, opened_by, credit_limit)
@@ -927,7 +957,7 @@ opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('f
     if (cc.status !== 'OPEN') {
       throw new ReservationError('CREDIT_CARD_CLOSED', 'هذا الكارت مغلق بالفعل — لا يمكن الدفع عليه', 409);
     }
-    const amt = roundMoney(Number(amount || 0));
+    const amt = strictMoneyOrThrow(amount, 'المبلغ');
     if (amt <= 0) throw new ReservationError('VALIDATION_ERROR', 'المبلغ يجب أن يكون أكبر من صفر.', 400);
     const bal = await (await creditBalance(db, pid, customerId));
     if (amt > bal.remaining) {
@@ -1121,7 +1151,7 @@ opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), async
     // the executor then creates the order with the same createFbOrder
     // (same pricing, stock, journal, folio, cash move). The subtotal
     // is priced here from the menu so the 10% test is exact.
-    const disc = roundMoney(Number(body.discountAmount || 0));
+    const disc = body.discountAmount === undefined || body.discountAmount === null || body.discountAmount === '' ? 0 : strictMoneyOrThrow(body.discountAmount, 'الخصم', true);
     if (disc > 0 && !req.user!.permissions.includes('fb.manage')) {
       const items = body.items as Array<{ menuItemId: number; quantity: number }> | undefined;
       if (Array.isArray(items) && items.length > 0) {
@@ -1131,7 +1161,7 @@ opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), async
             | { sale_price: number }
             | undefined;
           if (!mi) throw new ReservationError('VALIDATION_ERROR', 'صنف القائمة غير موجود — حدّث القائمة واختر صنفًا تاني.', 400);
-          subtotal = roundMoney(subtotal + Number(mi.sale_price || 0) * Number(line.quantity || 1));
+          subtotal = roundMoney(subtotal + Number(mi.sale_price || 0) * strictQtyOrThrow(line.quantity ?? 1));
         }
         if (disc > roundMoney(subtotal * 0.1)) {
           const reason = String(body.discountReason || '').trim();
@@ -1243,9 +1273,9 @@ opsRouter.patch('/fb/orders/:id', requireAuth, requirePermission('fb.operate'), 
       | { sale_price: number }
       | undefined;
     if (!mi) throw new ReservationError('VALIDATION_ERROR', 'صنف القائمة غير موجود — حدّث القائمة واختر صنفًا تاني.', 400);
-    previewSubtotal = roundMoney(previewSubtotal + mi.sale_price * Number(line.quantity || 1));
+    previewSubtotal = roundMoney(previewSubtotal + mi.sale_price * strictQtyOrThrow(line.quantity ?? 1));
   }
-  const previewDisc = discountAmount !== undefined ? roundMoney(Number(discountAmount || 0)) : Math.min(Number(order.discount_amount || 0), previewSubtotal);
+  const previewDisc = discountAmount !== undefined ? strictMoneyOrThrow(discountAmount, 'الخصم', true) : Math.min(Number(order.discount_amount || 0), previewSubtotal);
   const prop0 = await db.prepare('SELECT tax_rate, pos_tax_enabled FROM properties WHERE id = ?').get(pid) as { tax_rate: number; pos_tax_enabled: number };
   const previewTaxWanted = applyTax !== undefined ? Boolean(applyTax) : Number(order.tax_amount || 0) > 0;
   const previewNet = Math.max(0, roundMoney(previewSubtotal - previewDisc));
@@ -1297,7 +1327,7 @@ opsRouter.patch('/fb/orders/:id', requireAuth, requirePermission('fb.operate'), 
         | { id: number; name_ar: string; sale_price: number; cost_price: number; warehouse_id: number | null; item_type: string; inventory_item_id: number | null; stock_qty_per_sale: number }
         | undefined;
       if (!mi) throw new ReservationError('VALIDATION_ERROR', 'صنف القائمة غير موجود — حدّث القائمة واختر صنفًا تاني.', 400);
-      const qty = Number(line.quantity || 1);
+      const qty = strictQtyOrThrow(line.quantity ?? 1);
       if (qty <= 0) throw new ReservationError('VALIDATION_ERROR', 'الكمية يجب أن تكون أكبر من صفر.', 400);
       const lineTotal = roundMoney(mi.sale_price * qty);
       subtotal = roundMoney(subtotal + lineTotal);
@@ -1327,7 +1357,7 @@ opsRouter.patch('/fb/orders/:id', requireAuth, requirePermission('fb.operate'), 
       if (mi.sale_price < roundMoney(computedCost / qty)) lossWarning = true;
       resolvedLines.push({ menuItemId: mi.id, nameAr: mi.name_ar, qty, unitPrice: mi.sale_price, unitCost: roundMoney(computedCost / qty), lineTotal, whId });
     }
-    const disc = discountAmount !== undefined ? roundMoney(Number(discountAmount || 0)) : roundMoney(Number(ord.discount_amount || 0));
+    const disc = discountAmount !== undefined ? strictMoneyOrThrow(discountAmount, 'الخصم', true) : roundMoney(Number(ord.discount_amount || 0));
     if (disc < 0) throw new ReservationError('VALIDATION_ERROR', 'الخصم لا يمكن أن يكون سالبًا.', 400);
     if (disc > subtotal) throw new ReservationError('VALIDATION_ERROR', 'الخصم أكبر من إجمالي الطلب — قلّل الخصم.', 400);
     const discReason = String(discountReason !== undefined ? discountReason : ord.discount_reason || '').trim();
@@ -1547,9 +1577,8 @@ opsRouter.post('/fb/external-purchase', requireAuth, requirePermission('fb.opera
   await runIdempotent(req, res, async (db: Db) => {
     const pid = req.user!.propertyId;
     const { menuItemId, description, supplierName, quantity, unitCost, cashBoxId, containerId } = req.body || {};
-    const qty = Number(quantity || 1);
-    const unit = roundMoney(Number(unitCost || 0));
-    if (qty <= 0 || unit <= 0) throw new ReservationError('VALIDATION_ERROR', 'الكمية وتكلفة الوحدة يجب أن تكونا أكبر من صفر', 400);
+    const qty = strictQtyOrThrow(quantity ?? 1);
+    const unit = strictMoneyOrThrow(unitCost, 'تكلفة الوحدة');
     const total = roundMoney(qty * unit);
     // Buffet flow: the cashier pays from the BUFFET box's portion of
     // the picked container (migration 023) — the box is derived from
@@ -1664,7 +1693,7 @@ opsRouter.post('/fb/orders/:id/pay', requireAuth, requirePermission('fb.operate'
   if (order.is_archived) {
     throw new ReservationError('ORDER_ARCHIVED', 'هذا الطلب مؤرشف (الكارت مغلق) ولا يمكن الدفع عليه', 409);
   }
-  const amt = roundMoney(Number((req.body as Record<string, unknown>)?.amount || 0));
+  const amt = strictMoneyOrThrow((req.body as Record<string, unknown>)?.amount, 'المبلغ');
   if (!(amt > 0)) throw new ReservationError('VALIDATION_ERROR', 'المبلغ يجب أن يكون أكبر من صفر.', 400);
   const paidRow = await db.prepare(
     `SELECT COALESCE(SUM(CASE WHEN direction = 'REFUND' THEN -amount ELSE amount END), 0) AS t FROM payments
@@ -1870,7 +1899,7 @@ opsRouter.post('/fb/orders/:id/refund', requireAuth, requirePermission('fb.opera
   // often comes AFTER the card closed. The refund posts against the
   // folio, so the refunded amount becomes due on the booking again
   // and is collected through the folio payment flow.
-  const amt = roundMoney(Number((req.body as Record<string, unknown>)?.amount || 0));
+  const amt = strictMoneyOrThrow((req.body as Record<string, unknown>)?.amount, 'المبلغ');
   if (!(amt > 0)) throw new ReservationError('VALIDATION_ERROR', 'المبلغ يجب أن يكون أكبر من صفر.', 400);
   const reason = String((req.body as Record<string, unknown>)?.reason || '').trim();
   if (!reason) {
@@ -1995,7 +2024,7 @@ opsRouter.post('/fb/cards/:bookingId/pay', requireAuth, requirePermission('fb.op
     .map((o) => ({ ...o, remaining: roundMoney(Number(o.total_amount || 0) - Number(o.paid_amount || 0) - Number(o.pending_amount || 0)) }))
     .filter((o) => o.remaining > 0);
   const cardRemaining = roundMoney(withRemaining.reduce((s, o) => s + o.remaining, 0));
-  const amt = roundMoney(Number((req.body as Record<string, unknown>)?.amount || 0));
+  const amt = strictMoneyOrThrow((req.body as Record<string, unknown>)?.amount, 'المبلغ');
   if (!(amt > 0)) throw new ReservationError('VALIDATION_ERROR', 'المبلغ يجب أن يكون أكبر من صفر.', 400);
   if (cardRemaining <= 0) {
     throw new ReservationError('CARD_ALREADY_PAID', 'لا يوجد متبقي بوفيه على هذه البطاقة', 409);
@@ -2023,7 +2052,7 @@ opsRouter.post('/fb/cards/:bookingId/pay', requireAuth, requirePermission('fb.op
     let sum = 0;
     chosenAlloc = (rawAlloc as Array<Record<string, unknown>>).map((a) => {
       const oid = Number(a.orderId);
-      const amount = roundMoney(Number(a.amount || 0));
+      const amount = parseStrictMoney(a.amount) ?? -1;
       const o = byId.get(oid);
       if (!o || seen.has(oid) || !(amount > 0) || amount > o.remaining) {
         throw new ReservationError(
@@ -2388,7 +2417,7 @@ opsRouter.post('/fb/waste', requireAuth, requirePermission('fb.operate'), requir
       warehouseId: Number(warehouseId),
       itemId: Number(itemId),
       movementType: 'WASTE',
-      quantity: Number(quantity),
+      quantity: strictQtyOrThrow(quantity),
       sourceModule: 'FB_WASTE',
       notes: notes || 'Kitchen waste',
       user: req.user!,
@@ -2474,7 +2503,7 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
       | { id: number; full_name: string }
       | undefined;
     if (!emp) throw new ReservationError('VALIDATION_ERROR', 'الموظف غير موجود — حدّث الصفحة وحاول تاني', 400);
-    const amt = roundMoney(Number(amount || 0));
+    const amt = strictMoneyOrThrow(amount, 'المبلغ');
     if (amt <= 0) throw new ReservationError('VALIDATION_ERROR', 'المبلغ يجب أن يكون أكبر من صفر.', 400);
     const bal = await (await staffBalance(db, pid, employeeId));
     if (amt > bal.remaining) throw new ReservationError('VALIDATION_ERROR', `المبلغ أكبر من متبقي الموظف (${bal.remaining})`, 400);
@@ -2880,7 +2909,7 @@ opsRouter.post('/fb/settlement', requireAuth, requirePermission('fb.operate'), r
     if ((fromBoxId && Number(fromBoxId) !== Number(fromId)) || (toBoxId && Number(toBoxId) !== Number(toId))) {
       throw new ReservationError('SETTLEMENT_BOX_FORBIDDEN', 'تسوية البوفيه من خزنة البوفيه إلى خزينة الفندق الرئيسية فقط — لا يمكن اختيار خزنة أخرى', 403);
     }
-    const amt = roundMoney(Number(amount || 0));
+    const amt = strictMoneyOrThrow(amount, 'المبلغ');
     if (amt <= 0 || !fromId || !toId) {
       throw new ReservationError('VALIDATION_ERROR', 'أدخل مبلغ تسوية أكبر من صفر — التسوية من خزنة البوفيه إلى الخزينة الرئيسية', 400);
     }
@@ -3441,8 +3470,7 @@ opsRouter.post('/fb/stock-count', requireAuth, requirePermission('fb.operate'), 
   await runIdempotent(req, res, async (db: Db) => {
     const pid = req.user!.propertyId;
     const { itemId, warehouseId, countedQty, notes } = req.body || {};
-    const counted = Number(countedQty);
-    if (!Number.isFinite(counted) || counted < 0) throw new ReservationError('VALIDATION_ERROR', 'الكمية المعدودة يجب أن تكون رقمًا صفرًا أو أكبر', 400);
+    const counted = strictQtyOrThrow(countedQty, 'الكمية المعدودة', true);
     const bal = await db.prepare('SELECT quantity FROM stock_balances WHERE warehouse_id = ? AND item_id = ?').get(Number(warehouseId), Number(itemId)) as
       | { quantity: number }
       | undefined;
@@ -3562,17 +3590,18 @@ opsRouter.post('/fb/shift/open', requireAuth, requirePermission('fb.operate'), a
     return;
   }
   const { openingCash, cashBoxId } = req.body || {};
+  const opening = openingCash === undefined || openingCash === null || openingCash === '' ? 0 : strictMoneyOrThrow(openingCash, 'النقدية عند الفتح', true);
   const r = await db
     .prepare(
       `INSERT INTO fb_shifts (property_id, opened_by, opening_cash, cash_box_id) VALUES (?, ?, ?, ?)`
     )
-    .run(pid, req.user!.id, roundMoney(Number(openingCash || 0)), cashBoxId ? Number(cashBoxId) : null);
+    .run(pid, req.user!.id, opening, cashBoxId ? Number(cashBoxId) : null);
   await logFbOperation(db, {
     propertyId: pid,
     type: 'ORDER',
     reference: `SHIFT-${r.lastInsertRowid}`,
-    amount: roundMoney(Number(openingCash || 0)),
-    descriptionAr: `فتح وردية بوفيه — النقدية في الدرج عند الفتح: ${roundMoney(Number(openingCash || 0))} — بواسطة ${req.user!.fullName}`,
+    amount: opening,
+    descriptionAr: `فتح وردية بوفيه — النقدية في الدرج عند الفتح: ${opening} — بواسطة ${req.user!.fullName}`,
     userId: req.user!.id
   });
   res.status(201).json({ ok: true, shiftId: Number(r.lastInsertRowid) });
@@ -3629,7 +3658,7 @@ opsRouter.post('/fb/shift/close', requireAuth, requirePermission('fb.operate'), 
       | undefined;
     if (!shift) throw new ReservationError('VALIDATION_ERROR', 'لا توجد وردية بوفيه مفتوحة', 400);
     const { countedCash } = req.body || {};
-    const counted = roundMoney(Number(countedCash || 0));
+    const counted = countedCash === undefined || countedCash === null || countedCash === '' ? 0 : strictMoneyOrThrow(countedCash, 'النقدية المعدودة', true);
     // Cash in/out during the shift, in the shift window. When the shift
     // was opened on a specific cash box, only that box's money counts —
     // another box's sales must not inflate (or deflate) this drawer.
@@ -3822,8 +3851,10 @@ async function nextLaundryServiceCode(db: Db, propertyId: number): Promise<strin
   return `LND-CUSTOM-${mx + 1}`;
 }
 
-function validLaundryMoney(v: unknown): v is number {
-  return typeof v === 'number' && Number.isFinite(v) && v >= 0;
+function validLaundryMoney(v: unknown): number | null {
+  // QA 2026-12-26: typeof-number alone stored sub-piastre and
+  // astronomical prices verbatim; plain-decimal piastre-exact now.
+  return parseStrictMoney(v, { allowZero: true });
 }
 
 opsRouter.post('/laundry/services', requireAuth, requirePermission('laundry.manage'), async (req: AuthedRequest, res) => {
@@ -3832,9 +3863,10 @@ opsRouter.post('/laundry/services', requireAuth, requirePermission('laundry.mana
     const { code, nameAr, nameEn, price, costEstimate } = req.body || {};
     const name_ar = typeof nameAr === 'string' ? nameAr.trim() : '';
     if (!name_ar) throw new ReservationError('VALIDATION_ERROR', 'اسم خدمة اللاندري بالعربي مطلوب', 400);
-    if (!validLaundryMoney(price)) throw new ReservationError('VALIDATION_ERROR', 'السعر يجب أن يكون رقمًا صفرًا أو أكبر', 400);
-    const cost_estimate = costEstimate === undefined ? 0 : costEstimate;
-    if (!validLaundryMoney(cost_estimate)) throw new ReservationError('VALIDATION_ERROR', 'التكلفة التقديرية يجب أن تكون رقمًا صفرًا أو أكبر', 400);
+    const priceN = validLaundryMoney(price);
+    if (priceN === null) throw new ReservationError('VALIDATION_ERROR', 'السعر يجب أن يكون رقمًا صفرًا أو أكبر وبالقرش بالضبط', 400);
+    const cost_estimate = costEstimate === undefined ? 0 : validLaundryMoney(costEstimate);
+    if (cost_estimate === null) throw new ReservationError('VALIDATION_ERROR', 'التكلفة التقديرية يجب أن تكون رقمًا صفرًا أو أكبر وبالقرش بالضبط', 400);
     const finalCode =
       typeof code === 'string' && code.trim() ? code.trim().toUpperCase() : await nextLaundryServiceCode(db, pid);
     if (!/^[A-Z0-9-]+$/.test(finalCode)) throw new ReservationError('VALIDATION_ERROR', 'كود الخدمة حروف وأرقام وشرطات فقط', 400);
@@ -3846,7 +3878,7 @@ opsRouter.post('/laundry/services', requireAuth, requirePermission('laundry.mana
       .prepare(
         'INSERT INTO laundry_services (property_id, code, name_ar, name_en, price, cost_estimate) VALUES (?, ?, ?, ?, ?, ?)'
       )
-      .run(pid, finalCode, name_ar, typeof nameEn === 'string' ? nameEn.trim() : '', price, cost_estimate);
+      .run(pid, finalCode, name_ar, typeof nameEn === 'string' ? nameEn.trim() : '', priceN, cost_estimate);
     const serviceId = Number(ins.lastInsertRowid);
     await writeArabicAuditLog(db, {
       propertyId: pid,
@@ -3856,8 +3888,8 @@ opsRouter.post('/laundry/services', requireAuth, requirePermission('laundry.mana
       entityType: 'LAUNDRY_SERVICE',
       entityId: serviceId,
       entityLabel: finalCode,
-      messageAr: `تمت إضافة خدمة لاندري «${name_ar}» (${finalCode}) بسعر ${price}`,
-      after: { code: finalCode, name_ar, price, cost_estimate }
+      messageAr: `تمت إضافة خدمة لاندري «${name_ar}» (${finalCode}) بسعر ${priceN}`,
+      after: { code: finalCode, name_ar, price: priceN, cost_estimate }
     });
     return { statusCode: 201, body: { ok: true, serviceId, code: finalCode } };
   });
@@ -3894,22 +3926,24 @@ opsRouter.patch('/laundry/services/:id', requireAuth, requirePermission('laundry
     after.name_en = String(nameEn);
   }
   if (price !== undefined) {
-    if (!validLaundryMoney(price)) {
-      res.status(400).json({ error: 'INVALID_PRICE', message: 'السعر يجب أن يكون رقمًا صفرًا أو أكبر' });
+    const priceN = validLaundryMoney(price);
+    if (priceN === null) {
+      res.status(400).json({ error: 'INVALID_PRICE', message: 'السعر يجب أن يكون رقمًا صفرًا أو أكبر وبالقرش بالضبط' });
       return;
     }
     updates.push('price = ?');
-    vals.push(price);
-    after.price = price;
+    vals.push(priceN);
+    after.price = priceN;
   }
   if (costEstimate !== undefined) {
-    if (!validLaundryMoney(costEstimate)) {
-      res.status(400).json({ error: 'INVALID_COST', message: 'التكلفة التقديرية يجب أن تكون رقمًا صفرًا أو أكبر' });
+    const costN = validLaundryMoney(costEstimate);
+    if (costN === null) {
+      res.status(400).json({ error: 'INVALID_COST', message: 'التكلفة التقديرية يجب أن تكون رقمًا صفرًا أو أكبر وبالقرش بالضبط' });
       return;
     }
     updates.push('cost_estimate = ?');
-    vals.push(costEstimate);
-    after.cost_estimate = costEstimate;
+    vals.push(costN);
+    after.cost_estimate = costN;
   }
   if (updates.length === 0) {
     res.status(400).json({ error: 'NO_CHANGES', message: 'لا توجد تعديلات للحفظ' });
@@ -4048,8 +4082,8 @@ opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operat
         | { id: number; name_ar: string; price: number; cost_estimate: number }
         | undefined;
       if (!svc) throw new ReservationError('VALIDATION_ERROR', 'خدمة اللاندري غير موجودة — حدّث الصفحة', 400);
-      const qty = Number(it.quantity ?? 1);
-      if (!Number.isInteger(qty) || qty < 1 || qty > 100) throw new ReservationError('INVALID_QUANTITY', 'كمية كل صنف لاندري يجب أن تكون عددًا صحيحًا من 1 إلى 100', 400);
+      const qty = parseStrictInteger(it.quantity ?? 1, { min: 1, max: 100 });
+      if (qty === null) throw new ReservationError('INVALID_QUANTITY', 'كمية كل صنف لاندري يجب أن تكون عددًا صحيحًا من 1 إلى 100', 400);
       const lt = roundMoney(svc.price * qty);
       totalAmount = roundMoney(totalAmount + lt);
       totalCost = roundMoney(totalCost + svc.cost_estimate * qty);
@@ -4327,9 +4361,9 @@ opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'
       | undefined;
     if (!tour) throw new ReservationError('VALIDATION_ERROR', 'الرحلة غير موجودة — حدّث الصفحة وحاول تاني', 400);
 
-    const ad = Number(adults ?? 1);
-    const ch = Number(children ?? 0);
-    if (!Number.isInteger(ad) || ad < 1 || ad > 200 || !Number.isInteger(ch) || ch < 0 || ch > 200) {
+    const ad = parseStrictInteger(adults ?? 1, { min: 1, max: 200 });
+    const ch = parseStrictInteger(children ?? 0, { min: 0, max: 200 });
+    if (ad === null || ch === null) {
       throw new ReservationError('INVALID_PARTICIPANTS', 'عدد البالغين والأطفال يجب أن يكون أعدادًا صحيحة — بالغ واحد على الأقل', 400);
     }
     if (bookingId && (billingMode || 'ROOM_CHARGE') !== 'DIRECT_PAYMENT') {
@@ -4558,7 +4592,7 @@ opsRouter.post('/tours/settlements', requireAuth, requirePermission('tours.settl
     const out = await recordSupplierSettlement(db, req.user!.propertyId, {
       supplierId: Number(b.supplierId),
       tourBookingId: b.tourBookingId ? Number(b.tourBookingId) : null,
-      amount: Number(b.amount),
+      amount: b.amount,
       containerId: b.containerId ? Number(b.containerId) : null,
       settlementDate: typeof b.settlementDate === 'string' ? b.settlementDate : undefined,
       note: typeof b.note === 'string' ? b.note : '',
@@ -4677,8 +4711,8 @@ opsRouter.get('/inventory/low-stock', requireAuth, requirePermission('inventory.
   const q = String(req.query.search || '').trim();
   const page = Math.max(1, Number(req.query.page || 1) || 1);
   const pageSize = Math.min(100, Math.max(1, Number(req.query.pageSize || 20) || 20));
-  const where = q ? 'AND (lower(ii.name_ar) LIKE lower(?) OR lower(ii.sku) LIKE lower(?))' : '';
-  const params: Array<string | number> = q ? [pid, `%${q}%`, `%${q}%`] : [pid];
+  const where = q ? "AND (lower(ii.name_ar) LIKE lower(?) ESCAPE '\\' OR lower(ii.sku) LIKE lower(?) ESCAPE '\\')" : '';
+  const params: Array<string | number> = q ? [pid, `%${escapeLike(q)}%`, `%${escapeLike(q)}%`] : [pid];
   const totalRow = (await db
     .prepare(`SELECT COUNT(*) AS n FROM (${LOW_STOCK_SQL} ${where}) t`)
     .get(...params)) as { n: number };
@@ -4706,8 +4740,9 @@ opsRouter.get('/inventory/purchase-requests', requireAuth, requirePermission('in
   const params: Array<string | number> = [];
   if (status) { conds.push('AND po.status = ?'); params.push(status); }
   if (q) {
-    conds.push('AND (lower(po.po_number) LIKE lower(?) OR lower(s.name) LIKE lower(?) OR lower(u1.full_name) LIKE lower(?))');
-    params.push(`%${q}%`, `%${q}%`, `%${q}%`);
+    conds.push("AND (lower(po.po_number) LIKE lower(?) ESCAPE '\\' OR lower(s.name) LIKE lower(?) ESCAPE '\\' OR lower(u1.full_name) LIKE lower(?) ESCAPE '\\')");
+    const like = `%${escapeLike(q)}%`;
+    params.push(like, like, like);
   }
   const where = conds.join(' ');
   const totalRow = (await db
@@ -4756,15 +4791,15 @@ opsRouter.post('/inventory/items', requireAuth, requirePermission('inventory.ope
     res.status(400).json({ error: 'VALIDATION', message: 'كود الصنف واسمه بالعربي مطلوبان' });
     return;
   }
-  const level = Number(reorderLevel ?? 5);
-  if (!Number.isFinite(level) || level < 0 || level > 1_000_000) {
+  const level = reorderLevel === undefined || reorderLevel === null || reorderLevel === '' ? 5 : strictDecimalOrThrow(reorderLevel, 'حد إعادة الطلب', 1_000_000);
+  if (level < 0 || level > 1_000_000) {
     res.status(400).json({ error: 'INVALID_REORDER', message: 'حد إعادة الطلب يجب أن يكون بين صفر و 1,000,000 — صفر يعني إيقاف التنبيه' });
     return;
   }
   // QA 2026-12-24: negative/huge/NaN avgCost and forged category ids
   // were stored verbatim; duplicate SKU surfaced as a raw 500.
-  const cost = avgCost === undefined || avgCost === null || avgCost === '' ? 0 : Number(avgCost);
-  if (!Number.isFinite(cost) || cost < 0 || cost > 10_000_000) {
+  const cost = avgCost === undefined || avgCost === null || avgCost === '' ? 0 : strictDecimalOrThrow(avgCost, 'متوسط التكلفة');
+  if (cost < 0 || cost > 10_000_000) {
     res.status(400).json({ error: 'INVALID_COST', message: 'متوسط التكلفة يجب أن يكون رقمًا بين صفر و 10,000,000' });
     return;
   }
@@ -4794,7 +4829,7 @@ opsRouter.patch('/inventory/items/:id/reorder', requireAuth, requirePermission('
   await runIdempotent(req, res, async (db: Db) => {
     const pid = req.user!.propertyId;
     const itemId = Number(req.params.id);
-    const level = roundMoney(Number((req.body || {}).reorderLevel));
+    const level = strictDecimalOrThrow((req.body || {}).reorderLevel, 'حد إعادة الطلب', 1_000_000);
     if (!Number.isFinite(level) || level < 0 || level > 1_000_000) {
       throw new InventoryError('INVALID_REORDER', 'حد إعادة الطلب يجب أن يكون بين صفر و 1,000,000 — صفر يعني إيقاف التنبيه');
     }
@@ -4824,8 +4859,8 @@ opsRouter.post('/inventory/movements', requireAuth, requirePermission('inventory
       warehouseId: Number(warehouseId),
       itemId: Number(itemId),
       movementType,
-      quantity: Number(quantity),
-      unitCost: unitCost !== undefined ? Number(unitCost) : undefined,
+      quantity: movementType === 'ADJUSTMENT' ? (parseStrictDecimal(quantity, { allowNegative: true, max: 1_000_000 }) ?? (() => { throw new ReservationError('VALIDATION_ERROR', 'كمية التسوية يجب أن تكون رقمًا عاديًا غير صفر', 400); })()) : strictQtyOrThrow(quantity),
+      unitCost: unitCost !== undefined && unitCost !== null && unitCost !== '' ? strictDecimalOrThrow(unitCost, 'تكلفة الوحدة') : undefined,
       batchNumber,
       expiryDate,
       notes,
@@ -4849,7 +4884,7 @@ opsRouter.post('/inventory/transfer', requireAuth, requirePermission('inventory.
       targetWarehouseId: Number(toWarehouseId),
       itemId: Number(itemId),
       movementType: 'TRANSFER_OUT',
-      quantity: Number(quantity),
+      quantity: strictQtyOrThrow(quantity),
       notes: notes || 'تحويل مخزني صادر',
       user: req.user!
     });
@@ -4859,7 +4894,7 @@ opsRouter.post('/inventory/transfer', requireAuth, requirePermission('inventory.
       targetWarehouseId: Number(fromWarehouseId),
       itemId: Number(itemId),
       movementType: 'TRANSFER_IN',
-      quantity: Number(quantity),
+      quantity: strictQtyOrThrow(quantity),
       unitCost: out.unitCost,
       notes: notes || 'تحويل مخزني وارد',
       user: req.user!
@@ -4893,8 +4928,8 @@ const createPurchaseRequestHandler = async (req: AuthedRequest, res: import('exp
       warehouseId: b.warehouseId, expectedDate: b.expectedDate, notes: b.notes,
       lines: Array.isArray(b.lines)
         ? b.lines.map((l: Record<string, unknown>) => ({
-            itemId: Number(l.itemId), quantity: Number(l.quantity),
-            unitCost: Number(l.unitCost ?? l.estimatedPrice ?? 0)
+            itemId: Number(l.itemId), quantity: strictQtyOrThrow(l.quantity),
+            unitCost: strictDecimalOrThrow(l.unitCost ?? l.estimatedPrice ?? 0, 'تكلفة الوحدة')
           }))
         : []
     });
@@ -4995,10 +5030,18 @@ opsRouter.get('/maintenance/tickets/:id/photo', requireAuth, requirePermission('
       res.status(404).json({ error: 'NOT_FOUND', message: 'صورة البلاغ غير موجودة في التخزين' });
       return;
     }
-    res.set('Content-Type', obj.contentType || 'image/jpeg');
+    // Bytes decide the type (QA 2026-12-26): a planted non-image
+    // under an image name is a 404, never sniffed into a document.
+    const sniffed = sniffUpload(obj.buffer);
+    if (!sniffed) {
+      res.status(404).json({ error: 'NOT_FOUND', message: 'صورة البلاغ غير موجودة في التخزين' });
+      return;
+    }
+    res.set('Content-Type', sniffed.contentType);
     res.set('X-Content-Type-Options', 'nosniff');
     res.set('Content-Security-Policy', "default-src 'none'; sandbox");
-    res.set('Content-Disposition', `inline; filename="fault-${req.params.id}"`);
+    res.set('Cache-Control', 'private, no-store');
+    res.set('Content-Disposition', `inline; filename="fault-${req.params.id}${sniffed.ext}"`);
     res.send(obj.buffer);
   } catch (err) {
     if (err instanceof StorageError) {
@@ -5129,7 +5172,7 @@ opsRouter.patch('/maintenance/tickets/:id', requireAuth, requirePermission('main
       assignedEmployeeId: b.assignedEmployeeId !== undefined ? (b.assignedEmployeeId ? Number(b.assignedEmployeeId) : null) : undefined,
       assignedTo: b.assignedTo !== undefined ? (b.assignedTo ? Number(b.assignedTo) : null) : undefined,
       resolutionNotes: b.resolutionNotes,
-      laborCost: b.laborCost !== undefined ? Number(b.laborCost) : undefined,
+      laborCost: b.laborCost !== undefined && b.laborCost !== null && b.laborCost !== '' ? strictMoneyOrThrow(b.laborCost, 'تكلفة العمالة', true) : undefined,
       addedPartsCost
     });
   });
@@ -5217,8 +5260,9 @@ opsRouter.get('/housekeeping/tasks', requireAuth, requirePermission('housekeepin
     vals.push(type);
   }
   if (search) {
-    conds.push('(lower(r.room_number) LIKE lower(?) OR lower(u1.full_name) LIKE lower(?))');
-    vals.push(`%${search}%`, `%${search}%`);
+    conds.push("(lower(r.room_number) LIKE lower(?) ESCAPE '\\' OR lower(u1.full_name) LIKE lower(?) ESCAPE '\\')");
+    const like = `%${escapeLike(search)}%`;
+    vals.push(like, like);
   }
   const today = formatDateISO();
   vals.unshift(today, today);
@@ -5834,7 +5878,7 @@ opsRouter.post('/hr/employees', requireAuth, requirePermission('hr.manage'), asy
     const emp = await withTransaction(async () =>
       await createEmployee(db, req.user!.propertyId, {
         employeeCode, fullName, department, jobTitle, phone, hireDate,
-        baseSalary: Number(baseSalary || 0), shiftName, userId, nationalId,
+        baseSalary: baseSalary ?? 0, shiftName, userId, nationalId,
         allowances, salaryEffectiveFrom, defaultContainerId
       }, req.user!)
     );

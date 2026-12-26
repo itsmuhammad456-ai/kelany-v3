@@ -15,6 +15,7 @@ import {
   getEmployeeOrThrow,
   getHrSettings,
   hrError,
+  isValidDateString,
   logHrArabic,
   monthEnd,
   monthStart,
@@ -101,6 +102,12 @@ export async function nextInstallmentsFor(
        ORDER BY id ASC`
     )
     .all(propertyId, employeeId) as unknown as AdvanceRow[];
+  return installmentsFromRows(rows);
+}
+
+function installmentsFromRows(
+  rows: AdvanceRow[]
+): Array<{ advance: AdvanceRow; installment: number }> {
   const out: Array<{ advance: AdvanceRow; installment: number }> = [];
   for (const adv of rows) {
     const remaining = roundMoney(adv.remaining);
@@ -108,6 +115,35 @@ export async function nextInstallmentsFor(
     const isLast = adv.installments_paid + 1 >= adv.installments;
     out.push({ advance: adv, installment: isLast ? remaining : roundMoney(Math.min(adv.installment_amount, remaining)) });
   }
+  return out;
+}
+
+/** Batched twin of nextInstallmentsFor (QA 2026-12-26 perf): one
+ *  grouped query for the whole payroll run. Identical installments. */
+export async function nextInstallmentsForBatch(
+  db: Db,
+  propertyId: number,
+  employeeIds: number[]
+): Promise<Map<number, Array<{ advance: AdvanceRow; installment: number }>>> {
+  const out = new Map<number, Array<{ advance: AdvanceRow; installment: number }>>();
+  const ids = [...new Set(employeeIds.map(Number).filter((n) => n > 0))];
+  for (const id of ids) out.set(id, []);
+  if (ids.length === 0) return out;
+  const rows = await db
+    .prepare(
+      `SELECT * FROM employee_advances
+       WHERE property_id = ? AND employee_id IN (${ids.map(() => '?').join(',')})
+         AND status IN ('DISBURSED','RECOVERING')
+       ORDER BY employee_id ASC, id ASC`
+    )
+    .all(propertyId, ...ids) as unknown as AdvanceRow[];
+  const byEmp = new Map<number, AdvanceRow[]>();
+  for (const r of rows) {
+    const list = byEmp.get(Number(r.employee_id)) || [];
+    list.push(r);
+    byEmp.set(Number(r.employee_id), list);
+  }
+  for (const [id, list] of byEmp) out.set(id, installmentsFromRows(list));
   return out;
 }
 
@@ -138,13 +174,25 @@ export async function advanceEligibility(
   // QA 2026-12-25 (perf): callers that already computed this
   // employee's month attendance (manager summary) pass it in instead
   // of paying a second identical computation per employee.
-  precomputed?: { att: MonthAttendance }
+  // QA 2026-12-26 (perf): the manager summary also prefetches the
+  // employee row, settings, salary snapshot and taken-this-month
+  // grouped total for the whole team — same values, no per-employee
+  // queries left.
+  precomputed?: {
+    att: MonthAttendance;
+    emp?: { base_salary?: number };
+    settings?: Awaited<ReturnType<typeof getHrSettings>>;
+    salaryBase?: number;
+    takenThisMonth?: number;
+  }
 ): Promise<AdvanceEligibility> {
-  const emp = await getEmployeeOrThrow(db, propertyId, employeeId);
-  const settings = await getHrSettings(db, propertyId);
-  const today = asOfDate && /^\d{4}-\d{2}-\d{2}$/.test(asOfDate) ? asOfDate : cairoToday(settings.timezone);
+  const emp = precomputed?.emp ?? await getEmployeeOrThrow(db, propertyId, employeeId);
+  const settings = precomputed?.settings ?? await getHrSettings(db, propertyId);
+  const today = asOfDate && isValidDateString(asOfDate) ? asOfDate : cairoToday(settings.timezone);
   const periodMonth = today.slice(0, 7);
-  const salary = await salaryOnDate(db, propertyId, employeeId, today);
+  const salary = precomputed?.salaryBase !== undefined
+    ? { baseSalary: precomputed.salaryBase }
+    : await salaryOnDate(db, propertyId, employeeId, today);
   const baseSalary = roundMoney(salary.baseSalary || Number(emp.base_salary || 0));
   const divisor = Math.max(1, settings.advanceEarnedDayDivisor || 30);
   const dailyRate = roundMoney(baseSalary / divisor);
@@ -163,18 +211,19 @@ export async function advanceEligibility(
   // correctly on both backends.
   const [py, pm] = periodMonth.split('-').map(Number);
   const nextMonth = pm === 12 ? `${py + 1}-01` : `${py}-${String(pm + 1).padStart(2, '0')}`;
-  const takenRow = await db
-    .prepare(
-      `SELECT COALESCE(SUM(amount), 0) AS total FROM employee_advances
-       WHERE property_id = ? AND employee_id = ?
-         AND status IN ('PENDING_APPROVAL','APPROVED','DISBURSED','RECOVERING','SETTLED')
-         AND (earned_period_month = ?
-              OR ((earned_period_month IS NULL OR earned_period_month = '')
-                  AND COALESCE(disbursed_at, created_at) >= ?
-                  AND COALESCE(disbursed_at, created_at) < ?))`
-    )
-    .get(propertyId, employeeId, periodMonth, `${periodMonth}-01`, `${nextMonth}-01`) as { total: number };
-  const takenThisMonth = roundMoney(Number(takenRow.total || 0));
+  const takenThisMonth = precomputed?.takenThisMonth !== undefined
+    ? roundMoney(precomputed.takenThisMonth)
+    : roundMoney(Number((await db
+        .prepare(
+          `SELECT COALESCE(SUM(amount), 0) AS total FROM employee_advances
+           WHERE property_id = ? AND employee_id = ?
+             AND status IN ('PENDING_APPROVAL','APPROVED','DISBURSED','RECOVERING','SETTLED')
+             AND (earned_period_month = ?
+                  OR ((earned_period_month IS NULL OR earned_period_month = '')
+                      AND COALESCE(disbursed_at, created_at) >= ?
+                      AND COALESCE(disbursed_at, created_at) < ?))`
+        )
+        .get(propertyId, employeeId, periodMonth, `${periodMonth}-01`, `${nextMonth}-01`) as { total: number }).total || 0));
   return {
     employeeId,
     periodMonth,

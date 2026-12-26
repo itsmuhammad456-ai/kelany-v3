@@ -763,7 +763,29 @@ export async function getAvailableRooms(
   roomTypeId?: number,
   excludeStayId?: number
 ) {
-  validateDateRange(checkInDate, checkOutDate);
+  const [free] = await getAvailableRoomsForRanges(
+    db, propertyId, [{ checkInDate, checkOutDate }], roomTypeId, excludeStayId
+  );
+  return free;
+}
+
+/**
+ * Batched twin of getAvailableRooms over many date ranges (QA
+ * 2026-12-26 perf): rooms, stay candidates and channel blocks are
+ * fetched ONCE for the whole window instead of 3 statements per
+ * range (the assistant's ±14-day alternative scan paid 84). The
+ * per-range blocked-room computation is the identical effective-
+ * range test getAvailableRooms always ran.
+ */
+export async function getAvailableRoomsForRanges(
+  db: Db,
+  propertyId: number,
+  ranges: Array<{ checkInDate: string; checkOutDate: string }>,
+  roomTypeId?: number,
+  excludeStayId?: number
+) {
+  for (const r of ranges) validateDateRange(r.checkInDate, r.checkOutDate);
+  if (ranges.length === 0) return [];
   const typeFilter = roomTypeId ? 'AND r.room_type_id = ?' : '';
   const roomParams: (string | number)[] = [propertyId];
   if (roomTypeId) roomParams.push(roomTypeId);
@@ -789,16 +811,18 @@ export async function getAvailableRooms(
     )
     .all(...roomParams) as Array<{ id: number } & Record<string, unknown>>;
 
-  // The excludeStayId filter is a conditional clause, not
-  // `(? IS NULL OR s.id != ?)`: that leaves a parameter Postgres
-  // cannot type-infer ("could not determine data type of parameter
-  // $4" — the /api/dashboard crash). Same rows either way.
+  const minIn = ranges.reduce((m, r) => (r.checkInDate < m ? r.checkInDate : m), ranges[0].checkInDate);
+  const maxOut = ranges.reduce((m, r) => (r.checkOutDate > m ? r.checkOutDate : m), ranges[0].checkOutDate);
   // Candidate pre-filter, widened by one day on each side (same window
   // checkRoomOverlap uses): a neighbouring stay with a half-day can block
   // this room even when the plain dates do not overlap. The exact test
   // below uses effective ranges, so a stay with NO half-day does NOT
   // block its checkout day — back-to-back stays stay available — while
   // a stay with half_day_after still blocks its checkout day.
+  // The excludeStayId filter is a conditional clause, not
+  // `(? IS NULL OR s.id != ?)`: that leaves a parameter Postgres
+  // cannot type-infer ("could not determine data type of parameter
+  // $4" — the /api/dashboard crash). Same rows either way.
   const candidates = await db
     .prepare(
       `SELECT s.room_id, s.check_in_date, s.check_out_date,
@@ -812,8 +836,8 @@ export async function getAvailableRooms(
     )
     .all(
       propertyId,
-      addDaysISO(checkOutDate, 1),
-      addDaysISO(checkInDate, -1),
+      addDaysISO(maxOut, 1),
+      addDaysISO(minIn, -1),
       ...(excludeStayId ? [excludeStayId] : [])
     ) as Array<{
     room_id: number;
@@ -822,24 +846,31 @@ export async function getAvailableRooms(
     half_day_before: number;
     half_day_after: number;
   }>;
-  const blockedRoomIds = new Set<number>();
-  for (const c of candidates) {
-    const other = effectiveStayRange(c);
-    if (rangesOverlap(checkInDate, checkOutDate, other.effectiveIn, other.effectiveOut)) {
-      blockedRoomIds.add(c.room_id);
-    }
-  }
   // Channel blocks occupy their room for their night range, exactly like
   // a CONFIRMED stay (design §6.7).
   const channelBlocks = await db
     .prepare(
-      `SELECT room_id FROM channel_blocks
+      `SELECT room_id, start_date, end_date FROM channel_blocks
        WHERE property_id = ? AND status IN ('ACTIVE','CONFLICT')
          AND start_date < ? AND end_date > ?`
     )
-    .all(propertyId, checkOutDate, checkInDate) as Array<{ room_id: number }>;
-  for (const b of channelBlocks) blockedRoomIds.add(b.room_id);
-  return rooms.filter((r) => !blockedRoomIds.has(r.id));
+    .all(propertyId, maxOut, minIn) as Array<{ room_id: number; start_date: string; end_date: string }>;
+
+  return ranges.map(({ checkInDate, checkOutDate }) => {
+    const blockedRoomIds = new Set<number>();
+    for (const c of candidates) {
+      const other = effectiveStayRange(c);
+      if (rangesOverlap(checkInDate, checkOutDate, other.effectiveIn, other.effectiveOut)) {
+        blockedRoomIds.add(c.room_id);
+      }
+    }
+    for (const b of channelBlocks) {
+      if (String(b.start_date) < checkOutDate && String(b.end_date) > checkInDate) {
+        blockedRoomIds.add(b.room_id);
+      }
+    }
+    return rooms.filter((r) => !blockedRoomIds.has(r.id));
+  });
 }
 
 export type SuiteMode = 'NONE' | 'WHOLE' | 'ROOMS';
@@ -916,6 +947,171 @@ export async function getSuiteWithChildren(db: Db, propertyId: number, suiteId: 
  * booked child makes the whole suite unavailable, while the other
  * children stay individually bookable.
  */
+export interface SuiteAvailability {
+  available: boolean;
+  blockedRooms: string[];
+  unavailableRooms: string[];
+  children: Array<SuiteChild & { available: boolean }>;
+}
+
+/**
+ * Batched suite availability (QA 2026-12-26 perf): children, stay
+ * candidates and channel blocks for every suite in 3 grouped
+ * queries, instead of checkRoomOverlap's 3 statements per child
+ * room per suite (the assistant's alternative-date scan paid that
+ * 28 times). Semantics replicate checkRoomOverlap per child
+ * exactly: maintenance/OOS -> unavailable (checked first), else an
+ * effective-range stay overlap -> blocked, else an ACTIVE/CONFLICT
+ * channel block over the effective range -> blocked. Blocked /
+ * unavailable lists keep child order (sort_order, room_number).
+ */
+export async function getSuitesAvailabilityBatch(
+  db: Db,
+  propertyId: number,
+  suiteIds: number[],
+  checkInDate: string,
+  checkOutDate: string,
+  halfDayBefore = false,
+  halfDayAfter = false,
+  excludeStayId?: number
+): Promise<Map<number, SuiteAvailability>> {
+  const [only] = await getSuitesAvailabilityForRanges(
+    db, propertyId, suiteIds, [{ checkInDate, checkOutDate }], halfDayBefore, halfDayAfter, excludeStayId
+  );
+  return only;
+}
+
+/**
+ * Same batch over many date ranges (QA 2026-12-26 perf): children,
+ * candidates and channel blocks fetched once for the whole window;
+ * the per-range, per-child verdict is the identical test.
+ */
+export async function getSuitesAvailabilityForRanges(
+  db: Db,
+  propertyId: number,
+  suiteIds: number[],
+  ranges: Array<{ checkInDate: string; checkOutDate: string }>,
+  halfDayBefore = false,
+  halfDayAfter = false,
+  excludeStayId?: number
+): Promise<Array<Map<number, SuiteAvailability>>> {
+  const ids = [...new Set(suiteIds.map(Number).filter((n) => n > 0))];
+  const emptyFor = () => {
+    const m = new Map<number, SuiteAvailability>();
+    for (const id of ids) m.set(id, { available: false, blockedRooms: [], unavailableRooms: [], children: [] });
+    return m;
+  };
+  if (ids.length === 0 || ranges.length === 0) return ranges.map(emptyFor);
+  const childRows = await db
+    .prepare(
+      `SELECT sr.suite_id, sr.room_id, sr.sort_order, r.property_id AS room_property_id, r.room_number, r.room_type_id, r.building_id, r.floor_id,
+              r.status, COALESCE(r.bathroom_type, 'PRIVATE') AS bathroom_type,
+              COALESCE(r.base_rate_override, rt.base_rate) AS effective_rate,
+              rt.name_ar AS room_type_name_ar, rt.name_en AS room_type_name_en,
+              rt.max_adults, rt.max_children
+       FROM suite_rooms sr
+       JOIN rooms r ON r.id = sr.room_id
+       JOIN room_types rt ON rt.id = r.room_type_id
+       WHERE sr.property_id = ? AND sr.suite_id IN (${ids.map(() => '?').join(',')}) AND r.is_active = true
+       ORDER BY sr.suite_id ASC, sr.sort_order ASC, r.room_number ASC`
+    )
+    .all(propertyId, ...ids) as Array<SuiteChild & { suite_id: number; room_property_id: number }>;
+  const childrenBySuite = new Map<number, Array<SuiteChild & { suite_id: number; room_property_id: number }>>();
+  for (const c of childRows) {
+    const list = childrenBySuite.get(Number(c.suite_id)) || [];
+    list.push(c);
+    childrenBySuite.set(Number(c.suite_id), list);
+  }
+  const roomIds = [...new Set(childRows.map((c) => Number(c.room_id)))];
+  const minIn = ranges.reduce((m, r) => (r.checkInDate < m ? r.checkInDate : m), ranges[0].checkInDate);
+  const maxOut = ranges.reduce((m, r) => (r.checkOutDate > m ? r.checkOutDate : m), ranges[0].checkOutDate);
+  const windowRange = effectiveStayRange({
+    check_in_date: minIn,
+    check_out_date: maxOut,
+    half_day_before: halfDayBefore,
+    half_day_after: halfDayAfter
+  });
+  let candidates: Array<{ room_id: number; check_in_date: string; check_out_date: string; half_day_before: number; half_day_after: number }> = [];
+  let channelBlocks: Array<{ room_id: number; start_date: string; end_date: string }> = [];
+  if (roomIds.length > 0) {
+    const ph = roomIds.map(() => '?').join(',');
+    candidates = await db
+      .prepare(
+        `SELECT s.room_id, s.check_in_date, s.check_out_date,
+                COALESCE(s.half_day_before, false) AS half_day_before,
+                COALESCE(s.half_day_after, false) AS half_day_after
+         FROM stays s
+         WHERE s.property_id = ? AND s.room_id IN (${ph})
+           AND s.status NOT IN ('CANCELLED','NO_SHOW','CHECKED_OUT')
+           AND s.check_in_date < ? AND s.check_out_date > ?
+           ${excludeStayId ? 'AND s.id != ?' : ''}`
+      )
+      .all(
+        propertyId, ...roomIds,
+        addDaysISO(maxOut, 1), addDaysISO(minIn, -1),
+        ...(excludeStayId ? [excludeStayId] : [])
+      ) as typeof candidates;
+    channelBlocks = await db
+      .prepare(
+        `SELECT room_id, start_date, end_date FROM channel_blocks
+         WHERE property_id = ? AND room_id IN (${ph}) AND status IN ('ACTIVE','CONFLICT')
+           AND start_date < ? AND end_date > ?`
+      )
+      .all(propertyId, ...roomIds, windowRange.effectiveOut, windowRange.effectiveIn) as typeof channelBlocks;
+  }
+  return ranges.map(({ checkInDate, checkOutDate }) => {
+  const candidateRange = effectiveStayRange({
+    check_in_date: checkInDate,
+    check_out_date: checkOutDate,
+    half_day_before: halfDayBefore,
+    half_day_after: halfDayAfter
+  });
+  const blockedRoomIds = new Set<number>();
+  for (const c of candidates) {
+    const other = effectiveStayRange(c);
+    if (rangesOverlap(candidateRange.effectiveIn, candidateRange.effectiveOut, other.effectiveIn, other.effectiveOut)) {
+      blockedRoomIds.add(Number(c.room_id));
+    }
+  }
+  const channelBlockedRoomIds = new Set<number>();
+  for (const b of channelBlocks) {
+    if (String(b.start_date) < candidateRange.effectiveOut && String(b.end_date) > candidateRange.effectiveIn) {
+      channelBlockedRoomIds.add(Number(b.room_id));
+    }
+  }
+  const out = emptyFor();
+  for (const id of ids) {
+    const children = childrenBySuite.get(id) || [];
+    const blockedRooms: string[] = [];
+    const unavailableRooms: string[] = [];
+    const childrenWithAvailability = children.map((c) => {
+      const { suite_id: _suiteId, room_property_id: roomPropertyId, ...child } = c;
+      let available = true;
+      if (Number(roomPropertyId) !== propertyId) {
+        // checkRoomOverlap's room lookup is property-scoped: a child
+        // room from another property read as ROOM_NOT_FOUND -> blocked.
+        available = false;
+        blockedRooms.push(c.room_number);
+      } else if (c.status === 'MAINTENANCE' || c.status === 'OUT_OF_SERVICE') {
+        available = false;
+        unavailableRooms.push(c.room_number);
+      } else if (blockedRoomIds.has(Number(c.room_id)) || channelBlockedRoomIds.has(Number(c.room_id))) {
+        available = false;
+        blockedRooms.push(c.room_number);
+      }
+      return { ...child, available };
+    });
+    out.set(id, {
+      available: blockedRooms.length === 0 && unavailableRooms.length === 0 && children.length > 0,
+      blockedRooms,
+      unavailableRooms,
+      children: childrenWithAvailability
+    });
+  }
+  return out;
+  });
+}
+
 export async function getSuiteAvailability(
   db: Db,
   propertyId: number,
@@ -925,24 +1121,11 @@ export async function getSuiteAvailability(
   halfDayBefore = false,
   halfDayAfter = false,
   excludeStayId?: number
-): Promise<{ available: boolean; blockedRooms: string[]; unavailableRooms: string[]; children: Array<SuiteChild & { available: boolean }> }> {
-  const children = await getSuiteChildren(db, propertyId, suiteId);
-  const blockedRooms: string[] = [];
-  // A room in maintenance is NOT "booked" — report it separately so the
-  // caller (and the guest) is not told a free room is already taken.
-  const unavailableRooms: string[] = [];
-  const childrenWithAvailability = await Promise.all(children.map(async (c) => {
-    let available = true;
-    try {
-      await checkRoomOverlap(db, propertyId, c.room_id, checkInDate, checkOutDate, excludeStayId, halfDayBefore, halfDayAfter);
-    } catch (e) {
-      available = false;
-      if (e instanceof ReservationError && e.code === 'ROOM_UNAVAILABLE') unavailableRooms.push(c.room_number);
-      else blockedRooms.push(c.room_number);
-    }
-    return { ...c, available };
-  }));
-  return { available: blockedRooms.length === 0 && unavailableRooms.length === 0 && children.length > 0, blockedRooms, unavailableRooms, children: childrenWithAvailability };
+): Promise<SuiteAvailability> {
+  const batch = await getSuitesAvailabilityBatch(
+    db, propertyId, [suiteId], checkInDate, checkOutDate, halfDayBefore, halfDayAfter, excludeStayId
+  );
+  return batch.get(suiteId)!;
 }
 
 export async function checkSuiteOverlap(
@@ -1079,6 +1262,32 @@ export interface SuitePricing {
 }
 
 /**
+ * Shared pricing inputs (QA 2026-12-26 perf): tax policy + seasonal
+ * rules are property/range-level, yet calculateStayPricing re-read
+ * them for every room (4 statements/room in the assistant's free-
+ * rooms list). Callers pricing many rooms for one range load this
+ * once and pass it in; values are identical.
+ */
+export interface PricingContext {
+  taxPolicy: Awaited<ReturnType<typeof getTaxPolicy>>;
+  seasonalRules: Awaited<ReturnType<typeof listSeasonalRules>>;
+}
+
+export async function getPricingContext(
+  db: Db,
+  propertyId: number,
+  checkInDate: string,
+  checkOutDate: string
+): Promise<PricingContext> {
+  const taxPolicy = await getTaxPolicy(db, propertyId);
+  const seasonalRules = await listSeasonalRules(db, propertyId, {
+    activeOnly: true,
+    overlapping: { from: checkInDate, to: addDaysISO(checkOutDate, -1) }
+  });
+  return { taxPolicy, seasonalRules };
+}
+
+/**
  * Whole-suite pricing, computed ONCE on the suite total — this is the fix
  * for the "3,500 suite charged ~4,200/4,410" bug. Previously every child
  * stay ran calculateStayPricing on its own, so tax (14%) + service (12%)
@@ -1105,16 +1314,17 @@ export async function calculateWholeSuitePricing(
   // numbers 1:1 under a foreign label (a USD booking used to store
   // 1,800 EGP as 1,800 USD). The split math below then runs entirely in
   // the booking currency, so the parts still sum exactly.
-  currencyRate = 1
+  currencyRate = 1,
+  ctx?: PricingContext & { suite?: SuiteRow }
 ): Promise<SuitePricing> {
-  const suite = await getSuiteWithChildren(db, propertyId, suiteId);
+  const suite = ctx?.suite ?? await getSuiteWithChildren(db, propertyId, suiteId);
   if (!suite || !suite.is_active) throw new ReservationError('SUITE_NOT_FOUND', 'Suite not found or inactive', 404);
   if (suite.children.length === 0) throw new ReservationError('SUITE_EMPTY', 'السويت لا يضم أي غرف', 400);
   const nights = validateDateRange(checkInDate, checkOutDate);
   // Tax/service apply ONLY when the hotel enabled them in Settings AND
   // the booking opts in (taxExempt=false). A hotel that never charges tax
   // (tax_enabled=0) never adds it, whatever the booking says.
-  const taxPolicy = await getTaxPolicy(db, propertyId);
+  const taxPolicy = ctx?.taxPolicy ?? await getTaxPolicy(db, propertyId);
   const suiteRate = roundMoney(suite.whole_rate * currencyRate);
   const subtotal = roundMoney(suiteRate * nights);
   const taxAmount = taxExempt || !taxPolicy.taxEnabled ? 0 : roundMoney((subtotal * taxPolicy.taxRate) / 100);
@@ -1153,7 +1363,8 @@ export async function calculateStayPricing(
   // rate is in base currency and is converted; an explicit nightly-rate
   // override is NOT converted — it is typed by the user in the booking
   // currency (what the wizard shows). See calculateWholeSuitePricing.
-  currencyRate = 1
+  currencyRate = 1,
+  ctx?: PricingContext & { roomRow?: { base_rate_override: number | null; room_type_id: number; base_rate: number } }
 ) {
   const nights = validateDateRange(checkInDate, checkOutDate);
   if (nightlyRateOverride !== undefined && nightlyRateOverride !== null) {
@@ -1161,9 +1372,9 @@ export async function calculateStayPricing(
   }
   // Settings-driven tax: the hotel-level toggles are the master switch;
   // the per-booking opt-in (taxExempt) is the second gate.
-  const taxPolicy = await getTaxPolicy(db, propertyId);
+  const taxPolicy = ctx?.taxPolicy ?? await getTaxPolicy(db, propertyId);
 
-  const roomRow = await db
+  const roomRow = ctx?.roomRow ?? await db
     .prepare(
       `SELECT r.base_rate_override, r.room_type_id, rt.base_rate
        FROM rooms r JOIN room_types rt ON rt.id = r.room_type_id
@@ -1198,7 +1409,7 @@ export async function calculateStayPricing(
   if (hasOverride) {
     seasonal = { applied: false, reason: 'OVERRIDE', nights: [], subtotal: 0, baseSubtotal: 0, adjustmentTotal: 0, appliedRules: [] };
   } else {
-    const rules = await listSeasonalRules(db, propertyId, {
+    const rules = ctx?.seasonalRules ?? await listSeasonalRules(db, propertyId, {
       activeOnly: true,
       overlapping: { from: checkInDate, to: addDaysISO(checkOutDate, -1) }
     });
@@ -1265,6 +1476,11 @@ export interface StayInput {
    * the extra_bed_price setting; 0/absent = none. */
   extraBeds?: number;
   nightlyRateOverride?: number;
+  /** Standard nightly rate quoted to the guest at entry time. When
+   * present (and no explicit override), creation refuses with
+   * PRICE_CHANGED if the current standard moved — an offline-queued
+   * booking must never silently reprice (QA 2026-12-26). */
+  quotedNightlyRate?: number;
   /** Explicit half-day amounts (reference edit model): total for the
    * stay, or per-slot (before/after checkout) amounts — per-slot wins
    * when given. Absent = derived (half the nightly rate per slot). */
@@ -1383,6 +1599,9 @@ export async function createBooking(
       }
       if (st.nightlyRateOverride !== undefined && st.nightlyRateOverride !== null) {
         assertSaneMoney(st.nightlyRateOverride, 'سعر الليلة', 1_000_000);
+      }
+      if (st.quotedNightlyRate !== undefined && st.quotedNightlyRate !== null) {
+        assertSaneMoney(st.quotedNightlyRate, 'سعر الليلة المعروض', 1_000_000);
       }
     }
     if (params.notes && params.notes.length > 2000) {
@@ -1529,6 +1748,37 @@ export async function createBooking(
   // caller explicitly opts in (taxExempt=false). Old bookings keep their
   // stored flag and amounts exactly as they were.
   const taxExempt = params.taxExempt ?? true;
+
+  // Quoted-price guard (QA 2026-12-26): the wizard stamps the
+  // standard rate it quoted; if the rate changed while the booking
+  // waited in the offline queue (or in an open tab), creation is a
+  // visible 409 conflict — never a silent reprice up or down.
+  // Explicit overrides (typed price / channel / suite split) are
+  // deliberate prices and skip the guard. Foreign-currency quotes
+  // get 1% tolerance for FX drift between quote and sync.
+  if (suiteMode !== 'WHOLE') {
+    const baseCurrency = await getBaseCurrency(db, params.propertyId);
+    const bookingCurrency = (params.currency || baseCurrency).toUpperCase();
+    for (const st of params.stays) {
+      if (st.quotedNightlyRate === undefined || st.quotedNightlyRate === null) continue;
+      if (st.nightlyRateOverride !== undefined && st.nightlyRateOverride !== null) continue;
+      if (st.channelId || params.channelId) continue;
+      const current = await calculateStayPricing(
+        db, params.propertyId, st.roomId, st.ratePlanId ?? params.ratePlanId ?? null,
+        st.checkInDate, st.checkOutDate, undefined, taxExempt, params.fxRate ?? 1
+      );
+      const quoted = roundMoney(st.quotedNightlyRate);
+      const tolerance = bookingCurrency === baseCurrency.toUpperCase()
+        ? 0.01 : Math.max(0.01, roundMoney(quoted * 0.01));
+      if (Math.abs(current.nightlyRate - quoted) > tolerance) {
+        throw new ReservationError(
+          'PRICE_CHANGED',
+          `سعر الليلة تغيّر من وقت ما اتعرض على النزيل: كان ${quoted} ${bookingCurrency} وبقى ${current.nightlyRate} ${bookingCurrency} — لم يُنشأ الحجز بالسعر الجديد من وراك. راجع السعر مع النزيل وأعد إنشاء الحجز بالسعر الحالي أو بخصم معتمد`,
+          409
+        );
+      }
+    }
+  }
 
   const bookingNumber = await nextSequenceNumber(db, 'bookings', 'booking_number', 'BK', params.propertyId);
   // Channel identity: a booking with a channel defaults to the channel's
@@ -4265,7 +4515,7 @@ export async function cancelStay(
         409
       );
     }
-    if (commissionTreatment === 'CHARGED_PARTIAL' && !(Number(commissionAmount) > 0)) {
+    if (commissionTreatment === 'CHARGED_PARTIAL' && parseStrictMoney(commissionAmount) === null) {
       throw new ReservationError('COMMISSION_AMOUNT_REQUIRED', 'اكتب مبلغ العمولة الجزئية أولاً', 400);
     }
   }
@@ -4319,7 +4569,7 @@ export async function cancelStay(
   ).run(propertyId, stay.id);
   if (isChannelCollected && commissionTreatment) {
     const cancelCommission = commissionTreatment === 'CHARGED_PARTIAL'
-      ? roundMoney(Number(commissionAmount))
+      ? (parseStrictMoney(commissionAmount) as number)
       : commissionTreatment === 'CHARGED'
         ? roundMoney((cancellationFee * (stay.channel_commission_rate > 0 ? stay.channel_commission_rate : ((await getChannelById(db, propertyId, stay.channel_id!))?.commission_rate ?? 0))) / 100)
         : 0;
@@ -5773,7 +6023,12 @@ export async function getBookingFinancialSummary(db: Db, bookingId: number) {
 
 export type BookingFinancialSummary = Awaited<ReturnType<typeof getBookingFinancialSummary>>;
 
-function chunkIds(ids: number[], size = 900): number[][] {
+// QA 2026-12-26 (perf): 4,000-id chunks (was 900) — a 9k-booking
+// summaries call drops from 10 chunk rounds (~90 statements) to 3.
+// Bind params stay far below Postgres (65,535) and SQLite (32,766)
+// limits: the widest query binds the id list once plus a few
+// rate-case params per distinct currency.
+function chunkIds(ids: number[], size = 4000): number[][] {
   const uniq = [...new Set(ids.map(Number).filter((n) => Number.isFinite(n) && n > 0))];
   const out: number[][] = [];
   for (let i = 0; i < uniq.length; i += size) out.push(uniq.slice(i, i + size));

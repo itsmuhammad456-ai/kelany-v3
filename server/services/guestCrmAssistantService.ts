@@ -1,4 +1,5 @@
 import type { Db } from '../db/database.ts';
+import { escapeLike } from '../../src/lib/guestSearch.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { getBaseCurrency, storedRateOrNull } from './fxService.ts';
 import { getBookingFinancialSummary } from './reservationService.ts';
@@ -151,7 +152,7 @@ export async function findGuestCandidates(db: Db, pid: number, query: string, se
   // stored names are raw — a guest called «نهى» would never match
   // «نهي» with a plain LIKE. Normalise both sides in SQL so a
   // normalised query matches the raw stored name (and vice versa).
-  const like = `%${normName(query)}%`;
+  const like = `%${escapeLike(normName(query))}%`;
   const normExpr = (col: string) =>
     `REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(${col}, 'ى', 'ي'), 'ة', 'ه'), 'أ', 'ا'), 'إ', 'ا'), 'آ', 'ا')`;
   const scope = seeAll
@@ -169,7 +170,7 @@ export async function findGuestCandidates(db: Db, pid: number, query: string, se
     .prepare(
       `SELECT id, guest_code, full_name, full_name_ar, phone FROM guests g
        WHERE property_id = ? AND merged_into_guest_id IS NULL
-         AND (lower(${normExpr('full_name')}) LIKE lower(?) OR lower(${normExpr('full_name_ar')}) LIKE lower(?) OR phone LIKE ?)
+         AND (lower(${normExpr('full_name')}) LIKE lower(?) ESCAPE '\\' OR lower(${normExpr('full_name_ar')}) LIKE lower(?) ESCAPE '\\' OR phone LIKE ? ESCAPE '\\')
          ${scope}
        ORDER BY id ASC LIMIT 5`
     )

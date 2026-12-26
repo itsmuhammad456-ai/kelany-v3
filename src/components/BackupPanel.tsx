@@ -90,6 +90,7 @@ export const BackupPanel: React.FC<{ lang: Lang }> = ({ lang }) => {
   const [form, setForm] = useState<BackupSettings>({ autoEnabled: true, retentionCount: 14, dailyHourCairo: 3 });
   const [restoreTarget, setRestoreTarget] = useState<BackupRow | null>(null);
   const [confirmText, setConfirmText] = useState('');
+  const [ackOverwrite, setAckOverwrite] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<BackupRow | null>(null);
 
   const load = useCallback(async (p: number) => {
@@ -180,10 +181,11 @@ export const BackupPanel: React.FC<{ lang: Lang }> = ({ lang }) => {
     act('restore', async () => {
       const r = await apiFetch<{ message: string }>(`/api/admin/backups/${target.id}/restore`, {
         method: 'POST',
-        body: JSON.stringify({ confirmText })
+        body: JSON.stringify({ confirmText, acknowledgeOverwrite: ackOverwrite })
       });
       setRestoreTarget(null);
       setConfirmText('');
+      setAckOverwrite(false);
       return r.message;
     });
   };
@@ -301,6 +303,7 @@ export const BackupPanel: React.FC<{ lang: Lang }> = ({ lang }) => {
                     onClick={() => {
                       setRestoreTarget(b);
                       setConfirmText('');
+                      setAckOverwrite(false);
                     }}
                     className="btn-secondary !py-1 !px-2.5 !text-xs flex items-center gap-1 !text-rose-600"
                   >
@@ -367,13 +370,21 @@ export const BackupPanel: React.FC<{ lang: Lang }> = ({ lang }) => {
               ستُستبدل بيانات الفندق الحالية كلها بنسخة <b>#{restoreTarget.id}</b> بتاريخ {fmtCairo(restoreTarget.createdAt)} ({restoreTarget.tableCount} جدول، {restoreTarget.rowCount.toLocaleString('en-US')} صف).
               قبلها تلقائيًا: تجربة استعادة على نسخة اختبار، ثم نسخة أمان من البيانات الحالية تقدر ترجع لها. بعد الاستعادة سيُسجَّل خروج كل المستخدمين.
             </p>
+            {Date.now() - new Date(restoreTarget.createdAt.includes('T') ? restoreTarget.createdAt : restoreTarget.createdAt.replace(' ', 'T') + 'Z').getTime() > 24 * 60 * 60 * 1000 && (
+              <label className="flex items-start gap-2 p-3 rounded-lg bg-rose-50 dark:bg-rose-900/30 text-rose-700 dark:text-rose-300 cursor-pointer">
+                <input type="checkbox" checked={ackOverwrite} onChange={(e) => setAckOverwrite(e.target.checked)} className="mt-0.5 w-4 h-4 accent-rose-600" />
+                <span className="text-xs font-semibold">
+                  هذه النسخة أقدم من يوم والبيانات الحية أحدث منها — أفهم أن الاستعادة ستستبدل البيانات الحالية كلها وسيضيع ما أُدخل بعد تاريخ النسخة (مع حفظ نسخة أمان قبلها).
+                </span>
+              </label>
+            )}
             <label className="block text-xs">
               <span className="block font-semibold mb-1">للتأكيد اكتب كلمة «استعادة»</span>
               <input value={confirmText} onChange={(e) => setConfirmText(e.target.value)} className={inputCls} placeholder="استعادة" />
             </label>
             <div className="flex gap-2 justify-end">
               <button onClick={() => setRestoreTarget(null)} className="btn-secondary !text-xs">إلغاء</button>
-              <button onClick={doRestore} disabled={busy === 'restore' || confirmText.trim() !== 'استعادة'} className="btn-primary !text-xs !bg-rose-600 disabled:opacity-40">
+              <button onClick={doRestore} disabled={busy === 'restore' || confirmText.trim() !== 'استعادة' || (Date.now() - new Date(restoreTarget.createdAt.includes('T') ? restoreTarget.createdAt : restoreTarget.createdAt.replace(' ', 'T') + 'Z').getTime() > 24 * 60 * 60 * 1000 && !ackOverwrite)} className="btn-primary !text-xs !bg-rose-600 disabled:opacity-40">
                 {busy === 'restore' ? 'جاري الاستعادة…' : 'تنفيذ الاستعادة'}
               </button>
             </div>

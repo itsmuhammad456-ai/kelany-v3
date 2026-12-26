@@ -1,4 +1,4 @@
-import { formatDateISO, roundMoney } from '../utils/crypto.ts';
+import { formatDateISO, parseStrictMoney, roundMoney } from '../utils/crypto.ts';
 import type { Db } from '../db/database.ts';
 import { type AuthUser, writeArabicAuditLog, writeAuditLog } from '../middleware/auth.ts';
 import { AccountingError } from './accountingService.ts';
@@ -368,26 +368,56 @@ export function cairoWallTimeToUtc(dateStr: string, hhmm: string, timeZone: stri
   const [y, mo, d] = dateStr.split('-').map(Number);
   const mins = timeToMinutes(hhmm);
   const guess = Date.UTC(y, mo - 1, d, Math.floor(mins / 60), mins % 60, 0);
-  // What wall time does the guess read as in Cairo? Shift by the gap.
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: validTimezone(timeZone), year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', hour12: false
-  }).formatToParts(new Date(guess));
-  const get = (k: string) => Number(parts.find((x) => x.type === k)?.value || 0);
-  const readAsUtc = Date.UTC(get('year'), get('month') - 1, get('day'), get('hour') % 24, get('minute'), 0);
-  return new Date(guess - (readAsUtc - guess));
+  const tz = validTimezone(timeZone);
+  // Offset (wall - UTC) in force at an instant, derived from Intl.
+  const offsetAt = (ms: number): number => {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', hour12: false
+    }).formatToParts(new Date(ms));
+    const get = (k: string) => Number(parts.find((x) => x.type === k)?.value || 0);
+    return Date.UTC(get('year'), get('month') - 1, get('day'), get('hour') % 24, get('minute'), 0) - ms;
+  };
+  // Two passes (QA 2026-12-26): one pass used the offset in force at
+  // the UTC guess, which on Egypt's spring-forward day (last Friday
+  // of April, 00:00 -> 01:00) sent 00:30 back to 23:30 the PREVIOUS
+  // day. The second pass re-derives the offset at the candidate.
+  // A wall time inside the skipped hour never occurs: it snaps
+  // forward by the gap (00:30 -> 01:30), never into yesterday. An
+  // ambiguous fall-back wall time resolves to its second occurrence.
+  const first = guess - offsetAt(guess);
+  const second = guess - offsetAt(first);
+  if (second + offsetAt(second) === guess) return new Date(second);
+  return new Date(Math.max(first, second));
 }
 
-/** Parse a timestamp; a naive 'YYYY-MM-DDTHH:MM' means Cairo wall time. */
+/**
+ * Parse a timestamp; a naive 'YYYY-MM-DDTHH:MM' means Cairo wall time.
+ * Strict (QA 2026-12-26): JS Date rolls impossible dates over
+ * (2027-02-29T08:00Z -> Mar 1, 2026-04-31 -> May 1), so a punch or
+ * correction stamped with a non-existent day silently became
+ * attendance on a different day. Impossible date/time -> Invalid Date.
+ */
 export function parseCairoTimestamp(value: string, timeZone: string = DEFAULT_TIMEZONE): Date {
   const s = String(value || '').trim();
-  const naive = s.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})(?::(\d{2}))?$/);
+  const naive = s.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?$/);
   if (naive) {
-    const d = cairoWallTimeToUtc(naive[1], naive[2], timeZone);
-    if (naive[3]) d.setUTCSeconds(Number(naive[3]));
+    if (!isValidDateString(naive[1]) || Number(naive[2]) > 23 || Number(naive[3]) > 59 || Number(naive[4] || 0) > 59) {
+      return new Date(NaN);
+    }
+    const d = cairoWallTimeToUtc(naive[1], `${naive[2]}:${naive[3]}`, timeZone);
+    if (naive[4]) d.setUTCSeconds(Number(naive[4]));
     return d;
   }
-  return new Date(s);
+  const zoned = s.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,6})?)?(Z|[+-]\d{2}:?\d{2})$/i);
+  if (zoned) {
+    if (!isValidDateString(zoned[1]) || Number(zoned[2]) > 23 || Number(zoned[3]) > 59 || Number(zoned[4] || 0) > 59) {
+      return new Date(NaN);
+    }
+    return new Date(s);
+  }
+  // Anything else (date-only, free text) is not a punch/correction time.
+  return new Date(NaN);
 }
 
 export function isValidPeriodMonth(v: string): boolean {
@@ -403,11 +433,36 @@ export function isValidDateString(v: unknown): boolean {
   return d.getUTCFullYear() === +m[1] && d.getUTCMonth() === +m[2] - 1 && d.getUTCDate() === +m[3];
 }
 
+/**
+ * Half-open UTC window [startSql, endSql) covering one Cairo calendar
+ * day (or a span of days), in the house 'YYYY-MM-DD HH:MM:SS' UTC
+ * text format that compares correctly on SQLite (stored text) and
+ * Postgres (timestamptz under a UTC session). QA 2026-12-26: night
+ * audit / reports filtered `date(created_at) = ?`, i.e. the UTC day —
+ * a payment at 00:30 Cairo on Jan 1 landed in the Dec 31 close and
+ * Dec 31 00:30 Cairo vanished into Dec 30. Business days are Cairo.
+ */
+export function cairoDayWindowUtc(
+  startDate: string,
+  endDate: string,
+  timeZone: string = DEFAULT_TIMEZONE
+): { startSql: string; endSql: string } {
+  const sql = (d: Date) => d.toISOString().slice(0, 19).replace('T', ' ');
+  const end = new Date(`${endDate}T00:00:00Z`);
+  end.setUTCDate(end.getUTCDate() + 1);
+  return {
+    startSql: sql(cairoWallTimeToUtc(startDate, '00:00', timeZone)),
+    endSql: sql(cairoWallTimeToUtc(end.toISOString().slice(0, 10), '00:00', timeZone))
+  };
+}
+
 // ---------- vouchers ----------
 
 /** Sequential per property per year, MAX+1 (same pattern as expenses EXP-). */
 export async function nextHrVoucher(db: Db, propertyId: number, table: string, column: string, prefix: string): Promise<string> {
-  const year = new Date().getFullYear();
+  // Voucher year is the Cairo year: Jan 1 00:30 Cairo is still Dec 31
+  // in UTC, and the sequence must roll with the hotel's calendar.
+  const year = Number(cairoToday().slice(0, 4));
   const like = `${prefix}-${year}-%`;
   // Was MAX(CAST(substr(col, length(col)-3) AS INTEGER)): the last 4
   // chars hold the sequence, so read the values and take the max in JS.
@@ -499,8 +554,9 @@ export function parseAllowances(json: string | null | undefined): Array<{ key: s
     const arr = JSON.parse(json || '[]') as Array<{ key?: string; label_ar?: string; amount?: number }>;
     if (!Array.isArray(arr)) return [];
     return arr
-      .filter((a) => a && Number(a.amount) > 0)
-      .map((a) => ({ key: String(a.key || ''), label_ar: String(a.label_ar || ''), amount: roundMoney(Number(a.amount)) }));
+      .map((a) => ({ a, amount: a ? parseStrictMoney(a.amount) : null }))
+      .filter((x) => x.amount !== null)
+      .map((x) => ({ key: String(x.a.key || ''), label_ar: String(x.a.label_ar || ''), amount: x.amount as number }));
   } catch {
     return [];
   }
@@ -561,7 +617,7 @@ export async function createEmployee(
     jobTitle: string;
     phone?: string;
     hireDate?: string;
-    baseSalary: number;
+    baseSalary: unknown;
     shiftName?: string;
     nationalId?: string;
     allowances?: Array<{ key: string; label_ar: string; amount: number }>;
@@ -575,8 +631,9 @@ export async function createEmployee(
   const code = String(input.employeeCode || '').trim();
   const name = String(input.fullName || '').trim();
   if (!code || !name) throw hrError('VALIDATION_ERROR', 'كود الموظف والاسم الكامل مطلوبان');
-  if (!Number.isFinite(Number(input.baseSalary)) || Number(input.baseSalary) < 0) {
-    throw hrError('VALIDATION_ERROR', 'الراتب الأساسي يجب أن يكون رقمًا ≥ 0');
+  const baseSalary = parseStrictMoney(input.baseSalary, { allowZero: true });
+  if (baseSalary === null) {
+    throw hrError('VALIDATION_ERROR', 'الراتب الأساسي يجب أن يكون رقمًا عاديًا صفرًا أو أكبر وبالقرش بالضبط');
   }
   const dup = await db
     .prepare('SELECT id FROM employees WHERE property_id = ? AND employee_code = ?')
@@ -593,7 +650,15 @@ export async function createEmployee(
   if (input.hireDate !== undefined && input.hireDate !== null && input.hireDate !== '' && !isValidDateString(input.hireDate)) {
     throw hrError('VALIDATION_ERROR', 'تاريخ التعيين غير صحيح — اختر تاريخًا حقيقيًا بصيغة سنة-شهر-يوم');
   }
-  const hireDate = input.hireDate || formatDateISO();
+  // Effective-from dates drive salary/schedule history lookups by
+  // string comparison: an impossible date (2027-02-29) stored there
+  // silently shifts which salary a payroll month picks (QA 2026-12-26).
+  for (const eff of [input.salaryEffectiveFrom, input.scheduleEffectiveFrom]) {
+    if (eff !== undefined && eff !== null && eff !== '' && !isValidDateString(eff)) {
+      throw hrError('VALIDATION_ERROR', 'تاريخ سريان الراتب/الوردية غير صحيح — اختر تاريخًا حقيقيًا بصيغة سنة-شهر-يوم');
+    }
+  }
+  const hireDate = input.hireDate || cairoToday();
   const sched = normalizeSchedule(input, undefined, await getHrSettings(db, propertyId));
   const res = await db
     .prepare(
@@ -602,7 +667,7 @@ export async function createEmployee(
     )
     .run(
       propertyId, code, userId, name, String(input.department || ''), String(input.jobTitle || ''),
-      String(input.phone || ''), hireDate, roundMoney(Number(input.baseSalary)), sched.shiftName,
+      String(input.phone || ''), hireDate, baseSalary, sched.shiftName,
       String(input.nationalId || ''), JSON.stringify(allowances),
       input.salaryEffectiveFrom || hireDate,
       input.defaultContainerId ? Number(input.defaultContainerId) : null,
@@ -614,10 +679,10 @@ export async function createEmployee(
   await db.prepare(
     `INSERT INTO employee_salary_history (property_id, employee_id, base_salary, allowances_json, effective_from, changed_by, reason)
      VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run(propertyId, id, roundMoney(Number(input.baseSalary)), JSON.stringify(allowances), input.salaryEffectiveFrom || hireDate, actor.id, 'تعيين — الراتب الابتدائي');
+  ).run(propertyId, id, baseSalary, JSON.stringify(allowances), input.salaryEffectiveFrom || hireDate, actor.id, 'تعيين — الراتب الابتدائي');
   await writeAuditLog(db, {
     propertyId, userId: actor.id, username: actor.username, action: 'EMPLOYEE_CREATED',
-    entityType: 'EMPLOYEE', entityId: id, after: { employeeCode: code, fullName: name, baseSalary: Number(input.baseSalary) }
+    entityType: 'EMPLOYEE', entityId: id, after: { employeeCode: code, fullName: name, baseSalary }
   });
   broadcastEvent(propertyId, 'EMPLOYEE_CREATED', { employeeId: id });
   return await getEmployeeOrThrow(db, propertyId, id);
@@ -633,7 +698,7 @@ export async function updateEmployee(
     jobTitle?: string;
     phone?: string;
     hireDate?: string;
-    baseSalary?: number;
+    baseSalary?: unknown;
     shiftName?: string;
     nationalId?: string;
     allowances?: Array<{ key: string; label_ar: string; amount: number }>;
@@ -649,6 +714,11 @@ export async function updateEmployee(
   if (input.hireDate !== undefined && !isValidDateString(input.hireDate)) {
     throw hrError('VALIDATION_ERROR', 'تاريخ التعيين غير صحيح — لا يمكن مسحه أو كتابة تاريخ غير حقيقي');
   }
+  for (const eff of [input.salaryEffectiveFrom, input.scheduleEffectiveFrom]) {
+    if (eff !== undefined && eff !== null && eff !== '' && !isValidDateString(eff)) {
+      throw hrError('VALIDATION_ERROR', 'تاريخ سريان الراتب/الوردية غير صحيح — اختر تاريخًا حقيقيًا بصيغة سنة-شهر-يوم');
+    }
+  }
   if (input.userId !== undefined) {
     const userId = input.userId === null ? null : Number(input.userId);
     await assertUserLinkFree(db, propertyId, userId, employeeId);
@@ -656,12 +726,12 @@ export async function updateEmployee(
   if (input.devicePersonId !== undefined) {
     await assertDevicePersonFree(db, propertyId, String(input.devicePersonId || '').trim(), employeeId);
   }
-  const nextBase = input.baseSalary !== undefined ? roundMoney(Number(input.baseSalary)) : before.base_salary;
-  if (!Number.isFinite(nextBase) || nextBase < 0) throw hrError('VALIDATION_ERROR', 'الراتب الأساسي يجب أن يكون رقمًا ≥ 0');
+  const nextBase = input.baseSalary !== undefined ? parseStrictMoney(input.baseSalary, { allowZero: true }) : before.base_salary;
+  if (nextBase === null || !Number.isFinite(nextBase) || nextBase < 0) throw hrError('VALIDATION_ERROR', 'الراتب الأساسي يجب أن يكون رقمًا عاديًا صفرًا أو أكبر وبالقرش بالضبط');
   const nextAllowancesJson =
     input.allowances !== undefined ? JSON.stringify(parseAllowances(JSON.stringify(input.allowances))) : before.allowances_json;
   const salaryChanged = nextBase !== before.base_salary || nextAllowancesJson !== before.allowances_json;
-  const effectiveFrom = input.salaryEffectiveFrom || input.hireDate || formatDateISO();
+  const effectiveFrom = input.salaryEffectiveFrom || input.hireDate || cairoToday();
   const sched = normalizeSchedule(input, before);
   const scheduleChanged =
     sched.shiftName !== before.shift_name || sched.leavePolicy !== (before.leave_policy || 'WEEKLY') ||
@@ -696,7 +766,7 @@ export async function updateEmployee(
     employeeId, propertyId
   );
   if (scheduleChanged) {
-    await recordScheduleHistory(db, propertyId, employeeId, sched, input.scheduleEffectiveFrom || formatDateISO(), actor.id);
+    await recordScheduleHistory(db, propertyId, employeeId, sched, input.scheduleEffectiveFrom || cairoToday(), actor.id);
   }
   if (salaryChanged) {
     // A mid-month raise never rewrites past runs: the run uses the
@@ -785,8 +855,66 @@ export async function salaryOnDate(
     )
     .get(propertyId, employeeId, onDate) as { base_salary: number; allowances_json: string } | undefined;
   if (row) return { baseSalary: roundMoney(Number(row.base_salary)), allowancesJson: row.allowances_json };
+  // No row effective yet on that date: the employee was hired after
+  // it (mid-month hire, payroll asks for the 1st). The earliest
+  // history row is his hire salary — falling back to the CURRENT
+  // salary paid a December run at a January raise (QA 2026-12-26:
+  // hired Dec 28 at 3000, raised Jan 15 to 4000, Dec run read 4000).
+  const earliest = await db
+    .prepare(
+      `SELECT base_salary, allowances_json FROM employee_salary_history
+       WHERE property_id = ? AND employee_id = ?
+       ORDER BY effective_from ASC, id ASC LIMIT 1`
+    )
+    .get(propertyId, employeeId) as { base_salary: number; allowances_json: string } | undefined;
+  if (earliest) return { baseSalary: roundMoney(Number(earliest.base_salary)), allowancesJson: earliest.allowances_json };
   const emp = await getEmployeeOrThrow(db, propertyId, employeeId);
   return { baseSalary: roundMoney(Number(emp.base_salary)), allowancesJson: emp.allowances_json || '[]' };
+}
+
+/**
+ * Batched twin of salaryOnDate (QA 2026-12-26 perf): one grouped
+ * history query for the whole team instead of 1-2 per employee
+ * inside payroll. `employees` supplies the fallback base salary /
+ * allowances exactly as salaryOnDate's employee lookup does.
+ */
+export async function salaryOnDateBatch(
+  db: Db,
+  propertyId: number,
+  employees: Array<{ id: number; base_salary?: number; allowances_json?: string }>,
+  onDate: string
+): Promise<Map<number, { baseSalary: number; allowancesJson: string }>> {
+  const out = new Map<number, { baseSalary: number; allowancesJson: string }>();
+  if (employees.length === 0) return out;
+  const ids = employees.map((e) => Number(e.id));
+  const rows = await db
+    .prepare(
+      `SELECT employee_id, base_salary, allowances_json, effective_from, id
+       FROM employee_salary_history
+       WHERE property_id = ? AND employee_id IN (${ids.map(() => '?').join(',')})
+       ORDER BY employee_id ASC, effective_from DESC, id DESC`
+    )
+    .all(propertyId, ...ids) as Array<{ employee_id: number; base_salary: number; allowances_json: string; effective_from: string }>;
+  const firstByEmp = new Map<number, { base_salary: number; allowances_json: string }>();
+  const earliestByEmp = new Map<number, { base_salary: number; allowances_json: string }>();
+  for (const r of rows) {
+    // Rows are newest-first: the last one seen per employee is the
+    // earliest history row — the hire salary salaryOnDate falls back
+    // to when none is effective yet (mid-month hire; QA 2026-12-26
+    // time fix — the current salary would pay December at a January
+    // raise).
+    earliestByEmp.set(Number(r.employee_id), r);
+    if (String(r.effective_from) <= onDate && !firstByEmp.has(Number(r.employee_id))) {
+      firstByEmp.set(Number(r.employee_id), r);
+    }
+  }
+  for (const emp of employees) {
+    const row = firstByEmp.get(Number(emp.id)) || earliestByEmp.get(Number(emp.id));
+    out.set(Number(emp.id), row
+      ? { baseSalary: roundMoney(Number(row.base_salary)), allowancesJson: row.allowances_json }
+      : { baseSalary: roundMoney(Number(emp.base_salary)), allowancesJson: emp.allowances_json || '[]' });
+  }
+  return out;
 }
 
 // ---------- staff buffet balance (COMPUTED, never stored — §1.6) ----------
@@ -810,6 +938,37 @@ export async function staffBuffetBalance(db: Db, propertyId: number, employeeId:
   const total = roundMoney(Number(tot.t || 0));
   const paidAmt = roundMoney(Number(paid.p || 0));
   return { total, paid: paidAmt, remaining: roundMoney(total - paidAmt) };
+}
+
+/** Batched twin of staffBuffetBalance (QA 2026-12-26 perf): two
+ *  grouped queries for the whole team. Identical figures. */
+export async function staffBuffetBalances(
+  db: Db,
+  propertyId: number,
+  employeeIds: number[]
+): Promise<Map<number, { total: number; paid: number; remaining: number }>> {
+  const out = new Map<number, { total: number; paid: number; remaining: number }>();
+  const ids = [...new Set(employeeIds.map(Number).filter((n) => n > 0))];
+  for (const id of ids) out.set(id, { total: 0, paid: 0, remaining: 0 });
+  if (ids.length === 0) return out;
+  const ph = ids.map(() => '?').join(',');
+  const totRows = await db
+    .prepare(
+      `SELECT staff_employee_id AS employee_id, COALESCE(SUM(total_amount), 0) AS t FROM pos_orders
+       WHERE property_id = ? AND buyer_type = 'STAFF' AND staff_employee_id IN (${ph}) AND payment_status = 'CHARGED_TO_ROOM'
+       GROUP BY staff_employee_id`
+    )
+    .all(propertyId, ...ids) as Array<{ employee_id: number; t: number }>;
+  const paidRows = await db
+    .prepare(
+      `SELECT employee_id, COALESCE(SUM(amount), 0) AS p FROM staff_buffet_payments
+       WHERE property_id = ? AND employee_id IN (${ph}) GROUP BY employee_id`
+    )
+    .all(propertyId, ...ids) as Array<{ employee_id: number; p: number }>;
+  for (const r of totRows) out.get(Number(r.employee_id))!.total = roundMoney(Number(r.t || 0));
+  for (const r of paidRows) out.get(Number(r.employee_id))!.paid = roundMoney(Number(r.p || 0));
+  for (const v of out.values()) v.remaining = roundMoney(v.total - v.paid);
+  return out;
 }
 
 export async function pointsTotal(db: Db, propertyId: number, employeeId: number, periodMonth?: string): Promise<number> {

@@ -1,4 +1,4 @@
-import { formatDateISO, roundMoney, toMinorUnits } from '../utils/crypto.ts';
+import { formatDateISO, parseStrictDecimal, parseStrictMoney, roundMoney, toMinorUnits } from '../utils/crypto.ts';
 import type { Db } from '../db/database.ts';
 import { type AuthUser, writeArabicAuditLog } from '../middleware/auth.ts';
 import {
@@ -170,12 +170,13 @@ export async function getActiveSharesSum(db: Db, propertyId: number): Promise<nu
 
 export async function createPartner(
   db: Db,
-  params: { propertyId: number; user: AuthUser; nameAr: string; nameEn?: string; sharePercent: number; linkedUserId?: number | null }
+  params: { propertyId: number; user: AuthUser; nameAr: string; nameEn?: string; sharePercent: unknown; linkedUserId?: number | null }
 ): Promise<PartnerRow> {
   const nameAr = String(params.nameAr || '').trim();
   if (!nameAr) throw pdError('VALIDATION_ERROR', 'اسم الشريك مطلوب', 400);
-  const share = roundMoney(Number(params.sharePercent || 0));
-  if (!(share > 0) || share > 100) throw pdError('VALIDATION_ERROR', 'نسبة الشريك يجب أن تكون أكبر من صفر وألا تتجاوز 100٪', 400);
+  const shareRaw = parseStrictDecimal(params.sharePercent, { max: 100 });
+  if (shareRaw === null) throw pdError('VALIDATION_ERROR', 'نسبة الشريك يجب أن تكون رقمًا عاديًا أكبر من صفر وألا تتجاوز 100٪', 400);
+  const share = roundMoney(shareRaw);
   if (params.linkedUserId) {
     const u = await db.prepare('SELECT id FROM users WHERE id = ? AND property_id = ?').get(params.linkedUserId, params.propertyId) as { id: number } | undefined;
     if (!u) throw pdError('USER_NOT_FOUND', 'حساب الدخول المرتبط غير موجود', 404);
@@ -213,7 +214,7 @@ export async function updatePartner(
     partnerId: number;
     nameAr?: string;
     nameEn?: string;
-    sharePercent?: number;
+    sharePercent?: unknown;
     isActive?: number;
     reason?: string;
   }
@@ -236,8 +237,9 @@ export async function updatePartner(
     values.push(params.isActive ? true : false);
   }
   if (params.sharePercent !== undefined) {
-    const share = roundMoney(Number(params.sharePercent || 0));
-    if (!(share > 0) || share > 100) throw pdError('VALIDATION_ERROR', 'نسبة الشريك يجب أن تكون أكبر من صفر وألا تتجاوز 100٪', 400);
+    const shareRaw = parseStrictDecimal(params.sharePercent, { max: 100 });
+    if (shareRaw === null) throw pdError('VALIDATION_ERROR', 'نسبة الشريك يجب أن تكون رقمًا عاديًا أكبر من صفر وألا تتجاوز 100٪', 400);
+    const share = roundMoney(shareRaw);
     if (Math.abs(share - partner.share_percent) > 0.0001) {
       // A share change is history + audit, never a silent edit: a
       // distribution already computed from the old share keeps its
@@ -844,11 +846,11 @@ export async function listWithdrawals(db: Db, propertyId: number, partnerId?: nu
 
 export async function createPartnerWithdrawal(
   db: Db,
-  params: { propertyId: number; user: AuthUser; partnerId: number; amount: number; containerId: number; notes?: string }
+  params: { propertyId: number; user: AuthUser; partnerId: number; amount: unknown; containerId: number; notes?: string }
 ): Promise<WithdrawalRow> {
   const partner = await getPartnerOrThrow(db, params.propertyId, params.partnerId);
-  const amount = roundMoney(Number(params.amount || 0));
-  if (!(amount > 0)) throw pdError('INVALID_AMOUNT', 'مبلغ السحب يجب أن يكون أكبر من صفر', 400);
+  const amount = parseStrictMoney(params.amount);
+  if (amount === null) throw pdError('INVALID_AMOUNT', 'مبلغ السحب يجب أن يكون رقمًا عاديًا أكبر من صفر وبالقرش بالضبط', 400);
   const container = await getContainerOrThrow(db, params.propertyId, params.containerId);
   // Base currency only (advance / guest-credit pattern): a withdrawal
   // in another currency would need a stored FX rate + a gain/loss

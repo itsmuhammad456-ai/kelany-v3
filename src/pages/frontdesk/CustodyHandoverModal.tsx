@@ -105,6 +105,7 @@ export const CustodyHandoverModal: React.FC<CustodyHandoverModalProps> = ({
     try {
       await apiFetch(`/api/shifts/${shiftId}/handovers`, {
         method: 'POST',
+        idempotent: true,
         body: JSON.stringify({
           toUserId: Number(toUserId),
           containerId: Number(containerId),

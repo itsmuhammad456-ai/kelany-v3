@@ -4,8 +4,12 @@ import {
   calculateWholeSuitePricing,
   checkRoomOverlap,
   getAvailableRooms,
-  getSuiteAvailability,
-  getSuiteWithChildren
+  getAvailableRoomsForRanges,
+  getPricingContext,
+  getSuitesAvailabilityBatch,
+  getSuitesAvailabilityForRanges,
+  type SuiteChild,
+  type SuiteRow
 } from './reservationService.ts';
 import { getBaseCurrency } from './fxService.ts';
 import { roomPhotoUrls } from './roomPhotosAssistantService.ts';
@@ -309,32 +313,47 @@ function unitSortKey(u: Unit): string {
  * used only while scanning alternative dates — finalists are always
  * re-priced authoritatively).
  */
-async function collectUnits(
-  db: Db,
-  propertyId: number,
-  checkIn: string,
-  checkOut: string,
-  priceMode: PriceMode
-): Promise<{ units: Unit[]; totalRooms: number; freeCount: number }> {
-  const nights = Math.max(1, Math.round((new Date(`${checkOut}T12:00:00`).getTime() - new Date(`${checkIn}T12:00:00`).getTime()) / 86400000));
-  const free = await getAvailableRooms(db, propertyId, checkIn, checkOut) as Array<Record<string, unknown>>;
-  const totalRooms = Number(
-    (await db.prepare('SELECT COUNT(*) AS cnt FROM rooms WHERE property_id = ? AND is_active').get(propertyId) as { cnt: number }).cnt
-  );
+interface SuiteListRow {
+  id: number;
+  name_ar: string;
+  whole_rate: number;
+  max_adults: number;
+  max_children: number;
+  floor_id: number | null;
+}
+
+async function listSuites(db: Db, propertyId: number): Promise<SuiteListRow[]> {
+  return await db
+    .prepare('SELECT id, name_ar, whole_rate, max_adults, max_children, floor_id FROM suites WHERE property_id = ? AND is_active')
+    .all(propertyId) as SuiteListRow[];
+}
+
+async function floorNameMap(db: Db, propertyId: number): Promise<Map<number, string>> {
+  const rows = await db
+    .prepare('SELECT id, name_ar FROM floors WHERE property_id = ?')
+    .all(propertyId) as Array<{ id: number; name_ar: string }>;
+  return new Map(rows.map((r) => [Number(r.id), String(r.name_ar)]));
+}
+
+/**
+ * Units from already-fetched availability (QA 2026-12-26 perf): the
+ * room/suite unit construction collectUnits always did, shared by
+ * the single-range path and the alternative-date scan so both build
+ * identical units from identical availability inputs.
+ */
+async function buildUnits(args: {
+  free: Array<Record<string, unknown>>;
+  suites: SuiteListRow[];
+  availBySuite: Map<number, { available: boolean; children: Array<SuiteChild & { available: boolean }> }>;
+  floorNames: Map<number, string>;
+  roomPrice: (r: Record<string, unknown>) => Promise<{ nightly: number; total: number }>;
+  suitePrice: (s: SuiteListRow, children: SuiteChild[]) => Promise<{ nightly: number; total: number }>;
+}): Promise<Unit[]> {
   const units: Unit[] = [];
-  for (const r of free) {
+  for (const r of args.free) {
     const capacity = Number(r.max_adults ?? 0) + Number(r.max_children ?? 0);
     if (capacity <= 0) continue;
-    let nightly: number;
-    let total: number;
-    if (priceMode === 'authoritative') {
-      const p = await calculateStayPricing(db, propertyId, Number(r.id), null, checkIn, checkOut, undefined, true);
-      nightly = p.nightlyRate;
-      total = p.totalRoomAmount;
-    } else {
-      nightly = Number((r.base_rate_override as number | null) ?? r.base_rate ?? 0);
-      total = roundMoney(nightly * nights);
-    }
+    const { nightly, total } = await args.roomPrice(r);
     units.push({
       kind: 'room',
       roomId: Number(r.id),
@@ -350,29 +369,16 @@ async function collectUnits(
       imagesJson: r.images_json
     });
   }
-  const suites = await db
-    .prepare('SELECT id, name_ar, whole_rate, max_adults, max_children, floor_id FROM suites WHERE property_id = ? AND is_active')
-    .all(propertyId) as Array<{ id: number; name_ar: string; whole_rate: number; max_adults: number; max_children: number; floor_id: number | null }>;
-  for (const s of suites) {
-    const avail = await getSuiteAvailability(db, propertyId, s.id, checkIn, checkOut);
-    if (!avail.available) continue;
+  for (const s of args.suites) {
+    const avail = args.availBySuite.get(s.id);
+    if (!avail?.available) continue;
     const capacity = Number(s.max_adults ?? 0) + Number(s.max_children ?? 0);
     if (capacity <= 0) continue;
-    let nightly: number;
-    let total: number;
-    if (priceMode === 'authoritative') {
-      const p = await calculateWholeSuitePricing(db, propertyId, s.id, checkIn, checkOut, true);
-      nightly = p.suiteRate;
-      total = p.totalRoomAmount;
-    } else {
-      nightly = Number(s.whole_rate ?? 0);
-      total = roundMoney(nightly * nights);
-    }
-    const suiteRow = await getSuiteWithChildren(db, propertyId, s.id);
-    const children = suiteRow?.children ?? [];
+    const children = avail.children;
+    const { nightly, total } = await args.suitePrice(s, children);
     const floorName =
       children.length > 0
-        ? String((await db.prepare('SELECT name_ar FROM floors WHERE id = ?').get(s.floor_id ?? children[0].floor_id) as { name_ar: string } | undefined)?.name_ar ?? '')
+        ? String(args.floorNames.get(Number(s.floor_id ?? children[0].floor_id)) ?? '')
         : '';
     units.push({
       kind: 'suite',
@@ -388,6 +394,63 @@ async function collectUnits(
       total
     });
   }
+  return units;
+}
+
+async function collectUnits(
+  db: Db,
+  propertyId: number,
+  checkIn: string,
+  checkOut: string,
+  priceMode: PriceMode
+): Promise<{ units: Unit[]; totalRooms: number; freeCount: number }> {
+  const nights = Math.max(1, Math.round((new Date(`${checkOut}T12:00:00`).getTime() - new Date(`${checkIn}T12:00:00`).getTime()) / 86400000));
+  const free = await getAvailableRooms(db, propertyId, checkIn, checkOut) as Array<Record<string, unknown>>;
+  const totalRooms = Number(
+    (await db.prepare('SELECT COUNT(*) AS cnt FROM rooms WHERE property_id = ? AND is_active').get(propertyId) as { cnt: number }).cnt
+  );
+  const suites = await listSuites(db, propertyId);
+  // QA 2026-12-26 (perf): suite availability for all suites in 3
+  // grouped queries (was 3 per child room), pricing context (tax
+  // policy + seasonal rules) loaded once (was re-read per room),
+  // floor names in one query (was one per available suite).
+  const availBySuite = await getSuitesAvailabilityBatch(db, propertyId, suites.map((s) => s.id), checkIn, checkOut);
+  const floorNames = await floorNameMap(db, propertyId);
+  const ctx = priceMode === 'authoritative'
+    ? await getPricingContext(db, propertyId, checkIn, checkOut)
+    : null;
+  const units = await buildUnits({
+    free,
+    suites,
+    availBySuite,
+    floorNames,
+    roomPrice: async (r) => {
+      if (priceMode === 'authoritative') {
+        const p = await calculateStayPricing(db, propertyId, Number(r.id), null, checkIn, checkOut, undefined, true, 1, {
+          ...ctx!,
+          roomRow: {
+            base_rate_override: (r.base_rate_override as number | null) ?? null,
+            room_type_id: Number(r.room_type_id),
+            base_rate: Number(r.base_rate)
+          }
+        });
+        return { nightly: p.nightlyRate, total: p.totalRoomAmount };
+      }
+      const nightly = Number((r.base_rate_override as number | null) ?? r.base_rate ?? 0);
+      return { nightly, total: roundMoney(nightly * nights) };
+    },
+    suitePrice: async (s, children) => {
+      if (priceMode === 'authoritative') {
+        const p = await calculateWholeSuitePricing(db, propertyId, s.id, checkIn, checkOut, true, 1, {
+          ...ctx!,
+          suite: { ...s, is_active: 1, children } as unknown as SuiteRow
+        });
+        return { nightly: p.suiteRate, total: p.totalRoomAmount };
+      }
+      const nightly = Number(s.whole_rate ?? 0);
+      return { nightly, total: roundMoney(nightly * nights) };
+    }
+  });
   return { units, totalRooms, freeCount: free.length };
 }
 
@@ -567,10 +630,11 @@ export async function getDayAvailability(
   const suites = await db
     .prepare('SELECT id, name_ar FROM suites WHERE property_id = ? AND is_active')
     .all(propertyId) as Array<{ id: number; name_ar: string }>;
-  const suitesWhole = await Promise.all(suites.map(async (s) => {
-    const avail = await getSuiteAvailability(db, propertyId, s.id, checkIn, checkOut);
+  const availBySuite = await getSuitesAvailabilityBatch(db, propertyId, suites.map((s) => s.id), checkIn, checkOut);
+  const suitesWhole = suites.map((s) => {
+    const avail = availBySuite.get(s.id)!;
     return { suiteId: s.id, name: String(s.name_ar), available: avail.available, blockedRooms: avail.blockedRooms };
-  }));
+  });
   const occupancyPct = totalRooms > 0 ? roundMoney(((totalRooms - free.length) / totalRooms) * 100) : 0;
   return {
     checkIn,
@@ -639,11 +703,43 @@ export async function findAlternativeDates(
   limit = 5
 ): Promise<AlternativeDate[]> {
   const scored: Array<{ offset: number; in: string; out: string; estimate: number; rooms: number }> = [];
+  // QA 2026-12-26 (perf): the whole ±window scan in grouped queries
+  // (rooms/candidates/blocks + suite children/candidates/blocks
+  // fetched once for the window) instead of a full collectUnits per
+  // offset. Units are built by the same buildUnits from the same
+  // availability inputs, rate-map priced exactly as before;
+  // finalists below still re-price authoritatively via fitGroup.
+  const offsets: number[] = [];
   for (let offset = -windowDays; offset <= windowDays; offset++) {
-    if (offset === 0) continue;
-    const inDate = addDaysISO(checkIn, offset);
-    const outDate = addDaysISO(checkOut, offset);
-    const { units } = await collectUnits(db, propertyId, inDate, outDate, 'rateMap');
+    if (offset !== 0) offsets.push(offset);
+  }
+  const ranges = offsets.map((offset) => ({
+    checkInDate: addDaysISO(checkIn, offset),
+    checkOutDate: addDaysISO(checkOut, offset)
+  }));
+  const nights = Math.max(1, Math.round((new Date(`${checkOut}T12:00:00`).getTime() - new Date(`${checkIn}T12:00:00`).getTime()) / 86400000));
+  const freeByRange = await getAvailableRoomsForRanges(db, propertyId, ranges);
+  const suites = await listSuites(db, propertyId);
+  const availByRange = await getSuitesAvailabilityForRanges(db, propertyId, suites.map((s) => s.id), ranges);
+  const floorNames = await floorNameMap(db, propertyId);
+  for (let i = 0; i < offsets.length; i++) {
+    const offset = offsets[i];
+    const inDate = ranges[i].checkInDate;
+    const outDate = ranges[i].checkOutDate;
+    const units = await buildUnits({
+      free: freeByRange[i] as Array<Record<string, unknown>>,
+      suites,
+      availBySuite: availByRange[i],
+      floorNames,
+      roomPrice: async (r) => {
+        const nightly = Number((r.base_rate_override as number | null) ?? r.base_rate ?? 0);
+        return { nightly, total: roundMoney(nightly * nights) };
+      },
+      suitePrice: async (s) => {
+        const nightly = Number(s.whole_rate ?? 0);
+        return { nightly, total: roundMoney(nightly * nights) };
+      }
+    });
     const { placed, unplaced } = distribute(units, guests);
     if (unplaced !== 0) continue;
     scored.push({

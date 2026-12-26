@@ -197,13 +197,19 @@ test('integration: security headers, Arabic login error, rate limit, PII masking
     assert.match(String(disguised.json.message), /صورة حقيقية/);
     const htmlAsPdf = await upload('/api/expenses/receipts', Buffer.from('<!DOCTYPE html><html>x</html>'), 'receipt.pdf', 'application/pdf');
     assert.equal(htmlAsPdf.status, 400);
-    // Real JPEG bytes (even named .svg) stored as .jpg.
-    const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(64)]);
-    const okProof = await upload('/api/payments/proofs', jpeg, 'proof.svg', 'image/svg+xml');
+    // Real PNG bytes (even named .svg) stored as .png; a fake JPEG
+    // header alone is refused since QA 2026-12-26 (must decode).
+    const fakeJpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(64)]);
+    assert.equal((await upload('/api/payments/proofs', fakeJpeg, 'proof.jpg', 'image/jpeg')).status, 400);
+    const png = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+      'base64'
+    );
+    const okProof = await upload('/api/payments/proofs', png, 'proof.svg', 'image/svg+xml');
     assert.equal(okProof.status, 201, JSON.stringify(okProof.json));
-    assert.match(String(okProof.json.path), /\.jpg$/);
+    assert.match(String(okProof.json.path), /\.png$/);
     uploaded.push(String(okProof.json.path));
-    const pdf = Buffer.from('%PDF-1.7\n' + 'x'.repeat(64));
+    const pdf = Buffer.from('%PDF-1.7\n1 0 obj<</Type/Catalog>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n');
     const okReceipt = await upload('/api/expenses/receipts', pdf, 'receipt.html', 'text/html');
     assert.equal(okReceipt.status, 201, JSON.stringify(okReceipt.json));
     assert.match(String(okReceipt.json.path), /\.pdf$/);

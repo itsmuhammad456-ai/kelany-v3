@@ -1,5 +1,5 @@
 import type { AuthUser } from '../middleware/auth.ts';
-import type { Db } from '../db/database.ts';
+import { deferAfterCommit, type Db } from '../db/database.ts';
 import { broadcastNotification } from '../ws.ts';
 import { processPushOutbox } from './pushService.ts';
 import { nowSql } from './hrService.ts';
@@ -235,11 +235,15 @@ async function enqueuePush(
  */
 function schedulePushDrain(db: Db): void {
   if (process.env.KELANY_DISABLE_PUSH_DRAIN === '1') return;
-  setImmediate(async () => {
+  // QA 2026-12-26: drain only after COMMIT — inside the transaction
+  // the outbox row is invisible to the pool connection on Postgres
+  // (push silently delayed to the next drain) and a rollback must
+  // never push. Outside a transaction this runs immediately.
+  deferAfterCommit(() => setImmediate(async () => {
     await processPushOutbox(db).catch((err) => {
       console.error('[push] outbox drain failed:', err instanceof Error ? err.message : err);
     });
-  });
+  }));
 }
 export async function emitNotification(db: Db, params: EmitNotificationParams): Promise<number[]> {
   const severity: NotificationSeverity =

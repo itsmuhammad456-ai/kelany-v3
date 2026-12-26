@@ -134,7 +134,6 @@ export const PERMISSIONS_SEED = [
   { code: 'hr.attendance.approve', module: 'hr', name_ar: 'اعتماد الإجازات والورديات الإضافية', name_en: 'Approve Leaves & Extra Shifts' },
   { code: 'hr.devices.manage', module: 'hr', name_ar: 'إدارة أجهزة الحضور', name_en: 'Manage Attendance Devices' },
   { code: 'hr.attendance.view', module: 'hr', name_ar: 'عرض لوحة الحضور', name_en: 'View Attendance Board' },
-  { code: 'hr.attendance.scan', module: 'hr', name_ar: 'مسح حضور الموظفين', name_en: 'Scan Employee Attendance' },
   { code: 'hr.advances.request', module: 'hr', name_ar: 'طلب سلفة', name_en: 'Request Salary Advance' },
   { code: 'hr.advances.disburse', module: 'hr', name_ar: 'صرف سلفة', name_en: 'Disburse Salary Advance' },
   { code: 'hr.advances.exceed_cap', module: 'hr', name_ar: 'تجاوز حد السلفة المستحقة', name_en: 'Exceed Earned Advance Cap' },
@@ -178,7 +177,7 @@ export const ROLE_PERMISSION_MAP: Record<string, string[]> = {
     'invoices.view', 'invoices.manage', 'cash.view', 'fb.view', 'laundry.view', 'tours.view',
     'housekeeping.view', 'maintenance.view', 'maintenance.report', 'maintenance.assign', 'reports.view', 'reports.export',
     'expenses.view', 'expenses.record', 'shifts.view', 'shifts.open', 'shifts.receive', 'night_audit.view',
-    'hr.attendance.view', 'hr.attendance.scan', 'hr.attendance.manual', 'hr.attendance.correct', 'hr.attendance.approve',
+    'hr.attendance.view', 'hr.attendance.manual', 'hr.attendance.correct', 'hr.attendance.approve',
     'whatsapp.view', 'whatsapp.send', 'reviews.view', 'reviews.invite'
   ],
   RECEPTIONIST: [
@@ -186,7 +185,7 @@ export const ROLE_PERMISSION_MAP: Record<string, string[]> = {
     'frontdesk.operate', 'guests.view', 'guests.manage', 'ocr.scan',
     'payments.view', 'payments.record', 'invoices.view', 'fb.view', 'laundry.view', 'laundry.operate',
     'tours.view', 'tours.operate', 'housekeeping.view', 'maintenance.view', 'maintenance.report',
-    'expenses.view', 'expenses.record', 'shifts.view', 'shifts.open', 'hr.attendance.scan',
+    'expenses.view', 'expenses.record', 'shifts.view', 'shifts.open',
     'whatsapp.view', 'whatsapp.send', 'reviews.invite'
   ],
   ACCOUNTING_MANAGER: [

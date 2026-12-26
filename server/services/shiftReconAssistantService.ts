@@ -68,6 +68,7 @@
  */
 
 import type { Db } from '../db/database.ts';
+import { escapeLike } from '../../src/lib/guestSearch.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { getBaseCurrency } from './fxService.ts';
@@ -628,10 +629,10 @@ export async function getReconOneAnswer(
     const suffix = `-${wanted.slice('__BY_SUFFIX__:'.length).padStart(4, '0')}`;
     shift = await db
       .prepare(
-        `SELECT * FROM fd_shifts WHERE property_id = ? AND lower(shift_number) LIKE lower(?)
+        `SELECT * FROM fd_shifts WHERE property_id = ? AND lower(shift_number) LIKE lower(?) ESCAPE '\\'
          ORDER BY opened_at DESC, id DESC LIMIT 1`
       )
-      .get(pid, `%${suffix}`) as ShiftRow | undefined;
+      .get(pid, `%${escapeLike(suffix)}`) as ShiftRow | undefined;
   } else {
     shift = await db
       .prepare(`SELECT * FROM fd_shifts WHERE property_id = ? AND UPPER(shift_number) = ? LIMIT 1`)

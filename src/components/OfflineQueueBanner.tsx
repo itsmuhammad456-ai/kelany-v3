@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { AlertTriangle, RefreshCw, Trash2, WifiOff, X } from 'lucide-react';
 import { offlineQueue, type OfflineOp } from '../lib/offlineQueue';
-import { syncOfflineQueueNow } from '../lib/api';
+import { discardOfflineOp, syncOfflineQueueNow } from '../lib/api';
 import { HelpTip } from './HelpTip';
 
 /**
@@ -117,7 +117,7 @@ export const OfflineQueueBanner: React.FC<{ online: boolean; lang: 'ar' | 'en' }
                       <button
                         onClick={() => {
                           if (window.confirm(ar ? `حذف «${o.labelAr}» نهائيًا من الجهاز؟ العملية دي مش هتوصل الخادم أبدًا.` : `Permanently discard “${o.labelAr}”? It will never reach the server.`)) {
-                            void offlineQueue.remove(o.id).then(refresh);
+                            void discardOfflineOp(o.id).then(refresh);
                           }
                         }}
                         className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-rose-600 text-white text-xs font-bold cursor-pointer"

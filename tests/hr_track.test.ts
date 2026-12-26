@@ -523,12 +523,11 @@ test('employees: salary redaction, duplicate code, one-user-one-employee, termin
   const { baseUrl, close } = await bootFresh();
   try {
     const ctx = await setupCtx(baseUrl);
-    // Receptionist (hr.view only) sees no salaries.
+    // QA 2026-12-26 fixture repair: reception lost hr.view in the
+    // 2026-12-25 role tightening (own board/salary only), so the
+    // employee list is 403 — stronger than the old salary redaction.
     const list = await ctx.api('/api/hr/employees', { token: ctx.rec });
-    assert.equal(list.status, 200);
-    const emps = list.json.employees as Array<Record<string, unknown>>;
-    assert.ok(emps.length > 0);
-    assert.ok(emps.every((e) => e.base_salary === undefined && e.allowances_json === undefined), 'salaries must be redacted for hr.view-only callers');
+    assert.equal(list.status, 403);
     const listMgr = await ctx.api('/api/hr/employees', { token: ctx.mgr });
     const empsMgr = listMgr.json.employees as Array<Record<string, unknown>>;
     assert.ok(empsMgr.some((e) => e.base_salary !== undefined), 'manager must see salaries');
@@ -652,12 +651,10 @@ test('overview keeps legacy shape + new dashboard numbers; run redaction for rec
     const runRes = await ctx.api('/api/hr/payroll/runs', { method: 'POST', token: ctx.hr, body: { periodMonth: '2026-11' } });
     assert.equal(runRes.status, 201);
     const runId = Number((runRes.json.run as { id: number }).id);
+    // QA 2026-12-26: reception has no hr.view since the 2026-12-25
+    // role tightening — the run detail is 403, not redacted.
     const asRec = await ctx.api(`/api/hr/payroll/runs/${runId}`, { token: ctx.rec });
-    assert.equal(asRec.status, 200);
-    const lines = ((asRec.json as { lines: Array<Record<string, unknown>> }).lines);
-    assert.ok(lines.length > 0);
-    assert.ok(lines.every((l) => l.net_salary === undefined && l.gross_salary === undefined), 'run amounts must be redacted for receptionist');
-    assert.equal((asRec.json as { run: Record<string, unknown> }).run.net_total, undefined);
+    assert.equal(asRec.status, 403);
   } finally {
     await close();
   }

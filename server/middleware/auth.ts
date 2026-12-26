@@ -1,5 +1,5 @@
 import type { Request, Response, NextFunction } from 'express';
-import { getDb, withTransaction } from '../db/database.ts';
+import { getDb, isPostgres, withTransaction } from '../db/database.ts';
 import type { Db } from '../db/database.ts';
 import { sha256 } from '../utils/crypto.ts';
 import { emitNotification, type NotificationType } from '../services/notificationService.ts';
@@ -240,6 +240,102 @@ export async function createNotification(
   });
 }
 
+const IDEMPOTENCY_CONFLICT_BODY = {
+  error: 'IDEMPOTENCY_CONFLICT',
+  message: 'تم إرسال نفس العملية ببيانات مختلفة — حدّث الصفحة وتأكد من النتيجة قبل إعادة المحاولة'
+};
+const OFFLINE_DUPLICATE_BODY = {
+  error: 'DUPLICATE_SUSPECTED',
+  message: 'نفس الدفعة بنفس البيانات اتسجلت من جهاز تاني في نفس الوقت تقريبًا — لم تُسجَّل مرة ثانية حتى لا يتكرر المال. تأكد من قائمة الدفعات أولًا، ولو دي دفعة ثانية فعلًا غيّر الملاحظة وأعد إدخالها'
+};
+
+/**
+ * Replay check BEFORE route validation (QA 2026-12-26): payment and
+ * booking routes resolve FX before runIdempotent, so a retry of an
+ * already-recorded operation could die on FX_RATE_STALE / a revoked
+ * FX-override permission and the offline op was marked failed even
+ * though the money had landed. If this key+payload already executed
+ * (any user of the property — shift change), answer from the stored
+ * response immediately. Returns true when the response was sent.
+ */
+export async function tryIdempotentReplay(req: AuthedRequest, res: Response): Promise<boolean> {
+  const user = req.user!;
+  const idemKey = (req.headers['idempotency-key'] as string | undefined)?.trim();
+  if (!idemKey) return false;
+  const db = getDb();
+  const existing = await db
+    .prepare(
+      `SELECT request_hash, status_code, response_json FROM idempotency_keys
+       WHERE property_id = ? AND idem_key = ? AND method = ? AND path = ?
+       ORDER BY id ASC LIMIT 1`
+    )
+    .get(user.propertyId, idemKey, req.method.toUpperCase(), req.baseUrl + req.path) as
+    | { request_hash: string; status_code: number; response_json: string }
+    | undefined;
+  if (!existing) return false;
+  if (!hashMatches(existing.request_hash, requestHashes(req.body))) {
+    res.status(409).json(IDEMPOTENCY_CONFLICT_BODY);
+    return true;
+  }
+  res.status(existing.status_code).json(JSON.parse(existing.response_json));
+  return true;
+}
+
+/** Offline-created timestamp header, sanity-bounded (clock skew / ancient queue). */
+function offlineCreatedAtMs(req: AuthedRequest): number | null {
+  const raw = req.headers['x-offline-created-at'];
+  const ts = typeof raw === 'string' ? Number(raw) : NaN;
+  if (!Number.isInteger(ts)) return null;
+  const now = Date.now();
+  if (ts < now - 366 * 86_400_000 || ts > now + 86_400_000) return null;
+  return ts;
+}
+
+
+/**
+ * Canonical JSON for the idempotency fingerprint (QA 2026-12-26):
+ * the same payload re-serialized with a different key order (a
+ * retry built by another code path after a network drop) hashed
+ * differently and was refused IDEMPOTENCY_CONFLICT — the operation
+ * was stuck even though it was byte-for-byte the same operation
+ * semantically. Keys are sorted recursively; array order is kept
+ * (it is meaningful). The legacy (insertion-order) hash is still
+ * accepted on lookup so keys stored before this deploy replay.
+ */
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null';
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(',')}}`;
+}
+function requestHashes(body: unknown): { canonical: string; legacy: string } {
+  return {
+    canonical: sha256(canonicalJson(body || {})),
+    legacy: sha256(JSON.stringify(body || {}))
+  };
+}
+function hashMatches(stored: string, hashes: { canonical: string; legacy: string }): boolean {
+  return stored === hashes.canonical || stored === hashes.legacy;
+}
+
+/**
+ * The only paths a device offline-queue can replay under a
+ * DIFFERENT user after a shift change on the shared reception
+ * device (mirrors QUEUEABLE in src/lib/offlineQueue.ts). Cross-user
+ * replay is restricted to these (QA 2026-12-26): everywhere else
+ * the same key from another user is an independent operation —
+ * a two-level approval decided at level 1 with key K, then level 2
+ * presented with the same K by the second approver, used to replay
+ * the level-1 response and silently never execute level 2.
+ */
+const CROSS_USER_REPLAY_PATHS = new Set([
+  '/api/reservations/bookings',
+  '/api/payments',
+  '/api/payments/split'
+]);
+
 /**
  * Ensures idempotent execution for critical writes when Idempotency-Key header is sent.
  */
@@ -251,6 +347,13 @@ export async function runIdempotent<T>(
   const user = req.user!;
   const db = getDb();
   const idemKey = (req.headers['idempotency-key'] as string | undefined)?.trim();
+  if (idemKey && idemKey.length > 255) {
+    res.status(400).json({
+      error: 'IDEMPOTENCY_KEY_TOO_LONG',
+      message: 'مفتاح منع التكرار طويل جدًا — حدّث الصفحة وحاول تاني'
+    });
+    return;
+  }
 
   if (!idemKey) {
     // No-key duplicate guard (QA 2026-12-25): the UI/offline queue
@@ -274,7 +377,16 @@ export async function runIdempotent<T>(
       /^\/api\/fb\/orders\/\d+\/(pay|refund)$/.test(routePath0) ||
       /^\/api\/fb\/cards\/\d+\/pay$/.test(routePath0) ||
       /^\/api\/fb\/credit-customers\/\d+\/pay$/.test(routePath0) ||
-      /^\/api\/fb\/staff\/\d+\/pay$/.test(routePath0)
+      /^\/api\/fb\/staff\/\d+\/pay$/.test(routePath0) ||
+      // QA 2026-12-26: identical no-key resends also duplicated a
+      // POS expense (journal + portion moved twice), a container
+      // transfer (money moved twice) and a custody handover record.
+      routePath0 === '/api/expenses' ||
+      routePath0 === '/api/cash/containers/transfer' ||
+      /^\/api\/shifts\/\d+\/handovers$/.test(routePath0)
+      // Payroll pay is NOT here: the endpoint is naturally idempotent
+      // (alreadyPaid no-op, one payment journal) — a concurrent
+      // identical pay must answer 200/no-op, not a duplicate refusal.
     );
     if (!moneyEntry) {
       const result = await withTransaction(async () => {
@@ -285,7 +397,9 @@ export async function runIdempotent<T>(
       return;
     }
     const WINDOW_MS = 60_000;
-    const fingerprint = `auto:${sha256(JSON.stringify(req.body || {}))}`;
+    const hashes0 = requestHashes(req.body);
+    const fingerprint = `auto:${hashes0.canonical}`;
+    const legacyFingerprint = `auto:${hashes0.legacy}`;
     const duplicateBody = {
       error: 'DUPLICATE_SUSPECTED',
       message: 'يبدو أن نفس العملية أُرسلت قبل قليل بنفس البيانات — لم تُسجَّل مرة ثانية حتى لا يتكرر المال. تأكد من قائمة الدفعات أولًا، وإن كانت عملية ثانية فعلًا غيّر الملاحظة أو انتظر دقيقة'
@@ -295,8 +409,9 @@ export async function runIdempotent<T>(
         const db = getDb();
         const existing = await db.prepare(
           `SELECT created_at FROM idempotency_keys
-           WHERE property_id = ? AND user_id = ? AND idem_key = ? AND method = ? AND path = ?`
-        ).get(user.propertyId, user.id, fingerprint, req.method.toUpperCase(), routePath0) as
+           WHERE property_id = ? AND user_id = ? AND idem_key IN (?, ?) AND method = ? AND path = ?
+           ORDER BY id DESC LIMIT 1`
+        ).get(user.propertyId, user.id, fingerprint, legacyFingerprint, req.method.toUpperCase(), routePath0) as
           | { created_at: string } | undefined;
         if (existing) {
           const at = Date.parse(String(existing.created_at).replace(' ', 'T') + (String(existing.created_at).includes('T') ? '' : 'Z'));
@@ -305,8 +420,8 @@ export async function runIdempotent<T>(
           }
           await db.prepare(
             `DELETE FROM idempotency_keys
-             WHERE property_id = ? AND user_id = ? AND idem_key = ? AND method = ? AND path = ?`
-          ).run(user.propertyId, user.id, fingerprint, req.method.toUpperCase(), routePath0);
+             WHERE property_id = ? AND user_id = ? AND idem_key IN (?, ?) AND method = ? AND path = ?`
+          ).run(user.propertyId, user.id, fingerprint, legacyFingerprint, req.method.toUpperCase(), routePath0);
         }
         const fresh = await fn(db);
         const status = fresh.statusCode || 200;
@@ -315,7 +430,7 @@ export async function runIdempotent<T>(
             `INSERT INTO idempotency_keys (property_id, user_id, idem_key, method, path, request_hash, status_code, response_json)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
           ).run(user.propertyId, user.id, fingerprint, req.method.toUpperCase(), routePath0,
-            sha256(JSON.stringify(req.body || {})), status, JSON.stringify(fresh.body));
+            hashes0.canonical, status, JSON.stringify(fresh.body));
         }
         return { statusCode: status, body: fresh.body };
       });
@@ -329,7 +444,7 @@ export async function runIdempotent<T>(
     return;
   }
 
-  const reqHash = sha256(JSON.stringify(req.body || {}));
+  const hashes = requestHashes(req.body);
   const method = req.method.toUpperCase();
   const routePath = req.baseUrl + req.path;
 
@@ -337,6 +452,20 @@ export async function runIdempotent<T>(
   try {
     outcome = await withTransaction(async () => {
     const db = getDb();
+    // QA 2026-12-26 (proven on real Postgres): two users presenting
+    // the SAME key concurrently (shift-change device queue syncing
+    // while the first attempt is still in flight) both passed the
+    // existence checks and BOTH executed — the unique key includes
+    // user_id, so neither insert conflicted and the money doubled
+    // (two 700 payments, one key). Serialize same-key requests on
+    // a transaction-scoped advisory lock; the loser then sees the
+    // winner's stored row and replays it. SQLite outer transactions
+    // already serialize, so this is Postgres-only.
+    if (isPostgres()) {
+      await db
+        .prepare('SELECT pg_advisory_xact_lock(727002, hashtext(?))')
+        .get(`${user.propertyId}|${method}|${routePath}|${idemKey}`);
+    }
     const existing = await db
       .prepare(
         `SELECT request_hash, status_code, response_json FROM idempotency_keys
@@ -346,7 +475,7 @@ export async function runIdempotent<T>(
       | { request_hash: string; status_code: number; response_json: string }
       | undefined;
 
-    if (!existing) {
+    if (!existing && CROSS_USER_REPLAY_PATHS.has(routePath)) {
       // QA 2026-12-24: shift change on the shared reception device —
       // user A queued a payment offline, it reached the server before
       // the drop, user B syncs the same op. User-scoped lookup missed
@@ -364,7 +493,7 @@ export async function runIdempotent<T>(
         | { request_hash: string; status_code: number; response_json: string }
         | undefined;
       if (otherUser) {
-        if (otherUser.request_hash !== reqHash) {
+        if (!hashMatches(otherUser.request_hash, hashes)) {
           return {
             statusCode: 409,
             body: {
@@ -381,7 +510,7 @@ export async function runIdempotent<T>(
     }
 
     if (existing) {
-      if (existing.request_hash !== reqHash) {
+      if (!hashMatches(existing.request_hash, hashes)) {
         return {
           statusCode: 409,
           body: {
@@ -396,12 +525,52 @@ export async function runIdempotent<T>(
       };
     }
 
+    // Cross-device duplicate guard (QA 2026-12-26): the same offline
+    // payment entered on two devices carries two different keys, so
+    // key-based replay cannot see it and the money recorded twice.
+    // The queue stamps X-Offline-Created-At; an identical payload
+    // created within 2 minutes of an already-recorded one is the
+    // same cash recorded twice — refused loudly. A legitimately
+    // repeated installment queued hours apart passes. The
+    // fingerprint rides idempotency_keys (created-at encoded in the
+    // key) inside this same transaction.
+    const offlineTs = (routePath === '/api/payments' || routePath === '/api/payments/split')
+      ? offlineCreatedAtMs(req) : null;
+    const fpPrefix = `offline-fp:${hashes.canonical}:`;
+    if (offlineTs !== null) {
+      const fps = await db
+        .prepare(
+          `SELECT idem_key FROM idempotency_keys
+           WHERE property_id = ? AND method = ? AND path = ? AND idem_key LIKE ?`
+        )
+        .all(user.propertyId, method, routePath, `${fpPrefix}%`) as Array<{ idem_key: string }>;
+      const twin = fps.some((r) => {
+        const ts = Number(r.idem_key.slice(fpPrefix.length));
+        return Number.isInteger(ts) && Math.abs(ts - offlineTs) <= 120_000;
+      });
+      if (twin) return { statusCode: 409, body: OFFLINE_DUPLICATE_BODY };
+    }
+
     const fresh = await fn(db);
     const status = fresh.statusCode || 200;
-    await db.prepare(
-      `INSERT INTO idempotency_keys (property_id, user_id, idem_key, method, path, request_hash, status_code, response_json)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(user.propertyId, user.id, idemKey, method, routePath, reqHash, status, JSON.stringify(fresh.body));
+    // QA 2026-12-26: a returned refusal (>= 400) is NOT stored.
+    // Storing it pinned the key to a stale refusal: the response
+    // was lost in a drop, the blocking condition cleared, and the
+    // same-key retry replayed the old 409 forever instead of
+    // executing. Thrown refusals already rolled back unstored;
+    // returned ones now behave the same.
+    if (status < 400) {
+      await db.prepare(
+        `INSERT INTO idempotency_keys (property_id, user_id, idem_key, method, path, request_hash, status_code, response_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(user.propertyId, user.id, idemKey, method, routePath, hashes.canonical, status, JSON.stringify(fresh.body));
+      if (offlineTs !== null && status < 300) {
+        await db.prepare(
+          `INSERT INTO idempotency_keys (property_id, user_id, idem_key, method, path, request_hash, status_code, response_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(user.propertyId, user.id, `${fpPrefix}${offlineTs}`, method, routePath, hashes.canonical, status, '{}');
+      }
+    }
 
     return { statusCode: status, body: fresh.body };
     });
@@ -422,9 +591,30 @@ export async function runIdempotent<T>(
       .get(user.propertyId, user.id, idemKey, method, routePath) as
       | { request_hash: string; status_code: number; response_json: string }
       | undefined;
-    if (!existing) throw err;
-    outcome = existing.request_hash !== reqHash
-      ? { statusCode: 409, body: { error: 'IDEMPOTENCY_CONFLICT', message: 'تم إرسال نفس العملية ببيانات مختلفة — حدّث الصفحة وتأكد من النتيجة قبل إعادة المحاولة' } }
+    if (!existing) {
+      // The unique hit may be the offline fingerprint row (same user,
+      // same payload, same creation minute, different key): the twin
+      // recorded first and this transaction rolled back — answer the
+      // duplicate refusal, never a 500.
+      const offlineTs = (routePath === '/api/payments' || routePath === '/api/payments/split')
+        ? offlineCreatedAtMs(req) : null;
+      if (offlineTs !== null) {
+        const fpPrefix = `offline-fp:${hashes.canonical}:`;
+        const fps = await db2
+          .prepare(
+            `SELECT idem_key FROM idempotency_keys
+             WHERE property_id = ? AND method = ? AND path = ? AND idem_key LIKE ?`
+          )
+          .all(user.propertyId, method, routePath, `${fpPrefix}%`) as Array<{ idem_key: string }>;
+        if (fps.some((r) => Math.abs(Number(r.idem_key.slice(fpPrefix.length)) - offlineTs) <= 120_000)) {
+          res.status(409).json(OFFLINE_DUPLICATE_BODY);
+          return;
+        }
+      }
+      throw err;
+    }
+    outcome = !hashMatches(existing.request_hash, hashes)
+      ? { statusCode: 409, body: IDEMPOTENCY_CONFLICT_BODY }
       : { statusCode: existing.status_code, body: JSON.parse(existing.response_json) };
   }
 

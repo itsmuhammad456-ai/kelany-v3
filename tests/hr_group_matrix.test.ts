@@ -550,12 +550,10 @@ test('month close: worked example 4777.50, review blockers, close locks, reopen 
     assert.equal(byCode1.get('1203')?.debitBalance, 0);
     assert.equal(byCode1.get('1203')?.creditBalance, 300);
     assert.ok(review1.warnings.some((w) => w.includes('1203')), `1203 warning missing: ${review1.warnings}`);
-    // Salary totals are hidden from hr.view-only callers (reception).
+    // QA 2026-12-26: reception lost hr.view in the 2026-12-25 role
+    // tightening — month review is 403, not totals-hidden.
     const revRec = await ctx.api('/api/hr/payroll/month-review?month=2026-11', { token: ctx.rec });
-    assert.equal(revRec.status, 200);
-    const reviewRec = (revRec.json as { review: { run: { grossTotal: number | null; netTotal: number | null } | null } }).review;
-    assert.equal(reviewRec.run?.grossTotal, null);
-    assert.equal(reviewRec.run?.netTotal, null);
+    assert.equal(revRec.status, 403);
 
     // Close (manager). Second close -> 409 ALREADY_CLOSED.
     const close1 = await ctx.api('/api/hr/payroll/month-close', { method: 'POST', token: ctx.mgr, body: { periodMonth: '2026-11', notes: 'إغلاق اختبار' } });

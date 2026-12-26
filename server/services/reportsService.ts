@@ -23,7 +23,9 @@
  *
  * No migration, no package.json change, no money movement.
  */
-import { formatDateISO, roundMoney } from '../utils/crypto.ts';
+import { roundMoney } from '../utils/crypto.ts';
+import { cairoDateString, cairoDayWindowUtc, cairoToday } from './hrService.ts';
+import { propertyTimezone } from './collectionService.ts';
 import type { Db } from '../db/database.ts';
 import {
   getFinancialStatements,
@@ -76,7 +78,9 @@ export class ReportRangeError extends Error {}
  * Max span is 366 days; start must not be after end.
  */
 export function parseReportRange(query: Record<string, unknown>): ReportRange {
-  const today = formatDateISO().slice(0, 10);
+  // Cairo today, not UTC: at 00:30 Cairo on Jan 1 a preset range
+  // still ended Dec 31 (QA 2026-12-26).
+  const today = cairoToday();
   const rawPreset = typeof query.preset === 'string' ? query.preset : '30d';
   const startRaw = typeof query.startDate === 'string' ? query.startDate : '';
   const endRaw = typeof query.endDate === 'string' ? query.endDate : '';
@@ -241,7 +245,13 @@ export async function getReportsData(
   range: ReportRange
 ): Promise<ReportsData> {
   const { startDate, endDate, days } = range;
-  const today = formatDateISO().slice(0, 10);
+  const timezone = await propertyTimezone(db, pid);
+  const today = cairoToday(timezone);
+  // created_at is UTC: range filters must be the Cairo-day window,
+  // not date(created_at) (the UTC day) — 00:00-02:00 Cairo payments
+  // fell into the previous day/month (QA 2026-12-26).
+  const rangeWin = cairoDayWindowUtc(startDate, endDate, timezone);
+  const todayWin = cairoDayWindowUtc(today, today, timezone);
 
   const totalRooms = (
     await db.prepare('SELECT COUNT(*) AS cnt FROM rooms WHERE property_id = ? AND is_active = true').get(pid) as { cnt: number }
@@ -332,9 +342,9 @@ export async function getReportsData(
       .prepare(
         `SELECT COALESCE(SUM(amount), 0) AS total FROM payments
          WHERE property_id = ? AND status = 'APPROVED' AND direction = 'INBOUND'
-           AND date(created_at) = ?`
+           AND created_at >= ? AND created_at < ?`
       )
-      .get(pid, today) as { total: number }
+      .get(pid, todayWin.startSql, todayWin.endSql) as { total: number }
   ).total;
   const expensesToday = (
     await db
@@ -402,35 +412,41 @@ export async function getReportsData(
       `SELECT payment_method AS paymentMethod, direction, currency,
               COUNT(*) AS count, COALESCE(SUM(amount), 0) AS total
        FROM payments WHERE property_id = ? AND status = 'APPROVED'
-         AND date(created_at) >= ? AND date(created_at) <= ?
+         AND created_at >= ? AND created_at < ?
        GROUP BY payment_method, direction, currency ORDER BY total DESC`
     )
-    .all(pid, startDate, endDate) as ReportsData['payments']['byMethod'];
+    .all(pid, rangeWin.startSql, rangeWin.endSql) as ReportsData['payments']['byMethod'];
   const paymentsByStatus = await db
     .prepare(
       `SELECT status, COUNT(*) AS count, COALESCE(SUM(amount), 0) AS total
-       FROM payments WHERE property_id = ? AND date(created_at) >= ? AND date(created_at) <= ?
+       FROM payments WHERE property_id = ? AND created_at >= ? AND created_at < ?
        GROUP BY status ORDER BY total DESC`
     )
-    .all(pid, startDate, endDate) as ReportsData['payments']['byStatus'];
+    .all(pid, rangeWin.startSql, rangeWin.endSql) as ReportsData['payments']['byStatus'];
   const paymentsPending = await db
     .prepare(
       `SELECT COUNT(*) AS count, COALESCE(SUM(amount), 0) AS total FROM payments
-       WHERE property_id = ? AND status = 'PENDING_APPROVAL' AND date(created_at) >= ? AND date(created_at) <= ?`
+       WHERE property_id = ? AND status = 'PENDING_APPROVAL' AND created_at >= ? AND created_at < ?`
     )
-    .get(pid, startDate, endDate) as { count: number; total: number };
+    .get(pid, rangeWin.startSql, rangeWin.endSql) as { count: number; total: number };
 
   // --- Cashbox transfers in range + live box balances ---
   const transferRows = await db
     .prepare(
-      `SELECT cbt.id, date(cbt.created_at) AS date, cb.code AS boxCode, cb.name_ar AS boxName,
+      `SELECT cbt.id, cbt.created_at AS "createdAt", cb.code AS boxCode, cb.name_ar AS boxName,
               cbt.tx_type AS txType, cbt.amount, cbt.description
        FROM cash_box_transactions cbt JOIN cash_boxes cb ON cb.id = cbt.cash_box_id
        WHERE cbt.property_id = ? AND cbt.tx_type IN ('TRANSFER_IN','TRANSFER_OUT')
-         AND date(cbt.created_at) >= ? AND date(cbt.created_at) <= ?
+         AND cbt.created_at >= ? AND cbt.created_at < ?
        ORDER BY cbt.id DESC`
     )
-    .all(pid, startDate, endDate) as ReportsData['transfers']['rows'];
+    .all(pid, rangeWin.startSql, rangeWin.endSql) as Array<ReportsData['transfers']['rows'][number] & { createdAt: string }>;
+  for (const row of transferRows) {
+    const raw = String(row.createdAt || '').trim();
+    const ms = Date.parse(/(Z|[+-]\d{2}:?\d{2})$/.test(raw) ? raw : `${raw.replace(' ', 'T')}Z`);
+    row.date = Number.isFinite(ms) ? cairoDateString(new Date(ms), timezone) : raw.slice(0, 10);
+    delete (row as { createdAt?: string }).createdAt;
+  }
   const transfersByBox = await db
     .prepare(
       `SELECT cb.code AS boxCode, cb.name_ar AS boxName, cb.currency AS currency,
@@ -440,10 +456,10 @@ export async function getReportsData(
               COALESCE(SUM(CASE WHEN cbt.tx_type = 'TRANSFER_OUT' THEN cbt.amount ELSE 0 END), 0) AS outTotal
        FROM cash_box_transactions cbt JOIN cash_boxes cb ON cb.id = cbt.cash_box_id
        WHERE cbt.property_id = ? AND cbt.tx_type IN ('TRANSFER_IN','TRANSFER_OUT')
-         AND date(cbt.created_at) >= ? AND date(cbt.created_at) <= ?
+         AND cbt.created_at >= ? AND cbt.created_at < ?
        GROUP BY cb.id ORDER BY cb.code`
     )
-    .all(pid, startDate, endDate) as ReportsData['transfers']['byBox'];
+    .all(pid, rangeWin.startSql, rangeWin.endSql) as ReportsData['transfers']['byBox'];
   const cashBoxes = await db
     .prepare(
       'SELECT code, name_ar AS nameAr, currency, current_balance AS currentBalance FROM cash_boxes WHERE property_id = ? AND is_active = true ORDER BY code'
@@ -512,9 +528,9 @@ export async function getReportsData(
   const fbRange = await db
     .prepare(
       `SELECT COUNT(*) AS orders_count, COALESCE(SUM(total_amount), 0) AS total_sales, COALESCE(SUM(total_cost), 0) AS total_cost
-       FROM pos_orders WHERE property_id = ? AND payment_status != 'VOIDED' AND date(created_at) >= ? AND date(created_at) <= ?`
+       FROM pos_orders WHERE property_id = ? AND payment_status != 'VOIDED' AND created_at >= ? AND created_at < ?`
     )
-    .get(pid, startDate, endDate) as ReportsData['fbRange'];
+    .get(pid, rangeWin.startSql, rangeWin.endSql) as ReportsData['fbRange'];
   const laundryRange = await db
     .prepare(
       `SELECT COUNT(*) AS orders_count, COALESCE(SUM(total_amount), 0) AS total_sales, COALESCE(SUM(total_cost), 0) AS total_cost

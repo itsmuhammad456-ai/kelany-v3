@@ -1,5 +1,5 @@
 import { withTransaction, type Db } from '../db/database.ts';
-import { formatDateISO, roundMoney } from '../utils/crypto.ts';
+import { formatDateISO, parseStrictMoney, roundMoney } from '../utils/crypto.ts';
 import {
   assertCashBoxBaseCurrency,
   getAccountIdByRole,
@@ -578,15 +578,15 @@ export async function recordSupplierSettlement(
   params: {
     supplierId: number;
     tourBookingId?: number | null;
-    amount: number;
+    amount: unknown;
     containerId?: number | null;
     settlementDate?: string;
     note?: string;
     userId: number;
   }
 ): Promise<{ settlementId: number; settlementNumber: string; amount: number; journalEntryId: number; allocations: Array<{ tourBookingId: number; amount: number }> }> {
-  const amount = roundMoney(Number(params.amount || 0));
-  if (!(amount > 0)) throw new TourControlError('INVALID_AMOUNT', 'مبلغ السداد يجب أن يكون أكبر من صفر', 400);
+  const amount = parseStrictMoney(params.amount);
+  if (amount === null) throw new TourControlError('INVALID_AMOUNT', 'مبلغ السداد يجب أن يكون رقمًا عاديًا أكبر من صفر وبالقرش بالضبط', 400);
   const settlementDate = params.settlementDate || formatDateISO();
   if (!/^\d{4}-\d{2}-\d{2}$/.test(settlementDate)) {
     throw new TourControlError('INVALID_DATE', 'settlementDate must be YYYY-MM-DD', 400);

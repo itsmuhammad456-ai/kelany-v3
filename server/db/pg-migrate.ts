@@ -229,6 +229,24 @@ const FILES: PgMigrationFile[] = [
     name: 'schema-ae.sql',
     ids: ['077'],
   },
+  {
+    // Migration 079 (QA 2026-12-26): schema-q.sql (063) shipped
+    // empty — training_workspaces never existed on Postgres and
+    // the training guard fail-closed every write on a fresh PG
+    // database. Live ledger already holds 063, so the table is
+    // created IF NOT EXISTS here; the file also carries the PG
+    // half of SQLite 078 (direct-booking collection mode).
+    file: 'schema-af.sql',
+    name: 'schema-af.sql',
+    ids: ['079'],
+  },
+  {
+    // Migration 080 (QA 2026-12-26): remove the re-created QR scan
+    // permission (061 removed it, 069 brought it back; unused).
+    file: 'schema-ag.sql',
+    name: 'schema-ag.sql',
+    ids: ['080'],
+  },
 ];
 
 export async function runPgMigrations(): Promise<string[]> {

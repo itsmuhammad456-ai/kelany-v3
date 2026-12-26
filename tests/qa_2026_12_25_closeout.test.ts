@@ -84,8 +84,17 @@ test('channel double-collect guard intact + reception picker scoped (fixtures 1+
     const mgr = await loginAs(api, 'manager');
     const rec = await loginAs(api, 'reception');
 
-    // Seed booking 1 is CHANNEL_COLLECTED: guest owes only guestDue
-    // (direct extension + services). Paying above it must refuse.
+    // Seed booking 1 is a DIRECT booking since the 2026-12-25 seed /
+    // migration-078 fix (it used to inherit CHANNEL_COLLECTED). Flip
+    // it to a channel-collected fixture explicitly: the guest then
+    // owes only guestDue (direct extension + services) and paying
+    // above it must refuse (QA 2026-12-26 fixture repair).
+    await getUnifiedDb().prepare(
+      "UPDATE bookings SET collection_mode = 'CHANNEL_COLLECTED' WHERE id = 1"
+    ).run();
+    await getUnifiedDb().prepare(
+      "UPDATE stays SET collection_mode = 'CHANNEL_COLLECTED' WHERE booking_id = 1"
+    ).run();
     const bk = await api('/api/reservations/bookings/1', { token: mgr });
     assert.equal(bk.status, 200, JSON.stringify(bk.json));
     const guestDue = Number(bk.json.financials.guestDue);

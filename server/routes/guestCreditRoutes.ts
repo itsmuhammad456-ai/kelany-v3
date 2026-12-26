@@ -2,7 +2,7 @@ import { Router } from 'express';
 import type { Response } from 'express';
 import { getDb } from '../db/database.ts';
 import type { Db } from '../db/database.ts';
-import { roundMoney } from '../utils/crypto.ts';
+import { parseStrictMoney, roundMoney } from '../utils/crypto.ts';
 import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, writeArabicAuditLog } from '../middleware/auth.ts';
 import { requireBusinessDayOpen } from '../services/dayLockService.ts';
 
@@ -76,9 +76,9 @@ guestCreditRouter.post('/guests/:id/credit/top-up', requireAuth, requirePermissi
   const pid = req.user!.propertyId;
   const guestId = Number(req.params.id);
   const b = (req.body || {}) as Record<string, unknown>;
-  const amount = roundMoney(Number(b.amount || 0));
-  if (!(amount > 0)) {
-    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'مبلغ الشحن يجب أن يكون أكبر من صفر' });
+  const amount = parseStrictMoney(b.amount);
+  if (amount === null) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'مبلغ الشحن يجب أن يكون رقمًا عاديًا أكبر من صفر وبالقرش بالضبط' });
     return;
   }
   const guest = await guestOr404(db, pid, guestId);

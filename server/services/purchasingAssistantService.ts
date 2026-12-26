@@ -100,6 +100,7 @@
  */
 
 import type { Db } from '../db/database.ts';
+import { escapeLike } from '../../src/lib/guestSearch.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { getBaseCurrency } from './fxService.ts';
@@ -1245,10 +1246,10 @@ export async function getPurchPoOneAnswer(
                 po.total_amount, po.notes
          FROM purchase_orders po
          JOIN suppliers s ON s.id = po.supplier_id
-         WHERE po.property_id = ? AND po.po_number LIKE ?
+         WHERE po.property_id = ? AND po.po_number LIKE ? ESCAPE '\\'
          ORDER BY po.po_number DESC LIMIT 1`
       )
-      .get(propertyId, `%-${suffix}`) as typeof po;
+      .get(propertyId, `%-${escapeLike(suffix)}`) as typeof po;
   } else {
     po = await db
       .prepare(

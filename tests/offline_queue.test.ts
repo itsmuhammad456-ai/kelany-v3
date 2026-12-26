@@ -139,7 +139,7 @@ test('transient failure: backoff, FIFO stop, no loss; 4xx kept as failed with Ar
 test('concurrent sync calls share one run (online event + timer + tap)', async () => {
   const q = new OfflineQueue(memoryAdapter());
   for (let i = 0; i < 5; i++) {
-    await q.enqueue({ id: `c-${i}`, kind: 'payment', method: 'POST', path: '/api/payments/split', body: paymentBody(i, 100), now: i });
+    await q.enqueue({ id: `c-${i}`, kind: 'payment', method: 'POST', path: '/api/payments/split', body: paymentBody(i + 1, 100), now: i });
   }
   const server = fakeServer();
   const slow = async (op: OfflineOp) => { await new Promise((r) => setTimeout(r, 5)); return server.send(op); };

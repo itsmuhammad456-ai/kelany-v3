@@ -1,6 +1,6 @@
 import { WebSocketServer, WebSocket } from 'ws';
 import type { Server } from 'node:http';
-import { getDb } from './db/database.ts';
+import { deferAfterCommit, getDb } from './db/database.ts';
 import { bumpLiveVersionQuietly } from './services/liveVersionService.ts';
 
 interface ClientMeta {
@@ -92,6 +92,18 @@ export function broadcastEvent(
   eventType: string,
   payload: Record<string, unknown> = {}
 ): void {
+  // QA 2026-12-26: never broadcast from inside an uncommitted
+  // transaction — a later fault/rollback left clients holding
+  // events (and a moved live-version marker) for writes that
+  // never landed. Deferred to after COMMIT; immediate outside a tx.
+  deferAfterCommit(() => broadcastEventNow(propertyId, eventType, payload));
+}
+
+function broadcastEventNow(
+  propertyId: number,
+  eventType: string,
+  payload: Record<string, unknown> = {}
+): void {
   // DB-backed twin of this push (Vercel batch 5): socket-less clients
   // poll the counter and resync when it moves. Fire-and-forget — a
   // marker failure never breaks the mutation behind the broadcast.
@@ -130,6 +142,15 @@ export interface NotificationAudience {
  * refreshes for) the manager's approval events.
  */
 export function broadcastNotification(
+  propertyId: number,
+  audience: NotificationAudience,
+  notification: Record<string, unknown>
+): void {
+  // Same after-commit rule as broadcastEvent (QA 2026-12-26).
+  deferAfterCommit(() => broadcastNotificationNow(propertyId, audience, notification));
+}
+
+function broadcastNotificationNow(
   propertyId: number,
   audience: NotificationAudience,
   notification: Record<string, unknown>

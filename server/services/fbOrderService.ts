@@ -9,7 +9,7 @@
 // when the manager approves. The route file keeps importing the four
 // helpers below, so every other handler is untouched.
 import type { Db } from '../db/database.ts';
-import { formatDateISO, parseStrictMoney, roundMoney } from '../utils/crypto.ts';
+import { formatDateISO, parseStrictDecimal, parseStrictMoney, roundMoney } from '../utils/crypto.ts';
 import { type AuthUser, writeArabicAuditLog } from '../middleware/auth.ts';
 import { assertCashBoxBaseCurrency, getAccountIdByRole, getCostCenterIdByCode, nextSequenceNumber, postJournalEntry, type JournalLineInput } from './accountingService.ts';
 import { ReservationError } from './reservationService.ts';
@@ -360,7 +360,10 @@ export async function createFbOrder(
         }
       | undefined;
     if (!mi) throw new Error('صنف القائمة غير موجود — حدّث القائمة واختر صنفًا تاني.');
-    const qty = Number(line.quantity || 1);
+    // QA 2026-12-26: quantity multiplies money and stock — a
+    // negative/NaN/[2]/'0x2' quantity must never become an order.
+    const qty = parseStrictDecimal(line.quantity ?? 1, { max: 100_000 });
+    if (qty === null) throw new ReservationError('VALIDATION_ERROR', 'كمية كل صنف يجب أن تكون رقمًا أكبر من صفر', 400);
     const lineTotal = roundMoney(mi.sale_price * qty);
     subtotal = roundMoney(subtotal + lineTotal);
     // A recipe/stock item with no link must never sell silently with

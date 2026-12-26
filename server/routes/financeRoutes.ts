@@ -3,7 +3,9 @@ import type { Response } from 'express';
 import { getDb, withTransaction } from '../db/database.ts';
 import type { Db } from '../db/database.ts';
 import { addDaysISO, formatDateISO, parseStrictMoney, parseStrictRate, roundMoney } from '../utils/crypto.ts';
-import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, writeArabicAuditLog, writeAuditLog } from '../middleware/auth.ts';
+import { uploadKeyBelongsToOtherProperty } from '../utils/uploadMagic.ts';
+import { escapeLike } from '../../src/lib/guestSearch.ts';
+import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, tryIdempotentReplay, writeArabicAuditLog, writeAuditLog } from '../middleware/auth.ts';
 
 // CONV-MONEY: runIdempotent's callback becomes async when auth.ts converts
 // (CONV-PEOPLE); until then the sync implementation cannot await it. This
@@ -88,6 +90,21 @@ import {
 
 export const financeRouter = Router();
 
+/**
+ * Strict entity-id parsing for money writes (QA 2026-12-26): a
+ * malformed bookingId ("1; DROP…", true, [5], 1.5) used to coerce
+ * through Number() to NaN, skip the existence check (NaN is falsy)
+ * and insert an ORPHAN payment with booking_id NULL — money recorded
+ * against nothing, sync reporting success. Digit strings from forms
+ * stay legal; everything else is an Arabic 400 before any row.
+ */
+export function strictPaymentId(value: unknown, labelAr: string): number | null {
+  if (value === undefined || value === null || value === '') return null;
+  if (typeof value === 'number' && Number.isInteger(value) && value > 0) return value;
+  if (typeof value === 'string' && /^\d+$/.test(value.trim()) && Number(value) > 0) return Number(value);
+  throw new AccountingError('VALIDATION_ERROR', `${labelAr} غير صحيح — حدّث الصفحة واختر من جديد قبل تسجيل الدفعة`, 400);
+}
+
 export type ResolvedFx = {
   currency: string;
   originalAmount: number;
@@ -149,8 +166,9 @@ export async function resolvePaymentFx(
 
   // The booking's currency decides what the payment is worth against the
   // due: a payment is NEVER subtracted 1:1 from a due in another currency.
-  const bookingRow = body.bookingId
-    ? (await db.prepare('SELECT currency FROM bookings WHERE id = ? AND property_id = ?').get(Number(body.bookingId), propertyId) as
+  const fxBookingId = strictPaymentId(body.bookingId, 'رقم الحجز');
+  const bookingRow = fxBookingId
+    ? (await db.prepare('SELECT currency FROM bookings WHERE id = ? AND property_id = ?').get(fxBookingId, propertyId) as
         | { currency: string }
         | undefined)
     : undefined;
@@ -225,7 +243,8 @@ export async function resolvePaymentFx(
     }
     const accountingAmount = convertAmount(originalAmount, rate);
     if (body.originalAmount !== undefined && body.originalAmount !== null && body.amount !== undefined && body.amount !== null) {
-      if (Math.abs(roundMoney(Number(body.amount)) - accountingAmount) > 0.01) {
+      const claimedBase = parseStrictMoney(body.amount, { allowZero: true });
+      if (claimedBase === null || Math.abs(claimedBase - accountingAmount) > 0.01) {
         throw new AccountingError('FX_MISMATCH', 'المبلغ بالعملة الأساسية لا يطابق المبلغ الأصلي مضروبًا في سعر الصرف');
       }
     }
@@ -260,7 +279,8 @@ export async function resolvePaymentFx(
   }
   const accountingAmount = convertAmount(originalAmount, fx.rate);
   if (body.originalAmount !== undefined && body.originalAmount !== null && body.amount !== undefined && body.amount !== null) {
-    if (Math.abs(roundMoney(Number(body.amount)) - accountingAmount) > 0.01) {
+    const claimedBase = parseStrictMoney(body.amount, { allowZero: true });
+      if (claimedBase === null || Math.abs(claimedBase - accountingAmount) > 0.01) {
       throw new AccountingError('FX_MISMATCH', 'المبلغ بالعملة الأساسية لا يطابق المبلغ الأصلي مضروبًا في سعر الصرف');
     }
   }
@@ -294,6 +314,13 @@ export type CreatePaymentInput = {
  */
 export async function createPaymentRecord(db: Db, input: CreatePaymentInput) {
   const { propertyId: pid, user, body: b, fx } = input;
+  const bookingId = strictPaymentId(b.bookingId, 'رقم الحجز');
+  const stayId = strictPaymentId(b.stayId, 'رقم الإقامة');
+  const guestId = strictPaymentId(b.guestId, 'رقم النزيل');
+  const supplierId = strictPaymentId(b.supplierId, 'رقم المورد');
+  const invoiceId = strictPaymentId(b.invoiceId, 'رقم الفاتورة');
+  const posOrderId = strictPaymentId(b.posOrderId, 'رقم طلب البوفيه');
+  const expenseAccountId = strictPaymentId(b.expenseAccountId, 'حساب المصروف');
   // Night-audit lock (migration 071): a payment recorded today may
   // not land in a closed day. Corrections to closed days go through
   // reversal only, or the manager reopens the day with a reason.
@@ -319,7 +346,7 @@ export async function createPaymentRecord(db: Db, input: CreatePaymentInput) {
   // client cashBoxId still wins. Old callers that still send
   // cashBoxId keep working — the box's default (mirror) container is
   // resolved for them.
-  const target = await resolveCashTarget(db, pid, { containerId: b.containerId, cashBoxId: b.cashBoxId ?? (b.bookingId ? await getBoxIdByDepartment(db, pid, 'FRONT_DESK') : undefined) });
+  const target = await resolveCashTarget(db, pid, { containerId: b.containerId, cashBoxId: b.cashBoxId ?? (bookingId ? await getBoxIdByDepartment(db, pid, 'FRONT_DESK') : undefined) });
   if (!target) throw new AccountingError('CASH_BOX_NOT_FOUND', 'اختر الحاوية التي سيُودع فيها المبلغ', 404);
   const container = target.container;
   const cb = target.box;
@@ -361,6 +388,9 @@ export async function createPaymentRecord(db: Db, input: CreatePaymentInput) {
   // the hotel's own money going out, its proof is the hotel's own
   // transfer, not a guest screenshot. Refusals create no payment
   // row, no approval request, nothing.
+  if (uploadKeyBelongsToOtherProperty(String(b.proofPhotoPath || '').trim(), pid)) {
+    throw new AccountingError('PROOF_OTHER_PROPERTY', 'صورة إثبات التحويل المرفقة تخص فندقًا آخر — ارفع إثبات هذه الدفعة من جديد', 400);
+  }
   if (direction === 'INBOUND') {
     const gatewayReference = String(b.gatewayReference || '').trim();
     const proofPhotoPath = String(b.proofPhotoPath || '').trim();
@@ -382,13 +412,47 @@ export async function createPaymentRecord(db: Db, input: CreatePaymentInput) {
     }
   }
 
-  const bookingId = b.bookingId ? Number(b.bookingId) : null;
   const bookingRow = bookingId
-    ? (await db.prepare('SELECT booking_number, channel_id, collection_mode FROM bookings WHERE id = ? AND property_id = ?').get(bookingId, pid) as
-        | { booking_number: string; channel_id: number | null; collection_mode: string }
+    ? (await db.prepare('SELECT booking_number, channel_id, collection_mode, status FROM bookings WHERE id = ? AND property_id = ?').get(bookingId, pid) as
+        | { booking_number: string; channel_id: number | null; collection_mode: string; status: string }
         | undefined)
     : undefined;
   if (bookingId && !bookingRow) throw new AccountingError('BOOKING_NOT_FOUND', 'الحجز غير موجود', 404);
+
+  // Cross-property linkage (QA 2026-12-26): guest/supplier/invoice
+  // ids were inserted unchecked — an offline op carrying another
+  // hotel's ids linked this property's money to that hotel's guest.
+  for (const [table, id, label] of [
+    ['guests', guestId, 'النزيل'], ['suppliers', supplierId, 'المورد'], ['invoices', invoiceId, 'الفاتورة']
+  ] as const) {
+    if (id) {
+      const row = await db.prepare(`SELECT id FROM ${table} WHERE id = ? AND property_id = ?`).get(id, pid);
+      if (!row) throw new AccountingError('NOT_FOUND', `${label} غير موجود في هذا الفندق — حدّث الصفحة واختر من جديد`, 404);
+    }
+  }
+  if (stayId && !bookingId) {
+    const st = await db.prepare('SELECT id FROM stays WHERE id = ? AND property_id = ?').get(stayId, pid);
+    if (!st) throw new AccountingError('STAY_NOT_FOUND', 'الإقامة غير موجودة في هذا الفندق — حدّث الصفحة واختر من جديد', 404);
+  }
+
+  // Cancelled / no-show booking (QA 2026-12-26): an offline payment
+  // queued before the cancellation used to land silently at sync
+  // and become guest credit, reception never told. Collection is
+  // still legal up to what is actually owed (cancellation fee);
+  // anything above is a visible 409 conflict for a human.
+  if (direction === 'INBOUND' && bookingId && !posOrderId
+    && (bookingRow?.status === 'CANCELLED' || bookingRow?.status === 'NO_SHOW')) {
+    const fin = await getBookingFinancialSummary(db, bookingId);
+    if (fx.bookingAmount > fin.guestDue + 0.01) {
+      throw new AccountingError(
+        'BOOKING_CANCELLED',
+        fin.guestDue > 0.01
+          ? `هذا الحجز ملغي — المستحق عليه فقط ${fin.guestDue} ${fin.currency} (رسوم إلغاء)، والدفعة ${fx.bookingAmount} أكبر من المستحق. لم تُسجَّل الدفعة؛ راجع الحجز قبل التحصيل`
+          : 'هذا الحجز ملغي ولا مستحق عليه — لم تُسجَّل الدفعة حتى لا تتحول لرصيد بالخطأ. راجع الحجز، ولو الفلوس اتاخدت فعلًا سجّلها بالطريقة الصحيحة بمعرفة المدير',
+        409
+      );
+    }
+  }
 
   // Channel double-collect guard (Batch A critical guards): on a
   // CHANNEL_COLLECTED booking the channel is the payer for the room —
@@ -399,15 +463,15 @@ export async function createPaymentRecord(db: Db, input: CreatePaymentInput) {
   // guest) and is refused in Arabic before any row is written.
   // Per-order buffet payments (posOrderId) are capped by their own
   // order remaining in operationsRoutes and are not room collection.
-  if (direction === 'INBOUND' && bookingId && b.stayId && !b.posOrderId) {
-    const st = await db.prepare('SELECT collection_mode, extension_of_stay_id FROM stays WHERE id=? AND booking_id=? AND property_id=?').get(Number(b.stayId), bookingId, pid) as {collection_mode:string;extension_of_stay_id:number|null}|undefined;
+  if (direction === 'INBOUND' && bookingId && stayId && !posOrderId) {
+    const st = await db.prepare('SELECT collection_mode, extension_of_stay_id FROM stays WHERE id=? AND booking_id=? AND property_id=?').get(stayId, bookingId, pid) as {collection_mode:string;extension_of_stay_id:number|null}|undefined;
     if (!st) throw new AccountingError('STAY_MISMATCH', 'الإقامة المختارة لا تخص هذا الحجز', 409);
     if (st.collection_mode === 'CHANNEL_COLLECTED' && !st.extension_of_stay_id) {
       const fin0 = await getBookingFinancialSummary(db, bookingId);
       if (fx.bookingAmount > fin0.guestDue + 0.01) throw new AccountingError('CHANNEL_COLLECTED_DOUBLE_COLLECT', 'هذه الإقامة مدفوعة من القناة — لا تُحصّل قيمة الغرفة من النزيل مرة أخرى؛ التمديد المباشر والخدمات فقط', 409);
     }
   }
-  if (direction === 'INBOUND' && bookingId && (bookingRow?.channel_id || bookingRow?.collection_mode === 'CHANNEL_COLLECTED') && !b.posOrderId) {
+  if (direction === 'INBOUND' && bookingId && (bookingRow?.channel_id || bookingRow?.collection_mode === 'CHANNEL_COLLECTED') && !posOrderId) {
     const channelStay = await db
       .prepare(
         `SELECT id FROM stays
@@ -430,8 +494,8 @@ export async function createPaymentRecord(db: Db, input: CreatePaymentInput) {
     }
   }
 
-  if (b.posOrderId && bookingId) {
-    const po = await db.prepare('SELECT booking_id FROM pos_orders WHERE id=? AND property_id=?').get(Number(b.posOrderId), pid) as {booking_id:number|null}|undefined;
+  if (posOrderId && bookingId) {
+    const po = await db.prepare('SELECT booking_id FROM pos_orders WHERE id=? AND property_id=?').get(posOrderId, pid) as {booking_id:number|null}|undefined;
     if (!po || Number(po.booking_id||0) !== Number(bookingId)) throw new AccountingError('ORDER_BOOKING_MISMATCH', 'طلب البوفيه المختار لا يخص هذا الحجز', 409);
   }
   // Buffet order cap INSIDE the recording transaction (QA
@@ -443,10 +507,10 @@ export async function createPaymentRecord(db: Db, input: CreatePaymentInput) {
   // pending inbound and credit spends reduce what may still be
   // collected; approved + pending refunds reduce what may still be
   // returned (PAID_DIRECT walk-ins collected the order total).
-  if (b.posOrderId && (direction === 'INBOUND' || direction === 'REFUND')) {
+  if (posOrderId && (direction === 'INBOUND' || direction === 'REFUND')) {
     const po = await db.prepare(
       'SELECT order_number, total_amount, payment_status FROM pos_orders WHERE id = ? AND property_id = ?'
-    ).get(Number(b.posOrderId), pid) as { order_number: string; total_amount: number; payment_status: string } | undefined;
+    ).get(posOrderId, pid) as { order_number: string; total_amount: number; payment_status: string } | undefined;
     if (!po) throw new AccountingError('ORDER_NOT_FOUND', 'طلب البوفيه غير موجود — حدّث الصفحة وحاول تاني', 404);
     const sums = await db.prepare(
       `SELECT
@@ -455,13 +519,13 @@ export async function createPaymentRecord(db: Db, input: CreatePaymentInput) {
          COALESCE(SUM(CASE WHEN status = 'APPROVED' AND direction = 'REFUND' THEN amount ELSE 0 END), 0) AS approved_ref,
          COALESCE(SUM(CASE WHEN status = 'PENDING_APPROVAL' AND direction = 'REFUND' THEN amount ELSE 0 END), 0) AS pending_ref
        FROM payments WHERE pos_order_id = ? AND property_id = ?`
-    ).get(Number(b.posOrderId), pid) as { approved_in: number; pending_in: number; approved_ref: number; pending_ref: number };
+    ).get(posOrderId, pid) as { approved_in: number; pending_in: number; approved_ref: number; pending_ref: number };
     if (direction === 'INBOUND') {
       const creditSpend = await db.prepare(
         `SELECT COALESCE(SUM(amount), 0) AS t FROM guest_credit_transactions
          WHERE service_type = 'FB' AND service_order_id = ? AND property_id = ? AND type = 'SPEND'
            AND status IN ('PENDING_APPROVAL', 'APPROVED')`
-      ).get(Number(b.posOrderId), pid) as { t: number };
+      ).get(posOrderId, pid) as { t: number };
       const remaining = roundMoney(Number(po.total_amount || 0)
         - (Number(sums.approved_in || 0) - Number(sums.approved_ref || 0))
         - Number(sums.pending_in || 0) - Number(creditSpend.t || 0));
@@ -505,10 +569,10 @@ export async function createPaymentRecord(db: Db, input: CreatePaymentInput) {
       paymentNumber,
       direction,
       bookingId,
-      b.stayId ? Number(b.stayId) : null,
-      b.guestId ? Number(b.guestId) : null,
-      b.supplierId ? Number(b.supplierId) : null,
-      b.invoiceId ? Number(b.invoiceId) : null,
+      stayId,
+      guestId,
+      supplierId,
+      invoiceId,
       cashBoxId,
       container ? container.id : null,
       String(b.paymentMethod || 'CASH'),
@@ -530,7 +594,7 @@ export async function createPaymentRecord(db: Db, input: CreatePaymentInput) {
       String(b.gatewayReference || ''),
       notes,
       user.id,
-      b.posOrderId ? Number(b.posOrderId) : null
+      posOrderId
     );
 
   const paymentId = Number(ins.lastInsertRowid);
@@ -545,8 +609,8 @@ export async function createPaymentRecord(db: Db, input: CreatePaymentInput) {
     entityType: 'PAYMENT',
     entityId: paymentId,
     bookingId,
-    guestId: b.guestId ? Number(b.guestId) : null,
-    supplierId: b.supplierId ? Number(b.supplierId) : null,
+    guestId,
+    supplierId,
     cashBoxId,
     paymentMethod: String(b.paymentMethod || 'CASH'),
     amount,
@@ -556,7 +620,7 @@ export async function createPaymentRecord(db: Db, input: CreatePaymentInput) {
       paymentId,
       direction,
       containerId: container ? container.id : null,
-      expenseAccountId: b.expenseAccountId ? Number(b.expenseAccountId) : null,
+      expenseAccountId,
       ...(isCreditTopUp ? { creditTopUp: true } : {})
     },
     requestedBy: user.id
@@ -567,10 +631,10 @@ export async function createPaymentRecord(db: Db, input: CreatePaymentInput) {
   // Guest credit (migration 041): a direct top-up payment also opens
   // a PENDING top-up row at record time, so the guest sees "شحن
   // معلّق" and the amount is never spendable before approval.
-  if (isCreditTopUp && b.guestId) {
+  if (isCreditTopUp && guestId) {
     await createPendingTopUpTx(db, {
       propertyId: pid,
-      guestId: Number(b.guestId),
+      guestId,
       amount,
       currency: await getBaseCurrency(db, pid),
       paymentId,
@@ -647,6 +711,10 @@ financeRouter.get('/payments', requireAuth, requirePermission('payments.view'), 
 });
 
 financeRouter.post('/payments', requireAuth, requirePermission('payments.record'), async (req: AuthedRequest, res) => {
+  // Replay before FX validation: an already-recorded payment must
+  // answer from its stored response even if the rate went stale
+  // while the op sat in the offline queue (QA 2026-12-26).
+  if (await tryIdempotentReplay(req, res)) return;
   const db = getDb();
   const b = req.body || {};
   // FX is resolved BEFORE the idempotent transaction: the live fetch is
@@ -670,6 +738,7 @@ financeRouter.post('/payments', requireAuth, requirePermission('payments.record'
 // all parts are created inside one transaction. One Idempotency-Key
 // covers the whole split (runIdempotent wraps the route).
 financeRouter.post('/payments/split', requireAuth, requirePermission('payments.record'), async (req: AuthedRequest, res) => {
+  if (await tryIdempotentReplay(req, res)) return;
   const db = getDb();
   const pid = req.user!.propertyId;
   const b = req.body || {};
@@ -678,7 +747,7 @@ financeRouter.post('/payments/split', requireAuth, requirePermission('payments.r
     res.status(400).json({ error: 'VALIDATION_ERROR', message: 'قائمة أجزاء الدفعة فارغة — أضف جزءًا واحدًا على الأقل' });
     return;
   }
-  if (!b.bookingId) {
+  if (!strictPaymentId(b.bookingId, 'رقم الحجز')) {
     res.status(400).json({ error: 'VALIDATION_ERROR', message: 'الحجز مطلوب للدفع المقسّم — اختر الحجز أولًا' });
     return;
   }
@@ -1323,7 +1392,7 @@ financeRouter.post('/approvals/request', requireAuth, requirePermission('reserva
       bookingId: b.bookingId ? Number(b.bookingId) : null,
       guestId: b.guestId ? Number(b.guestId) : null,
       cashBoxId: b.cashBoxId ? Number(b.cashBoxId) : null,
-      amount: Number(b.amount || 0),
+      amount: parseStrictMoney(b.amount, { allowZero: true }) ?? (() => { throw new AccountingError('INVALID_AMOUNT', 'مبلغ طلب الاعتماد يجب أن يكون رقمًا عاديًا صفرًا أو أكبر وبالقرش بالضبط', 400); })(),
       reason: String(b.reason || ''),
       payload: b.payload || {},
       requestedBy: req.user!.id
@@ -1341,8 +1410,8 @@ financeRouter.get('/invoices', requireAuth, requirePermission('invoices.view'), 
   const conds = ['inv.property_id = ?'];
   const params: unknown[] = [req.user!.propertyId];
   if (q) {
-    conds.push('(inv.invoice_number LIKE ? OR inv.receiver_name LIKE ? OR inv.receiver_tax_id LIKE ? OR g.full_name_ar LIKE ? OR bk.booking_number LIKE ?)');
-    const like = `%${q}%`;
+    conds.push("(inv.invoice_number LIKE ? ESCAPE '\\' OR inv.receiver_name LIKE ? ESCAPE '\\' OR inv.receiver_tax_id LIKE ? ESCAPE '\\' OR g.full_name_ar LIKE ? ESCAPE '\\' OR bk.booking_number LIKE ? ESCAPE '\\')");
+    const like = `%${escapeLike(q)}%`;
     params.push(like, like, like, like, like);
   }
   if (['i', 'c', 'd'].includes(type)) { conds.push('inv.document_type = ?'); params.push(type); }
@@ -1935,8 +2004,8 @@ financeRouter.get('/accounting/journals', requireAuth, requirePermission('accoun
     params.push(accountId);
   }
   if (q) {
-    where.push('(lower(je.description) LIKE lower(?) OR lower(je.reference_number) LIKE lower(?) OR lower(je.entry_number) LIKE lower(?) OR lower(je.source_id) LIKE lower(?))');
-    const like = `%${q}%`;
+    where.push("(lower(je.description) LIKE lower(?) ESCAPE '\\' OR lower(je.reference_number) LIKE lower(?) ESCAPE '\\' OR lower(je.entry_number) LIKE lower(?) ESCAPE '\\' OR lower(je.source_id) LIKE lower(?) ESCAPE '\\')");
+    const like = `%${escapeLike(q)}%`;
     params.push(like, like, like, like);
   }
 
@@ -2037,8 +2106,8 @@ financeRouter.get('/accounting/transactions', requireAuth, requirePermission('ac
     else { where.push('je.created_at <= ?'); params.push(daysAgoIso(6)); }
   }
   if (q) {
-    where.push('(lower(je.description) LIKE lower(?) OR lower(je.reference_number) LIKE lower(?) OR lower(je.entry_number) LIKE lower(?) OR lower(je.source_id) LIKE lower(?) OR lower(u.full_name) LIKE lower(?))');
-    const like = `%${q}%`;
+    where.push("(lower(je.description) LIKE lower(?) ESCAPE '\\' OR lower(je.reference_number) LIKE lower(?) ESCAPE '\\' OR lower(je.entry_number) LIKE lower(?) ESCAPE '\\' OR lower(je.source_id) LIKE lower(?) ESCAPE '\\' OR lower(u.full_name) LIKE lower(?) ESCAPE '\\')");
+    const like = `%${escapeLike(q)}%`;
     params.push(like, like, like, like, like);
   }
 
@@ -2121,8 +2190,8 @@ financeRouter.post('/accounting/journals', requireAuth, requirePermission('accou
     const cleanLines = (Array.isArray(lines) ? lines : []).map((l: Record<string, unknown>) => ({
       accountId: Number(l.accountId),
       costCenterId: l.costCenterId ? Number(l.costCenterId) : null,
-      debit: Number(l.debit || 0),
-      credit: Number(l.credit || 0),
+      debit: parseStrictMoney(l.debit ?? 0, { allowZero: true }) ?? (() => { throw new AccountingError('INVALID_AMOUNT', 'مدين كل سطر في القيد يجب أن يكون رقمًا عاديًا صفرًا أو أكبر وبالقرش بالضبط', 400); })(),
+      credit: parseStrictMoney(l.credit ?? 0, { allowZero: true }) ?? (() => { throw new AccountingError('INVALID_AMOUNT', 'دائن كل سطر في القيد يجب أن يكون رقمًا عاديًا صفرًا أو أكبر وبالقرش بالضبط', 400); })(),
       description: String(l.description || description || '')
     }));
     // G4: a manual journal is created DRAFT — it posts NOTHING until
@@ -2351,7 +2420,7 @@ financeRouter.post('/accounting/commission-payable/settle', requireAuth, require
   const dupRef = await db.prepare(`SELECT id FROM journal_entries WHERE property_id=? AND source_module='CHANNELS' AND reference_number=? AND status IN ('POSTED','REVERSED')`).get(pid, reference);
   if (dupRef) throw new AccountingError('DUPLICATE_REFERENCE', 'هذا المرجع مسجل بالفعل لتسوية عمولة — لا تكرر التسوية', 409);
   if (!['HOTEL_MANAGER','SYSTEM_ADMIN','ACCOUNTING_MANAGER'].includes(req.user!.roleCode)) {
-    const dup = await db.prepare(`SELECT id FROM approval_requests WHERE property_id=? AND operation_type='CHANNEL_COMMISSION_SETTLE' AND status='PENDING_APPROVAL' AND payload_json LIKE ?`).get(pid, `%"reference":"${reference.replace(/"/g,'')}"%`);
+    const dup = await db.prepare(`SELECT id FROM approval_requests WHERE property_id=? AND operation_type='CHANNEL_COMMISSION_SETTLE' AND status='PENDING_APPROVAL' AND payload_json LIKE ? ESCAPE '\\'`).get(pid, `%"reference":"${escapeLike(reference.replace(/"/g,''))}"%`);
     if (dup) throw new AccountingError('APPROVAL_PENDING', 'يوجد طلب اعتماد معلّق لتسوية عمولة بهذا المرجع', 409);
     const approval = await createApprovalRequest(db, { propertyId:pid, operationType:'CHANNEL_COMMISSION_SETTLE', entityType:'CHANNEL_COMMISSION', entityId:reference, amount, currency:base, reason:`تسوية عمولات قناة ${amount} ${base} — مرجع ${reference}`, payload:{ amount, containerId, channelId, reference, notes }, requestedBy:req.user!.id });
     res.status(202).json({ ok:true, pendingApproval:true, approvalRequestId:approval.id, requestNumber:approval.requestNumber, message:'أُرسل طلب تسوية العمولة لاعتماد المدير — لم يُدفع شيء بعد' });
@@ -2682,7 +2751,7 @@ financeRouter.post('/cash/boxes', requireAuth, requirePermission('cash.operate')
       throw new AccountingError('INVALID_PROVIDER', 'رمز مزود المحفظة غير صحيح');
     }
     const currency = String(b.currency || await getBaseCurrency(db, pid)).trim().toUpperCase();
-    const opening = roundMoney(Number(b.openingBalance ?? b.opening_balance ?? 0));
+    const opening = parseStrictMoney(b.openingBalance ?? b.opening_balance ?? 0, { allowZero: true }) ?? (() => { throw new AccountingError('INVALID_AMOUNT', 'الرصيد الافتتاحي يجب أن يكون رقمًا عاديًا صفرًا أو أكبر وبالقرش بالضبط', 400); })();
     if (opening < 0) throw new AccountingError('VALIDATION_ERROR', 'الرصيد الافتتاحي لا يمكن أن يكون سالبًا');
 
     const dup = await db.prepare('SELECT id FROM cash_boxes WHERE property_id = ? AND code = ?').get(pid, code);
@@ -2971,7 +3040,7 @@ financeRouter.post('/cash/reconcile', requireAuth, requirePermission('cash.opera
       | { id: number; current_balance: number; currency: string; name_ar: string; account_id: number }
       | undefined;
     if (!cb) throw new AccountingError('NOT_FOUND', 'Cash box not found', 404);
-    const actual = roundMoney(Number(actualBalance));
+    const actual = parseStrictMoney(actualBalance, { allowZero: true }) ?? (() => { throw new AccountingError('INVALID_AMOUNT', 'الرصيد المعدود فعليًا يجب أن يكون رقمًا عاديًا صفرًا أو أكبر وبالقرش بالضبط', 400); })();
     const variance = roundMoney(actual - cb.current_balance);
     const r = await db
       .prepare(
@@ -3658,7 +3727,7 @@ financeRouter.post('/cash/containers', requireAuth, requirePermission('cash.oper
       throw new AccountingError('INVALID_PROVIDER', 'رمز مزود المحفظة غير صحيح');
     }
     const currency = String(b.currency || await getBaseCurrency(db, pid)).trim().toUpperCase();
-    const opening = roundMoney(Number(b.openingBalance ?? b.opening_balance ?? 0));
+    const opening = parseStrictMoney(b.openingBalance ?? b.opening_balance ?? 0, { allowZero: true }) ?? (() => { throw new AccountingError('INVALID_AMOUNT', 'الرصيد الافتتاحي يجب أن يكون رقمًا عاديًا صفرًا أو أكبر وبالقرش بالضبط', 400); })();
     if (opening < 0) throw new AccountingError('VALIDATION_ERROR', 'الرصيد الافتتاحي لا يمكن أن يكون سالبًا');
     const rawBoxIds: unknown[] = Array.isArray(b.boxIds) ? b.boxIds : Array.isArray(b.box_ids) ? (b.box_ids as unknown[]) : [];
     const boxIds = [...new Set(rawBoxIds.map((x) => Number(x)).filter((x) => Number.isFinite(x) && x > 0))];

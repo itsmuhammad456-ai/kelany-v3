@@ -3,7 +3,8 @@ import type { Db } from '../db/database.ts';
 import { type AuthUser, writeArabicAuditLog } from '../middleware/auth.ts';
 import { AccountingError } from './accountingService.ts';
 import { getBaseCurrency } from './fxService.ts';
-import { todayInPropertyTimezone } from './collectionService.ts';
+import { propertyTimezone, todayInPropertyTimezone } from './collectionService.ts';
+import { cairoDayWindowUtc } from './hrService.ts';
 import { getBookingFinancialSummary } from './reservationService.ts';
 import { latestClose, lockingClose, lockDayExclusive } from './dayLockService.ts';
 
@@ -161,6 +162,12 @@ const sumByCurrency = (rows: Array<{ currency: string; amount: number }>) => {
 export async function nightAuditReview(db: Db, propertyId: number, date: string): Promise<NightAuditReview> {
   assertValidAuditDate(date);
   const today = await todayInPropertyTimezone(db, propertyId);
+  const timezone = await propertyTimezone(db, propertyId);
+  // Business-day window in the property timezone (QA 2026-12-26):
+  // created_at is UTC, so date(created_at) = audit date was the UTC
+  // day — 00:00-02:00 Cairo money fell into the previous close and
+  // the snapshot froze the wrong collected/pending/container totals.
+  const dayWin = cairoDayWindowUtc(date, date, timezone);
   const baseCurrency = await getBaseCurrency(db, propertyId);
   const close = await getNightAudit(db, propertyId, date);
   const status: NightAuditReview['status'] = close ? close.status : 'OPEN';
@@ -192,10 +199,10 @@ export async function nightAuditReview(db: Db, propertyId: number, date: string)
       `SELECT payment_method AS method, direction, currency, COUNT(*) AS count,
               COALESCE(SUM(amount), 0) AS amount
        FROM payments
-       WHERE property_id = ? AND status = 'APPROVED' AND date(created_at) = ?
+       WHERE property_id = ? AND status = 'APPROVED' AND created_at >= ? AND created_at < ?
        GROUP BY payment_method, direction, currency ORDER BY amount DESC`
     )
-    .all(propertyId, date) as NightAuditReview['collected']['byMethod'];
+    .all(propertyId, dayWin.startSql, dayWin.endSql) as NightAuditReview['collected']['byMethod'];
   const expensesBySection = await db
     .prepare(
       `SELECT section, currency, COUNT(*) AS count, COALESCE(SUM(amount), 0) AS amount
@@ -210,25 +217,25 @@ export async function nightAuditReview(db: Db, propertyId: number, date: string)
     .prepare(
       `SELECT currency, COUNT(*) AS count, COALESCE(SUM(amount), 0) AS amount
        FROM payments
-       WHERE property_id = ? AND status = 'PENDING_APPROVAL' AND date(created_at) <= ?
+       WHERE property_id = ? AND status = 'PENDING_APPROVAL' AND created_at < ?
        GROUP BY currency ORDER BY currency`
     )
-    .all(propertyId, date) as Array<{ currency: string; count: number; amount: number }>;
+    .all(propertyId, dayWin.endSql) as Array<{ currency: string; count: number; amount: number }>;
   const pendingItems = await db
     .prepare(
       `SELECT p.payment_number AS "paymentNumber", p.direction, p.amount, p.currency,
               p.payment_method AS method, p.created_at AS "createdAt", b.booking_number AS "bookingNumber"
        FROM payments p LEFT JOIN bookings b ON b.id = p.booking_id
-       WHERE p.property_id = ? AND p.status = 'PENDING_APPROVAL' AND date(p.created_at) <= ?
+       WHERE p.property_id = ? AND p.status = 'PENDING_APPROVAL' AND p.created_at < ?
        ORDER BY p.created_at ASC LIMIT 20`
     )
-    .all(propertyId, date) as NightAuditReview['pending']['items'];
+    .all(propertyId, dayWin.endSql) as NightAuditReview['pending']['items'];
   const pendingApprovals = await db
     .prepare(
       `SELECT COUNT(*) AS c FROM approval_requests
-       WHERE property_id = ? AND status = 'PENDING_APPROVAL' AND date(requested_at) <= ?`
+       WHERE property_id = ? AND status = 'PENDING_APPROVAL' AND requested_at < ?`
     )
-    .get(propertyId, date) as { c: number };
+    .get(propertyId, dayWin.endSql) as { c: number };
   const pendingPaymentsCount = pendingByCurrency.reduce((n, r) => n + Number(r.count || 0), 0);
 
   // --- Dues: in-house + arriving today + departing today bookings,
@@ -296,12 +303,12 @@ export async function nightAuditReview(db: Db, propertyId: number, date: string)
               COALESCE(SUM(t.signed_amount), 0) AS "todayNet"
        FROM cash_containers c
        LEFT JOIN cash_container_transactions t
-         ON t.container_id = c.id AND t.property_id = c.property_id AND date(t.created_at) = ?
+         ON t.container_id = c.id AND t.property_id = c.property_id AND t.created_at >= ? AND t.created_at < ?
        WHERE c.property_id = ? AND c.is_active = true AND (c.is_mirror = false OR c.is_mirror IS NULL)
        GROUP BY c.id, c.code, c.name_ar, c.kind, c.currency, c.current_balance
        ORDER BY c.code ASC`
     )
-    .all(date, propertyId) as NightAuditReview['containers'];
+    .all(dayWin.startSql, dayWin.endSql, propertyId) as NightAuditReview['containers'];
   for (const c of containers) {
     c.currentBalance = roundMoney(Number(c.currentBalance || 0));
     c.todayIn = roundMoney(Number(c.todayIn || 0));

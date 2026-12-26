@@ -49,6 +49,7 @@
  */
 
 import type { Db } from '../db/database.ts';
+import { escapeLike } from '../../src/lib/guestSearch.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import {
   propertyTimezone,
@@ -721,10 +722,10 @@ export async function getAuditPriceChangeAnswer(
        FROM audit_logs
        WHERE property_id = ?
          AND action IN ('RATE_CHANGE_REQUESTED', 'RATE_CHANGE_BY_SYSTEM_ADMIN', 'RATE_CHANGE_APPROVED', 'RATE_CHANGE_REJECTED')
-         AND message_ar LIKE ?
+         AND message_ar LIKE ? ESCAPE '\\'
        ORDER BY id DESC LIMIT 10`
     )
-    .all(pid, `%للغرفة ${roomNumber} %`) as unknown as AuditLogRow[];
+    .all(pid, `%للغرفة ${escapeLike(String(roomNumber))} %`) as unknown as AuditLogRow[];
 
   const priceRows: AuditPriceRow[] = rows.map((r) => {
     const before = parseJson(r.before_json);

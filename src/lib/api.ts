@@ -1,8 +1,11 @@
 import {
   cacheReadonlyBoard,
+  clearPendingIdempotencyKey,
+  loadPendingIdempotencyKeys,
   offlineKindFor,
   offlineQueue,
   readCachedBoard,
+  savePendingIdempotencyKeys,
   type OfflineOp
 } from './offlineQueue';
 
@@ -37,7 +40,14 @@ export async function syncOfflineQueueNow() {
     return { synced: 0, conflicts: 0, failed: 0, remaining: (await offlineQueue.list()).length, stoppedForRetry: true };
   }
   return offlineQueue.sync(async (op: OfflineOp) => {
-    const headers = new Headers({ 'Content-Type': 'application/json', 'Idempotency-Key': op.id });
+    const headers = new Headers({
+      'Content-Type': 'application/json',
+      'Idempotency-Key': op.id,
+      // When the op was created on this device: lets the server tell
+      // a cross-device duplicate (same payload, same minute) from a
+      // legitimately repeated installment queued hours apart.
+      'X-Offline-Created-At': String(op.createdAt)
+    });
     const token = getStoredToken();
     if (token) headers.set('Authorization', `Bearer ${token}`);
     let res: Response;
@@ -53,8 +63,19 @@ export async function syncOfflineQueueNow() {
       throw new ApiError(res.status, String(json.error || 'HTTP_ERROR'),
         String(json.message || 'رفض الخادم العملية'), json);
     }
+    // QA 2026-12-26: definitive server answer — release the pending
+    // fingerprint key, or the next identical payment inside 24h
+    // reuses it and the server replays THIS response instead of
+    // recording the new money.
+    try { clearPendingIdempotencyKey(localStorage, op.id); } catch { /* storage unavailable */ }
     return json;
   });
+}
+
+/** Human discard of a queued op: also releases its fingerprint key. */
+export async function discardOfflineOp(id: string): Promise<void> {
+  await offlineQueue.remove(id);
+  try { clearPendingIdempotencyKey(localStorage, id); } catch { /* storage unavailable */ }
 }
 
 /**
@@ -129,8 +150,6 @@ const inFlightGets = new Map<string, Promise<unknown>>();
 // so re-sending the identical operation replays the original result
 // instead of duplicating money. A legitimately repeated identical
 // payment after a confirmed success gets a fresh key (cleared above).
-const IDEM_STORAGE_KEY = 'kelany_pending_idempotency_v1';
-const IDEM_TTL_MS = 24 * 60 * 60 * 1000;
 const inFlightWrites = new Map<string, Promise<unknown>>();
 
 function idemFingerprint(path: string, options: RequestInit): string {
@@ -138,16 +157,10 @@ function idemFingerprint(path: string, options: RequestInit): string {
   return `${(options.method || 'POST').toUpperCase()} ${path} ${body}`;
 }
 function loadPendingKeys(): Record<string, { key: string; at: number }> {
-  try {
-    const raw = localStorage.getItem(IDEM_STORAGE_KEY);
-    const parsed = raw ? JSON.parse(raw) as Record<string, { key: string; at: number }> : {};
-    const now = Date.now();
-    for (const k of Object.keys(parsed)) if (now - parsed[k].at > IDEM_TTL_MS) delete parsed[k];
-    return parsed;
-  } catch { return {}; }
+  try { return loadPendingIdempotencyKeys(localStorage); } catch { return {}; }
 }
 function savePendingKeys(map: Record<string, { key: string; at: number }>): void {
-  try { localStorage.setItem(IDEM_STORAGE_KEY, JSON.stringify(map)); } catch { /* private mode: in-memory dedupe still applies */ }
+  try { savePendingIdempotencyKeys(localStorage, map); } catch { /* private mode: in-memory dedupe still applies */ }
 }
 
 export async function apiFetch<T = unknown>(

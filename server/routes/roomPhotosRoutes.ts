@@ -1,7 +1,6 @@
 import { Router, type NextFunction, type Response } from 'express';
 import multer from 'multer';
 import crypto from 'node:crypto';
-import sharp from 'sharp';
 import { getDb, withTransaction } from '../db/database.ts';
 import {
   STORAGE_BUCKETS,
@@ -13,6 +12,7 @@ import {
 } from '../db/storage.ts';
 import { type AuthedRequest, requireAuth, requirePermission, writeArabicAuditLog } from '../middleware/auth.ts';
 import { detectImageFormat } from '../services/ocrUploadValidation.ts';
+import { safeUploadDisplayName, sanitizeImageUpload } from '../utils/uploadMagic.ts';
 import { parseRoomImagePaths } from '../services/roomPhotosAssistantService.ts';
 import { broadcastEvent } from '../ws.ts';
 import {
@@ -160,21 +160,9 @@ roomPhotosRouter.post('/rooms/:id/photos', requireAuth, canEditPhotos, uploadPho
     // + appended script). Decode server-side with a pixel cap and store
     // the RE-ENCODED bytes: what comes back is a clean image of the
     // detected format, nothing appended, no EXIF payload.
-    let clean: Buffer | null = null;
-    if (fmt) {
-      try {
-        const pipeline = sharp(file.buffer, { limitInputPixels: 25_000_000, failOn: 'error' }).rotate();
-        clean = fmt === 'jpeg'
-          ? await pipeline.jpeg({ quality: 88 }).toBuffer()
-          : fmt === 'png'
-            ? await pipeline.png().toBuffer()
-            : await pipeline.webp({ quality: 88 }).toBuffer();
-      } catch {
-        clean = null;
-      }
-    }
+    const clean = fmt ? await sanitizeImageUpload(file.buffer, fmt, 25_000_000) : null;
     if (!fmt || !clean || clean.length === 0) {
-      const safeName = String(file.originalname || 'الصورة').replace(/[\u0000-\u001F\u007F]/g, '').slice(0, 80) || 'الصورة';
+      const safeName = safeUploadDisplayName(file.originalname);
       res.status(400).json({
         error: 'INVALID_PHOTO_TYPE',
         message: `«${safeName}» مش صورة سليمة بصيغة مسموحة — الصيغ المسموحة JPEG أو PNG أو WebP بس. اختر صورة تانية وحاول مرة أخرى`

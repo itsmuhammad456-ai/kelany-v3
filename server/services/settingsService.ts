@@ -547,15 +547,15 @@ export async function updateEffectiveSettings(
   if (updates.service_charge_rate !== undefined) updates.service_charge_rate = strictSettingNumber(updates.service_charge_rate, 0, 100, 'service_charge_rate');
   if (updates.city_tax_rate !== undefined) updates.city_tax_rate = strictSettingNumber(updates.city_tax_rate, 0, 100, 'city_tax_rate');
   if (updates.deposit_percent !== undefined) updates.deposit_percent = strictSettingNumber(updates.deposit_percent, 0, 100, 'deposit_percent');
-  if (updates.cancel_free_days !== undefined) updates.cancel_free_days = clamp(Math.round(Number(updates.cancel_free_days)), 0, 365, 'cancel_free_days');
-  if (updates.cancel_fee_nights !== undefined) updates.cancel_fee_nights = clamp(Number(updates.cancel_fee_nights), 0, 30, 'cancel_fee_nights');
-  if (updates.no_show_fee_nights !== undefined) updates.no_show_fee_nights = clamp(Number(updates.no_show_fee_nights), 0, 30, 'no_show_fee_nights');
+  if (updates.cancel_free_days !== undefined) updates.cancel_free_days = Math.round(strictSettingNumber(updates.cancel_free_days, 0, 365, 'cancel_free_days'));
+  if (updates.cancel_fee_nights !== undefined) updates.cancel_fee_nights = strictSettingNumber(updates.cancel_fee_nights, 0, 30, 'cancel_fee_nights');
+  if (updates.no_show_fee_nights !== undefined) updates.no_show_fee_nights = strictSettingNumber(updates.no_show_fee_nights, 0, 30, 'no_show_fee_nights');
   if (updates.check_in_time !== undefined) updates.check_in_time = validateTime(String(updates.check_in_time), 'check_in_time');
   if (updates.check_out_time !== undefined) updates.check_out_time = validateTime(String(updates.check_out_time), 'check_out_time');
   if (updates.half_day_checkin_time !== undefined) updates.half_day_checkin_time = validateTime(String(updates.half_day_checkin_time), 'half_day_checkin_time');
   if (updates.half_day_checkout_time !== undefined) updates.half_day_checkout_time = validateTime(String(updates.half_day_checkout_time), 'half_day_checkout_time');
-  if (updates.default_adults !== undefined) updates.default_adults = clamp(Math.round(Number(updates.default_adults)), 0, 20, 'default_adults');
-  if (updates.default_children !== undefined) updates.default_children = clamp(Math.round(Number(updates.default_children)), 0, 20, 'default_children');
+  if (updates.default_adults !== undefined) updates.default_adults = Math.round(strictSettingNumber(updates.default_adults, 0, 20, 'default_adults'));
+  if (updates.default_children !== undefined) updates.default_children = Math.round(strictSettingNumber(updates.default_children, 0, 20, 'default_children'));
   if (updates.currency !== undefined) {
     const c = String(updates.currency).trim().toUpperCase();
     if (!/^[A-Z]{3}$/.test(c)) throw new Error('INVALID_SETTING_currency');
@@ -579,6 +579,10 @@ export async function updateEffectiveSettings(
   for (const k of KV_FIELDS) {
     const v = kvBody[k] !== undefined ? kvBody[k] : body[k];
     if (v === undefined || v === null) continue;
+    // QA 2026-12-26: String([100]) === '100' and String(true) ===
+    // 'true' smuggled deceptive types into money settings. KV values
+    // are scalars only (string/number); anything else is refused.
+    if (typeof v !== 'string' && typeof v !== 'number') throw new Error(`INVALID_SETTING_${k}`);
     kv[k] = String(v);
   }
   if (kv.tax_default_on !== undefined) {
@@ -594,15 +598,15 @@ export async function updateEffectiveSettings(
   // expires). The warning must be strictly before the hold ends, or
   // it could never fire in time; judged on the EFFECTIVE pair
   // (stored + incoming), like the pending-aging tiers.
-  if (kv.tentative_hold_hours !== undefined) kv.tentative_hold_hours = String(clamp(Math.round(Number(kv.tentative_hold_hours)), 1, 720, 'tentative_hold_hours'));
-  if (kv.tentative_warning_hours_before !== undefined) kv.tentative_warning_hours_before = String(clamp(Math.round(Number(kv.tentative_warning_hours_before)), 1, 168, 'tentative_warning_hours_before'));
+  if (kv.tentative_hold_hours !== undefined) kv.tentative_hold_hours = String(Math.round(strictSettingNumber(kv.tentative_hold_hours, 1, 720, 'tentative_hold_hours')));
+  if (kv.tentative_warning_hours_before !== undefined) kv.tentative_warning_hours_before = String(Math.round(strictSettingNumber(kv.tentative_warning_hours_before, 1, 168, 'tentative_warning_hours_before')));
   if (kv.tentative_hold_hours !== undefined || kv.tentative_warning_hours_before !== undefined) {
     const hold = Number(kv.tentative_hold_hours ?? await getSetting(db, propertyId, 'tentative_hold_hours', '24'));
     const warn = Number(kv.tentative_warning_hours_before ?? await getSetting(db, propertyId, 'tentative_warning_hours_before', '4'));
     if (!(warn < hold)) throw new Error('INVALID_SETTING_tentative_warning_hours_before');
   }
-  if (kv.fx_stale_hours !== undefined) kv.fx_stale_hours = String(clamp(Number(kv.fx_stale_hours), 1, 720, 'fx_stale_hours'));
-  if (kv.fx_auto_refresh_hours !== undefined) kv.fx_auto_refresh_hours = String(clamp(Number(kv.fx_auto_refresh_hours), 1, 720, 'fx_auto_refresh_hours'));
+  if (kv.fx_stale_hours !== undefined) kv.fx_stale_hours = String(strictSettingNumber(kv.fx_stale_hours, 1, 720, 'fx_stale_hours'));
+  if (kv.fx_auto_refresh_hours !== undefined) kv.fx_auto_refresh_hours = String(strictSettingNumber(kv.fx_auto_refresh_hours, 1, 720, 'fx_auto_refresh_hours'));
   // Collection reminder frequency (migration 034): management sets how
   // many times the reminder window appears, per day or per shift.
   if (kv.collection_reminder_frequency !== undefined && !/^(day|shift)[123]$/.test(kv.collection_reminder_frequency)) {
@@ -618,8 +622,8 @@ export async function updateEffectiveSettings(
     else if (['0', 'false'].includes(v)) kv.pending_aging_enabled = '0';
     else throw new Error('INVALID_SETTING_pending_aging_enabled');
   }
-  if (kv.pending_aging_tier1_days !== undefined) kv.pending_aging_tier1_days = String(clamp(Math.round(Number(kv.pending_aging_tier1_days)), 0, 30, 'pending_aging_tier1_days'));
-  if (kv.pending_aging_tier2_days !== undefined) kv.pending_aging_tier2_days = String(clamp(Math.round(Number(kv.pending_aging_tier2_days)), 0, 30, 'pending_aging_tier2_days'));
+  if (kv.pending_aging_tier1_days !== undefined) kv.pending_aging_tier1_days = String(Math.round(strictSettingNumber(kv.pending_aging_tier1_days, 0, 30, 'pending_aging_tier1_days')));
+  if (kv.pending_aging_tier2_days !== undefined) kv.pending_aging_tier2_days = String(Math.round(strictSettingNumber(kv.pending_aging_tier2_days, 0, 30, 'pending_aging_tier2_days')));
   // Tier order is judged on the EFFECTIVE pair (stored + incoming),
   // not only when both arrive in the same PUT — otherwise setting
   // tier 2 to 1 day while tier 1 is stored as 2 would slip through.
@@ -636,51 +640,51 @@ export async function updateEffectiveSettings(
     else if (['0', 'false'].includes(v)) kv.backup_auto_enabled = '0';
     else throw new Error('INVALID_SETTING_backup_auto_enabled');
   }
-  if (kv.backup_retention_count !== undefined) kv.backup_retention_count = String(clamp(Math.round(Number(kv.backup_retention_count)), 1, 365, 'backup_retention_count'));
-  if (kv.backup_daily_hour !== undefined) kv.backup_daily_hour = String(clamp(Math.round(Number(kv.backup_daily_hour)), 0, 23, 'backup_daily_hour'));
-  if (kv.expense_receipt_threshold !== undefined) kv.expense_receipt_threshold = String(clamp(Number(kv.expense_receipt_threshold), 0, 1000000000, 'expense_receipt_threshold'));
-  if (kv.expense_receptionist_cap !== undefined) kv.expense_receptionist_cap = String(clamp(Number(kv.expense_receptionist_cap), 0, 1000000000, 'expense_receptionist_cap'));
+  if (kv.backup_retention_count !== undefined) kv.backup_retention_count = String(Math.round(strictSettingNumber(kv.backup_retention_count, 1, 365, 'backup_retention_count')));
+  if (kv.backup_daily_hour !== undefined) kv.backup_daily_hour = String(Math.round(strictSettingNumber(kv.backup_daily_hour, 0, 23, 'backup_daily_hour')));
+  if (kv.expense_receipt_threshold !== undefined) kv.expense_receipt_threshold = String(strictSettingNumber(kv.expense_receipt_threshold, 0, 1000000000, 'expense_receipt_threshold'));
+  if (kv.expense_receptionist_cap !== undefined) kv.expense_receptionist_cap = String(strictSettingNumber(kv.expense_receptionist_cap, 0, 1000000000, 'expense_receptionist_cap'));
   // Housekeeping points & flow (migration 029): points are settings, not
   // code — clamp them so a typo cannot award 10,000 points a room.
   for (const k of ['hk_points_checkout_clean', 'hk_points_stayover', 'hk_points_deep_clean', 'hk_points_turnover', 'hk_points_touch_up', 'hk_points_blocking_bonus', 'hk_points_early_bonus', 'hk_points_score_bonus', 'hk_points_fail_penalty', 'hk_points_late_penalty', 'hk_points_cover_bonus']) {
-    if (kv[k] !== undefined) kv[k] = String(clamp(Math.round(Number(kv[k])), 0, 1000, k));
+    if (kv[k] !== undefined) kv[k] = String(Math.round(strictSettingNumber(kv[k], 0, 1000, k)));
   }
-  if (kv.hk_points_early_minutes !== undefined) kv.hk_points_early_minutes = String(clamp(Math.round(Number(kv.hk_points_early_minutes)), 0, 1440, 'hk_points_early_minutes'));
-  if (kv.hk_points_score_threshold !== undefined) kv.hk_points_score_threshold = String(clamp(Math.round(Number(kv.hk_points_score_threshold)), 0, 100, 'hk_points_score_threshold'));
-  if (kv.hk_inspection_pass_score !== undefined) kv.hk_inspection_pass_score = String(clamp(Math.round(Number(kv.hk_inspection_pass_score)), 0, 100, 'hk_inspection_pass_score'));
+  if (kv.hk_points_early_minutes !== undefined) kv.hk_points_early_minutes = String(Math.round(strictSettingNumber(kv.hk_points_early_minutes, 0, 1440, 'hk_points_early_minutes')));
+  if (kv.hk_points_score_threshold !== undefined) kv.hk_points_score_threshold = String(Math.round(strictSettingNumber(kv.hk_points_score_threshold, 0, 100, 'hk_points_score_threshold')));
+  if (kv.hk_inspection_pass_score !== undefined) kv.hk_inspection_pass_score = String(Math.round(strictSettingNumber(kv.hk_inspection_pass_score, 0, 100, 'hk_inspection_pass_score')));
   // HR rules (migration 037, design §3.1) — clamp so a typo cannot break payroll.
-  if (kv.hr_pay_day !== undefined) kv.hr_pay_day = String(clamp(Math.round(Number(kv.hr_pay_day)), 1, 28, 'hr_pay_day'));
-  if (kv.hr_workdays_per_month !== undefined) kv.hr_workdays_per_month = String(clamp(Math.round(Number(kv.hr_workdays_per_month)), 1, 31, 'hr_workdays_per_month'));
-  if (kv.hr_late_grace_minutes !== undefined) kv.hr_late_grace_minutes = String(clamp(Math.round(Number(kv.hr_late_grace_minutes)), 0, 240, 'hr_late_grace_minutes'));
+  if (kv.hr_pay_day !== undefined) kv.hr_pay_day = String(Math.round(strictSettingNumber(kv.hr_pay_day, 1, 28, 'hr_pay_day')));
+  if (kv.hr_workdays_per_month !== undefined) kv.hr_workdays_per_month = String(Math.round(strictSettingNumber(kv.hr_workdays_per_month, 1, 31, 'hr_workdays_per_month')));
+  if (kv.hr_late_grace_minutes !== undefined) kv.hr_late_grace_minutes = String(Math.round(strictSettingNumber(kv.hr_late_grace_minutes, 0, 240, 'hr_late_grace_minutes')));
   if (kv.hr_late_deduction_mode !== undefined && !['per_minute', 'per_hour', 'flat'].includes(kv.hr_late_deduction_mode)) throw new Error('INVALID_SETTING_hr_late_deduction_mode');
-  if (kv.hr_late_deduction_per_minute !== undefined) kv.hr_late_deduction_per_minute = String(clamp(Number(kv.hr_late_deduction_per_minute), 0, 100, 'hr_late_deduction_per_minute'));
-  if (kv.hr_late_deduction_per_hour !== undefined) kv.hr_late_deduction_per_hour = String(clamp(Number(kv.hr_late_deduction_per_hour), 0, 1000, 'hr_late_deduction_per_hour'));
-  if (kv.hr_late_flat_amount !== undefined) kv.hr_late_flat_amount = String(clamp(Number(kv.hr_late_flat_amount), 0, 10000, 'hr_late_flat_amount'));
-  if (kv.hr_late_max_per_day !== undefined) kv.hr_late_max_per_day = String(clamp(Number(kv.hr_late_max_per_day), 0, 10000, 'hr_late_max_per_day'));
-  if (kv.hr_absence_deduction_per_day !== undefined && kv.hr_absence_deduction_per_day !== '') kv.hr_absence_deduction_per_day = String(clamp(Number(kv.hr_absence_deduction_per_day), 0, 100000, 'hr_absence_deduction_per_day'));
-  if (kv.hr_overtime_rate_per_hour !== undefined) kv.hr_overtime_rate_per_hour = String(clamp(Number(kv.hr_overtime_rate_per_hour), 0, 1000, 'hr_overtime_rate_per_hour'));
-  if (kv.hr_advance_max_months !== undefined) kv.hr_advance_max_months = String(clamp(Number(kv.hr_advance_max_months), 0, 12, 'hr_advance_max_months'));
-  if (kv.hr_advance_max_installments !== undefined) kv.hr_advance_max_installments = String(clamp(Math.round(Number(kv.hr_advance_max_installments)), 1, 12, 'hr_advance_max_installments'));
-  if (kv.hr_advance_earned_day_divisor !== undefined) kv.hr_advance_earned_day_divisor = String(clamp(Math.round(Number(kv.hr_advance_earned_day_divisor)), 1, 31, 'hr_advance_earned_day_divisor'));
-  if (kv.hr_scan_duplicate_window_minutes !== undefined) kv.hr_scan_duplicate_window_minutes = String(clamp(Math.round(Number(kv.hr_scan_duplicate_window_minutes)), 0, 60, 'hr_scan_duplicate_window_minutes'));
+  if (kv.hr_late_deduction_per_minute !== undefined) kv.hr_late_deduction_per_minute = String(strictSettingNumber(kv.hr_late_deduction_per_minute, 0, 100, 'hr_late_deduction_per_minute'));
+  if (kv.hr_late_deduction_per_hour !== undefined) kv.hr_late_deduction_per_hour = String(strictSettingNumber(kv.hr_late_deduction_per_hour, 0, 1000, 'hr_late_deduction_per_hour'));
+  if (kv.hr_late_flat_amount !== undefined) kv.hr_late_flat_amount = String(strictSettingNumber(kv.hr_late_flat_amount, 0, 10000, 'hr_late_flat_amount'));
+  if (kv.hr_late_max_per_day !== undefined) kv.hr_late_max_per_day = String(strictSettingNumber(kv.hr_late_max_per_day, 0, 10000, 'hr_late_max_per_day'));
+  if (kv.hr_absence_deduction_per_day !== undefined && kv.hr_absence_deduction_per_day !== '') kv.hr_absence_deduction_per_day = String(strictSettingNumber(kv.hr_absence_deduction_per_day, 0, 100000, 'hr_absence_deduction_per_day'));
+  if (kv.hr_overtime_rate_per_hour !== undefined) kv.hr_overtime_rate_per_hour = String(strictSettingNumber(kv.hr_overtime_rate_per_hour, 0, 1000, 'hr_overtime_rate_per_hour'));
+  if (kv.hr_advance_max_months !== undefined) kv.hr_advance_max_months = String(strictSettingNumber(kv.hr_advance_max_months, 0, 12, 'hr_advance_max_months'));
+  if (kv.hr_advance_max_installments !== undefined) kv.hr_advance_max_installments = String(Math.round(strictSettingNumber(kv.hr_advance_max_installments, 1, 12, 'hr_advance_max_installments')));
+  if (kv.hr_advance_earned_day_divisor !== undefined) kv.hr_advance_earned_day_divisor = String(Math.round(strictSettingNumber(kv.hr_advance_earned_day_divisor, 1, 31, 'hr_advance_earned_day_divisor')));
+  if (kv.hr_scan_duplicate_window_minutes !== undefined) kv.hr_scan_duplicate_window_minutes = String(Math.round(strictSettingNumber(kv.hr_scan_duplicate_window_minutes, 0, 60, 'hr_scan_duplicate_window_minutes')));
   if (kv.hr_buffet_settle_default !== undefined && !['payroll', 'cash'].includes(kv.hr_buffet_settle_default)) throw new Error('INVALID_SETTING_hr_buffet_settle_default');
   if (kv.hr_auto_checkout_time !== undefined) kv.hr_auto_checkout_time = validateTime(kv.hr_auto_checkout_time, 'hr_auto_checkout_time');
   for (const k of ['hr_shift_start_MORNING', 'hr_shift_start_DAY', 'hr_shift_start_EVENING', 'hr_shift_start_NIGHT', 'hr_shift_end_MORNING', 'hr_shift_end_DAY', 'hr_shift_end_EVENING', 'hr_shift_end_NIGHT', 'hr_shift_start_SAHAR', 'hr_shift_end_SAHAR', 'hr_shift_start_SPLIT', 'hr_shift_end_SPLIT', 'hr_shift_start2_SPLIT', 'hr_shift_end2_SPLIT']) {
     if (kv[k] !== undefined && kv[k] !== '') kv[k] = validateTime(kv[k], k);
   }
   for (const k of ['hr_shift_grace_MORNING', 'hr_shift_grace_DAY', 'hr_shift_grace_EVENING', 'hr_shift_grace_NIGHT', 'hr_shift_grace_SAHAR', 'hr_shift_grace_SPLIT']) {
-    if (kv[k] !== undefined && kv[k] !== '') kv[k] = String(clamp(Math.round(Number(kv[k])), 0, 240, k));
+    if (kv[k] !== undefined && kv[k] !== '') kv[k] = String(Math.round(strictSettingNumber(kv[k], 0, 240, k)));
   }
   if (kv.hr_default_leave_policy !== undefined && !['WEEKLY', 'MONTHLY_DAYS', 'NONE'].includes(kv.hr_default_leave_policy)) throw new Error('INVALID_SETTING_hr_default_leave_policy');
-  if (kv.hr_default_monthly_leave_days !== undefined) kv.hr_default_monthly_leave_days = String(clamp(Math.round(Number(kv.hr_default_monthly_leave_days)), 0, 31, 'hr_default_monthly_leave_days'));
-  if (kv.hr_default_weekly_rest_days !== undefined) kv.hr_default_weekly_rest_days = String(clamp(Math.round(Number(kv.hr_default_weekly_rest_days)), 0, 6, 'hr_default_weekly_rest_days'));
+  if (kv.hr_default_monthly_leave_days !== undefined) kv.hr_default_monthly_leave_days = String(Math.round(strictSettingNumber(kv.hr_default_monthly_leave_days, 0, 31, 'hr_default_monthly_leave_days')));
+  if (kv.hr_default_weekly_rest_days !== undefined) kv.hr_default_weekly_rest_days = String(Math.round(strictSettingNumber(kv.hr_default_weekly_rest_days, 0, 6, 'hr_default_weekly_rest_days')));
   // Coverage pay (058): multiplier 0..5 (Egypt overtime caps at 200%
   // on rest days — 5 leaves headroom without typo disasters).
   if (kv.hr_extra_shift_pay_mode !== undefined && !['multiplier', 'flat'].includes(kv.hr_extra_shift_pay_mode)) throw new Error('INVALID_SETTING_hr_extra_shift_pay_mode');
-  if (kv.hr_extra_shift_multiplier !== undefined) kv.hr_extra_shift_multiplier = String(clamp(Number(kv.hr_extra_shift_multiplier), 0, 5, 'hr_extra_shift_multiplier'));
-  if (kv.hr_extra_shift_flat_amount !== undefined) kv.hr_extra_shift_flat_amount = String(clamp(Number(kv.hr_extra_shift_flat_amount), 0, 100000, 'hr_extra_shift_flat_amount'));
-  if (kv.hr_night_differential_percent !== undefined) kv.hr_night_differential_percent = String(clamp(Number(kv.hr_night_differential_percent), 0, 100, 'hr_night_differential_percent'));
-  if (kv.hr_max_daily_hours_flag !== undefined) kv.hr_max_daily_hours_flag = String(clamp(Number(kv.hr_max_daily_hours_flag), 1, 24, 'hr_max_daily_hours_flag'));
+  if (kv.hr_extra_shift_multiplier !== undefined) kv.hr_extra_shift_multiplier = String(strictSettingNumber(kv.hr_extra_shift_multiplier, 0, 5, 'hr_extra_shift_multiplier'));
+  if (kv.hr_extra_shift_flat_amount !== undefined) kv.hr_extra_shift_flat_amount = String(strictSettingNumber(kv.hr_extra_shift_flat_amount, 0, 100000, 'hr_extra_shift_flat_amount'));
+  if (kv.hr_night_differential_percent !== undefined) kv.hr_night_differential_percent = String(strictSettingNumber(kv.hr_night_differential_percent, 0, 100, 'hr_night_differential_percent'));
+  if (kv.hr_max_daily_hours_flag !== undefined) kv.hr_max_daily_hours_flag = String(strictSettingNumber(kv.hr_max_daily_hours_flag, 1, 24, 'hr_max_daily_hours_flag'));
   // Editable policies (2026-12-21): clamp every rule so a typo in
   // «سياسات الحضور والمرتبات» cannot break payroll.
   const hrNum = (k: string, min: number, max: number, round = false) => {
@@ -722,8 +726,8 @@ export async function updateEffectiveSettings(
       else throw new Error(`INVALID_SETTING_${k}`);
     }
   }
-  if (kv.hk_max_rooms_per_housekeeper_per_shift !== undefined) kv.hk_max_rooms_per_housekeeper_per_shift = String(clamp(Math.round(Number(kv.hk_max_rooms_per_housekeeper_per_shift)), 1, 100, 'hk_max_rooms'));
-  if (kv.hk_sla_minutes_turnover !== undefined) kv.hk_sla_minutes_turnover = String(clamp(Math.round(Number(kv.hk_sla_minutes_turnover)), 0, 1440, 'hk_sla_minutes_turnover'));
+  if (kv.hk_max_rooms_per_housekeeper_per_shift !== undefined) kv.hk_max_rooms_per_housekeeper_per_shift = String(Math.round(strictSettingNumber(kv.hk_max_rooms_per_housekeeper_per_shift, 1, 100, 'hk_max_rooms')));
+  if (kv.hk_sla_minutes_turnover !== undefined) kv.hk_sla_minutes_turnover = String(Math.round(strictSettingNumber(kv.hk_sla_minutes_turnover, 0, 1440, 'hk_sla_minutes_turnover')));
   if (kv.hk_default_deadline_time !== undefined) kv.hk_default_deadline_time = validateTime(kv.hk_default_deadline_time, 'hk_default_deadline_time');
   if (kv.active_currencies !== undefined) {
     const list = String(kv.active_currencies).split(',').map((c) => c.trim().toUpperCase()).filter((c) => /^[A-Z]{3}$/.test(c));
@@ -758,8 +762,8 @@ export async function updateEffectiveSettings(
            approver_role_code = COALESCE(?, approver_role_code), second_approver_role_code = ?,
            is_active = COALESCE(?, is_active) WHERE id = ? AND property_id = ?`
       ).run(
-        r.min_amount !== undefined ? clamp(Number(r.min_amount), 0, 1000000000, 'approval_min_amount') : null,
-        r.required_levels !== undefined ? clamp(Math.round(Number(r.required_levels)), 1, 2, 'approval_levels') : null,
+        r.min_amount !== undefined ? strictSettingNumber(r.min_amount, 0, 1000000000, 'approval_min_amount') : null,
+        r.required_levels !== undefined ? Math.round(strictSettingNumber(r.required_levels, 1, 2, 'approval_levels')) : null,
         r.approver_role_code !== undefined ? String(r.approver_role_code) : null,
         r.second_approver_role_code !== undefined ? String(r.second_approver_role_code) : null,
         r.is_active !== undefined ? (r.is_active ? true : false) : null,

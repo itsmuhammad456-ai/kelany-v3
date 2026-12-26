@@ -149,8 +149,10 @@ function parseSeasonalActive(raw: unknown): boolean {
 
 /** Pure validation shared by create/update (update merges first). */
 function strictNumber(raw: unknown): number {
+  // Plain decimal only: "0x10"/"1e2"/true/[50] must not become a price
+  // adjustment (QA 2026-12-26, same contract as parseStrictMoney).
   if (typeof raw === 'number') return raw;
-  if (typeof raw === 'string' && raw.trim() !== '' && Number.isFinite(Number(raw))) return Number(raw);
+  if (typeof raw === 'string' && /^[+-]?\d+(\.\d+)?$/.test(raw.trim())) return Number(raw.trim());
   return Number.NaN;
 }
 

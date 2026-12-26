@@ -11,7 +11,7 @@ import { runPgMigrations } from './db/pg-migrate.ts';
 import { ensurePgSeeded } from './db/bootSeed.ts';
 import { setupWebSocket } from './ws.ts';
 import { authRouter } from './routes/authRoutes.ts';
-import { backupRouter } from './routes/backupRoutes.ts';
+import { backupRouter, restoreWriteGate } from './routes/backupRoutes.ts';
 import { startBackupScheduler } from './services/backupService.ts';
 import { notificationPushRouter } from './routes/notificationPushRoutes.ts';
 import { myBoardRouter } from './routes/myBoardRoutes.ts';
@@ -109,6 +109,9 @@ export function buildApp() {
   // Training write-guard first: a trainee inside وضع التدريب cannot
   // write to the real system at all (reads + /training + /auth pass).
   app.use('/api', trainingWriteGuard);
+  // Restore write-gate (QA 2026-12-26): mutations during a live
+  // restore get an Arabic 503 instead of being wiped silently.
+  app.use('/api', restoreWriteGate);
   app.use('/api', authRouter);
   app.use('/api', trainingRouter);
   app.use('/api', backupRouter);

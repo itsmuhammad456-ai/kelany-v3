@@ -51,6 +51,9 @@ export interface FrameCheckResult {
   /** Mean luminance (0..255) inside the detected card region. */
   cardBrightness: number | null;
   ms: number;
+  /** Arabic reason when the snapshot itself is unusable (corrupt /
+   *  absurd dimensions) — QA 2026-12-26: never a silent NO_CARD. */
+  messageAr?: string;
 }
 
 /** Calibrated thresholds (see the header comment for the measurements). */
@@ -147,7 +150,8 @@ export function classifyFrame(input: ClassifyFrameInput): Omit<FrameCheckResult,
  */
 export async function checkFrame(image: Buffer): Promise<FrameCheckResult> {
   const t0 = Date.now();
-  const fail = (verdict: FrameVerdict): FrameCheckResult => ({
+  const fail = (verdict: FrameVerdict, messageAr?: string): FrameCheckResult => ({
+    ...(messageAr ? { messageAr } : {}),
     verdict,
     quad: null,
     quads: 0,
@@ -164,13 +168,13 @@ export async function checkFrame(image: Buffer): Promise<FrameCheckResult> {
     const meta = await sharp(image).metadata();
     let W = meta.width || 0;
     let H = meta.height || 0;
-    if (!W || !H) return fail('NO_CARD');
+    if (!W || !H) return fail('NO_CARD', 'الصورة تالفة أو غير مقروءة — صوّر البطاقة من جديد بصيغة JPEG أو PNG.');
     // Size bound (2026-12-23): a 12000x9000 snapshot took 11.2 s and
     // 511 MB here (synthetic measurement) — the route's 8 s timeout
     // fires but the work keeps burning behind it. Detection geometry
     // is relative, so downscale oversized snapshots once; absurd pixel
     // counts are NO_CARD, never a decode bomb.
-    if (W * H > 64_000_000) return fail('NO_CARD');
+    if (W * H > 64_000_000) return fail('NO_CARD', 'أبعاد الصورة ضخمة جدًا — صوّر البطاقة بدقة عادية وحاول تاني.');
     if (Math.max(W, H) > 2000) {
       image = await sharp(image)
         .rotate()
@@ -205,6 +209,6 @@ export async function checkFrame(image: Buffer): Promise<FrameCheckResult> {
     const verdict = classifyFrame({ quad, quads: quads.length, cardBrightness, imageWidth: W, imageHeight: H });
     return { ...verdict, ms: Date.now() - t0 };
   } catch {
-    return fail('NO_CARD');
+    return fail('NO_CARD', 'الصورة تالفة أو غير مقروءة — صوّر البطاقة من جديد بصيغة JPEG أو PNG.');
   }
 }

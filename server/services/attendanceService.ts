@@ -4,6 +4,7 @@ import { type AuthUser, writeAuditLog } from '../middleware/auth.ts';
 import { AccountingError } from './accountingService.ts';
 import {
   cairoDateString,
+  isValidDateString,
   cairoMinutesOfDay,
   cairoToday,
   cairoWallTimeToUtc,
@@ -127,22 +128,13 @@ export interface AttendanceEventRow {
 
 // ---------- approved leave days ----------
 
-export async function getApprovedLeaveDays(
-  db: Db,
-  propertyId: number,
-  employeeId: number,
+function leaveSetsFromRows(
+  rows: Array<{ leave_type: string; start_date: string; end_date: string }>,
   startDate: string,
   endDate: string
-): Promise<{ paid: Set<string>; unpaid: Set<string> }> {
+): { paid: Set<string>; unpaid: Set<string> } {
   const paid = new Set<string>();
   const unpaid = new Set<string>();
-  const rows = await db
-    .prepare(
-      `SELECT leave_type, start_date, end_date FROM leave_requests
-       WHERE property_id = ? AND employee_id = ? AND status = 'APPROVED'
-         AND start_date <= ? AND end_date >= ?`
-    )
-    .all(propertyId, employeeId, endDate, startDate) as Array<{ leave_type: string; start_date: string; end_date: string }>;
   for (const r of rows) {
     const start = new Date(`${r.start_date}T00:00:00Z`);
     const end = new Date(`${r.end_date}T00:00:00Z`);
@@ -156,11 +148,59 @@ export async function getApprovedLeaveDays(
   return { paid, unpaid };
 }
 
+export async function getApprovedLeaveDays(
+  db: Db,
+  propertyId: number,
+  employeeId: number,
+  startDate: string,
+  endDate: string
+): Promise<{ paid: Set<string>; unpaid: Set<string> }> {
+  const rows = await db
+    .prepare(
+      `SELECT leave_type, start_date, end_date FROM leave_requests
+       WHERE property_id = ? AND employee_id = ? AND status = 'APPROVED'
+         AND start_date <= ? AND end_date >= ?`
+    )
+    .all(propertyId, employeeId, endDate, startDate) as Array<{ leave_type: string; start_date: string; end_date: string }>;
+  return leaveSetsFromRows(rows, startDate, endDate);
+}
+
+/** Batched twin of getApprovedLeaveDays: one query for the whole team
+ *  (QA 2026-12-26 perf — payroll/matrix/today board were paying one
+ *  leave query per employee). Identical sets per employee. */
+export async function getApprovedLeaveDaysBatch(
+  db: Db,
+  propertyId: number,
+  employeeIds: number[],
+  startDate: string,
+  endDate: string
+): Promise<Map<number, { paid: Set<string>; unpaid: Set<string> }>> {
+  const out = new Map<number, { paid: Set<string>; unpaid: Set<string> }>();
+  const ids = [...new Set(employeeIds.map(Number).filter((n) => n > 0))];
+  for (const id of ids) out.set(id, { paid: new Set(), unpaid: new Set() });
+  if (ids.length === 0) return out;
+  const rows = await db
+    .prepare(
+      `SELECT employee_id, leave_type, start_date, end_date FROM leave_requests
+       WHERE property_id = ? AND employee_id IN (${ids.map(() => '?').join(',')}) AND status = 'APPROVED'
+         AND start_date <= ? AND end_date >= ?`
+    )
+    .all(propertyId, ...ids, endDate, startDate) as Array<{ employee_id: number; leave_type: string; start_date: string; end_date: string }>;
+  const byEmp = new Map<number, typeof rows>();
+  for (const r of rows) {
+    const list = byEmp.get(Number(r.employee_id)) || [];
+    list.push(r);
+    byEmp.set(Number(r.employee_id), list);
+  }
+  for (const [id, list] of byEmp) out.set(id, leaveSetsFromRows(list, startDate, endDate));
+  return out;
+}
+
 // ---------- month computation ----------
 
 export interface DayAttendance {
   date: string;
-  status: 'PRESENT' | 'LATE' | 'ABSENT' | 'LEAVE' | 'REST';
+  status: 'PRESENT' | 'LATE' | 'ABSENT' | 'LEAVE' | 'REST' | 'NOT_EMPLOYED';
   workedHours: number;
   shiftName: string;
   checkInAt: string | null;
@@ -206,6 +246,11 @@ export interface MonthAttendance {
   leaveAllowance: number;
   leaveUsed: number;
   leaveRemaining: number;
+  /** Calendar days of this month inside the employment window
+   * (hire_date .. termination day). Payroll prorates a partial
+   * month by employedDays/30; a full month is never prorated. */
+  employedDays: number;
+  totalDays: number;
 }
 
 async function eventsInRange(
@@ -244,19 +289,32 @@ function addDays(dateStr: string, days: number): string {
  * counts hours with no late deduction. Schedule history rows make
  * mid-period shift/policy changes apply from their effective date.
  */
-export async function computeMonthAttendance(
-  db: Db,
-  propertyId: number,
+type EmployeeRowT = Awaited<ReturnType<typeof getEmployeeOrThrow>>;
+
+interface MonthAttendanceInputs {
+  emp: EmployeeRowT;
+  paidLeave: Set<string>;
+  unpaidLeave: Set<string>;
+  historyRows: Array<Record<string, unknown>>;
+  events: AttendanceEventRow[];
+}
+
+/**
+ * Pure core of computeMonthAttendance (QA 2026-12-26 perf): the exact
+ * same computation, fed by prefetched rows so a whole team / payroll
+ * run pays 3 grouped queries instead of 4 per employee.
+ */
+function computeMonthAttendanceFromData(
   employeeId: number,
   periodMonth: string,
-  settings?: HrSettings
-): Promise<MonthAttendance> {
-  const s = settings || await getHrSettings(db, propertyId);
-  const emp = await getEmployeeOrThrow(db, propertyId, employeeId);
+  s: HrSettings,
+  inputs: MonthAttendanceInputs
+): MonthAttendance {
+  const emp = inputs.emp;
   const totalDays = daysInMonth(periodMonth);
   const start = monthStart(periodMonth);
   const end = monthEnd(periodMonth);
-  const { paid: paidLeave, unpaid: unpaidLeave } = await getApprovedLeaveDays(db, propertyId, employeeId, start, end);
+  const { paidLeave, unpaidLeave } = inputs;
 
   interface Sched {
     shiftName: string; leavePolicy: string; weeklyRestDays: number;
@@ -270,21 +328,15 @@ export async function computeMonthAttendance(
     restRotating: Number(emp.leave_rest_rotating || 0),
     monthlyDays: Number(emp.leave_monthly_days ?? 4)
   };
-  let history: Array<Sched & { effectiveFrom: string }> = [];
-  try {
-    const rows = await db.prepare(
-      `SELECT * FROM employee_schedule_history WHERE property_id = ? AND employee_id = ? ORDER BY effective_from ASC, id ASC`
-    ).all(propertyId, employeeId) as Array<Record<string, unknown>>;
-    history = rows.map((r) => ({
-      shiftName: String(r.shift_name || 'MORNING'),
-      leavePolicy: String(r.leave_policy || 'WEEKLY'),
-      weeklyRestDays: Number(r.leave_weekly_rest_days ?? 1),
-      restWeekday: Number(r.leave_rest_weekday ?? 5),
-      restRotating: Number(r.leave_rest_rotating || 0),
-      monthlyDays: Number(r.leave_monthly_days ?? 4),
-      effectiveFrom: String(r.effective_from)
-    }));
-  } catch { history = []; }
+  const history: Array<Sched & { effectiveFrom: string }> = inputs.historyRows.map((r) => ({
+    shiftName: String(r.shift_name || 'MORNING'),
+    leavePolicy: String(r.leave_policy || 'WEEKLY'),
+    weeklyRestDays: Number(r.leave_weekly_rest_days ?? 1),
+    restWeekday: Number(r.leave_rest_weekday ?? 5),
+    restRotating: Number(r.leave_rest_rotating || 0),
+    monthlyDays: Number(r.leave_monthly_days ?? 4),
+    effectiveFrom: String(r.effective_from)
+  }));
   const schedOn = (date: string): Sched => {
     let chosen: Sched = history.length && history[0].effectiveFrom > date ? history[0] : current;
     for (const h of history) if (h.effectiveFrom <= date) chosen = h;
@@ -313,7 +365,7 @@ export async function computeMonthAttendance(
     return false;
   };
 
-  const events = await eventsInRange(db, propertyId, employeeId, addDays(start, -1), addDays(end, 1));
+  const events = inputs.events;
   interface Session { inEvent: AttendanceEventRow; outEvent: AttendanceEventRow | null }
   const sessions: Session[] = [];
   let open: AttendanceEventRow | null = null;
@@ -456,6 +508,24 @@ export async function computeMonthAttendance(
     }
   }
 
+  // Employment window (QA 2026-12-26): days before hire_date / after
+  // the termination day are NOT absence and NOT paid weekly rest.
+  // Hired Dec 28 and working Dec 28-31 used to read absent 23 +
+  // rest 4, netting 700 for 4 days at 3000/30; the Fridays before he
+  // was hired were paid rest. Termination day itself is employed
+  // (terminated_at is a UTC timestamp; its Cairo date is the last day).
+  const hireDate = isValidDateString(String(emp.hire_date || '').slice(0, 10))
+    ? String(emp.hire_date).slice(0, 10) : null;
+  let terminatedDate: string | null = null;
+  if (emp.employment_status === 'TERMINATED' && emp.terminated_at) {
+    const raw = String(emp.terminated_at).trim();
+    const ms = Date.parse(/(Z|[+-]\d{2}:?\d{2})$/.test(raw) ? raw : `${raw.replace(' ', 'T')}Z`);
+    if (Number.isFinite(ms)) terminatedDate = cairoDateString(new Date(ms), s.timezone);
+  }
+  const inEmployment = (date: string): boolean =>
+    (!hireDate || date >= hireDate) && (!terminatedDate || date <= terminatedDate);
+  let employedDays = 0;
+
   const days: DayAttendance[] = [];
   let presentDays = 0;
   let workedDays = 0;
@@ -470,9 +540,12 @@ export async function computeMonthAttendance(
   for (let d = 1; d <= totalDays; d++) {
     const date = `${periodMonth}-${String(d).padStart(2, '0')}`;
     const sch = schedOn(date);
+    if (inEmployment(date)) employedDays++;
     const sess = byDay.get(date);
     const blank = { checkInAt: null, checkOutAt: null, lateMinutes: 0, overtimeHours: 0, workedHours: 0, shiftName: sch.shiftName, missingCheckout: false, insideNow: false, autoCheckout: false, method: '', flags: [] as string[] };
-    if (sess && (s.minWorkedHoursPresent ?? 0) > 0 && sess.workedHours < s.minWorkedHoursPresent && !sess.missingCheckout) {
+    if (!inEmployment(date) && !sess) {
+      days.push({ date, status: 'NOT_EMPLOYED', ...blank });
+    } else if (sess && (s.minWorkedHoursPresent ?? 0) > 0 && sess.workedHours < s.minWorkedHoursPresent && !sess.missingCheckout) {
       days.push({ date, status: 'ABSENT', ...blank, checkInAt: sess.checkInAt, checkOutAt: sess.checkOutAt, workedHours: sess.workedHours });
       absentDays++;
     } else if (sess) {
@@ -554,7 +627,7 @@ export async function computeMonthAttendance(
     workedDays,
     absentDays,
     paidLeaveDays: paidLeaveUsed,
-    unpaidLeaveDays: [...unpaidLeave].filter((d) => d >= start && d <= end).length,
+    unpaidLeaveDays: [...unpaidLeave].filter((d) => d >= start && d <= end && inEmployment(d)).length,
     lateDays,
     lateMinutesTotal: lateDays.reduce((sum, l) => sum + l.minutes, 0),
     earlyDays,
@@ -567,8 +640,89 @@ export async function computeMonthAttendance(
     shiftName: monthSched.shiftName,
     leaveAllowance: allowance,
     leaveUsed: paidLeaveUsed,
-    leaveRemaining: Math.max(0, allowance - paidLeaveUsed)
+    leaveRemaining: Math.max(0, allowance - paidLeaveUsed),
+    employedDays,
+    totalDays
   };
+}
+
+export async function computeMonthAttendance(
+  db: Db,
+  propertyId: number,
+  employeeId: number,
+  periodMonth: string,
+  settings?: HrSettings
+): Promise<MonthAttendance> {
+  const s = settings || await getHrSettings(db, propertyId);
+  const emp = await getEmployeeOrThrow(db, propertyId, employeeId);
+  const start = monthStart(periodMonth);
+  const end = monthEnd(periodMonth);
+  const { paid: paidLeave, unpaid: unpaidLeave } = await getApprovedLeaveDays(db, propertyId, employeeId, start, end);
+  let historyRows: Array<Record<string, unknown>> = [];
+  try {
+    historyRows = await db.prepare(
+      `SELECT * FROM employee_schedule_history WHERE property_id = ? AND employee_id = ? ORDER BY effective_from ASC, id ASC`
+    ).all(propertyId, employeeId) as Array<Record<string, unknown>>;
+  } catch { historyRows = []; }
+  const events = await eventsInRange(db, propertyId, employeeId, addDays(start, -1), addDays(end, 1));
+  return computeMonthAttendanceFromData(employeeId, periodMonth, s, { emp, paidLeave, unpaidLeave, historyRows, events });
+}
+
+/**
+ * Batched twin of computeMonthAttendance for a whole team: leaves,
+ * schedule history and events in 3 grouped queries total (QA
+ * 2026-12-26 perf), then the identical pure core per employee.
+ * `employees` must be full employee rows (shift/policy fields).
+ */
+export async function computeMonthAttendanceBatch(
+  db: Db,
+  propertyId: number,
+  employees: EmployeeRowT[],
+  periodMonth: string,
+  settings?: HrSettings
+): Promise<Map<number, MonthAttendance>> {
+  const s = settings || await getHrSettings(db, propertyId);
+  const out = new Map<number, MonthAttendance>();
+  if (employees.length === 0) return out;
+  const ids = employees.map((e) => Number(e.id));
+  const ph = ids.map(() => '?').join(',');
+  const start = monthStart(periodMonth);
+  const end = monthEnd(periodMonth);
+  const leaveByEmp = await getApprovedLeaveDaysBatch(db, propertyId, ids, start, end);
+  let historyRows: Array<Record<string, unknown>> = [];
+  try {
+    historyRows = await db.prepare(
+      `SELECT * FROM employee_schedule_history WHERE property_id = ? AND employee_id IN (${ph}) ORDER BY employee_id ASC, effective_from ASC, id ASC`
+    ).all(propertyId, ...ids) as Array<Record<string, unknown>>;
+  } catch { historyRows = []; }
+  const eventRows = await db.prepare(
+    `SELECT * FROM attendance_events
+     WHERE property_id = ? AND employee_id IN (${ph}) AND event_date >= ? AND event_date <= ?
+     ORDER BY employee_id ASC, event_at ASC, id ASC`
+  ).all(propertyId, ...ids, addDays(start, -1), addDays(end, 1)) as unknown as AttendanceEventRow[];
+  const histByEmp = new Map<number, Array<Record<string, unknown>>>();
+  for (const r of historyRows) {
+    const list = histByEmp.get(Number(r.employee_id)) || [];
+    list.push(r);
+    histByEmp.set(Number(r.employee_id), list);
+  }
+  const eventsByEmp = new Map<number, AttendanceEventRow[]>();
+  for (const ev of eventRows) {
+    const list = eventsByEmp.get(Number(ev.employee_id)) || [];
+    list.push(ev);
+    eventsByEmp.set(Number(ev.employee_id), list);
+  }
+  for (const emp of employees) {
+    const leaves = leaveByEmp.get(Number(emp.id)) || { paid: new Set<string>(), unpaid: new Set<string>() };
+    out.set(Number(emp.id), computeMonthAttendanceFromData(Number(emp.id), periodMonth, s, {
+      emp,
+      paidLeave: leaves.paid,
+      unpaidLeave: leaves.unpaid,
+      historyRows: histByEmp.get(Number(emp.id)) || [],
+      events: eventsByEmp.get(Number(emp.id)) || []
+    }));
+  }
+  return out;
 }
 
 /** Keep the derived daily summary (attendance_logs) in sync with the event log. */
@@ -581,25 +735,84 @@ export async function syncAttendanceLogs(
 ): Promise<void> {
   const emp = await getEmployeeOrThrow(db, propertyId, employeeId);
   const att = computed || await computeMonthAttendance(db, propertyId, employeeId, periodMonth);
-  const upsert = db.prepare(
-    `INSERT INTO attendance_logs (property_id, employee_id, work_date, shift_name, check_in_at, check_out_at, status, notes)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(employee_id, work_date) DO UPDATE SET
-       check_in_at = excluded.check_in_at, check_out_at = excluded.check_out_at,
-       status = excluded.status, notes = excluded.notes, shift_name = excluded.shift_name`
-  );
-  for (const day of att.days) {
-    const notes = day.status === 'REST'
-      ? 'راحة أسبوعية'
-      : day.autoCheckout
-      ? 'خروج تلقائي — لم يسجل الموظف خروجه'
-      : day.missingCheckout
-        ? 'لم يسجل خروجًا'
-        : day.status === 'LATE'
-          ? `متأخر ${day.lateMinutes} دقيقة`
-          : '';
-    await upsert.run(propertyId, employeeId, day.date, day.shiftName || emp.shift_name, day.checkInAt, day.checkOutAt, day.status === 'REST' ? 'LEAVE' : day.status, notes);
+  await syncAttendanceLogsBatch(db, propertyId, [{ employeeId, shiftNameFallback: emp.shift_name, att }]);
+}
+
+/**
+ * Batched attendance_logs sync (QA 2026-12-26 perf): one multi-row
+ * upsert per chunk instead of one statement per employee per day
+ * (~30 x headcount inside every payroll run — the bulk of its
+ * ~2,837 statements). Same rows, same conflict update.
+ */
+export async function syncAttendanceLogsBatch(
+  db: Db,
+  propertyId: number,
+  entries: Array<{ employeeId: number; shiftNameFallback?: string; att: MonthAttendance }>
+): Promise<void> {
+  const rows: unknown[][] = [];
+  const staleDeletes: Array<[number, string]> = [];
+  for (const { employeeId, shiftNameFallback, att } of entries) {
+    for (const day of att.days) {
+      if (day.status === 'NOT_EMPLOYED') {
+        // No derived row outside the employment window (QA 2026-12-26
+        // time): a stale ABSENT row would still count in month-close /
+        // assistant aggregates.
+        staleDeletes.push([employeeId, day.date]);
+        continue;
+      }
+      const notes = day.status === 'REST'
+        ? 'راحة أسبوعية'
+        : day.autoCheckout
+        ? 'خروج تلقائي — لم يسجل الموظف خروجه'
+        : day.missingCheckout
+          ? 'لم يسجل خروجًا'
+          : day.status === 'LATE'
+            ? `متأخر ${day.lateMinutes} دقيقة`
+            : '';
+      rows.push([
+        propertyId, employeeId, day.date, day.shiftName || shiftNameFallback,
+        day.checkInAt, day.checkOutAt, day.status === 'REST' ? 'LEAVE' : day.status, notes
+      ]);
+    }
   }
+  // 400 rows x 8 params = 3,200 bind params — well inside both
+  // Postgres (65,535) and SQLite limits; (employee_id, work_date) is
+  // unique within the batch, so ON CONFLICT never sees a row twice.
+  for (let i = 0; i < staleDeletes.length; i += 400) {
+    const chunk = staleDeletes.slice(i, i + 400);
+    const pairs = chunk.map(() => '(?, ?)').join(', ');
+    await db.prepare(
+      `DELETE FROM attendance_logs WHERE (employee_id, work_date) IN (VALUES ${pairs})`
+    ).run(...chunk.flat());
+  }
+  for (let i = 0; i < rows.length; i += 400) {
+    const chunk = rows.slice(i, i + 400);
+    const values = chunk.map(() => '(?, ?, ?, ?, ?, ?, ?, ?)').join(', ');
+    await db.prepare(
+      `INSERT INTO attendance_logs (property_id, employee_id, work_date, shift_name, check_in_at, check_out_at, status, notes)
+       VALUES ${values}
+       ON CONFLICT(employee_id, work_date) DO UPDATE SET
+         check_in_at = excluded.check_in_at, check_out_at = excluded.check_out_at,
+         status = excluded.status, notes = excluded.notes, shift_name = excluded.shift_name`
+    ).run(...chunk.flat());
+  }
+}
+
+/**
+ * Months whose derived logs an event on `eventDate` can change. A
+ * session is attributed at most one day from its punch date (night
+ * shift crossing midnight), so an event on the 1st can rewrite the
+ * previous month's last day and one on the last day the next
+ * month's 1st. QA 2026-12-26: an EVENING punch-in Jan 1 00:10 Cairo
+ * belongs to Dec 31, but only January was synced — Dec 31 stayed
+ * ABSENT in attendance_logs while the live computation said LATE.
+ */
+export function syncMonthsForEventDate(eventDate: string): string[] {
+  const months = new Set([eventDate.slice(0, 7)]);
+  const day = Number(eventDate.slice(8, 10));
+  if (day === 1) months.add(addDays(eventDate, -1).slice(0, 7));
+  if (eventDate === monthEnd(eventDate.slice(0, 7))) months.add(addDays(eventDate, 1).slice(0, 7));
+  return [...months];
 }
 
 // ---------- scan ----------
@@ -712,8 +925,10 @@ export async function recordAttendanceEvent(
   }
   // Sync the event's month — and, for an OUT closing yesterday's IN,
   // the IN's month too (a 02:00 OUT belongs to the previous day).
-  const months = new Set([eventDate.slice(0, 7)]);
-  if (latest && latest.event_type === 'IN') months.add(latest.event_date.slice(0, 7));
+  const months = new Set(syncMonthsForEventDate(eventDate));
+  if (latest && latest.event_type === 'IN') {
+    for (const m of syncMonthsForEventDate(latest.event_date)) months.add(m);
+  }
   for (const m of months) await syncAttendanceLogs(db, propertyId, employeeId, m);
   const event = await db.prepare('SELECT * FROM attendance_events WHERE id = ?').get(eventId) as unknown as AttendanceEventRow;
   return {
@@ -782,10 +997,15 @@ export async function todayBoard(db: Db, propertyId: number) {
     .all(propertyId) as Array<{ id: number; full_name: string; employee_code: string; department: string; job_title: string; shift_name: string }>;
   const settings = settings0;
   const nowMinutes = cairoMinutesOfDay(new Date().toISOString(), settings.timezone);
-  const rows = await Promise.all(employees.map(async (emp) => {
-    const month = await computeMonthAttendance(db, propertyId, emp.id, periodMonth, settings);
+  // QA 2026-12-26 (perf): whole-team batch (was 5 queries/employee).
+  const attByEmp = await computeMonthAttendanceBatch(
+    db, propertyId, employees as unknown as EmployeeRowT[], periodMonth, settings
+  );
+  const leaveByEmp = await getApprovedLeaveDaysBatch(db, propertyId, employees.map((e) => e.id), today, today);
+  const rows = employees.map((emp) => {
+    const month = attByEmp.get(emp.id)!;
     const day = month.days.find((d) => d.date === today)!;
-    const { paid } = await getApprovedLeaveDays(db, propertyId, emp.id, today, today);
+    const { paid } = leaveByEmp.get(emp.id) || { paid: new Set<string>() };
     const onLeave = paid.size > 0 || day.status === 'LEAVE';
     const tpl = settings.shiftTemplates?.[emp.shift_name];
     // «لسه ما بدأش» before shift start, «راحة أسبوعية» on a rest day,
@@ -817,7 +1037,7 @@ export async function todayBoard(db: Db, propertyId: number) {
       restDayWorked: Boolean(day.restDayWorked),
       method: day.method
     };
-  }));
+  });
   const counts = {
     present: rows.filter((r) => r.status === 'PRESENT' || r.status === 'LATE').length,
     late: rows.filter((r) => r.status === 'LATE').length,
@@ -847,7 +1067,7 @@ export async function correctAttendance(
   if (!input.reason || !String(input.reason).trim()) {
     throw attError('VALIDATION_ERROR', 'سبب التصحيح مطلوب', 400);
   }
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(input.eventDate)) throw attError('VALIDATION_ERROR', 'تاريخ التصحيح لازم يكون بصيغة سنة-شهر-يوم', 400);
+  if (!isValidDateString(input.eventDate)) throw attError('VALIDATION_ERROR', 'تاريخ التصحيح لازم يكون يومًا حقيقيًا في التقويم بصيغة سنة-شهر-يوم', 400);
   // A closed month (migration 044) never takes corrections: reopen
   // it first (manager, reason required, audited).
   await assertMonthOpen(db, propertyId, input.eventDate.slice(0, 7));
@@ -902,7 +1122,9 @@ export async function correctAttendance(
     before: { correctsEventId: input.correctsEventId ? Number(input.correctsEventId) : null },
     after: { employeeId: emp.id, eventType: input.eventType, eventDate: input.eventDate, eventAt: at.toISOString() }
   });
-  await syncAttendanceLogs(db, propertyId, emp.id, input.eventDate.slice(0, 7));
+  for (const m of syncMonthsForEventDate(input.eventDate)) {
+    await syncAttendanceLogs(db, propertyId, emp.id, m);
+  }
   return await db.prepare('SELECT * FROM attendance_events WHERE id = ?').get(id) as unknown as AttendanceEventRow;
 }
 
@@ -948,7 +1170,9 @@ export async function autoCheckoutOpenSessions(
       propertyId, row.employee_id, outAt.toISOString(), row.in_date,
       actor ? actor.id : null, 'خروج تلقائي — لم يسجل الموظف خروجه'
     );
-    await syncAttendanceLogs(db, propertyId, row.employee_id, row.in_date.slice(0, 7));
+    for (const m of syncMonthsForEventDate(row.in_date)) {
+      await syncAttendanceLogs(db, propertyId, row.employee_id, m);
+    }
     closedIds.push(row.employee_id);
   }
   if (closedIds.length > 0) {

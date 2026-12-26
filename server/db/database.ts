@@ -192,6 +192,31 @@ async function withSqliteTransaction<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
+// --- After-commit side effects (QA 2026-12-26 interruption) -------
+// Broadcasts/push-drain scheduling fired INSIDE a transaction escaped
+// before COMMIT: a fault later in the same transaction (or a killed
+// DB backend) rolled the money back, but clients had already received
+// NOTIFICATION_CREATED / refresh events for rows that never existed,
+// and the live-version marker had already moved. deferAfterCommit
+// queues the side effect on the ambient transaction; it runs only
+// after the outermost COMMIT succeeds and is discarded on rollback.
+// Nested (savepoint) rollback discards callbacks registered at that
+// depth or deeper. Outside any transaction it runs immediately.
+interface AfterCommitContext {
+  depth: number;
+  callbacks: Array<{ depth: number; fn: () => void }>;
+}
+const afterCommitStore = new AsyncLocalStorage<AfterCommitContext>();
+
+export function deferAfterCommit(fn: () => void): void {
+  const ctx = afterCommitStore.getStore();
+  if (!ctx) {
+    fn();
+    return;
+  }
+  ctx.callbacks.push({ depth: ctx.depth, fn });
+}
+
 export async function withTransaction<T>(fn: () => Promise<T>): Promise<T> {
   // Day-close race guard (QA 2026-12-25, see dayLockGuard.ts): a
   // middleware-guarded money route carries a day-guard context; the
@@ -207,8 +232,34 @@ export async function withTransaction<T>(fn: () => Promise<T>): Promise<T> {
         return await fn();
       }
     : fn;
-  if (isPostgres()) return await withPgTransaction(null, wrapped);
-  return await withSqliteTransaction(wrapped);
+  const run = async (): Promise<T> =>
+    isPostgres() ? await withPgTransaction(null, wrapped) : await withSqliteTransaction(wrapped);
+
+  const ambient = afterCommitStore.getStore();
+  if (ambient) {
+    ambient.depth += 1;
+    const depth = ambient.depth;
+    try {
+      return await run();
+    } catch (err) {
+      ambient.callbacks = ambient.callbacks.filter((c) => c.depth < depth);
+      throw err;
+    } finally {
+      ambient.depth -= 1;
+    }
+  }
+  const ctx: AfterCommitContext = { depth: 1, callbacks: [] };
+  const result = await afterCommitStore.run(ctx, run);
+  // COMMIT succeeded — flush side effects. A failing callback must
+  // never turn a committed operation into an error response.
+  for (const c of ctx.callbacks) {
+    try {
+      c.fn();
+    } catch {
+      // side-channel only; the committed write stands
+    }
+  }
+  return result;
 }
 
 /**

@@ -8,7 +8,7 @@ import {
   monthEnd,
   monthStart
 } from './hrService.ts';
-import { computeMonthAttendance, getApprovedLeaveDays, isNotStartedYet, type DayAttendance } from './attendanceService.ts';
+import { computeMonthAttendanceBatch, getApprovedLeaveDaysBatch, isNotStartedYet, type DayAttendance } from './attendanceService.ts';
 
 // ---------- team month matrix (GAP item 2) ----------
 // Operational view OVER the existing attendance data (migration
@@ -70,16 +70,21 @@ export async function teamMonthMatrix(
   const end = monthEnd(periodMonth);
   const employees = await db
     .prepare(
-      `SELECT id, full_name, employee_code, department, shift_name FROM employees
+      `SELECT * FROM employees
        WHERE property_id = ? AND is_active = true AND employment_status = 'ACTIVE' ORDER BY full_name`
     )
-    .all(propertyId) as Array<{ id: number; full_name: string; employee_code: string; department: string; shift_name: string }>;
+    .all(propertyId) as Array<{ id: number; full_name: string; employee_code: string; department: string; shift_name: string } & Record<string, unknown>>;
 
   const nowMinutes = cairoMinutesOfDay(new Date().toISOString(), settings.timezone);
-  const rows: MatrixRow[] = await Promise.all(employees.map(async (emp) => {
-    const att = await computeMonthAttendance(db, propertyId, emp.id, periodMonth, settings);
+  // QA 2026-12-26 (perf): whole-team batch (was 5 queries/employee).
+  const attByEmp = await computeMonthAttendanceBatch(
+    db, propertyId, employees as never[], periodMonth, settings
+  );
+  const leaveByEmp = await getApprovedLeaveDaysBatch(db, propertyId, employees.map((e) => e.id), start, end);
+  const rows: MatrixRow[] = employees.map((emp) => {
+    const att = attByEmp.get(emp.id)!;
     const tpl = settings.shiftTemplates?.[emp.shift_name];
-    const { unpaid } = await getApprovedLeaveDays(db, propertyId, emp.id, start, end);
+    const { unpaid } = leaveByEmp.get(emp.id) || { unpaid: new Set<string>() };
     const days: MatrixCell[] = att.days.map((d: DayAttendance) => {
       if (d.date > today) {
         return { date: d.date, code: 'F' as const, status: 'FUTURE', lateMinutes: 0, missingCheckout: false, autoCheckout: false };
@@ -121,7 +126,7 @@ export async function teamMonthMatrix(
       lateMinutesTotal: past.reduce((s, d) => s + d.lateMinutes, 0),
       overtimeHoursTotal: att.overtimeHoursTotal
     };
-  }));
+  });
 
   const dayTotals: TeamMonthMatrix['dayTotals'] = [];
   for (let d = 1; d <= totalDays; d++) {
@@ -233,16 +238,20 @@ export async function attendanceRisks(
   // Days with NO registration at all (team-wide): nobody clocked in —
   // the scanner was down, a holiday, or the desk forgot. Past days
   // only; future days are not risks.
+  // QA 2026-12-26 (perf): one grouped query for the whole month
+  // (was one probe per day).
+  const regRows = await db
+    .prepare(
+      `SELECT DISTINCT event_date FROM attendance_events
+       WHERE property_id = ? AND event_type = 'IN' AND event_date >= ? AND event_date <= ?`
+    )
+    .all(propertyId, monthStart(periodMonth), monthEnd(periodMonth)) as Array<{ event_date: string }>;
+  const regDates = new Set(regRows.map((r) => String(r.event_date).slice(0, 10)));
   const noRegDates: string[] = [];
   for (let d = 1; d <= matrix.daysInMonth; d++) {
     const date = `${periodMonth}-${String(d).padStart(2, '0')}`;
     if (date > today) break;
-    const anyIn = await db
-      .prepare(
-        `SELECT 1 FROM attendance_events WHERE property_id = ? AND event_date = ? AND event_type = 'IN' LIMIT 1`
-      )
-      .get(propertyId, date) as { 1: number } | undefined;
-    if (!anyIn) noRegDates.push(date);
+    if (!regDates.has(date)) noRegDates.push(date);
   }
   if (noRegDates.length > 0) {
     items.push({

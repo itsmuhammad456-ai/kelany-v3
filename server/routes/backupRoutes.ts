@@ -1,23 +1,28 @@
-import { Router, type Response } from 'express';
+import { Router, type NextFunction, type Request, type Response } from 'express';
 import { getDb } from '../db/database.ts';
 import { storageMode } from '../db/storage.ts';
 import {
   type AuthedRequest,
+  getAuthUserByToken,
   requireAuth,
   requirePermission,
   writeArabicAuditLog
 } from '../middleware/auth.ts';
 import {
   BackupError,
+  buildRestorePlan,
   createBackup,
+  currentSnapshotRowCount,
   deleteBackup,
   drillRestore,
   getBackupRow,
   getBackupSettings,
   listBackups,
   loadBackupSnapshot,
+  restoreInProgress,
   restoreSnapshotToLive,
   verifyBackup,
+  withRestoreLock,
   type BackupRow
 } from '../services/backupService.ts';
 import { setSetting } from '../services/fxService.ts';
@@ -80,7 +85,7 @@ const guard = [requireAuth, requirePermission('admin.settings')];
  * or switch auto-backup off. Those stay with the two manager roles,
  * same as live restore. List/create/drill keep the permission.
  */
-function requireManagerRole(req: AuthedRequest, res: Response): boolean {
+async function requireManagerRole(req: AuthedRequest, res: Response): Promise<boolean> {
   if (!MANAGER_ROLES.includes(req.user!.roleCode)) {
     res.status(403).json({
       error: 'FORBIDDEN',
@@ -88,7 +93,46 @@ function requireManagerRole(req: AuthedRequest, res: Response): boolean {
     });
     return false;
   }
+  // QA 2026-12-26: a snapshot is a WHOLE-DATABASE disaster-recovery
+  // file (every property in the DB). With more than one active
+  // hotel, one hotel's manager must not download (password hashes
+  // of every hotel) or restore (wipes every hotel) — those ends
+  // become SYSTEM_ADMIN-only. Single-hotel installs unchanged.
+  if (req.user!.roleCode !== 'SYSTEM_ADMIN') {
+    const db = getDb();
+    const row = (await db
+      .prepare('SELECT COUNT(*) AS c FROM properties WHERE is_active = ?')
+      .get(true)) as { c: number };
+    if (Number(row?.c || 0) > 1) {
+      res.status(403).json({
+        error: 'FORBIDDEN_MULTI_PROPERTY',
+        message: 'النسخة الاحتياطية تشمل كل الفنادق في قاعدة البيانات — تنزيلها أو استعادتها أو حذفها لمدير النظام فقط عند وجود أكثر من فندق.'
+      });
+      return false;
+    }
+  }
   return true;
+}
+
+/**
+ * Write gate while a live restore runs (QA 2026-12-26): other
+ * mutations get an Arabic 503 instead of being acknowledged and
+ * then wiped by the restore (absent even from the pre-restore
+ * safety copy). Reads and the restore itself pass.
+ */
+export function restoreWriteGate(req: Request, res: Response, next: NextFunction): void {
+  if (
+    restoreInProgress() &&
+    !['GET', 'HEAD', 'OPTIONS'].includes(req.method) &&
+    !/^\/admin\/backups\/\d+\/restore$/.test(req.path)
+  ) {
+    res.status(503).json({
+      error: 'RESTORE_IN_PROGRESS',
+      message: 'جارية استعادة نسخة احتياطية على البيانات الحية الآن — لم يتم الحفظ. أعد المحاولة بعد دقيقة.'
+    });
+    return;
+  }
+  next();
 }
 
 backupRouter.get('/admin/backups', ...guard, async (req: AuthedRequest, res) => {
@@ -154,7 +198,7 @@ backupRouter.post('/admin/backups', ...guard, async (req: AuthedRequest, res) =>
 });
 
 backupRouter.put('/admin/backups/settings', ...guard, async (req: AuthedRequest, res) => {
-  if (!requireManagerRole(req, res)) return;
+  if (!(await requireManagerRole(req, res))) return;
   try {
     const db = getDb();
     const pid = req.user!.propertyId;
@@ -203,7 +247,7 @@ backupRouter.put('/admin/backups/settings', ...guard, async (req: AuthedRequest,
 });
 
 backupRouter.get('/admin/backups/:id/download', ...guard, async (req: AuthedRequest, res) => {
-  if (!requireManagerRole(req, res)) return;
+  if (!(await requireManagerRole(req, res))) return;
   try {
     const db = getDb();
     const pid = req.user!.propertyId;
@@ -268,17 +312,36 @@ backupRouter.post('/admin/backups/:id/drill', ...guard, async (req: AuthedReques
 });
 
 backupRouter.post('/admin/backups/:id/restore', ...guard, async (req: AuthedRequest, res) => {
+  // Serialised (QA 2026-12-26): a queued twin restore re-validates
+  // its session inside the lock — the winner cleared all sessions,
+  // so the twin is refused instead of silently overwriting it.
+  await withRestoreLock(async () => {
   try {
-    // Manager-only, explicitly — even if admin.settings is ever
-    // granted to another role from the roles screen, overwriting
-    // live data stays with the two manager roles.
-    if (!MANAGER_ROLES.includes(req.user!.roleCode)) {
-      res.status(403).json({
-        error: 'FORBIDDEN',
-        message: 'الاستعادة على البيانات الحية للمدير فقط — ليس لديك صلاحية تنفيذها.'
+    const stillValid = req.sessionToken
+      ? await getAuthUserByToken(getDb(), req.sessionToken)
+      : null;
+    if (!stillValid || stillValid.id !== req.user!.id) {
+      res.status(401).json({
+        error: 'SESSION_EXPIRED',
+        message: 'انتهت الجلسة (ربما تمت استعادة أخرى قبل لحظات) — سجّل الدخول من جديد ولم يتغير أي شيء من هذه المحاولة.'
       });
       return;
     }
+    // Kill-switch (QA 2026-12-26): a test/dev server pointed at a
+    // live DATABASE_URL by misconfiguration can be fenced with
+    // KELANY_RESTORE_DISABLED=1 — backup/drill/download still work.
+    if (process.env.KELANY_RESTORE_DISABLED === '1') {
+      res.status(403).json({
+        error: 'RESTORE_DISABLED',
+        message: 'الاستعادة على البيانات الحية معطّلة على هذا الخادم (KELANY_RESTORE_DISABLED) — لم يتغير أي شيء.'
+      });
+      return;
+    }
+    // Manager-only, explicitly — even if admin.settings is ever
+    // granted to another role from the roles screen, overwriting
+    // live data stays with the two manager roles (and, with more
+    // than one hotel in the DB, SYSTEM_ADMIN only — see above).
+    if (!(await requireManagerRole(req, res))) return;
     if (String(req.body?.confirmText || '').trim() !== RESTORE_CONFIRM_TEXT) {
       res.status(400).json({
         error: 'CONFIRM_REQUIRED',
@@ -293,13 +356,39 @@ backupRouter.post('/admin/backups/:id/restore', ...guard, async (req: AuthedRequ
       res.status(404).json({ error: 'BACKUP_NOT_FOUND', message: 'النسخة الاحتياطية غير موجودة.' });
       return;
     }
-    // Validate + drill BEFORE touching live data.
+    // Validate + drill + pre-flight BEFORE touching live data or
+    // burning a pre-restore snapshot (identity, core tables,
+    // required columns — QA 2026-12-26).
     const snapshot = await loadBackupSnapshot(db, row);
     const drill = drillRestore(snapshot);
     if (!drill.ok) {
       res.status(422).json({
         error: 'BACKUP_VERIFY_FAILED',
         message: 'تجربة استعادة هذه النسخة لم تطابق الأعداد — تم إيقاف الاستعادة ولم يتغير أي شيء.'
+      });
+      return;
+    }
+    const property = (await db
+      .prepare('SELECT code FROM properties WHERE id = ?')
+      .get(pid)) as { code: string } | undefined;
+    const guardOpts = { expectedPropertyId: pid, expectedPropertyCode: property?.code };
+    await buildRestorePlan(db, snapshot, guardOpts);
+    // Stale-restore acknowledgement (QA 2026-12-26): restoring a
+    // snapshot older than a day over newer live data needs an
+    // explicit overwrite acknowledgement, with the numbers shown.
+    const createdAtMs = Date.parse(String(row.created_at).replace(' ', 'T') + (String(row.created_at).includes('T') ? '' : 'Z'));
+    const ageMs = Number.isFinite(createdAtMs) ? Date.now() - createdAtMs : 0;
+    if (ageMs > 24 * 60 * 60 * 1000 && req.body?.acknowledgeOverwrite !== true) {
+      const currentRows = await currentSnapshotRowCount(db);
+      res.status(409).json({
+        error: 'BACKUP_STALE_CONFIRM',
+        message:
+          `هذه النسخة أقدم من يوم (بتاريخ ${row.created_at}) والبيانات الحية أحدث منها — الاستعادة ستستبدل الحالية كلها ` +
+          `(${currentRows} صف حالي مقابل ${snapshot.rowCount} صف في النسخة) وسيضيع كل ما أُدخل بعدها من البيانات الحية ` +
+          '(ستُحفظ نسخة أمان قبلها). لو متأكد، أكّد الاستبدال صراحة ثم أعد المحاولة.',
+        snapshotRows: snapshot.rowCount,
+        currentRows,
+        snapshotCreatedAt: row.created_at
       });
       return;
     }
@@ -311,7 +400,7 @@ backupRouter.post('/admin/backups/:id/restore', ...guard, async (req: AuthedRequ
       createdBy: req.user!.id,
       notes: `نسخة أمان قبل استعادة النسخة رقم ${row.id} (${row.file_name})`
     });
-    const result = await restoreSnapshotToLive(db, snapshot);
+    const result = await restoreSnapshotToLive(db, snapshot, guardOpts);
     // Audit AFTER restore (audit_logs itself was just overwritten by
     // the snapshot — this row is the record of the restore event).
     // QA 2026-12-24: if this write fails the restore has still
@@ -349,10 +438,11 @@ backupRouter.post('/admin/backups/:id/restore', ...guard, async (req: AuthedRequ
   } catch (err) {
     fail(res, err);
   }
+  });
 });
 
 backupRouter.delete('/admin/backups/:id', ...guard, async (req: AuthedRequest, res) => {
-  if (!requireManagerRole(req, res)) return;
+  if (!(await requireManagerRole(req, res))) return;
   try {
     const db = getDb();
     const pid = req.user!.propertyId;

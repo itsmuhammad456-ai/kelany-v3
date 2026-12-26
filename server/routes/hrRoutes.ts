@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { escapeLike } from '../../src/lib/guestSearch.ts';
 import * as XLSX from 'xlsx';
 import { getDb, withTransaction } from '../db/database.ts';
 import {
@@ -14,6 +15,7 @@ import { createApprovalRequest, decideApprovalRequest } from '../services/approv
 import {
   canViewSalaries,
   createEmployee,
+  salaryOnDateBatch,
   getEmployeeDetail,
   getEmployeeOrThrow,
   reactivateEmployee,
@@ -24,6 +26,7 @@ import {
 import {
   autoCheckoutOpenSessions,
   computeMonthAttendance,
+  computeMonthAttendanceBatch,
   correctAttendance,
   manualCheckIn,
   todayBoard
@@ -110,11 +113,13 @@ hrRouter.get('/hr/employees', requireAuth, requirePermission('hr.view'), async (
     // Phone is manager-only PII (masked in the response): a
     // non-manager must not probe it through search either.
     if (isManager(req.user!)) {
-      where.push('(lower(full_name) LIKE lower(?) OR lower(employee_code) LIKE lower(?) OR lower(phone) LIKE lower(?))');
-      params.push(`%${search}%`, `%${search}%`, `%${search}%`);
+      where.push("(lower(full_name) LIKE lower(?) ESCAPE '\\' OR lower(employee_code) LIKE lower(?) ESCAPE '\\' OR lower(phone) LIKE lower(?) ESCAPE '\\')");
+      const like = `%${escapeLike(search)}%`;
+      params.push(like, like, like);
     } else {
-      where.push('(lower(full_name) LIKE lower(?) OR lower(employee_code) LIKE lower(?))');
-      params.push(`%${search}%`, `%${search}%`);
+      where.push("(lower(full_name) LIKE lower(?) ESCAPE '\\' OR lower(employee_code) LIKE lower(?) ESCAPE '\\')");
+      const like = `%${escapeLike(search)}%`;
+      params.push(like, like);
     }
   }
   if (department) {
@@ -145,9 +150,42 @@ hrRouter.get('/hr/employees/manager-summary', requireAuth, requirePermission('hr
   const board = await todayBoard(db, pid);
   const month = board.date.slice(0, 7);
   const settings = await getHrSettings(db, pid);
+  // QA 2026-12-26 (perf): whole-team prefetch — attendance, salary
+  // snapshots and taken-this-month totals in grouped queries (was
+  // ~10 statements/employee, 933 total). Same values per employee.
+  const empIds = board.rows.map((r) => r.employeeId);
+  const empRows = empIds.length
+    ? await db.prepare(`SELECT * FROM employees WHERE property_id = ? AND id IN (${empIds.map(() => '?').join(',')})`)
+        .all(pid, ...empIds) as Array<{ id: number; base_salary?: number; allowances_json?: string } & Record<string, unknown>>
+    : [];
+  const empById = new Map(empRows.map((e) => [Number(e.id), e]));
+  const attByEmp = await computeMonthAttendanceBatch(db, pid, empRows as never[], month, settings);
+  const salaryByEmp = await salaryOnDateBatch(db, pid, empRows, board.date);
+  const [py, pm] = month.split('-').map(Number);
+  const nextMonth = pm === 12 ? `${py + 1}-01` : `${py}-${String(pm + 1).padStart(2, '0')}`;
+  const takenByEmp = new Map<number, number>();
+  if (empIds.length) {
+    const takenRows = await db.prepare(
+      `SELECT employee_id, COALESCE(SUM(amount), 0) AS total FROM employee_advances
+       WHERE property_id = ? AND employee_id IN (${empIds.map(() => '?').join(',')})
+         AND status IN ('PENDING_APPROVAL','APPROVED','DISBURSED','RECOVERING','SETTLED')
+         AND (earned_period_month = ?
+              OR ((earned_period_month IS NULL OR earned_period_month = '')
+                  AND COALESCE(disbursed_at, created_at) >= ?
+                  AND COALESCE(disbursed_at, created_at) < ?))
+       GROUP BY employee_id`
+    ).all(pid, ...empIds, month, `${month}-01`, `${nextMonth}-01`) as Array<{ employee_id: number; total: number }>;
+    for (const t of takenRows) takenByEmp.set(Number(t.employee_id), Number(t.total || 0));
+  }
   const rows = await Promise.all(board.rows.map(async (r) => {
-    const att = await computeMonthAttendance(db, pid, r.employeeId, month, settings);
-    const elig = await advanceEligibility(db, pid, r.employeeId, req.user!, undefined, { att });
+    const att = attByEmp.get(r.employeeId)!;
+    const elig = await advanceEligibility(db, pid, r.employeeId, req.user!, board.date, {
+      att,
+      emp: empById.get(r.employeeId),
+      settings,
+      salaryBase: salaryByEmp.get(r.employeeId)?.baseSalary,
+      takenThisMonth: takenByEmp.get(r.employeeId) ?? 0
+    });
     const taken = elig.takenThisMonth;
     const earned = elig.earnedCap;
     return {
@@ -193,7 +231,7 @@ hrRouter.post('/hr/employees', requireAuth, requirePermission('hr.employees.mana
       jobTitle: b.jobTitle,
       phone: b.phone,
       hireDate: b.hireDate,
-      baseSalary: Number(b.baseSalary || 0),
+      baseSalary: b.baseSalary ?? 0,
       shiftName: b.shiftName,
       nationalId: b.nationalId,
       allowances: b.allowances,
@@ -224,7 +262,7 @@ hrRouter.put('/hr/employees/:id', requireAuth, requirePermission('hr.employees.m
       jobTitle: b.jobTitle,
       phone: b.phone,
       hireDate: b.hireDate,
-      baseSalary: b.baseSalary !== undefined ? Number(b.baseSalary) : undefined,
+      baseSalary: b.baseSalary,
       shiftName: b.shiftName,
       nationalId: b.nationalId,
       allowances: b.allowances,

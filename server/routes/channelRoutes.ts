@@ -459,9 +459,9 @@ channelRouter.post('/channels/settlements/:id/payouts', requireAuth, requirePerm
     const out = await recordPayout(db, pid, {
       channelId: settlement.channel_id,
       settlementId: Number(req.params.id),
-      amount: Number(b.amount),
+      amount: b.amount,
       currency: String(b.currency || 'EGP'),
-      fxRate: b.fxRate !== undefined && b.fxRate !== null ? Number(b.fxRate) : null,
+      fxRate: b.fxRate ?? null,
       reference: String(b.reference || ''),
       receivedDate: String(b.receivedDate || ''),
       containerId: Number(b.containerId),
@@ -481,7 +481,7 @@ channelRouter.post('/channels/settlements/:id/write-off', requireAuth, requirePe
   try {
     const out = await writeOffVariance(db, pid, {
       settlementId: Number(req.params.id),
-      amount: Number(b.amount),
+      amount: b.amount,
       reason: String(b.reason || ''),
       userId: req.user!.id,
       username: req.user!.username

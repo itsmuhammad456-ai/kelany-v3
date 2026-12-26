@@ -288,7 +288,7 @@ test('storage integration: uploads land in Supabase buckets, downloads stay gate
     });
     assert.equal(up.status, 201);
     const upBody = (await up.json()) as { path: string };
-    assert.match(upBody.path, /^payment-proofs\/pay-\d+-[0-9a-f]+\.(jpg|png)$/);
+    assert.match(upBody.path, /^payment-proofs\/pay-p\d+-\d+-[0-9a-f]+\.(jpg|png)$/);
     assert.ok(fake.objects.has(upBody.path), 'proof bytes stored in bucket');
 
     const name = upBody.path.split('/').pop() as string;
@@ -296,7 +296,8 @@ test('storage integration: uploads land in Supabase buckets, downloads stay gate
       headers: { Authorization: `Bearer ${mgr}` },
     });
     assert.equal(ok.status, 200);
-    assert.deepEqual(Buffer.from(await ok.arrayBuffer()), png);
+    // Re-encoded on upload (QA 2026-12-26): PNG magic, not byte-equal.
+    assert.equal(Buffer.from(await ok.arrayBuffer()).subarray(0, 4).toString('hex'), '89504e47');
     assert.match(ok.headers.get('content-disposition') || '', new RegExp(name));
 
     const anon = await fetch(`${baseUrl}/api/files/payment-proofs/${name}`);
@@ -316,13 +317,13 @@ test('storage integration: uploads land in Supabase buckets, downloads stay gate
     });
     assert.equal(up2.status, 201);
     const up2Body = (await up2.json()) as { path: string };
-    assert.match(up2Body.path, /^expense-receipts\/exp-\d+-[0-9a-f]+\.png$/);
+    assert.match(up2Body.path, /^expense-receipts\/exp-p\d+-\d+-[0-9a-f]+\.png$/);
     const rName = up2Body.path.split('/').pop() as string;
     const rOk = await fetch(`${baseUrl}/api/files/expense-receipts/${rName}`, {
       headers: { Authorization: `Bearer ${mgr}` },
     });
     assert.equal(rOk.status, 200);
-    assert.deepEqual(Buffer.from(await rOk.arrayBuffer()), png);
+    assert.equal(Buffer.from(await rOk.arrayBuffer()).subarray(0, 4).toString('hex'), '89504e47');
 
     // OCR document image: planted row pointing at a bucket key.
     const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]);

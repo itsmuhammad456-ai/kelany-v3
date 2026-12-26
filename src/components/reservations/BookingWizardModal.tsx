@@ -1218,6 +1218,12 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
             adults: s.adults,
             children: s.children,
             nightlyRateOverride: s.nightlyRateOverride,
+            // The standard rate quoted to the guest: if it changed
+            // while this booking sat in the offline queue, the server
+            // refuses with PRICE_CHANGED instead of silently
+            // repricing (QA 2026-12-26).
+            quotedNightlyRate: s.nightlyRateOverride === undefined && !isWholeSuite
+              ? previews[s.roomId]?.nightlyRate : undefined,
             extraBeds: clampExtraBeds(s.extraBeds || 0),
             halfDayAmountOverride: halfDayOverrideTotal(s),
             guestIds: s.guestIds

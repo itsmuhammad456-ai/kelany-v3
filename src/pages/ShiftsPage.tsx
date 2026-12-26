@@ -275,7 +275,7 @@ export const ShiftsPage: React.FC<ShiftsPageProps> = ({ lang, user, property, re
   const acceptHandover = async (handoverId: number) => {
     setBusy(true);
     try {
-      await apiFetch(`/api/shifts/handovers/${handoverId}/accept`, { method: 'POST', body: JSON.stringify({}) });
+      await apiFetch(`/api/shifts/handovers/${handoverId}/accept`, { method: 'POST', idempotent: true, body: JSON.stringify({}) });
       setMsg(ar ? 'تم قبول تسليم العهدة — العهدة الآن باسم المستلم' : 'Custody handover accepted — the custody is now in the recipient’s name');
       await loadHandovers();
     } catch (e: unknown) {
@@ -322,6 +322,7 @@ export const ShiftsPage: React.FC<ShiftsPageProps> = ({ lang, user, property, re
     try {
       await apiFetch(`/api/shifts/${current.id}/close`, {
         method: 'POST',
+        idempotent: true,
         body: JSON.stringify({ countedCash: counted, ledgerNotes: closeNotes.trim() || undefined })
       });
       setCloseForm(false);

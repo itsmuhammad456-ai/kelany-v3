@@ -1,4 +1,4 @@
-import sharp from 'sharp';
+import { sanitizeImageUpload } from '../utils/uploadMagic.ts';
 import type { Db } from '../db/database.ts';
 import { formatDateISO } from '../utils/crypto.ts';
 import { nextSequenceNumber } from './accountingService.ts';
@@ -119,8 +119,15 @@ export function parsePhotoDataUrl(
   dataUrl: unknown
 ): { buffer: Buffer; ext: string; mime: string } | null {
   if (dataUrl === undefined || dataUrl === null || dataUrl === '') return null;
-  const m = /^data:image\/(jpeg|jpg|png|webp);base64,([A-Za-z0-9+/=]+)$/.exec(String(dataUrl).trim());
-  if (!m) {
+  const text = String(dataUrl).trim();
+  // QA 2026-12-26: reject by LENGTH before decoding — a 10 MB JSON
+  // body must not become a giant buffer first and a check second.
+  // 3 MB of image is ~4 MB of base64 plus the data: prefix.
+  if (text.length > 4_200_000) {
+    throw new MaintenanceError('PHOTO_TOO_LARGE', 'حجم الصورة أكبر من 3 ميجا — صغّرها وحاول تاني', 413);
+  }
+  const m = /^data:image\/(jpeg|jpg|png|webp);base64,([A-Za-z0-9+/]+={0,2})$/.exec(text);
+  if (!m || m[2].length % 4 !== 0) {
     throw new MaintenanceError('INVALID_PHOTO', 'الصورة يجب أن تكون JPG أو PNG أو WebP');
   }
   const buffer = Buffer.from(m[2], 'base64');
@@ -145,18 +152,12 @@ export function parsePhotoDataUrl(
 export async function reencodeFaultPhoto(
   photo: { buffer: Buffer; ext: string; mime: string }
 ): Promise<{ buffer: Buffer; ext: string; mime: string }> {
-  try {
-    const pipeline = sharp(photo.buffer, { limitInputPixels: 25_000_000, failOn: 'error' }).rotate();
-    const buffer = photo.ext === 'jpg'
-      ? await pipeline.jpeg({ quality: 88 }).toBuffer()
-      : photo.ext === 'png'
-        ? await pipeline.png().toBuffer()
-        : await pipeline.webp({ quality: 88 }).toBuffer();
-    if (!buffer.length) throw new Error('empty');
-    return { buffer, ext: photo.ext, mime: photo.mime };
-  } catch {
+  const kind = photo.ext === 'jpg' ? 'jpeg' : photo.ext === 'png' ? 'png' : 'webp';
+  const buffer = await sanitizeImageUpload(photo.buffer, kind, 25_000_000);
+  if (!buffer) {
     throw new MaintenanceError('INVALID_PHOTO', 'ملف الصورة غير صالح — ارفع صورة حقيقية JPG أو PNG أو WebP');
   }
+  return { buffer, ext: photo.ext, mime: photo.mime };
 }
 
 /** Current/future stays that an out-of-order block would collide with. */

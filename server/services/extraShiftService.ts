@@ -507,6 +507,52 @@ export async function approvedExtraShiftsForMonth(
   };
 }
 
+/** Batched twin of approvedExtraShiftsForMonth (QA 2026-12-26 perf):
+ *  one grouped query for the whole payroll run. Identical totals —
+ *  the per-employee rounding order is preserved by summing each
+ *  employee's rows in JS exactly as the single version does. */
+export async function approvedExtraShiftsForMonthBatch(
+  db: Db,
+  propertyId: number,
+  employeeIds: number[],
+  periodMonth: string
+): Promise<Map<number, { count: number; amount: number; hours: number; nightHours: number }>> {
+  const out = new Map<number, { count: number; amount: number; hours: number; nightHours: number }>();
+  const ids = [...new Set(employeeIds.map(Number).filter((n) => n > 0))];
+  for (const id of ids) out.set(id, { count: 0, amount: 0, hours: 0, nightHours: 0 });
+  if (ids.length === 0) return out;
+  let rows: Array<{ employee_id: number; shift_code: string; hours: number; pay_amount: number }> = [];
+  try {
+    rows = await db
+      .prepare(
+        `SELECT employee_id, shift_code, hours, pay_amount FROM extra_shifts
+         WHERE property_id = ? AND employee_id IN (${ids.map(() => '?').join(',')}) AND status = 'APPROVED'
+           AND work_date >= ? AND work_date <= ?`
+      )
+      .all(propertyId, ...ids, monthStart(periodMonth), monthEnd(periodMonth)) as typeof rows;
+  } catch {
+    rows = [];
+  }
+  const byEmp = new Map<number, typeof rows>();
+  for (const r of rows) {
+    const list = byEmp.get(Number(r.employee_id)) || [];
+    list.push(r);
+    byEmp.set(Number(r.employee_id), list);
+  }
+  for (const [id, list] of byEmp) {
+    out.set(id, {
+      count: list.length,
+      amount: roundMoney(list.reduce((sum, r) => sum + Number(r.pay_amount || 0), 0)),
+      hours: roundMoney(list.reduce((sum, r) => sum + Number(r.hours || 0), 0)),
+      nightHours: roundMoney(
+        list.filter((r) => r.shift_code === 'NIGHT' || r.shift_code === 'SAHAR')
+          .reduce((sum, r) => sum + Number(r.hours || 0), 0)
+      )
+    });
+  }
+  return out;
+}
+
 /** Night differential amount: % of the hourly rate × night hours. */
 export function nightDifferentialAmount(settings: HrSettings, baseSalary: number, nightHours: number): number {
   const pct = settings.nightDifferentialPercent ?? 0;

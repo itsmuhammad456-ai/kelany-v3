@@ -97,6 +97,57 @@ export function parseStrictRate(raw: unknown): number | null {
   return n;
 }
 
+/**
+ * Strict whole-count parsing for quantities that multiply money
+ * (laundry pieces, tour participants — QA 2026-12-26). Same rule as
+ * money: only a JSON integer or a plain decimal string; true/[2]/
+ * '0x2'/'1e2' used to coerce through Number(...) into counts.
+ */
+export function parseStrictInteger(
+  raw: unknown,
+  options: { min?: number; max?: number } = {}
+): number | null {
+  let n: number;
+  if (typeof raw === 'number') {
+    n = raw;
+  } else if (typeof raw === 'string') {
+    const text = normalizeNumericText(raw);
+    if (!/^[+-]?\d+$/.test(text)) return null;
+    n = Number(text);
+  } else {
+    return null;
+  }
+  if (!Number.isSafeInteger(n)) return null;
+  if (n < (options.min ?? 0) || n > (options.max ?? Number.MAX_SAFE_INTEGER)) return null;
+  return n;
+}
+
+/**
+ * Strict plain-decimal parsing for quantities/unit costs that may
+ * carry sub-piastre precision (QA 2026-12-26). Same type rule as
+ * money — no true/[5]/'0x5'/'1e9' — without the piastre rule.
+ */
+export function parseStrictDecimal(
+  raw: unknown,
+  options: { allowZero?: boolean; allowNegative?: boolean; max?: number } = {}
+): number | null {
+  let n: number;
+  if (typeof raw === 'number') {
+    n = raw;
+  } else if (typeof raw === 'string') {
+    const text = normalizeNumericText(raw);
+    if (!PLAIN_DECIMAL.test(text)) return null;
+    n = Number(text);
+  } else {
+    return null;
+  }
+  if (!Number.isFinite(n)) return null;
+  if (n === 0 && !options.allowZero) return null;
+  if (n < 0 && !options.allowNegative) return null;
+  if (Math.abs(n) > (options.max ?? 1_000_000_000)) return null;
+  return n;
+}
+
 export function toMinorUnits(val: number): number {
   return Math.round(val * 100);
 }

@@ -2,8 +2,8 @@ import crypto from 'node:crypto';
 import type { Db } from '../db/database.ts';
 import { type AuthUser, writeAuditLog } from '../middleware/auth.ts';
 import { AccountingError } from './accountingService.ts';
-import { cairoDateString, getEmployeeOrThrow, getHrSettings, isValidDateString } from './hrService.ts';
-import { syncAttendanceLogs } from './attendanceService.ts';
+import { cairoDateString, getEmployeeOrThrow, getHrSettings, isValidDateString, parseCairoTimestamp } from './hrService.ts';
+import { syncAttendanceLogs, syncMonthsForEventDate } from './attendanceService.ts';
 
 /**
  * Hikvision attendance terminal integration (migration 056).
@@ -239,8 +239,10 @@ async function insertDevicePunch(
       authLabel ? `جهاز البصمة — ${authLabel}` : 'جهاز البصمة'
     );
   const eventId = Number(res.lastInsertRowid);
-  const months = new Set([eventDate.slice(0, 7)]);
-  if (prev && eventType === 'OUT') months.add(String(prev.event_date).slice(0, 7));
+  const months = new Set(syncMonthsForEventDate(eventDate));
+  if (prev && eventType === 'OUT') {
+    for (const m of syncMonthsForEventDate(String(prev.event_date))) months.add(m);
+  }
   // Out-of-order insert: later device events were classified without
   // this punch (e.g. 16:00 stored as IN, then 08:00 arrives). Walk
   // forward re-deriving IN/OUT alternation for hikvision events;
@@ -317,7 +319,12 @@ export async function ingestDevicePunches(
       const okResult = typeof e?.result === 'string' && e.result.length <= 32;
       return {
         personId: okPerson ? String(e!.personId).trim() : '',
-        at: okTs ? new Date(String(e!.timestamp)) : new Date(NaN),
+        // Strict parse (QA 2026-12-26): new Date() rolls impossible
+        // days over (2026-04-31 -> May 1 attendance) and reads a
+        // naive timestamp in the SERVER timezone (UTC on Vercel, so
+        // 08:00 became 10:00 Cairo). Naive means Cairo wall time,
+        // impossible means malformed/failed, never another day.
+        at: okTs ? parseCairoTimestamp(String(e!.timestamp), settings.timezone) : new Date(NaN),
         authType: okAuth ? String(e?.authType ?? '').trim() : '',
         result: okResult ? String(e!.result).trim() : '',
         malformed: !(okPerson && okTs && okAuth && okResult)

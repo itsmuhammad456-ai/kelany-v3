@@ -6,7 +6,8 @@ import { getDb, withTransaction } from '../db/database.ts';
 import { STORAGE_BUCKETS, StorageError, normalizeStoredKey, putObject } from '../db/storage.ts';
 import type { Db } from '../db/database.ts';
 import { formatDateISO, parseStrictMoney, roundMoney } from '../utils/crypto.ts';
-import { sniffUpload } from '../utils/uploadMagic.ts';
+import { isSafePdf, sanitizeImageUpload, sniffUpload, uploadKeyBelongsToOtherProperty } from '../utils/uploadMagic.ts';
+import { escapeLike } from '../../src/lib/guestSearch.ts';
 import {
   type AuthedRequest,
   requireAuth,
@@ -181,6 +182,9 @@ async function insertExpenseRecord(
   }
 ): Promise<{ expenseId: number; duplicateWarning: boolean }> {
   const base = await getBaseCurrency(db, propertyId);
+  if (uploadKeyBelongsToOtherProperty(input.receiptPath ? String(input.receiptPath).trim() : null, propertyId)) {
+    throw new AccountingError('RECEIPT_OTHER_PROPERTY', 'صورة الإيصال المرفقة تخص فندقًا آخر — ارفع إيصال هذا المصروف من جديد', 400);
+  }
   if (!SECTIONS.includes(input.section as (typeof SECTIONS)[number])) {
     throw new AccountingError('INVALID_SECTION', 'قسم المصروف غير صحيح — يجب أن يكون بوفيه أو تشغيل أو ثابت', 400);
   }
@@ -369,8 +373,10 @@ expenseRouter.get('/expenses', requireAuth, requirePermission('expenses.view'), 
     params.push(to);
   }
   if (q) {
-    where.push('(lower(e.voucher_number) LIKE lower(?) OR lower(e.payee) LIKE lower(?) OR lower(e.notes) LIKE lower(?))');
-    params.push(`%${q}%`, `%${q}%`, `%${q}%`);
+    // QA 2026-12-26: LIKE wildcards in q stay literal (no enumeration).
+    where.push("(lower(e.voucher_number) LIKE lower(?) ESCAPE '\\' OR lower(e.payee) LIKE lower(?) ESCAPE '\\' OR lower(e.notes) LIKE lower(?) ESCAPE '\\')");
+    const like = `%${escapeLike(q)}%`;
+    params.push(like, like, like);
   }
   const whereSql = where.join(' AND ');
   const totalRow = await db.prepare(`SELECT COUNT(*) AS n FROM expenses e WHERE ${whereSql}`).get(...params) as { n: number };
@@ -497,17 +503,30 @@ expenseRouter.post('/expenses', requireAuth, requirePermission('expenses.record'
 // through the auth-gated GET /api/files/expense-receipts/:name proxy.
 const receiptUpload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 10 * 1024 * 1024 },
+  // QA 2026-12-26: bound every multipart dimension, not just the
+  // file — unbounded fields/parts are a memory DoS with a valid login.
+  limits: { fileSize: 10 * 1024 * 1024, files: 1, fields: 5, parts: 10, fieldSize: 1024 },
   // No mimetype filter: the declared type is untrusted either way —
   // sniffUpload (magic bytes) in the handler is the real gate.
   fileFilter: (_req, _file, cb) => cb(null, true)
 });
 
+function uploadReceipt(req: AuthedRequest, res: Response, next: () => void): void {
+  receiptUpload.single('file')(req, res, (err: unknown) => {
+    if (!err) { next(); return; }
+    if ((err as { code?: string }).code === 'LIMIT_FILE_SIZE') {
+      res.status(413).json({ error: 'FILE_TOO_LARGE', message: 'ملف الإيصال أكبر من الحد المسموح (10 ميجا) — صغّر الصورة أو الملف وحاول تاني' });
+      return;
+    }
+    res.status(400).json({ error: 'UPLOAD_INVALID', message: 'تعذّرت قراءة ملف الإيصال المرفوع — اختر الملف تاني وحاول مرة أخرى' });
+  });
+}
+
 expenseRouter.post(
   '/expenses/receipts',
   requireAuth,
   requirePermission('expenses.record'),
-  receiptUpload.single('file'),
+  uploadReceipt,
   async (req: AuthedRequest & { file?: Express.Multer.File }, res) => {
     if (!req.file) {
       res.status(400).json({ error: 'VALIDATION_ERROR', message: 'ملف الإيصال مطلوب (حقل file)' });
@@ -516,17 +535,28 @@ expenseRouter.post(
     // Magic bytes decide, not the declared mimetype/filename: an
     // SVG/HTML disguised as a receipt photo/PDF is rejected here,
     // and the stored extension/type come from the sniffed kind.
+    // QA 2026-12-26: sniffing is not enough — images are decoded
+    // (pixel-capped) and RE-ENCODED so a fake header, a dimension
+    // bomb, a polyglot tail and EXIF never reach storage; PDFs
+    // must be plain documents (EOF at end, no active content).
     const sniffed = sniffUpload(req.file.buffer, { allowPdf: true });
-    if (!sniffed) {
-      res.status(400).json({ error: 'INVALID_FILE_TYPE', message: 'ملف الإيصال يجب أن يكون صورة حقيقية (JPG أو PNG أو WebP) أو PDF' });
+    const clean = !sniffed
+      ? null
+      : sniffed.kind === 'pdf'
+        ? (isSafePdf(req.file.buffer) ? req.file.buffer : null)
+        : await sanitizeImageUpload(req.file.buffer, sniffed.kind);
+    if (!sniffed || !clean) {
+      res.status(400).json({ error: 'INVALID_FILE_TYPE', message: 'ملف الإيصال يجب أن يكون صورة حقيقية سليمة (JPG أو PNG أو WebP) أو PDF بسيط بدون أكواد — الملف ده مش سليم، اختر ملف تاني' });
       return;
     }
-    const name = `exp-${Date.now()}-${crypto.randomBytes(6).toString('hex')}${sniffed.ext}`;
+    // Property-scoped name: the download proxy refuses another
+    // hotel's key even before the receipt is attached to an expense.
+    const name = `exp-p${req.user!.propertyId}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}${sniffed.ext}`;
     try {
       const key = await putObject(
         STORAGE_BUCKETS.expenseReceipts,
         name,
-        req.file.buffer,
+        clean,
         sniffed.contentType
       );
       res.status(201).json({ path: key });

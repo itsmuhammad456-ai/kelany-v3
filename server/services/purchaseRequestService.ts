@@ -1,5 +1,5 @@
 import type { Db } from '../db/database.ts';
-import { formatDateISO, roundMoney } from '../utils/crypto.ts';
+import { formatDateISO, parseStrictDecimal, roundMoney } from '../utils/crypto.ts';
 import { type AuthUser, writeArabicAuditLog } from '../middleware/auth.ts';
 import { emitNotification } from './notificationService.ts';
 import { getAccountIdByRole, nextSequenceNumber, postJournalEntry } from './accountingService.ts';
@@ -10,6 +10,7 @@ import { getContainerOrThrow } from './cashContainerService.ts';
 import { getBaseCurrency } from './fxService.ts';
 import { broadcastEvent } from '../ws.ts';
 import { getStoredObject, normalizeStoredKey } from '../db/storage.ts';
+import { uploadKeyBelongsToOtherProperty } from '../utils/uploadMagic.ts';
 
 /** QA 2026-12-24: a receiptPath string alone is not evidence — the
  * object must actually exist in the expense-receipts bucket (it is
@@ -99,10 +100,12 @@ export async function createPurchaseRequest(
   // failing the storekeeper for picking the same item twice.
   const merged = new Map<number, { quantity: number; total: number }>();
   for (const l of input.lines) {
-    const qty = roundMoney(Number(l.quantity));
-    const cost = roundMoney(Number(l.unitCost));
-    if (!Number.isFinite(qty) || qty <= 0 || qty > 1_000_000) throw new InventoryError('INVALID_QTY', 'كمية كل صنف يجب أن تكون أكبر من صفر وبحد أقصى 1,000,000');
-    if (!Number.isFinite(cost) || cost < 0 || cost > 10_000_000) throw new InventoryError('INVALID_COST', 'السعر التقديري يجب أن يكون بين صفر و 10,000,000');
+    const qtyRaw = parseStrictDecimal(l.quantity, { max: 1_000_000 });
+    const costRaw = parseStrictDecimal(l.unitCost, { allowZero: true, max: 10_000_000 });
+    if (qtyRaw === null) throw new InventoryError('INVALID_QTY', 'كمية كل صنف يجب أن تكون رقمًا عاديًا أكبر من صفر وبحد أقصى 1,000,000');
+    if (costRaw === null) throw new InventoryError('INVALID_COST', 'السعر التقديري يجب أن يكون رقمًا عاديًا بين صفر و 10,000,000');
+    const qty = roundMoney(qtyRaw);
+    const cost = roundMoney(costRaw);
     const item = (await db
       .prepare('SELECT id, name_ar FROM inventory_items WHERE id = ? AND property_id = ? AND is_active = true')
       .get(Number(l.itemId), pid)) as { id: number; name_ar: string } | undefined;
@@ -319,9 +322,10 @@ export async function receivePurchaseOrder(
     if (!line) throw new InventoryError('LINE_NOT_FOUND', 'أحد بنود الاستلام لا ينتمي لهذا الطلب — حدّث الصفحة وحاول تاني', 404);
     if (seen.has(line.id)) throw new InventoryError('DUPLICATE_LINE', `الصنف «${line.item_name_ar}» مكرر في الاستلام — اجمع كميته في سطر واحد`);
     seen.add(line.id);
-    const qty = roundMoney(Number(r.quantity));
+    const qtyRaw = parseStrictDecimal(r.quantity, { max: 1_000_000 });
+    if (qtyRaw === null) throw new InventoryError('INVALID_QTY', `كمية استلام «${line.item_name_ar}» يجب أن تكون رقمًا عاديًا أكبر من صفر`);
+    const qty = roundMoney(qtyRaw);
     const remaining = roundMoney(Number(line.quantity) - Number(line.received_qty || 0));
-    if (!Number.isFinite(qty) || qty <= 0) throw new InventoryError('INVALID_QTY', `كمية استلام «${line.item_name_ar}» يجب أن تكون أكبر من صفر`);
     if (qty > remaining) {
       throw new InventoryError(
         'OVER_RECEIVE',
@@ -329,10 +333,11 @@ export async function receivePurchaseOrder(
         409
       );
     }
-    const unitCost = r.unitCost !== undefined && r.unitCost !== null && String(r.unitCost) !== ''
-      ? roundMoney(Number(r.unitCost))
-      : roundMoney(Number(line.unit_cost));
-    if (!Number.isFinite(unitCost) || unitCost < 0 || unitCost > 10_000_000) throw new InventoryError('INVALID_COST', `سعر استلام «${line.item_name_ar}» يجب أن يكون بين صفر و 10,000,000`);
+    const unitCostRaw = r.unitCost !== undefined && r.unitCost !== null && String(r.unitCost) !== ''
+      ? parseStrictDecimal(r.unitCost, { allowZero: true, max: 10_000_000 })
+      : Number(line.unit_cost);
+    if (unitCostRaw === null || !Number.isFinite(unitCostRaw) || unitCostRaw < 0 || unitCostRaw > 10_000_000) throw new InventoryError('INVALID_COST', `سعر استلام «${line.item_name_ar}» يجب أن يكون رقمًا عاديًا بين صفر و 10,000,000`);
+    const unitCost = roundMoney(unitCostRaw);
     // QA 2026-12-24: the approved price is the ceiling. A receiver
     // (inventory.operate only) cannot inflate the payable above what
     // was approved; only an approver-role user may receive dearer.
@@ -352,6 +357,9 @@ export async function receivePurchaseOrder(
   // missing receipt reason never leaves a half-received order.
   const containerId = Number(input.containerId || 0);
   const receiptPath = input.receiptPath ? String(input.receiptPath).trim() : null;
+  if (uploadKeyBelongsToOtherProperty(receiptPath, pid)) {
+    throw new InventoryError('RECEIPT_OTHER_PROPERTY', 'صورة إيصال المورد المرفقة تخص فندقًا آخر — ارفع إيصال هذا الاستلام من جديد', 400);
+  }
   const noReceiptReason = input.noReceiptReason ? String(input.noReceiptReason).trim() : null;
   let container: Awaited<ReturnType<typeof getContainerOrThrow>> | null = null;
   if (containerId > 0) {

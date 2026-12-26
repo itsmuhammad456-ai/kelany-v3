@@ -17,6 +17,7 @@
 //   and named in the answer.
 // - A shared container is counted ONCE in any grand total.
 import type { Db } from '../db/database.ts';
+import { escapeLike } from '../../src/lib/guestSearch.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { getMonthlyPnL, getTrialBalance } from './accountingService.ts';
 import { getChannelOutstanding } from './channelService.ts';
@@ -3470,22 +3471,39 @@ export async function getBoardData(db: Db, propertyId: number): Promise<BoardDat
       return { ...rest, balance_due: fin.balanceDue, guest_due: fin.guestDue, pending_amount: fin.pendingAmount, pending_covered_due: fin.pendingCoveredDue, balance_currency: currency };
     }));
 
-  const arrivals = await withBalance(
-    await db.prepare(`${baseQuery} AND s.check_in_date = ? AND s.status = 'CONFIRMED' ORDER BY r.room_number`).all(propertyId, today) as Array<Record<string, unknown>>
-  );
-  const departures = await withBalance(
-    await db.prepare(`${baseQuery} AND s.check_out_date = ? AND s.status = 'CHECKED_IN' ORDER BY r.room_number`).all(propertyId, today) as Array<Record<string, unknown>>
-  );
+  const arrivalRows = await db.prepare(`${baseQuery} AND s.check_in_date = ? AND s.status = 'CONFIRMED' ORDER BY r.room_number`).all(propertyId, today) as Array<Record<string, unknown>>;
+  const departureRows = await db.prepare(`${baseQuery} AND s.check_out_date = ? AND s.status = 'CHECKED_IN' ORDER BY r.room_number`).all(propertyId, today) as Array<Record<string, unknown>>;
+  const checkedOutRows = await db
+    .prepare(`${baseQuery} AND s.status = 'CHECKED_OUT' AND s.check_out_date >= ? AND s.check_out_date <= ? ORDER BY s.check_out_date ASC, r.room_number`)
+    .all(propertyId, thirtyDaysAgo, today) as Array<Record<string, unknown>>;
+  // QA 2026-12-26 (perf): preload every candidate booking's summary
+  // via the batched twin (was one full summary per arrival/departure
+  // and per checked-out row scanned until 20 balances were found —
+  // ~2,345 statements on a pending-dues question). Identical values;
+  // finFor below now only reads the cache.
+  {
+    const candidateIds = [...arrivalRows, ...departureRows, ...checkedOutRows].map((r) => Number(r.booking_id));
+    const fins = await getBookingFinancialSummaries(db, candidateIds);
+    for (const [bookingId, fin] of fins) {
+      if (!balanceCache.has(bookingId)) {
+        balanceCache.set(bookingId, {
+          balanceDue: Math.max(0, roundMoney(fin.balanceDue)),
+          guestDue: Math.max(0, roundMoney(fin.guestDue)),
+          pendingAmount: roundMoney(fin.pendingApprovalAmount),
+          pendingCoveredDue: roundMoney(fin.pendingCoveredDue)
+        });
+      }
+    }
+  }
+  const arrivals = await withBalance(arrivalRows);
+  const departures = await withBalance(departureRows);
   const inHouseCount = Number(
     (await db.prepare(`SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND status = 'CHECKED_IN'`).get(propertyId) as { cnt: number }).cnt
   );
 
   const checkedOutWithBalance: BoardData['checkedOutWithBalance'] = [];
   {
-    const rows = await db
-      .prepare(`${baseQuery} AND s.status = 'CHECKED_OUT' AND s.check_out_date >= ? AND s.check_out_date <= ? ORDER BY s.check_out_date ASC, r.room_number`)
-      .all(propertyId, thirtyDaysAgo, today) as Array<Record<string, unknown>>;
-    for (const row of rows) {
+    for (const row of checkedOutRows) {
       const fin = await finFor(Number(row.booking_id));
       if (fin.balanceDue <= 0) continue;
       checkedOutWithBalance.push({
@@ -3591,12 +3609,24 @@ export async function getBoardData(db: Db, propertyId: number): Promise<BoardDat
     return 'OTHER';
   };
   const byMethod = new Map<string, { amount: number; count: number }>();
+  // QA 2026-12-26 (perf): one stored-rate lookup per distinct
+  // currency instead of a sumInBaseCurrency call per payment; the
+  // per-payment conversion/rounding below is that function's exact
+  // arithmetic for a single item.
+  const rateByCurrency = new Map<string, number | null>();
   for (const p of approvedToday) {
-    const conv = await sumInBaseCurrency(db, propertyId, [paymentBaseItem(p)]);
-    if (conv.unconvertedCurrencies.length > 0) continue;
+    const item = paymentBaseItem(p);
+    const cur2 = String(item.currency || baseCurrency).toUpperCase();
+    if (!rateByCurrency.has(cur2)) {
+      rateByCurrency.set(cur2, await storedRateOrNull(db, propertyId, cur2, baseCurrency));
+    }
+    const rate = rateByCurrency.get(cur2) ?? null;
+    const amount = Number(item.amount || 0);
+    if (amount !== 0 && rate === null) continue; // unconverted: skipped, as before
+    const convTotal = amount === 0 ? 0 : roundMoney(amount * (rate as number));
     const method = deriveMethod(p);
     const cur = byMethod.get(method) || { amount: 0, count: 0 };
-    cur.amount = roundMoney(cur.amount + conv.total);
+    cur.amount = roundMoney(cur.amount + convTotal);
     cur.count += 1;
     byMethod.set(method, cur);
   }
@@ -4350,11 +4380,11 @@ async function findBookingByRoom(db: Db, propertyId: number, roomNumber: string)
 }
 
 async function findBookingsByGuestName(db: Db, propertyId: number, query: string) {
-  const like = `%${query}%`;
+  const like = `%${escapeLike(query)}%`;
   const guests = await db
     .prepare(
       `SELECT id, full_name, full_name_ar FROM guests
-       WHERE property_id = ? AND merged_into_guest_id IS NULL AND (lower(full_name) LIKE lower(?) OR lower(full_name_ar) LIKE lower(?) OR phone LIKE ?)
+       WHERE property_id = ? AND merged_into_guest_id IS NULL AND (lower(full_name) LIKE lower(?) ESCAPE '\\' OR lower(full_name_ar) LIKE lower(?) ESCAPE '\\' OR phone LIKE ? ESCAPE '\\')
        LIMIT 5`
     )
     .all(propertyId, like, like, like) as Array<{ id: number; full_name: string; full_name_ar: string }>;
@@ -4496,7 +4526,7 @@ async function traceJournals(db: Db, propertyId: number, journalNumber?: string,
   if (journalNumber) {
     const full = /^JE-\d{4}-\d{4}$/.test(journalNumber)
       ? await db.prepare(`SELECT * FROM journal_entries WHERE property_id = ? AND entry_number = ?`).all(propertyId, journalNumber)
-      : await db.prepare(`SELECT * FROM journal_entries WHERE property_id = ? AND lower(entry_number) LIKE lower(?) ORDER BY id DESC LIMIT 10`).all(propertyId, `%${journalNumber}%`);
+      : await db.prepare(`SELECT * FROM journal_entries WHERE property_id = ? AND lower(entry_number) LIKE lower(?) ESCAPE '\\' ORDER BY id DESC LIMIT 10`).all(propertyId, `%${escapeLike(journalNumber)}%`);
     entries = full as Array<Record<string, unknown>>;
   } else if (amount !== undefined) {
     entries = await db

@@ -6,7 +6,7 @@ import multer from 'multer';
 import { getDb, withTransaction } from '../db/database.ts';
 import { STORAGE_BUCKETS, StorageError, getObject, putObject } from '../db/storage.ts';
 import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, writeArabicAuditLog } from '../middleware/auth.ts';
-import { sniffUpload } from '../utils/uploadMagic.ts';
+import { sanitizeImageUpload, sniffUpload } from '../utils/uploadMagic.ts';
 import {
   assertCountedCash,
   closeShift,
@@ -47,35 +47,51 @@ export const shiftRouter = Router();
 // holds them, permission checks unchanged.
 const proofUpload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 10 * 1024 * 1024 },
+  limits: { fileSize: 10 * 1024 * 1024, files: 1, fields: 5, parts: 10, fieldSize: 1024 },
   // No mimetype filter: the declared type is untrusted either way —
   // sniffUpload (magic bytes) in the handler is the real gate.
   fileFilter: (_req, _file, cb) => cb(null, true)
 });
 
+function uploadProof(req: AuthedRequest, res: Response, next: () => void): void {
+  proofUpload.single('file')(req, res, (err: unknown) => {
+    if (!err) { next(); return; }
+    if ((err as { code?: string }).code === 'LIMIT_FILE_SIZE') {
+      res.status(413).json({ error: 'FILE_TOO_LARGE', message: 'صورة الإثبات أكبر من الحد المسموح (10 ميجا) — صغّر الصورة وحاول تاني' });
+      return;
+    }
+    res.status(400).json({ error: 'UPLOAD_INVALID', message: 'تعذّرت قراءة صورة الإثبات المرفوعة — اختر الصورة تاني وحاول مرة أخرى' });
+  });
+}
+
 shiftRouter.post(
   '/payments/proofs',
   requireAuth,
   requirePermission('payments.record'),
-  proofUpload.single('file'),
+  uploadProof,
   async (req: AuthedRequest & { file?: Express.Multer.File }, res) => {
     if (!req.file) {
       res.status(400).json({ error: 'VALIDATION_ERROR', message: 'ملف الصورة مطلوب (حقل file)' });
       return;
     }
     // Magic bytes decide, not the declared mimetype/filename: an
-    // SVG/HTML disguised as a photo is rejected here.
+    // SVG/HTML disguised as a photo is rejected here. QA 2026-12-26:
+    // decode (pixel-capped) + re-encode — fake headers, dimension
+    // bombs, polyglot tails and EXIF never reach storage.
     const sniffed = sniffUpload(req.file.buffer);
-    if (!sniffed) {
-      res.status(400).json({ error: 'INVALID_FILE_TYPE', message: 'صورة إثبات التحويل يجب أن تكون صورة حقيقية بصيغة JPG أو PNG أو WebP' });
+    const clean = sniffed && sniffed.kind !== 'pdf'
+      ? await sanitizeImageUpload(req.file.buffer, sniffed.kind)
+      : null;
+    if (!sniffed || !clean) {
+      res.status(400).json({ error: 'INVALID_FILE_TYPE', message: 'صورة إثبات التحويل يجب أن تكون صورة حقيقية سليمة بصيغة JPG أو PNG أو WebP — الصورة دي مش سليمة، اختر صورة تانية' });
       return;
     }
-    const name = `pay-${Date.now()}-${crypto.randomBytes(6).toString('hex')}${sniffed.ext}`;
+    const name = `pay-p${req.user!.propertyId}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}${sniffed.ext}`;
     try {
       const key = await putObject(
         STORAGE_BUCKETS.paymentProofs,
         name,
-        req.file.buffer,
+        clean,
         sniffed.contentType
       );
       res.status(201).json({ path: key });
@@ -105,6 +121,30 @@ function serveUploadFile(bucket: string, allowedExts: string[]) {
       res.status(404).json({ error: 'NOT_FOUND', message: 'File not found' });
       return;
     }
+    // QA 2026-12-26 — property isolation: a permission in ANOTHER
+    // hotel must not fetch this hotel's receipt/proof by name.
+    // New uploads carry the property in the server-generated name
+    // (exp-p<pid>-… / pay-p<pid>-…); legacy names resolve only when
+    // a row in the caller's property references the key.
+    const pid = req.user!.propertyId;
+    const scoped = /^(?:exp|pay)-p(\d+)-/.exec(name);
+    if (scoped) {
+      if (Number(scoped[1]) !== pid) {
+        res.status(404).json({ error: 'NOT_FOUND', message: 'File not found' });
+        return;
+      }
+    } else {
+      const key = `${bucket}/${name}`;
+      const legacy = `data/uploads/${bucket}/${name}`;
+      const db = getDb();
+      const ref = bucket === STORAGE_BUCKETS.expenseReceipts
+        ? await db.prepare('SELECT id FROM expenses WHERE property_id = ? AND receipt_path IN (?, ?, ?) LIMIT 1').get(pid, key, legacy, name)
+        : await db.prepare('SELECT id FROM payments WHERE property_id = ? AND proof_photo_path IN (?, ?, ?) LIMIT 1').get(pid, key, legacy, name);
+      if (!ref) {
+        res.status(404).json({ error: 'NOT_FOUND', message: 'File not found' });
+        return;
+      }
+    }
     let obj;
     try {
       obj = await getObject(bucket, name);
@@ -119,11 +159,21 @@ function serveUploadFile(bucket: string, allowedExts: string[]) {
       res.status(404).json({ error: 'NOT_FOUND', message: 'File not found' });
       return;
     }
-    res.set('Content-Type', obj.contentType);
+    // Content-Type from the BYTES, never the name/storage metadata:
+    // a legacy planted HTML file under a .jpg name is a 404, and a
+    // PDF is an attachment (its viewer/script surface never runs
+    // inline on our origin).
+    const sniffed = sniffUpload(obj.buffer, { allowPdf: allowedExts.includes('.pdf') });
+    if (!sniffed || !allowedExts.includes(sniffed.ext)) {
+      res.status(404).json({ error: 'NOT_FOUND', message: 'File not found' });
+      return;
+    }
+    res.set('Content-Type', sniffed.contentType);
     res.set('X-Content-Type-Options', 'nosniff');
     // Polyglot defence: even if bytes render as a document, no script.
     res.set('Content-Security-Policy', "default-src 'none'; sandbox");
-    res.set('Content-Disposition', `inline; filename="${name}"`);
+    res.set('Cache-Control', 'private, no-store');
+    res.set('Content-Disposition', `${sniffed.kind === 'pdf' ? 'attachment' : 'inline'}; filename="${name}"`);
     res.send(obj.buffer);
   };
 }
@@ -145,14 +195,18 @@ shiftRouter.get(
 // ------------------------------------------------------------------ shifts
 
 shiftRouter.post('/shifts/open', requireAuth, requirePermission('shifts.open'), async (req: AuthedRequest, res) => {
-  const db = getDb();
+  // QA 2026-12-26: the client already sends a stable idempotency
+  // key for shift open; the server ignored it, so a lost response
+  // retried into SHIFT_ALREADY_OPEN and the receptionist could not
+  // tell whether HER open had landed. runIdempotent replays it.
   const b = (req.body || {}) as { shiftName?: string; openingCashCounted?: unknown };
-  const out = await withTransaction(async () => { const db = getDb(); return await openShift(db, req.user!.propertyId, req.user!, {
+  await runIdempotent(req, res, async (db) => {
+    const out = await openShift(db, req.user!.propertyId, req.user!, {
       shiftName: String(b.shiftName || ''),
       openingCashCounted: b.openingCashCounted
-    }); }
-  );
-  res.status(201).json({ shift: out });
+    });
+    return { statusCode: 201, body: { shift: out } };
+  });
 });
 
 // ------------------------------------------------------- close old shifts
@@ -243,14 +297,14 @@ shiftRouter.post('/shifts/close-old', requireAuth, requirePermission('shifts.ope
 });
 
 shiftRouter.post('/shifts/:id/close', requireAuth, requirePermission('shifts.open'), async (req: AuthedRequest, res) => {
-  const db = getDb();
   const b = (req.body || {}) as { countedCash?: unknown; ledgerNotes?: string };
-  const out = await withTransaction(async () => { const db = getDb(); return await closeShift(db, req.user!.propertyId, req.user!, Number(req.params.id), {
+  await runIdempotent(req, res, async (db) => {
+    const out = await closeShift(db, req.user!.propertyId, req.user!, Number(req.params.id), {
       countedCash: b.countedCash,
       ledgerNotes: b.ledgerNotes ? String(b.ledgerNotes) : undefined
-    }); }
-  );
-  res.json(out);
+    });
+    return { body: out };
+  });
 });
 
 shiftRouter.get('/shifts', requireAuth, requirePermission('shifts.view'), async (req: AuthedRequest, res) => {
@@ -342,11 +396,12 @@ shiftRouter.get('/shifts/:id/handover-preview', requireAuth, requirePermission('
 
 shiftRouter.post('/shifts/:id/full-handover', requireAuth, requirePermission('shifts.open'), async (req: AuthedRequest, res) => {
   const b = (req.body || {}) as Record<string, unknown>;
-  let out;
   try {
-    out = await withTransaction(async () => {
-    const db = getDb();
-    return await createShiftHandover(db, req.user!.propertyId, req.user!, Number(req.params.id), {
+    // QA 2026-12-26: keyed retry after a lost response replays the
+    // original 201 snapshot instead of HANDOVER_ALREADY_DONE; the
+    // unique-per-shift guard remains for keyless/different-key tries.
+    await runIdempotent(req, res, async (db) => {
+    const out = await createShiftHandover(db, req.user!.propertyId, req.user!, Number(req.params.id), {
       counts: Array.isArray(b.counts)
         ? (b.counts as Array<Record<string, unknown>>).map((c) => ({
             containerId: Number(c.containerId),
@@ -364,6 +419,7 @@ shiftRouter.post('/shifts/:id/full-handover', requireAuth, requirePermission('sh
       managerUserId: b.managerUserId ? Number(b.managerUserId) : null,
       managerPassword: b.managerPassword ? String(b.managerPassword) : undefined
     });
+    return { statusCode: 201, body: out };
     });
   } catch (err) {
     // Failed sign-off passwords are audited OUTSIDE the rolled-back
@@ -387,7 +443,6 @@ shiftRouter.post('/shifts/:id/full-handover', requireAuth, requirePermission('sh
     }
     throw err;
   }
-  res.status(201).json(out);
 });
 
 shiftRouter.get('/shifts/:id', requireAuth, requirePermission('shifts.view'), async (req: AuthedRequest, res) => {
@@ -421,16 +476,20 @@ shiftRouter.post('/shifts/:id/handovers', requireAuth, requirePermission('shifts
     res.status(400).json({ error: 'VALIDATION_ERROR', message: 'toUserId و containerId و amount مطلوبة لتسليم العهدة' });
     return;
   }
-  const out = await withTransaction(async () => { const db = getDb(); return await createHandover(db, req.user!.propertyId, req.user!, {
+  // QA 2026-12-26: a lost-response retry duplicated the custody
+  // record (key was ignored; no key hit no guard either — the
+  // no-key duplicate guard in runIdempotent now covers this path).
+  await runIdempotent(req, res, async (db) => {
+    const out = await createHandover(db, req.user!.propertyId, req.user!, {
       shiftId: Number(req.params.id),
       toUserId: Number(b.toUserId),
       containerId: Number(b.containerId),
       amount: b.amount,
       currency: b.currency ? String(b.currency) : undefined,
       note: b.note ? String(b.note) : undefined
-    }); }
-  );
-  res.status(201).json({ handover: out });
+    });
+    return { statusCode: 201, body: { handover: out } };
+  });
 });
 
 shiftRouter.post(
@@ -438,10 +497,10 @@ shiftRouter.post(
   requireAuth,
   requirePermission('shifts.view'),
   async (req: AuthedRequest, res) => {
-    const db = getDb();
-    const out = await withTransaction(async () => { const db = getDb(); return await acceptHandover(db, req.user!.propertyId, req.user!, Number(req.params.handoverId)); }
-    );
-    res.json({ handover: out });
+    await runIdempotent(req, res, async (db) => {
+      const out = await acceptHandover(db, req.user!.propertyId, req.user!, Number(req.params.handoverId));
+      return { body: { handover: out } };
+    });
   }
 );
 

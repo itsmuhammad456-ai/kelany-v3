@@ -1,5 +1,5 @@
 import type { Db } from '../db/database.ts';
-import { addDaysISO, formatDateISO, roundMoney } from '../utils/crypto.ts';
+import { addDaysISO, formatDateISO, parseStrictMoney, parseStrictRate, roundMoney } from '../utils/crypto.ts';
 import { getAccountIdByRole, getCostCenterIdByCode, postJournalEntry } from './accountingService.ts';
 import { applyContainerDelta, assertContainerCurrency, getContainerOrThrow } from './cashContainerService.ts';
 import { getBaseCurrency } from './fxService.ts';
@@ -765,9 +765,9 @@ export async function recordPayout(
   params: {
     channelId: number;
     settlementId: number;
-    amount: number;
+    amount: unknown;
     currency: string;
-    fxRate?: number | null;
+    fxRate?: unknown;
     reference: string;
     receivedDate: string;
     containerId: number;
@@ -775,8 +775,8 @@ export async function recordPayout(
     note?: string;
   }
 ): Promise<{ payoutId: number; allocated: number; settlementStatus: string; variance: number }> {
-  const amount = roundMoney(params.amount);
-  if (!(amount > 0)) throw new ChannelError('INVALID_AMOUNT', 'مبلغ دفعة القناة يجب أن يكون أكبر من صفر', 400);
+  const amount = parseStrictMoney(params.amount);
+  if (amount === null) throw new ChannelError('INVALID_AMOUNT', 'مبلغ دفعة القناة يجب أن يكون رقمًا عاديًا أكبر من صفر وبالقرش بالضبط', 400);
   if (!params.reference || !String(params.reference).trim()) throw new ChannelError('REFERENCE_REQUIRED', 'مرجع دفعة القناة مطلوب — أدخل رقم التحويل', 400);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(params.receivedDate)) throw new ChannelError('INVALID_DATE', 'تاريخ استلام الدفعة غير صالح', 400);
   const channel = await getChannelById(db, propertyId, params.channelId);
@@ -795,11 +795,16 @@ export async function recordPayout(
     .get(params.settlementId) as { currency: string } | undefined;
   const bookingCurrency = bookingCurrencyRow?.currency || await getBaseCurrency(db, propertyId);
   let amountBookingCurrency: number;
+  const fxRateStored = params.fxRate === undefined || params.fxRate === null || params.fxRate === '' ? null : parseStrictRate(params.fxRate);
+  if (params.fxRate !== undefined && params.fxRate !== null && params.fxRate !== '' && fxRateStored === null) {
+    throw new ChannelError('FX_RATE_REQUIRED', 'سعر الصرف يجب أن يكون رقمًا عاديًا موجبًا', 400);
+  }
   if (String(params.currency).toUpperCase() === bookingCurrency.toUpperCase()) {
     amountBookingCurrency = amount;
   } else {
-    if (!params.fxRate || !(params.fxRate > 0)) throw new ChannelError('FX_RATE_REQUIRED', 'يلزم سعر صرف لتحويل دفعة القناة لعملة الحجز', 400);
-    amountBookingCurrency = roundMoney(amount * Number(params.fxRate));
+    const fxRate = parseStrictRate(params.fxRate);
+    if (fxRate === null) throw new ChannelError('FX_RATE_REQUIRED', 'يلزم سعر صرف صحيح (رقم عادي موجب) لتحويل دفعة القناة لعملة الحجز', 400);
+    amountBookingCurrency = roundMoney(amount * fxRate);
   }
 
   const openDiff = roundMoney(Number(settlement.net_expected||0) - Number(settlement.received_total||0));
@@ -818,7 +823,7 @@ export async function recordPayout(
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(
         propertyId, params.channelId, params.settlementId, amount, String(params.currency).toUpperCase(),
-        amountBookingCurrency, params.fxRate ?? null, String(params.reference).trim(), params.receivedDate,
+        amountBookingCurrency, fxRateStored, String(params.reference).trim(), params.receivedDate,
         params.containerId, params.userId, params.note || ''
       )).lastInsertRowid
     );
@@ -865,7 +870,7 @@ export async function recordPayout(
       boxTxType: 'RECEIPT',
       description: `دفعة ${channel.name_ar} — ${String(params.reference).trim()}`,
       journalEntryId: je.id,
-      fxRate: params.fxRate ?? null,
+      fxRate: fxRateStored,
       amountConverted: amountBookingCurrency,
       referenceType: 'CHANNEL_PAYOUT',
       referenceId: String(payoutId),
@@ -893,10 +898,10 @@ export async function recordPayout(
 export async function writeOffVariance(
   db: Db,
   propertyId: number,
-  params: { settlementId: number; amount: number; reason: string; userId: number; username: string }
+  params: { settlementId: number; amount: unknown; reason: string; userId: number; username: string }
 ): Promise<{ variance: number; status: string }> {
-  const amount = roundMoney(params.amount);
-  if (!(amount > 0)) throw new ChannelError('INVALID_AMOUNT', 'مبلغ شطب الفرق يجب أن يكون أكبر من صفر', 400);
+  const amount = parseStrictMoney(params.amount);
+  if (amount === null) throw new ChannelError('INVALID_AMOUNT', 'مبلغ شطب الفرق يجب أن يكون رقمًا عاديًا أكبر من صفر وبالقرش بالضبط', 400);
   if (!params.reason || params.reason.trim().length < 3) throw new ChannelError('REASON_REQUIRED', 'سبب شطب فرق التسوية مطلوب', 400);
   return await withTransaction(async () => {
     const db = getDb();

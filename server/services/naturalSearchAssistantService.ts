@@ -1,4 +1,5 @@
 import type { Db } from '../db/database.ts';
+import { escapeLike } from '../../src/lib/guestSearch.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { getBaseCurrency } from './fxService.ts';
 import { getBookingFinancialSummary } from './reservationService.ts';
@@ -549,7 +550,7 @@ export async function searchNotesAnswer(
   const pid = user.propertyId;
   const seeAll = searchSeeAll(user);
   const ownOnly = !seeAll;
-  const like = `%${keyword}%`;
+  const like = `%${escapeLike(keyword)}%`;
   const scope = seeAll
     ? ''
     : `AND EXISTS (
@@ -568,7 +569,7 @@ export async function searchNotesAnswer(
        FROM guest_notes gn
        JOIN guests g ON g.id = gn.guest_id
        WHERE gn.property_id = ? AND g.merged_into_guest_id IS NULL
-         AND (lower(${normExpr('gn.title')}) LIKE lower(?) OR lower(${normExpr('gn.details')}) LIKE lower(?))
+         AND (lower(${normExpr('gn.title')}) LIKE lower(?) ESCAPE '\\' OR lower(${normExpr('gn.details')}) LIKE lower(?) ESCAPE '\\')
          ${scope}
        ORDER BY gn.created_at DESC LIMIT 5`
     )
@@ -631,12 +632,12 @@ export async function searchEmployeesAnswer(
   name: string
 ): Promise<SearchResult> {
   const pid = user.propertyId;
-  const like = `%${name}%`;
+  const like = `%${escapeLike(name)}%`;
   const rows = await db
     .prepare(
       `SELECT employee_code, full_name, department, job_title, shift_name
        FROM employees
-       WHERE property_id = ? AND lower(${normExpr('full_name')}) LIKE lower(?)
+       WHERE property_id = ? AND lower(${normExpr('full_name')}) LIKE lower(?) ESCAPE '\\'
        ORDER BY full_name ASC LIMIT 5`
     )
     .all(pid, like) as Array<{

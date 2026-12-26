@@ -113,20 +113,25 @@ export async function executeLeaveApproval(
   }
   // Approving a leave rewrites the month's attendance — a closed
   // month (migration 044) never takes it: reopen it first.
-  await assertMonthOpen(db, propertyId, leave.start_date.slice(0, 7));
-  if (leave.end_date.slice(0, 7) !== leave.start_date.slice(0, 7)) {
-    await assertMonthOpen(db, propertyId, leave.end_date.slice(0, 7));
+  // Every spanned month, not just the ends: a Dec 15 - Feb 15 leave
+  // approved over a CLOSED January rewrote January attendance and
+  // left its derived logs stale (QA 2026-12-26).
+  const spannedMonths: string[] = [];
+  for (let cur = leave.start_date.slice(0, 7); cur <= leave.end_date.slice(0, 7);) {
+    spannedMonths.push(cur);
+    const [y, m] = cur.split('-').map(Number);
+    cur = m === 12 ? `${y + 1}-01` : `${y}-${String(m + 1).padStart(2, '0')}`;
   }
+  for (const month of spannedMonths) await assertMonthOpen(db, propertyId, month);
   const upd = await db
     .prepare(`UPDATE leave_requests SET status = 'APPROVED', approved_by = ? WHERE id = ? AND property_id = ? AND status = 'PENDING'`)
     .run(approver.id, leaveId, propertyId);
   if (upd.changes !== 1) throw new AccountingError('CONCURRENT_APPROVAL', 'تغيّرت حالة طلب الإجازة أثناء الاعتماد', 409);
   // Approved leave days become LEAVE in the daily summary (no IN
   // expected, no absence deduction for paid types).
-  const startMonth = leave.start_date.slice(0, 7);
-  const endMonth = leave.end_date.slice(0, 7);
-  await syncAttendanceLogs(db, propertyId, leave.employee_id, startMonth);
-  if (endMonth !== startMonth) await syncAttendanceLogs(db, propertyId, leave.employee_id, endMonth);
+  for (const month of spannedMonths) {
+    await syncAttendanceLogs(db, propertyId, leave.employee_id, month);
+  }
   const emp = await getEmployeeOrThrow(db, propertyId, leave.employee_id);
   await logHrArabic(db, {
     propertyId, user: approver, action: 'LEAVE_APPROVED', entityType: 'LEAVE_REQUEST', entityId: leave.id,

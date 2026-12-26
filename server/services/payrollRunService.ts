@@ -1,4 +1,4 @@
-import { formatDateISO, roundMoney, toMinorUnits } from '../utils/crypto.ts';
+import { formatDateISO, parseStrictMoney, roundMoney, toMinorUnits } from '../utils/crypto.ts';
 import { isPostgres, type Db } from '../db/database.ts';
 import { type AuthUser } from '../middleware/auth.ts';
 import { AccountingError, getAccountIdByRole, getCostCenterIdByCode, postJournalEntry } from './accountingService.ts';
@@ -13,6 +13,7 @@ import { getBaseCurrency } from './fxService.ts';
 import {
   allowancesTotal,
   assertBaseCurrencyContainer,
+  cairoDateString,
   cairoToday,
   computeSalaryLine,
   getEmployeeOrThrow,
@@ -26,14 +27,15 @@ import {
   nextHrVoucher,
   nextMonthStart,
   nowSql,
-  salaryOnDate,
+  salaryOnDateBatch,
   staffBuffetBalance,
+  staffBuffetBalances,
   type HrSettings
 } from './hrService.ts';
-import { computeMonthAttendance, syncAttendanceLogs } from './attendanceService.ts';
-import { approvedExtraShiftsForMonth, nightDifferentialAmount } from './extraShiftService.ts';
+import { computeMonthAttendanceBatch, syncAttendanceLogsBatch } from './attendanceService.ts';
+import { approvedExtraShiftsForMonthBatch, nightDifferentialAmount } from './extraShiftService.ts';
 import { assertMonthOpen } from './monthCloseService.ts';
-import { nextInstallmentsFor, recomputeAdvanceState, recordRecovery } from './advanceService.ts';
+import { nextInstallmentsForBatch, recomputeAdvanceState, recordRecovery } from './advanceService.ts';
 import { emitNotification } from './notificationService.ts';
 import { broadcastEvent } from '../ws.ts';
 
@@ -140,89 +142,104 @@ export async function recalcRunTotals(db: Db, propertyId: number, runId: number)
   return totals;
 }
 
-async function upsertLine(
+interface PayrollLineValues {
+  baseSalary: number;
+  allowances: number;
+  overtimeAmount: number;
+  overtimeHours: number;
+  lateMinutes: number;
+  lateDeduction: number;
+  absentDays: number;
+  absenceDeduction: number;
+  buffetDeduction: number;
+  advanceInstallment: number;
+  advanceId: number | null;
+  grossSalary: number;
+  presentDays: number;
+  restDays?: number;
+  paidLeaveDays?: number;
+  leavePolicy?: string;
+  shiftName?: string;
+  workedHours?: number;
+  extraShiftsCount?: number;
+  extraShiftsAmount?: number;
+  nightHours?: number;
+  nightDifferentialAmount?: number;
+  advanceAllocationsJson?: string;
+  earlyDepartureDeduction?: number;
+  lateWaived?: boolean;
+  lateWaiverReason?: string;
+  lateWaivedBy?: number | null;
+  lateWaivedAt?: string | null;
+  netSalary: number;
+  payslipNumber: string;
+}
+
+/**
+ * Write every computed line in multi-row upserts (QA 2026-12-26
+ * perf — was one INSERT per employee). Same columns, same
+ * ON CONFLICT update; (employee_id, period_month) is unique within
+ * the batch so a conflict target never repeats inside a statement.
+ */
+async function upsertLinesBatch(
   db: Db,
   propertyId: number,
   run: PayrollRunRow,
-  empId: number,
-  values: {
-    baseSalary: number;
-    allowances: number;
-    overtimeAmount: number;
-    overtimeHours: number;
-    lateMinutes: number;
-    lateDeduction: number;
-    absentDays: number;
-    absenceDeduction: number;
-    buffetDeduction: number;
-    advanceInstallment: number;
-    advanceId: number | null;
-    grossSalary: number;
-    presentDays: number;
-    restDays?: number;
-    paidLeaveDays?: number;
-    leavePolicy?: string;
-    shiftName?: string;
-    workedHours?: number;
-    extraShiftsCount?: number;
-    extraShiftsAmount?: number;
-    nightHours?: number;
-    nightDifferentialAmount?: number;
-    advanceAllocationsJson?: string;
-    earlyDepartureDeduction?: number;
-    lateWaived?: boolean;
-    lateWaiverReason?: string;
-    lateWaivedBy?: number | null;
-    lateWaivedAt?: string | null;
-    netSalary: number;
-    payslipNumber: string;
-  },
+  lines: Array<{ empId: number; values: PayrollLineValues }>,
   preparedBy: number
 ): Promise<void> {
-  const deductions = roundMoney(values.lateDeduction + (values.earlyDepartureDeduction ?? 0) + values.absenceDeduction);
-  await db.prepare(
-    `INSERT INTO payroll_entries (
-       property_id, employee_id, period_month, base_salary, bonuses, advances, deductions, net_salary,
-       status, created_by, run_id, allowances, overtime_amount, overtime_hours, late_minutes, late_deduction,
-       absent_days, absence_deduction, buffet_deduction, advance_installment, advance_id, gross_salary,
-       present_days, payslip_number, excluded, rest_days, paid_leave_days, leave_policy, shift_name, worked_hours,
-       extra_shifts_count, extra_shifts_amount, night_hours, night_differential_amount,
-       advance_allocations_json, early_departure_deduction, late_waived, late_waiver_reason, late_waived_by, late_waived_at
-     ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, 'DRAFT', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, false, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(employee_id, period_month) DO UPDATE SET
-       run_id = excluded.run_id, base_salary = excluded.base_salary, advances = excluded.advances,
-       deductions = excluded.deductions, net_salary = excluded.net_salary, status = 'DRAFT',
-       journal_entry_id = NULL, paid_container_id = NULL, paid_at = NULL,
-       allowances = excluded.allowances, overtime_amount = excluded.overtime_amount,
-       overtime_hours = excluded.overtime_hours, late_minutes = excluded.late_minutes,
-       late_deduction = excluded.late_deduction, absent_days = excluded.absent_days,
-       absence_deduction = excluded.absence_deduction, buffet_deduction = excluded.buffet_deduction,
-       advance_installment = excluded.advance_installment, advance_id = excluded.advance_id,
-       gross_salary = excluded.gross_salary, present_days = excluded.present_days,
-       payslip_number = excluded.payslip_number, excluded = false,
-       rest_days = excluded.rest_days, paid_leave_days = excluded.paid_leave_days,
-       leave_policy = excluded.leave_policy, shift_name = excluded.shift_name,
-       worked_hours = excluded.worked_hours,
-       extra_shifts_count = excluded.extra_shifts_count,
-       extra_shifts_amount = excluded.extra_shifts_amount,
-       night_hours = excluded.night_hours,
-       night_differential_amount = excluded.night_differential_amount,
-       advance_allocations_json = excluded.advance_allocations_json,
-       early_departure_deduction = excluded.early_departure_deduction,
-       late_waived = excluded.late_waived,
-       late_waiver_reason = excluded.late_waiver_reason,
-       late_waived_by = excluded.late_waived_by,
-       late_waived_at = excluded.late_waived_at`
-  ).run(
-    propertyId, empId, run.period_month, values.baseSalary, values.advanceInstallment, deductions, values.netSalary,
-    preparedBy, run.id, values.allowances, values.overtimeAmount, values.overtimeHours, values.lateMinutes,
-    values.lateDeduction, values.absentDays, values.absenceDeduction, values.buffetDeduction,
-    values.advanceInstallment, values.advanceId, values.grossSalary, values.presentDays, values.payslipNumber,
-    values.restDays ?? 0, values.paidLeaveDays ?? 0, values.leavePolicy ?? '', values.shiftName ?? '', values.workedHours ?? 0,
-    values.extraShiftsCount ?? 0, values.extraShiftsAmount ?? 0, values.nightHours ?? 0, values.nightDifferentialAmount ?? 0,
-    values.advanceAllocationsJson ?? '[]', values.earlyDepartureDeduction ?? 0, values.lateWaived ? true : false,
-    values.lateWaiverReason ?? '', values.lateWaivedBy ?? null, values.lateWaivedAt ?? null
-  );
+  const rows = lines.map(({ empId, values }) => {
+    const deductions = roundMoney(values.lateDeduction + (values.earlyDepartureDeduction ?? 0) + values.absenceDeduction);
+    return [
+      propertyId, empId, run.period_month, values.baseSalary, 0, values.advanceInstallment, deductions, values.netSalary,
+      'DRAFT', preparedBy, run.id, values.allowances, values.overtimeAmount, values.overtimeHours, values.lateMinutes,
+      values.lateDeduction, values.absentDays, values.absenceDeduction, values.buffetDeduction,
+      values.advanceInstallment, values.advanceId, values.grossSalary, values.presentDays, values.payslipNumber, false,
+      values.restDays ?? 0, values.paidLeaveDays ?? 0, values.leavePolicy ?? '', values.shiftName ?? '', values.workedHours ?? 0,
+      values.extraShiftsCount ?? 0, values.extraShiftsAmount ?? 0, values.nightHours ?? 0, values.nightDifferentialAmount ?? 0,
+      values.advanceAllocationsJson ?? '[]', values.earlyDepartureDeduction ?? 0, values.lateWaived ? true : false,
+      values.lateWaiverReason ?? '', values.lateWaivedBy ?? null, values.lateWaivedAt ?? null
+    ];
+  });
+  // 100 rows x 40 params = 4,000 bind params per statement.
+  for (let i = 0; i < rows.length; i += 100) {
+    const chunk = rows.slice(i, i + 100);
+    const valuesSql = chunk.map(() => `(${Array.from({ length: 40 }, () => '?').join(', ')})`).join(', ');
+    await db.prepare(
+      `INSERT INTO payroll_entries (
+         property_id, employee_id, period_month, base_salary, bonuses, advances, deductions, net_salary,
+         status, created_by, run_id, allowances, overtime_amount, overtime_hours, late_minutes, late_deduction,
+         absent_days, absence_deduction, buffet_deduction, advance_installment, advance_id, gross_salary,
+         present_days, payslip_number, excluded, rest_days, paid_leave_days, leave_policy, shift_name, worked_hours,
+         extra_shifts_count, extra_shifts_amount, night_hours, night_differential_amount,
+         advance_allocations_json, early_departure_deduction, late_waived, late_waiver_reason, late_waived_by, late_waived_at
+       ) VALUES ${valuesSql}
+       ON CONFLICT(employee_id, period_month) DO UPDATE SET
+         run_id = excluded.run_id, base_salary = excluded.base_salary, advances = excluded.advances,
+         deductions = excluded.deductions, net_salary = excluded.net_salary, status = 'DRAFT',
+         journal_entry_id = NULL, paid_container_id = NULL, paid_at = NULL,
+         allowances = excluded.allowances, overtime_amount = excluded.overtime_amount,
+         overtime_hours = excluded.overtime_hours, late_minutes = excluded.late_minutes,
+         late_deduction = excluded.late_deduction, absent_days = excluded.absent_days,
+         absence_deduction = excluded.absence_deduction, buffet_deduction = excluded.buffet_deduction,
+         advance_installment = excluded.advance_installment, advance_id = excluded.advance_id,
+         gross_salary = excluded.gross_salary, present_days = excluded.present_days,
+         payslip_number = excluded.payslip_number, excluded = false,
+         rest_days = excluded.rest_days, paid_leave_days = excluded.paid_leave_days,
+         leave_policy = excluded.leave_policy, shift_name = excluded.shift_name,
+         worked_hours = excluded.worked_hours,
+         extra_shifts_count = excluded.extra_shifts_count,
+         extra_shifts_amount = excluded.extra_shifts_amount,
+         night_hours = excluded.night_hours,
+         night_differential_amount = excluded.night_differential_amount,
+         advance_allocations_json = excluded.advance_allocations_json,
+         early_departure_deduction = excluded.early_departure_deduction,
+         late_waived = excluded.late_waived,
+         late_waiver_reason = excluded.late_waiver_reason,
+         late_waived_by = excluded.late_waived_by,
+         late_waived_at = excluded.late_waived_at`
+    ).run(...chunk.flat());
+  }
 }
 
 /**
@@ -245,46 +262,101 @@ export async function computeRunLines(
   const employees = await db
     .prepare(
       `SELECT * FROM employees WHERE property_id = ?
-         AND (employment_status = 'ACTIVE'
-              OR (employment_status = 'TERMINATED' AND terminated_at IS NOT NULL AND terminated_at >= ?))
+         AND employment_status IN ('ACTIVE', 'TERMINATED')
        ORDER BY id ASC`
     )
-    .all(propertyId, monthStart(run.period_month)) as Array<{ id: number; hire_date?: string }>;
-  const eligible = employees.filter((e) => !e.hire_date || String(e.hire_date).slice(0, 10) <= monthEnd(run.period_month));
+    .all(propertyId) as Array<{ id: number; hire_date?: string; employment_status?: string; terminated_at?: string | null; shift_name?: string; base_salary?: number; allowances_json?: string } & Record<string, unknown>>;
+  // Terminated eligibility by the termination day in CAIRO, not the
+  // raw UTC timestamp string: terminated Jan 1 00:30 Cairo is stored
+  // Dec 31 22:30 UTC and the string compare dropped him from the
+  // January run he worked the first day of (QA 2026-12-26).
+  const terminatedCairoDate = (raw: string | null | undefined): string | null => {
+    if (!raw) return null;
+    const text = String(raw).trim();
+    const ms = Date.parse(/(Z|[+-]\d{2}:?\d{2})$/.test(text) ? text : `${text.replace(' ', 'T')}Z`);
+    return Number.isFinite(ms) ? cairoDateString(new Date(ms), settings.timezone) : null;
+  };
+  const eligible = employees.filter((e) => {
+    if (e.hire_date && String(e.hire_date).slice(0, 10) > monthEnd(run.period_month)) return false;
+    if (e.employment_status === 'TERMINATED') {
+      const termDate = terminatedCairoDate(e.terminated_at);
+      if (!termDate || termDate < monthStart(run.period_month)) return false;
+    }
+    return true;
+  });
   // Prune lines of employees no longer eligible for this run.
   const eligibleIds = new Set(eligible.map((e) => e.id));
   const existingLines = await db
     .prepare('SELECT id, employee_id FROM payroll_entries WHERE property_id = ? AND run_id = ?')
     .all(propertyId, run.id) as Array<{ id: number; employee_id: number }>;
-  for (const l of existingLines) {
-    if (!eligibleIds.has(l.employee_id)) {
-      await db.prepare('DELETE FROM payroll_entries WHERE id = ?').run(l.id);
-    }
+  const pruneIds = existingLines.filter((l) => !eligibleIds.has(l.employee_id)).map((l) => l.id);
+  if (pruneIds.length > 0) {
+    await db.prepare(`DELETE FROM payroll_entries WHERE id IN (${pruneIds.map(() => '?').join(',')})`).run(...pruneIds);
   }
+  // QA 2026-12-26 (perf): every per-employee input prefetched in
+  // grouped queries (salary snapshot, month attendance, advance
+  // installments, late-waiver state, buffet balance, extra shifts),
+  // attendance_logs synced in multi-row upserts, lines written in
+  // multi-row upserts. Was ~31 statements/employee (~2,837/run);
+  // the computed values are identical (fingerprint-tested).
+  const empIds = eligible.map((e) => e.id);
+  const salaryByEmp = await salaryOnDateBatch(db, propertyId, eligible, monthStart(run.period_month));
+  const attByEmp = await computeMonthAttendanceBatch(db, propertyId, eligible as never[], run.period_month, settings);
+  await syncAttendanceLogsBatch(db, propertyId, eligible.map((emp) => ({
+    employeeId: emp.id,
+    shiftNameFallback: emp.shift_name,
+    att: attByEmp.get(emp.id)!
+  })));
+  const advancesByEmp = await nextInstallmentsForBatch(db, propertyId, empIds);
+  const waiverByEmp = new Map<number, { late_waived?: number | boolean; late_waiver_reason?: string; late_waived_by?: number | null; late_waived_at?: string | null }>();
+  if (empIds.length > 0) {
+    const waiverRows = await db
+      .prepare(
+        `SELECT employee_id, late_waived, late_waiver_reason, late_waived_by, late_waived_at
+         FROM payroll_entries WHERE property_id = ? AND period_month = ?
+           AND employee_id IN (${empIds.map(() => '?').join(',')})`
+      )
+      .all(propertyId, run.period_month, ...empIds) as Array<{ employee_id: number; late_waived?: number | boolean; late_waiver_reason?: string; late_waived_by?: number | null; late_waived_at?: string | null }>;
+    for (const r of waiverRows) waiverByEmp.set(Number(r.employee_id), r);
+  }
+  const buffetByEmp = settings.buffetSettleDefault === 'payroll'
+    ? await staffBuffetBalances(db, propertyId, empIds)
+    : null;
+  const extraByEmp = await approvedExtraShiftsForMonthBatch(db, propertyId, empIds, run.period_month);
+
+  const linesToWrite: Array<{ empId: number; values: PayrollLineValues }> = [];
   let seq = 0;
   for (const emp of eligible) {
     seq++;
-    const salary = await salaryOnDate(db, propertyId, emp.id, monthStart(run.period_month));
-    const att = await computeMonthAttendance(db, propertyId, emp.id, run.period_month, settings);
-    await syncAttendanceLogs(db, propertyId, emp.id, run.period_month, att);
-    const advancesDue = await nextInstallmentsFor(db, propertyId, emp.id);
+    const salary = salaryByEmp.get(emp.id)!;
+    const att = attByEmp.get(emp.id)!;
+    const advancesDue = advancesByEmp.get(emp.id) || [];
     const advanceTotal = roundMoney(advancesDue.reduce((sum, a) => sum + a.installment, 0));
-    const existingLine = await db
-      .prepare('SELECT late_waived, late_waiver_reason, late_waived_by, late_waived_at FROM payroll_entries WHERE property_id = ? AND employee_id = ? AND period_month = ?')
-      .get(propertyId, emp.id, run.period_month) as { late_waived?: number | boolean; late_waiver_reason?: string; late_waived_by?: number | null; late_waived_at?: string | null } | undefined;
+    const existingLine = waiverByEmp.get(emp.id);
     const lateWaived = existingLine?.late_waived === true || Number(existingLine?.late_waived || 0) === 1;
-    const buffetBalance =
-      settings.buffetSettleDefault === 'payroll' ? (await staffBuffetBalance(db, propertyId, emp.id)).remaining : 0;
+    const buffetBalance = buffetByEmp ? (buffetByEmp.get(emp.id)?.remaining ?? 0) : 0;
     // Shift coverage: only APPROVED extra shifts enter payroll, as
     // their own line. Their hours are excluded from hourly overtime
     // so the same hours are never paid twice.
-    const extra = await approvedExtraShiftsForMonth(db, propertyId, emp.id, run.period_month);
+    const extra = extraByEmp.get(emp.id) || { count: 0, amount: 0, hours: 0, nightHours: 0 };
     const overtimeHours = roundMoney(Math.max(0, att.overtimeHoursTotal - extra.hours));
     const nightHours = roundMoney(att.nightHoursTotal + extra.nightHours);
     const nightAmount = nightDifferentialAmount(settings, salary.baseSalary, nightHours);
+    // Partial employment month (hired/terminated mid-month): base +
+    // allowances prorate by employed calendar days / 30 — the same
+    // daily rate absence and advances use. Days outside employment
+    // are no longer counted absent/rest (attendanceService), so
+    // without this a Dec 28 hire working 4 days drew a full month.
+    // A full month is never prorated (February pays in full).
+    const partialMonth = att.employedDays < att.totalDays;
+    const divisor = settings.workdaysPerMonth || 30;
+    const prorate = (amount: number): number =>
+      partialMonth ? roundMoney(Math.min(amount, (amount / divisor) * att.employedDays)) : amount;
+    const proratedBase = prorate(salary.baseSalary);
+    const proratedAllowances = prorate(allowancesTotal(salary.allowancesJson));
     const line = computeSalaryLine({
-      baseSalary: salary.baseSalary,
-      allowances: allowancesTotal(salary.allowancesJson),
+      baseSalary: proratedBase,
+      allowances: proratedAllowances,
       overtimeHours,
       lateDays: att.lateDays,
       earlyDays: att.earlyDays,
@@ -293,44 +365,53 @@ export async function computeRunLines(
       buffetBalance,
       extraShiftsAmount: extra.amount,
       nightDifferentialAmount: nightAmount,
-      settings
+      // Absence still deducts at the FULL salary's daily rate, not
+      // the prorated base's (700/30 would make an absent day 23.33
+      // instead of 100 for a 3000 salary hired Dec 25).
+      settings: partialMonth && settings.absencePerDay == null
+        ? { ...settings, absencePerDay: salary.baseSalary / divisor }
+        : settings
     });
     const waivedLateAmount = lateWaived ? line.lateDeduction : 0;
     const grossSalary = roundMoney(line.gross + waivedLateAmount);
     const netSalary = roundMoney(line.net + waivedLateAmount);
-    await upsertLine(db, propertyId, run, emp.id, {
-      baseSalary: salary.baseSalary,
-      allowances: line.allowances,
-      overtimeAmount: line.overtimeAmount,
-      overtimeHours,
-      lateMinutes: line.lateMinutes,
-      lateDeduction: lateWaived ? 0 : line.lateDeduction,
-      earlyDepartureDeduction: line.earlyDepartureDeduction,
-      lateWaived,
-      lateWaiverReason: lateWaived ? String(existingLine?.late_waiver_reason || '') : '',
-      lateWaivedBy: lateWaived ? existingLine?.late_waived_by ?? null : null,
-      lateWaivedAt: lateWaived ? existingLine?.late_waived_at ?? null : null,
-      absentDays: att.absentDays,
-      absenceDeduction: line.absenceDeduction,
-      buffetDeduction: line.buffetDeduction,
-      advanceInstallment: line.advanceInstallment,
-      advanceId: advancesDue[0]?.advance.id ?? null,
-      advanceAllocationsJson: JSON.stringify(advancesDue.map((a) => ({ advanceId: a.advance.id, voucherNumber: a.advance.voucher_number, amount: a.installment }))),
-      grossSalary,
-      presentDays: att.presentDays,
-      restDays: att.restDays,
-      paidLeaveDays: att.paidLeaveDays,
-      leavePolicy: att.leavePolicy,
-      shiftName: att.shiftName,
-      workedHours: att.workedHoursTotal,
-      extraShiftsCount: extra.count,
-      extraShiftsAmount: extra.amount,
-      nightHours,
-      nightDifferentialAmount: nightAmount,
-      netSalary,
-      payslipNumber: `${run.voucher_number}/E${String(seq).padStart(2, '0')}`
-    }, run.prepared_by);
+    linesToWrite.push({
+      empId: emp.id,
+      values: {
+        baseSalary: proratedBase,
+        allowances: line.allowances,
+        overtimeAmount: line.overtimeAmount,
+        overtimeHours,
+        lateMinutes: line.lateMinutes,
+        lateDeduction: lateWaived ? 0 : line.lateDeduction,
+        earlyDepartureDeduction: line.earlyDepartureDeduction,
+        lateWaived,
+        lateWaiverReason: lateWaived ? String(existingLine?.late_waiver_reason || '') : '',
+        lateWaivedBy: lateWaived ? existingLine?.late_waived_by ?? null : null,
+        lateWaivedAt: lateWaived ? existingLine?.late_waived_at ?? null : null,
+        absentDays: att.absentDays,
+        absenceDeduction: line.absenceDeduction,
+        buffetDeduction: line.buffetDeduction,
+        advanceInstallment: line.advanceInstallment,
+        advanceId: advancesDue[0]?.advance.id ?? null,
+        advanceAllocationsJson: JSON.stringify(advancesDue.map((a) => ({ advanceId: a.advance.id, voucherNumber: a.advance.voucher_number, amount: a.installment }))),
+        grossSalary,
+        presentDays: att.presentDays,
+        restDays: att.restDays,
+        paidLeaveDays: att.paidLeaveDays,
+        leavePolicy: att.leavePolicy,
+        shiftName: att.shiftName,
+        workedHours: att.workedHoursTotal,
+        extraShiftsCount: extra.count,
+        extraShiftsAmount: extra.amount,
+        nightHours,
+        nightDifferentialAmount: nightAmount,
+        netSalary,
+        payslipNumber: `${run.voucher_number}/E${String(seq).padStart(2, '0')}`
+      }
+    });
   }
+  await upsertLinesBatch(db, propertyId, run, linesToWrite, run.prepared_by);
   await recalcRunTotals(db, propertyId, run.id);
 }
 
@@ -971,10 +1052,10 @@ export async function correctLine(
     | PayrollLineRow
     | undefined;
   if (!line) throw hrError('NOT_FOUND', 'سطر المسير غير موجود', 404);
-  const num = (v: number | undefined, fallback: number): number => {
+  const num = (v: unknown, fallback: number): number => {
     if (v === undefined || v === null) return fallback;
-    const n = roundMoney(Number(v));
-    if (!Number.isFinite(n) || n < 0) throw hrError('VALIDATION_ERROR', 'مبالغ التصحيح يجب أن تكون أرقامًا ≥ 0');
+    const n = parseStrictMoney(v, { allowZero: true });
+    if (n === null) throw hrError('VALIDATION_ERROR', 'مبالغ التصحيح يجب أن تكون أرقامًا عادية ≥ 0 وبالقرش بالضبط');
     return n;
   };
   const next = {

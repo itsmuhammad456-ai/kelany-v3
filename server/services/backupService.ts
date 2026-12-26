@@ -51,6 +51,15 @@ import { getSetting } from './fxService.ts';
  *   a backup file) and is cleared by a live restore (everyone logs
  *   in again). `backups`/`backup_payloads` are excluded so a
  *   restore never deletes the backup list or the pre-restore copy.
+ * - QA 2026-12-26: `push_config` (VAPID PRIVATE key — migration 038
+ *   says it is never returned by any API, yet the downloadable
+ *   snapshot carried it in plaintext), `push_subscriptions`
+ *   (endpoint+p256dh+auth) and `schema_migrations` (restoring it
+ *   rolled the migration registry back under a newer schema) are
+ *   excluded too; a restore leaves all three untouched. Live
+ *   secret COLUMNS in otherwise-backed-up tables (channel iCal
+ *   export token, device/review token hashes) are blanked on
+ *   export and preserved from live data on restore.
  * - The file contains password HASHES (needed to restore logins) —
  *   treat it as sensitive: manager-only download, private bucket.
  *   Uploaded files (ID scans, receipts, room photos) live in object
@@ -60,8 +69,34 @@ import { getSetting } from './fxService.ts';
 export const BACKUP_FORMAT = 'kelany-backup';
 export const BACKUP_VERSION = 1;
 
-/** Tables never included in a snapshot (see header). */
-export const BACKUP_EXCLUDED_TABLES = ['backups', 'backup_payloads', 'user_sessions'] as const;
+/** Tables never included in a snapshot (see header). A restore
+ *  leaves these untouched (never cleared as "missing"). */
+export const BACKUP_EXCLUDED_TABLES = [
+  'backups', 'backup_payloads', 'user_sessions',
+  'push_config', 'push_subscriptions', 'schema_migrations'
+] as const;
+
+/** Tables whose PRESENCE in a snapshot proves tampering (they were
+ *  excluded from the very first backup build). The QA-2026-12-26
+ *  additions above may legitimately appear in older snapshots —
+ *  those restore fine, the tables are simply ignored. */
+export const BACKUP_FORBIDDEN_TABLES = ['backups', 'backup_payloads', 'user_sessions'] as const;
+
+/** Live secret columns blanked on export, preserved from the live
+ *  row (same id) on restore — a downloaded file must not carry a
+ *  working iCal token or device credential hash. */
+export const BACKUP_SECRET_COLUMNS: Record<string, string[]> = {
+  channel_listings: ['export_token'],
+  attendance_devices: ['token_hash'],
+  guest_review_invites: ['token_hash']
+};
+
+/** Hard size ceiling for parsing/loading a snapshot (QA 2026-12-26):
+ *  a corrupt or hostile multi-GB payload must be refused with an
+ *  Arabic reason instead of OOM-killing the server mid-restore.
+ *  512MB is far beyond a single hotel's JSON snapshot (measured:
+ *  ~24k rows ≈ a few MB). */
+export const MAX_BACKUP_BYTES = 512 * 1024 * 1024;
 
 export type BackupKind = 'manual' | 'auto' | 'pre-restore';
 
@@ -144,6 +179,9 @@ export interface TableSchema {
   booleanColumns: Set<string>;
   /** Columns backed by a sequence/identity (Postgres reset on restore). */
   sequenceColumns: string[];
+  /** NOT NULL columns with no default/identity: a snapshot missing
+   *  one can never insert — refuse pre-flight (QA 2026-12-26). */
+  requiredColumns: Set<string>;
 }
 
 export async function introspectSchema(db: Db): Promise<Map<string, TableSchema>> {
@@ -151,7 +189,7 @@ export async function introspectSchema(db: Db): Promise<Map<string, TableSchema>
   if (isPostgres()) {
     const rows = (await db
       .prepare(
-        `SELECT table_name, column_name, data_type, is_identity, column_default
+        `SELECT table_name, column_name, data_type, is_identity, column_default, is_nullable
          FROM information_schema.columns
          WHERE table_schema = 'public'
          ORDER BY table_name, ordinal_position`
@@ -162,18 +200,21 @@ export async function introspectSchema(db: Db): Promise<Map<string, TableSchema>
       data_type: string;
       is_identity: string;
       column_default: string | null;
+      is_nullable: string;
     }>;
     for (const r of rows) {
       if (!IDENT_RE.test(r.table_name) || !IDENT_RE.test(r.column_name)) continue;
       let t = out.get(r.table_name);
       if (!t) {
-        t = { name: r.table_name, columns: [], booleanColumns: new Set(), sequenceColumns: [] };
+        t = { name: r.table_name, columns: [], booleanColumns: new Set(), sequenceColumns: [], requiredColumns: new Set() };
         out.set(r.table_name, t);
       }
       t.columns.push(r.column_name);
       if (r.data_type === 'boolean') t.booleanColumns.add(r.column_name);
       if (r.is_identity === 'YES' || (r.column_default || '').includes('nextval')) {
         t.sequenceColumns.push(r.column_name);
+      } else if (r.is_nullable === 'NO' && !r.column_default) {
+        t.requiredColumns.add(r.column_name);
       }
     }
     return out;
@@ -188,17 +229,25 @@ export async function introspectSchema(db: Db): Promise<Map<string, TableSchema>
     const cols = (await db.prepare(`PRAGMA table_info(${name})`).all()) as Array<{
       name: string;
       type: string;
+      notnull: number;
+      dflt_value: string | null;
+      pk: number;
     }>;
     const t: TableSchema = {
       name,
       columns: [],
       booleanColumns: new Set(),
-      sequenceColumns: []
+      sequenceColumns: [],
+      requiredColumns: new Set()
     };
     for (const c of cols) {
       if (!IDENT_RE.test(c.name)) continue;
       t.columns.push(c.name);
       if (/bool/i.test(c.type || '')) t.booleanColumns.add(c.name);
+      // INTEGER PRIMARY KEY is the rowid alias (auto-assigned), never required.
+      if (c.notnull && c.dflt_value === null && !(c.pk && /int/i.test(c.type || ''))) {
+        t.requiredColumns.add(c.name);
+      }
     }
     out.set(name, t);
   }
@@ -250,9 +299,12 @@ export async function exportSnapshot(
     const rows = (await db
       .prepare(`SELECT ${t.columns.map((c) => `"${c}"`).join(', ')} FROM "${name}"${orderBy}`)
       .all()) as Array<Record<string, unknown>>;
+    const secretCols = BACKUP_SECRET_COLUMNS[name] || [];
     tables[name] = {
       columns: t.columns,
-      rows: rows.map((r) => t.columns.map((c) => normalizeValue(r[c])))
+      rows: rows.map((r) =>
+        t.columns.map((c) => (secretCols.includes(c) ? '' : normalizeValue(r[c])))
+      )
     };
     counts[name] = rows.length;
     rowCount += rows.length;
@@ -279,6 +331,14 @@ export async function exportSnapshot(
  * Arabic reason — a corrupt backup must never reach a restore.
  */
 export function parseAndValidateSnapshot(payload: string | Buffer): BackupSnapshot {
+  const byteLen = Buffer.isBuffer(payload) ? payload.length : Buffer.byteLength(payload, 'utf8');
+  if (byteLen > MAX_BACKUP_BYTES) {
+    throw new BackupError(
+      'BACKUP_TOO_LARGE',
+      `حجم النسخة الاحتياطية (${Math.round(byteLen / (1024 * 1024))} ميجابايت) أكبر من الحد المسموح (${MAX_BACKUP_BYTES / (1024 * 1024)} ميجابايت) — تم رفضها ولم يتغير أي شيء.`,
+      413
+    );
+  }
   let obj: any;
   try {
     obj = JSON.parse(Buffer.isBuffer(payload) ? payload.toString('utf8') : payload);
@@ -316,7 +376,7 @@ export function parseAndValidateSnapshot(payload: string | Buffer): BackupSnapsh
   let rowCount = 0;
   for (const [name, t] of Object.entries<any>(obj.tables)) {
     if (!IDENT_RE.test(name)) throw bad(`اسم جدول غير صالح: ${name}`);
-    if ((BACKUP_EXCLUDED_TABLES as readonly string[]).includes(name)) {
+    if ((BACKUP_FORBIDDEN_TABLES as readonly string[]).includes(name)) {
       throw bad(`جدول ${name} لا يدخل النسخ الاحتياطية أصلًا — وجوده يعني ملفًا معدّلًا`);
     }
     if (!t || !Array.isArray(t.columns) || !Array.isArray(t.rows)) throw bad(`جدول ${name} ناقص`);
@@ -485,15 +545,51 @@ function bindValue(v: unknown, isBooleanColumn: boolean, targetPostgres: boolean
  * snapshot restores into a newer schema (new columns take their
  * defaults) and unknown tables are reported, never invented.
  */
-export async function restoreSnapshotToLive(
+export interface RestorePlan {
+  plan: Array<{ name: string; columns: string[]; rows: unknown[][]; schema: TableSchema }>;
+  skippedTables: string[];
+  droppedColumns: string[];
+  missingTablesCleared: string[];
+  schema: Map<string, TableSchema>;
+}
+
+export interface RestoreGuardOptions {
+  /** The hotel this restore is for: snapshot identity must match. */
+  expectedPropertyId?: number;
+  expectedPropertyCode?: string;
+}
+
+/**
+ * Pre-flight validation of a restore WITHOUT touching live data
+ * (QA 2026-12-26): core tables present, every NOT NULL/no-default
+ * live column present in the snapshot (an older snapshot missing
+ * one used to die mid-transaction with a generic 500), and the
+ * snapshot really belongs to THIS hotel (a foreign Kelany snapshot
+ * with fixed-up metadata used to overwrite the hotel identity).
+ * The route runs this before burning a pre-restore snapshot.
+ */
+export async function buildRestorePlan(
   db: Db,
-  snapshot: BackupSnapshot
-): Promise<LiveRestoreResult> {
-  const targetPostgres = isPostgres();
+  snapshot: BackupSnapshot,
+  guard: RestoreGuardOptions = {}
+): Promise<RestorePlan> {
   const schema = await introspectSchema(db);
+  if (guard.expectedPropertyId !== undefined) {
+    const props = snapshot.tables.properties;
+    const idIdx = props?.columns.indexOf('id') ?? -1;
+    const codeIdx = props?.columns.indexOf('code') ?? -1;
+    const row = idIdx >= 0 ? props.rows.find((r) => Number(r[idIdx]) === guard.expectedPropertyId) : undefined;
+    if (!row || (guard.expectedPropertyCode && codeIdx >= 0 && String(row[codeIdx]) !== guard.expectedPropertyCode)) {
+      throw new BackupError(
+        'BACKUP_WRONG_HOTEL',
+        'هوية الفندق في هذه النسخة لا تطابق هذا الفندق — يبدو أنها نسخة من فندق أو نظام آخر، فتم رفض الاستعادة ولم يتغير أي شيء.',
+        422
+      );
+    }
+  }
   const skippedTables: string[] = [];
   const droppedColumns: string[] = [];
-  const plan: Array<{ name: string; columns: string[]; rows: unknown[][]; schema: TableSchema }> = [];
+  const plan: RestorePlan['plan'] = [];
   for (const [name, t] of Object.entries(snapshot.tables)) {
     if ((BACKUP_EXCLUDED_TABLES as readonly string[]).includes(name)) continue;
     const live = schema.get(name);
@@ -511,9 +607,18 @@ export async function restoreSnapshotToLive(
         `جدول ${name} في النسخة لا يطابق أي عمود حالي — تم رفض الاستعادة ولم يتغير أي شيء.`
       );
     }
+    const keptColumns = keepIdx.map((i) => t.columns[i]);
+    const missingRequired = [...live.requiredColumns].filter((c) => !keptColumns.includes(c));
+    if (missingRequired.length > 0) {
+      throw new BackupError(
+        'BACKUP_MISSING_COLUMNS',
+        `النسخة ناقصة أعمدة إلزامية في جدول ${name} (${missingRequired.join(', ')}) — غالبًا نسخة من إصدار أقدم لا يمكن استعادتها هنا، فتم رفضها ولم يتغير أي شيء.`,
+        422
+      );
+    }
     plan.push({
       name,
-      columns: keepIdx.map((i) => t.columns[i]),
+      columns: keptColumns,
       rows: t.rows.map((r) => keepIdx.map((i) => r[i])),
       schema: live
     });
@@ -530,6 +635,36 @@ export async function restoreSnapshotToLive(
     .filter((name) => !planned.has(name)
       && !(BACKUP_EXCLUDED_TABLES as readonly string[]).includes(name))
     .sort();
+  return { plan, skippedTables, droppedColumns, missingTablesCleared, schema };
+}
+
+export async function restoreSnapshotToLive(
+  db: Db,
+  snapshot: BackupSnapshot,
+  guard: RestoreGuardOptions = {}
+): Promise<LiveRestoreResult> {
+  const targetPostgres = isPostgres();
+  const { plan, skippedTables, droppedColumns, missingTablesCleared, schema } =
+    await buildRestorePlan(db, snapshot, guard);
+  // Preserve live secret-column values (blanked in the snapshot):
+  // read them BEFORE the delete, keyed by row id.
+  for (const p of plan) {
+    const secretCols = (BACKUP_SECRET_COLUMNS[p.name] || []).filter((c) => p.columns.includes(c));
+    if (secretCols.length === 0 || !p.columns.includes('id')) continue;
+    const liveRows = (await db
+      .prepare(`SELECT "id", ${secretCols.map((c) => `"${c}"`).join(', ')} FROM "${p.name}"`)
+      .all()) as Array<Record<string, unknown>>;
+    const byId = new Map(liveRows.map((r) => [Number(r.id), r]));
+    const idIdx = p.columns.indexOf('id');
+    for (const row of p.rows) {
+      const live = byId.get(Number(row[idIdx]));
+      if (!live) continue;
+      for (const c of secretCols) {
+        const ci = p.columns.indexOf(c);
+        if ((row[ci] === '' || row[ci] === null) && live[c]) row[ci] = live[c];
+      }
+    }
+  }
 
   const run = async (): Promise<LiveRestoreResult> => {
     // NOTE: db.exec() on the pg adapter runs on a pool connection,
@@ -722,6 +857,13 @@ export async function listBackups(
  * checksum/counts/property must match it exactly.
  */
 export async function loadBackupSnapshot(db: Db, row: BackupRow): Promise<BackupSnapshot> {
+  if (Number(row.size_bytes || 0) > MAX_BACKUP_BYTES) {
+    throw new BackupError(
+      'BACKUP_TOO_LARGE',
+      `حجم النسخة الاحتياطية المسجل (${Math.round(Number(row.size_bytes) / (1024 * 1024))} ميجابايت) أكبر من الحد المسموح — تم رفضها ولم يتغير أي شيء.`,
+      413
+    );
+  }
   let snapshot: BackupSnapshot;
   if (row.storage_kind === 'db') {
     const p = (await db
@@ -1028,4 +1170,54 @@ export async function startBackupScheduler(
     (timer as unknown as { unref: () => void }).unref();
   }
   return timer;
+}
+
+/* ------------------------------------------------------------------ */
+/* Restore serialisation + write gate (QA 2026-12-26)                  */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Two restores at once (different backups) used to BOTH report
+ * success — the second silently overwrote the first manager's
+ * restore. Restores now serialise in-process and the route
+ * re-validates the session inside the lock (the first restore
+ * clears all sessions, so the queued twin is refused 401 instead
+ * of restoring over the winner). While a restore runs, the write
+ * gate refuses other mutations with an Arabic 503 — a write
+ * acknowledged during the pre-restore snapshot window used to be
+ * wiped by the restore and absent from the safety copy.
+ * Cross-instance (Vercel) concurrency still relies on the Postgres
+ * ACCESS EXCLUSIVE locks inside the restore transaction.
+ */
+let restoreChain: Promise<unknown> = Promise.resolve();
+let restoreGateCount = 0;
+
+export function restoreInProgress(): boolean {
+  return restoreGateCount > 0;
+}
+
+export function withRestoreLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = restoreChain.then(async () => {
+    restoreGateCount += 1;
+    try {
+      return await fn();
+    } finally {
+      restoreGateCount -= 1;
+    }
+  });
+  restoreChain = run.catch(() => undefined);
+  return run;
+}
+
+/** Total live rows across snapshot-covered tables (stale-restore
+ *  acknowledgement numbers). */
+export async function currentSnapshotRowCount(db: Db): Promise<number> {
+  const schema = await introspectSchema(db);
+  let total = 0;
+  for (const name of schema.keys()) {
+    if ((BACKUP_EXCLUDED_TABLES as readonly string[]).includes(name)) continue;
+    const r = (await db.prepare(`SELECT COUNT(*) AS c FROM "${name}"`).get()) as { c: number };
+    total += Number(r?.c || 0);
+  }
+  return total;
 }

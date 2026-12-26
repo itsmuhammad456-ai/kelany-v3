@@ -90,7 +90,7 @@ profitDistributionRouter.post('/profit-distributions/partners', requireAuth, MAN
       user: req.user!,
       nameAr: String(b.nameAr || ''),
       nameEn: b.nameEn ? String(b.nameEn) : '',
-      sharePercent: Number(b.sharePercent || 0),
+      sharePercent: b.sharePercent,
       linkedUserId: b.linkedUserId ? Number(b.linkedUserId) : null
     });
     return { statusCode: 201, body: { partner } };
@@ -106,7 +106,7 @@ profitDistributionRouter.put('/profit-distributions/partners/:id', requireAuth, 
       partnerId: Number(req.params.id),
       nameAr: b.nameAr !== undefined ? String(b.nameAr) : undefined,
       nameEn: b.nameEn !== undefined ? String(b.nameEn) : undefined,
-      sharePercent: b.sharePercent !== undefined ? Number(b.sharePercent) : undefined,
+      sharePercent: b.sharePercent,
       isActive: b.isActive !== undefined ? Number(b.isActive) : undefined,
       reason: b.reason ? String(b.reason) : undefined
     });
@@ -170,7 +170,7 @@ profitDistributionRouter.post('/profit-distributions/withdrawals', requireAuth, 
       propertyId: pid,
       user: req.user!,
       partnerId: Number(b.partnerId || 0),
-      amount: Number(b.amount || 0),
+      amount: b.amount,
       containerId: Number(b.containerId || 0),
       notes: b.notes ? String(b.notes) : undefined
     });
