@@ -13,7 +13,7 @@ import type { BoardData, FrontDeskStay } from './frontdesk/types';
 import { RateLines, PendingRateBadge, stayPendingRate, ChannelBadge, ChannelRow, ChannelReceivableNote, BOOKING_STATUS_META, STAY_STATUS_META, type PendingRateRequest, type StaySummary, type ChannelSource } from '../components/reservations/BookingCard';
 import { tentativeDeadlineLabel } from '../lib/bookingConfirmation';
 import { MultiCurrencyPaymentModal, type BookingFinancialsFull } from '../components/reservations/MultiCurrencyPaymentModal';
-import { BookingWizardModal } from '../components/reservations/BookingWizardModal';
+import { BookingWizardModal } from '../components/lazyModals';
 import { fetchContainers, type ContainerOption } from '../lib/containers';
 import { confirmedCollectedOf, guestDueOf, type PendingWarning } from '../lib/guestDue';
 import { GuestCreditLedgerModal } from '../components/GuestCreditLedgerModal';

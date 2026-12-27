@@ -1,6 +1,7 @@
 import { sanitizeImageUpload } from '../utils/uploadMagic.ts';
 import type { Db } from '../db/database.ts';
 import { formatDateISO } from '../utils/crypto.ts';
+import { stripInvisibleControls } from '../utils/sensitiveText.ts';
 import { nextSequenceNumber } from './accountingService.ts';
 
 /**
@@ -245,7 +246,7 @@ export async function createFault(
   actorUserId: number,
   input: FaultInput
 ): Promise<{ id: number; ticketNumber: string; warnings: OooConflict[] }> {
-  const title = String(input.title || '').trim();
+  const title = stripInvisibleControls(String(input.title || '')).trim();
   if (!title) throw new MaintenanceError('TITLE_REQUIRED', 'وصف العطل مطلوب');
   if (title.length > 200) throw new MaintenanceError('TITLE_TOO_LONG', 'وصف العطل طويل — الحد الأقصى 200 حرف');
   if (String(input.description || '').length > 2000) {
@@ -253,11 +254,11 @@ export async function createFault(
   }
   const category = String(input.category || 'GENERAL').toUpperCase();
   if (!FAULT_CATEGORIES[category]) {
-    throw new MaintenanceError('INVALID_CATEGORY', `تصنيف العطل غير معروف: ${category}`);
+    throw new MaintenanceError('INVALID_CATEGORY', `تصنيف العطل غير معروف: ${category.slice(0, 40)}`);
   }
   const priority = String(input.priority || 'MEDIUM').toUpperCase();
   if (!FAULT_PRIORITIES[priority]) {
-    throw new MaintenanceError('INVALID_PRIORITY', `أولوية العطل غير معروفة: ${priority}`);
+    throw new MaintenanceError('INVALID_PRIORITY', `أولوية العطل غير معروفة: ${priority.slice(0, 40)}`);
   }
   const roomId = input.roomId ? Number(input.roomId) : null;
   const stopSale = Boolean(input.stopSaleRoom);
@@ -325,7 +326,7 @@ export async function createFault(
     )
     .run(
       propertyId, num, roomId, category, priority, title,
-      String(input.description || '').trim(),
+      stripInvisibleControls(String(input.description || '')).trim(),
       assignedTo, assignedEmployeeId,
       stopSale ? true : false,
       input.isPreventive ? true : false,
@@ -380,7 +381,7 @@ export async function updateFault(
   const current = String(tk.status);
   const next = patch.status ? String(patch.status).toUpperCase() : current;
   if (!FAULT_STATUSES[next]) {
-    throw new MaintenanceError('INVALID_STATUS', `حالة البلاغ غير معروفة: ${next}`);
+    throw new MaintenanceError('INVALID_STATUS', `حالة البلاغ غير معروفة: ${next.slice(0, 40)}`);
   }
   if (current === 'COMPLETED' || current === 'CANCELLED') {
     throw new MaintenanceError(
@@ -392,7 +393,7 @@ export async function updateFault(
     );
   }
   if (patch.priority && !FAULT_PRIORITIES[String(patch.priority).toUpperCase()]) {
-    throw new MaintenanceError('INVALID_PRIORITY', `أولوية العطل غير معروفة: ${patch.priority}`);
+    throw new MaintenanceError('INVALID_PRIORITY', `أولوية العطل غير معروفة: ${String(patch.priority).slice(0, 40)}`);
   }
   for (const [value, code, label] of [
     [patch.laborCost, 'INVALID_LABOR_COST', 'تكلفة العمالة'],
@@ -443,7 +444,7 @@ export async function updateFault(
       assignedEmployeeId, assignedTo,
       patch.laborCost !== undefined ? Number(patch.laborCost) : null,
       Number(patch.addedPartsCost || 0),
-      String(patch.resolutionNotes || ''), String(patch.resolutionNotes || ''),
+      stripInvisibleControls(String(patch.resolutionNotes || '')), stripInvisibleControls(String(patch.resolutionNotes || '')),
       next, actorUserId,
       next, now,
       next, now,

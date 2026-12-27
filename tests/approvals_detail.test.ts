@@ -549,14 +549,22 @@ test('DISCOUNT / REFUND / CANCEL_FEE / MANUAL_JOURNAL / GENERIC kinds', async ()
     assert.equal((refDet.json.detail as Record<string, unknown>).kind, 'REFUND');
     assert.equal(((refDet.json.detail as Record<string, Record<string, unknown>>).refund as Record<string, unknown>).amount, 300);
 
-    // Cancel fee via the generic request endpoint.
-    const cancel = await api('/api/approvals/request', {
+    // QA 2026-12-27: cancel-fee requests are built by the cancel
+    // route only — forging one via the generic endpoint is refused.
+    const forged = await api('/api/approvals/request', {
       method: 'POST',
-      token: mgr,
+      token: rec,
       body: { operationType: 'BOOKING_CANCEL_FEE', entityType: 'STAY', entityId: 1, bookingId: 1, guestId: 1, amount: 300, reason: 'رسوم إلغاء اختبار', payload: { bookingId: 1, requestedFee: 300, policyFee: 500 } }
     });
-    assert.equal(cancel.status, 201, JSON.stringify(cancel.json));
-    const cancelDet = await detail(api, admin, Number(cancel.json.id));
+    assert.equal(forged.status, 403, JSON.stringify(forged.json));
+    // Detail rendering still covered with a directly-seeded request
+    // (the shape the cancel route creates).
+    const adminId = (getDb().prepare("SELECT id FROM users WHERE username = 'admin'").get() as { id: number }).id;
+    const seeded = getDb().prepare(
+      `INSERT INTO approval_requests (property_id, request_number, operation_type, entity_type, entity_id, booking_id, guest_id, amount, currency, reason, payload_json, status, requested_by)
+       VALUES (?, 'QA27-DET-CANCEL', 'BOOKING_CANCEL_FEE', 'STAY', '1', 1, 1, 300, 'EGP', 'رسوم إلغاء اختبار', ?, 'PENDING_APPROVAL', ?)`
+    ).run(pid(), JSON.stringify({ bookingId: 1, requestedFee: 300, policyFee: 500 }), adminId);
+    const cancelDet = await detail(api, admin, Number(seeded.lastInsertRowid));
     assert.equal((cancelDet.json.detail as Record<string, unknown>).kind, 'CANCEL_FEE');
     assert.equal(((cancelDet.json.detail as Record<string, Record<string, unknown>>).cancelFee as Record<string, unknown>).fee, 300);
 

@@ -78,7 +78,8 @@ import type { AuthUser } from '../middleware/auth.ts';
 import { getFinancialStatements } from './accountingService.ts';
 import { monthLabelAr, monthRange, prevMonth } from './deeperMoneyAssistantService.ts';
 import { getBaseCurrency, sumInBaseCurrency } from './fxService.ts';
-import { addDaysISO, formatDateISO, roundMoney } from '../utils/crypto.ts';
+import { addDaysISO, roundMoney } from '../utils/crypto.ts';
+import { cairoDayWindowUtc, cairoToday } from './hrService.ts';
 
 // ---------------------------------------------------------------- types
 
@@ -398,7 +399,7 @@ export function detectMonthComparisonIntent(rawQuestion: string): MonthCompareDe
     return null;
   }
 
-  const todayMonth = formatDateISO().slice(0, 7);
+  const todayMonth = cairoToday().slice(0, 7);
   const monthWord = hasTok('شهر', 'شهور');
   const singleMonthMarker =
     q.includes('الشهر ده') ||
@@ -537,6 +538,9 @@ export async function getMonthFigures(db: Db, propertyId: number, month: string)
   const occupancyPct =
     totalRooms > 0 && days > 0 ? roundMoney((roomNights / (totalRooms * days)) * 100) : 0;
 
+  // Cairo-day window (QA 2026-12-27): created_at is UTC, so the raw
+  // date bounds counted Jan 1 00:30 Cairo collections in December.
+  const win = cairoDayWindowUtc(start, end);
   const payRows = await db
     .prepare(
       `SELECT currency, SUM(amount) AS total FROM payments
@@ -544,7 +548,7 @@ export async function getMonthFigures(db: Db, propertyId: number, month: string)
          AND created_at >= ? AND created_at < ?
        GROUP BY currency`
     )
-    .all(propertyId, start, addDaysISO(end, 1)) as { currency: string; total: number }[];
+    .all(propertyId, win.startSql, win.endSql) as { currency: string; total: number }[];
   const converted = await sumInBaseCurrency(
     db,
     propertyId,
@@ -558,7 +562,7 @@ export async function getMonthFigures(db: Db, propertyId: number, month: string)
        WHERE property_id = ? AND payment_status != 'VOIDED'
          AND created_at >= ? AND created_at < ?`
     )
-    .get(propertyId, start, addDaysISO(end, 1)) as { total: number };
+    .get(propertyId, win.startSql, win.endSql) as { total: number };
   const buffetSales = roundMoney(Number(buffet?.total ?? 0));
 
   const hasData =

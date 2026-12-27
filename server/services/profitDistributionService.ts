@@ -1,12 +1,14 @@
-import { formatDateISO, parseStrictDecimal, parseStrictMoney, roundMoney, toMinorUnits } from '../utils/crypto.ts';
+import { parseStrictDecimal, parseStrictMoney, roundMoney, toMinorUnits } from '../utils/crypto.ts';
 import type { Db } from '../db/database.ts';
 import { type AuthUser, writeArabicAuditLog } from '../middleware/auth.ts';
 import {
   AccountingError,
   getAccountIdByRole,
   getTrialBalance,
+  ensureCurrentFiscalYears,
   nextSequenceNumber,
   postJournalEntry,
+  propertyToday,
   reverseJournalEntry
 } from './accountingService.ts';
 import { applyContainerDelta, getBoxIdByCode, getContainerOrThrow, getPortionBalance } from './cashContainerService.ts';
@@ -332,12 +334,45 @@ async function getActiveDistributionOnPeriod(db: Db, propertyId: number, periodI
 }
 
 export async function listPeriodsWithDistribution(db: Db, propertyId: number) {
+  // QA 2026-12-27: January of the new year must be listable/closable
+  // before its first journal (see ensureFiscalYearPeriods).
+  await ensureCurrentFiscalYears(db, propertyId);
   const periods = await db.prepare('SELECT * FROM fiscal_periods WHERE property_id = ? ORDER BY start_date DESC').all(propertyId) as unknown as FiscalPeriodRow[];
-  return await Promise.all(periods.map(async (p) => {
-    const closed = p.status === 'CLOSED';
-    const netIncome = closed ? await getClosedPeriodNetIncome(db, propertyId, p.id) : 0;
-    const distributed = await getPeriodDistributed(db, propertyId, p.id);
-    const active = await getActiveDistributionOnPeriod(db, propertyId, p.id);
+  if (periods.length === 0) return [];
+  // QA 2026-12-27 (perf): was 3 queries PER period (98 SQL at 32
+  // periods — each a Postgres round-trip live). Same three figures,
+  // grouped once: closing-journal net income by source_id, approved
+  // distributed by period, latest active distribution by period.
+  const [niRows, distRows, activeRows] = await Promise.all([
+    db.prepare(
+      `SELECT je.source_id AS pid, COALESCE(SUM(jl.credit - jl.debit), 0) AS ni
+       FROM journal_lines jl
+       JOIN journal_entries je ON je.id = jl.journal_entry_id
+       JOIN chart_of_accounts coa ON coa.id = jl.account_id
+       WHERE je.property_id = ? AND je.source_module = 'CLOSING'
+         AND coa.code = '3102' AND je.status IN ('POSTED', 'REVERSED')
+       GROUP BY je.source_id`
+    ).all(propertyId) as Promise<Array<{ pid: string; ni: number }>>,
+    db.prepare(
+      `SELECT fiscal_period_id AS pid, COALESCE(SUM(total_distributed), 0) AS s
+       FROM profit_distributions
+       WHERE property_id = ? AND status = 'APPROVED' GROUP BY fiscal_period_id`
+    ).all(propertyId) as Promise<Array<{ pid: number; s: number }>>,
+    db.prepare(
+      `SELECT id, fiscal_period_id AS pid, distribution_number, status
+       FROM profit_distributions
+       WHERE property_id = ? AND status IN ('DRAFT', 'PENDING_APPROVAL')
+       ORDER BY id DESC`
+    ).all(propertyId) as Promise<Array<{ id: number; pid: number; distribution_number: string; status: string }>>
+  ]);
+  const niBy = new Map(niRows.map((r) => [String(r.pid), roundMoney(Number(r.ni || 0))]));
+  const distBy = new Map(distRows.map((r) => [Number(r.pid), roundMoney(Number(r.s || 0))]));
+  const activeBy = new Map<number, { id: number; distribution_number: string; status: string }>();
+  for (const r of activeRows) if (!activeBy.has(Number(r.pid))) activeBy.set(Number(r.pid), r);
+  return periods.map((p) => {
+    const netIncome = p.status === 'CLOSED' ? (niBy.get(String(p.id)) ?? 0) : 0;
+    const distributed = distBy.get(Number(p.id)) ?? 0;
+    const active = activeBy.get(Number(p.id));
     return {
       id: p.id,
       period_name: p.period_name,
@@ -351,7 +386,7 @@ export async function listPeriodsWithDistribution(db: Db, propertyId: number) {
       activeDistributionNumber: active?.distribution_number ?? null,
       activeDistributionStatus: active?.status ?? null
     };
-  }));
+  });
 }
 
 // ---------- rounding (§5.4) ----------
@@ -641,7 +676,7 @@ export async function executeProfitDistributionApproval(
     );
   }
   const payableId = await getAccountIdByRole(db, propertyId, 'PARTNER_PAYABLE');
-  const today = formatDateISO();
+  const today = await propertyToday(db, propertyId);
   const je = await postJournalEntry(db, {
     propertyId,
     entryDate: today,
@@ -953,7 +988,7 @@ export async function executePartnerWithdrawalApproval(
   const payableId = await getAccountIdByRole(db, propertyId, 'PARTNER_PAYABLE');
   const je = await postJournalEntry(db, {
     propertyId,
-    entryDate: formatDateISO(),
+    entryDate: await propertyToday(db, propertyId),
     sourceModule: 'PARTNER_WITHDRAWAL',
     sourceId: w.id,
     referenceNumber: w.withdrawal_number,

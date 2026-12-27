@@ -6,7 +6,7 @@ import {
 import type { Lang, UserSession } from '../../types';
 import { apiFetch } from '../../lib/api';
 import { fmtMoney } from '../../i18n';
-import { OcrScanModal } from '../OcrScanModal';
+import { OcrScanModal } from '../lazyModals';
 import { confirmedCollectedOf, guestDueOf } from '../../lib/guestDue';
 import { tentativeDeadlineLabel, whatsAppConfirmationLink, type ConfirmationData } from '../../lib/bookingConfirmation';
 import { BookingConfirmationModal } from './BookingConfirmationModal';

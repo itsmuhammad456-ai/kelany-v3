@@ -22,6 +22,7 @@ import {
   restoreInProgress,
   restoreSnapshotToLive,
   verifyBackup,
+  withCrossInstanceRestoreGate,
   withRestoreLock,
   type BackupRow
 } from '../services/backupService.ts';
@@ -315,7 +316,13 @@ backupRouter.post('/admin/backups/:id/restore', ...guard, async (req: AuthedRequ
   // Serialised (QA 2026-12-26): a queued twin restore re-validates
   // its session inside the lock — the winner cleared all sessions,
   // so the twin is refused instead of silently overwriting it.
+  // QA 2026-12-27: the in-process lock cannot see a second Vercel
+  // instance, so the whole flow also holds the DB lease gate
+  // (migration 085); a twin on another instance is refused fast
+  // (409) and the session revalidation below runs only AFTER this
+  // instance owns the gate.
   await withRestoreLock(async () => {
+  const gated = await withCrossInstanceRestoreGate(getDb(), async () => {
   try {
     const stillValid = req.sessionToken
       ? await getAuthUserByToken(getDb(), req.sessionToken)
@@ -437,6 +444,13 @@ backupRouter.post('/admin/backups/:id/restore', ...guard, async (req: AuthedRequ
     });
   } catch (err) {
     fail(res, err);
+  }
+  });
+  if (!gated.acquired) {
+    res.status(409).json({
+      error: 'RESTORE_IN_PROGRESS',
+      message: 'جارية استعادة نسخة احتياطية على خادم آخر الآن — لم يتم أي شيء من هذه المحاولة. انتظر حتى تنتهي ثم سجّل الدخول وحاول من جديد.'
+    });
   }
   });
 });

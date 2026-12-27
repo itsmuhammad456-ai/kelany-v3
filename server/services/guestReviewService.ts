@@ -6,6 +6,8 @@ import { writeArabicAuditLog } from '../middleware/auth.ts';
 import { AccountingError } from './accountingService.ts';
 import { getSetting, setSetting } from './fxService.ts';
 import { emitNotification } from './notificationService.ts';
+import { normalizeWhatsAppPhone as normalizeWhatsAppPhoneStrict } from './whatsappQueueService.ts';
+import { neutralizeUrls, scrubSensitiveText, stripInvisibleControls } from '../utils/sensitiveText.ts';
 
 /**
  * Guest reviews after checkout (تقييمات النزلاء بعد المغادرة, migration 076).
@@ -150,12 +152,20 @@ export function sanitizeComment(raw: unknown): string {
   if (typeof raw !== 'string') {
     throw reviewError('REVIEW_COMMENT_INVALID', 'التعليق لازم يكون نصًا');
   }
-  // Control chars + bidi overrides (manager-list spoofing) stripped.
-  // eslint-disable-next-line no-control-regex
-  const cleaned = raw.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u202A-\u202E\u2066-\u2069]/g, '').trim();
+  // Control chars + bidi overrides + zero-width (manager-list
+  // spoofing) stripped; planted links neutralised and card/ID-shaped
+  // numbers scrubbed — the comment is echoed into the manager list
+  // and the low-rating notification, neither may carry a phishing
+  // link or a pasted card number (QA 2026-12-27). Spam runs (the
+  // same character or word repeated endlessly) are collapsed so a
+  // 1000-char flood cannot bury a real complaint.
+  let cleaned = neutralizeUrls(scrubSensitiveText(stripInvisibleControls(raw))).trim();
   if (cleaned.length > 1000) {
     throw reviewError('REVIEW_COMMENT_TOO_LONG', 'التعليق طويل — الحد الأقصى 1000 حرف');
   }
+  cleaned = cleaned
+    .replace(/(.)\1{40,}/gu, '$1$1$1…')
+    .replace(/(\S+)(?:\s+\1){15,}/gu, '$1 …');
   return cleaned;
 }
 
@@ -454,20 +464,28 @@ export async function revokeReviewInvite(
 
 /** wa.me needs digits only with country code — leading Egyptian 0 → 20. */
 export function normalizeWhatsAppPhone(phone: string): string {
-  const digits = String(phone || '').replace(/\D/g, '');
-  if (digits.startsWith('00')) return digits.slice(2);
-  if (digits.startsWith('0')) return `20${digits.slice(1)}`;
-  return digits;
+  // Same strict normaliser as the WhatsApp queue (QA 2026-12-27):
+  // the old digits-only version merged extension digits, accepted
+  // landlines and any length, and would wa.me a wrong stranger with
+  // the review link. '' = no usable number, no link is offered.
+  return normalizeWhatsAppPhoneStrict(phone) || '';
 }
 
 export function buildReviewWhatsAppText(
   template: string,
   vars: { name: string; hotel: string; link: string }
 ): string {
-  return template
-    .replaceAll('{name}', vars.name || 'ضيفنا العزيز')
-    .replaceAll('{hotel}', vars.hotel)
-    .replaceAll('{link}', vars.link);
+  // Single-pass substitution (QA 2026-12-27): sequential replaceAll
+  // let a guest first name of «{link}» expand into the review link,
+  // and a planted URL in the name ride out under the hotel's number.
+  // Values are data: links/bidi stripped, name capped; only the
+  // server-built {link} stays a link.
+  const values: Record<string, string> = {
+    name: neutralizeUrls(stripInvisibleControls(vars.name || 'ضيفنا العزيز')).slice(0, 60),
+    hotel: neutralizeUrls(stripInvisibleControls(vars.hotel || '')).slice(0, 120),
+    link: vars.link
+  };
+  return template.replace(/\{(name|hotel|link)\}/g, (_all, key: string) => values[key] ?? '');
 }
 
 export async function reviewSharePayload(

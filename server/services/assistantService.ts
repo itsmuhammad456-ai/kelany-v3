@@ -18,6 +18,7 @@
 // - A shared container is counted ONCE in any grand total.
 import type { Db } from '../db/database.ts';
 import { escapeLike } from '../../src/lib/guestSearch.ts';
+import { scrubPayloadStrings } from '../utils/sensitiveText.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { getMonthlyPnL, getTrialBalance } from './accountingService.ts';
 import { getChannelOutstanding } from './channelService.ts';
@@ -4607,6 +4608,21 @@ export async function answerQuestion(
     const disputeNote = await disputeNoteFor(db, user.propertyId, aliased, result.intent);
     if (disputeNote) result.answer += disputeNote;
   }
+  // Guest-controlled text (names, notes, review comments, audit
+  // before/after) is DATA echoed into answers — never instructions,
+  // never markup, and never a carrier for card numbers / national
+  // IDs / phishing links / bidi spoofing (QA 2026-12-27). Scrub at
+  // this single boundary so every intent service inherits it; the
+  // deterministic router above is the only thing that decides what
+  // an answer may contain, and it never reads guest text as a
+  // command. Length is capped so a planted giant field cannot
+  // flood the panel.
+  result.answer = scrubPayloadStrings(result.answer);
+  if (result.answer.length > 20000) {
+    result.answer = `${result.answer.slice(0, 20000)}\n… (الإجابة طويلة واتقصّت — اسأل عن جزء محدد)`;
+  }
+  result.sources = scrubPayloadStrings(result.sources);
+  if (result.rich) result.rich = scrubPayloadStrings(result.rich);
   return result;
 }
 

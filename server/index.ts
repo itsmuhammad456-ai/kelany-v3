@@ -221,6 +221,19 @@ export function buildApp() {
       });
       return;
     }
+    // QA 2026-12-27: deceptive ids (abc / 1e9 / 0x10 / huge) reach
+    // Postgres as invalid bigint/date input — that is a client
+    // error with an Arabic message, never a 500. FK violations are
+    // a 409 conflict (referenced row), also Arabic.
+    const pgClientCode = (err as { code?: string }).code || '';
+    if (['22P02', '22003', '22007', '22008', '22P03'].includes(pgClientCode)) {
+      res.status(400).json({ error: 'INVALID_ID', message: 'المعرّف أو القيمة المرسلة غير صالحة — حدّث الصفحة وحاول تاني' });
+      return;
+    }
+    if (pgClientCode === '23503') {
+      res.status(409).json({ error: 'REFERENCED', message: 'لا يمكن تنفيذ العملية — السجل مرتبط ببيانات أخرى' });
+      return;
+    }
     const status = (err as { statusCode?: number }).statusCode || 500;
     // Diagnostic log WITHOUT personal data: error code / constraint /
     // column only — never err.message or err.detail, which can carry

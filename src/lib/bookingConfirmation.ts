@@ -19,13 +19,20 @@
  */
 export function normalizeWhatsAppPhone(raw?: string | null): string | null {
   if (!raw) return null;
-  const western = String(raw).replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
-  // Letters (extension "ext 123") would merge into a wrong number.
-  if (/[a-zA-Z]/.test(western)) return null;
+  const western = String(raw)
+    .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+    .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+    .replace(/[０-９]/g, (d) => String('０１２３４５６７８９'.indexOf(d)));
+  // Letters in ANY script («تحويلة ٥» too) would merge into a wrong
+  // number — only digits and phone punctuation may remain.
+  if (!/^[+0-9][0-9\s().-]*$/.test(western.trim())) return null;
+  if ((western.match(/\+/g) || []).length > 1) return null;
   const hasIntlPrefix = /^\s*(\+|00)/.test(western);
   let digits = western.replace(/\D/g, '');
   if (!digits) return null;
   if (digits.startsWith('00')) digits = digits.slice(2);
+  // «+20 0100…» — country code AND trunk zero is the same EG mobile.
+  if (/^2001[0125]\d{8}$/.test(digits)) digits = `20${digits.slice(3)}`;
   // Egyptian mobiles only for local forms: 010/011/012/015.
   if (/^01\d{9}$/.test(digits)) {
     if (!/^01[0125]\d{8}$/.test(digits)) return null;

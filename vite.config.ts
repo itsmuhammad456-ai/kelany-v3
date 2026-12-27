@@ -51,6 +51,28 @@ export default defineConfig({
       // src/sw.ts with workbox-routing instead (same behaviour).
       injectManifest: {
         globPatterns: ['**/*.{js,css,html,svg,png,woff2}'],
+        // QA 2026-12-27 (perf, weak reception device): precache was
+        // the WHOLE app (124 entries / 3,078 KiB) on first install.
+        // Heavy manager/department pages below are excluded from the
+        // precache and instead runtime-cached on first visit
+        // (CacheFirst on hashed /assets/ in src/sw.ts), so they still
+        // work offline after being opened once, while the reception
+        // shell + core pages precache as before. Only the named page
+        // chunks are excluded — shared dependency chunks stay
+        // precached, so every precached page remains complete offline.
+        globIgnores: [
+          '**/AssistantPanel-*.js',
+          '**/DepartmentsPages-*.js',
+          '**/SettingsPage-*.js',
+          '**/AccountingPage-*.js',
+          '**/ProfitDistributionPage-*.js',
+          '**/ChannelsPage-*.js',
+          '**/HrAttendancePage-*.js',
+          '**/HrEmployeesPage-*.js',
+          '**/HrPayrollPage-*.js',
+          '**/HrAdvancesPage-*.js',
+          '**/OperationsAdminPages-*.js'
+        ],
         // Code-splitting (route-based React.lazy in App.tsx + the vendor
         // chunk below) keeps the initial bundle small; the Workbox
         // default precache cap is 2 MiB, which the precache still

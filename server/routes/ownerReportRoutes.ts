@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import * as XLSX from 'xlsx';
 import { getDb } from '../db/database.ts';
+import { safeSpreadsheetText } from '../utils/spreadsheet.ts';
 import { type AuthedRequest, requireAuth, requirePermission, runIdempotent } from '../middleware/auth.ts';
 import {
   OwnerReportError,
@@ -59,8 +60,8 @@ ownerReportRouter.get('/owner-reports/snapshots/:id', requireAuth, VIEW, async (
  * account names are user-entered): a leading = + - @ (after spaces)
  * is prefixed with an apostrophe so Excel shows text, never a formula. */
 function safeCell(v: string | number): string | number {
-  if (typeof v !== 'string') return v;
-  return /^[ \t]*[=+\-@|]/.test(v) ? `'${v}` : v;
+  // QA 2026-12-27: shared rule — also %/bidi (spreadsheet.ts).
+  return typeof v !== 'string' ? v : safeSpreadsheetText(v);
 }
 function safeSheet(rows: Array<Array<string | number>>) {
   return XLSX.utils.aoa_to_sheet(rows.map((r) => r.map(safeCell)));

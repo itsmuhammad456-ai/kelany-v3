@@ -77,6 +77,9 @@ import { migration076 } from './076_guest_reviews.ts';
 import { migration077 } from './077_perf_journal_lines_index.ts';
 import { migration078 } from './078_direct_booking_collection_mode.ts';
 import { migration080 } from './080_remove_scan_permission.ts';
+import { migration082 } from './082_settings_midflight_snapshots.ts';
+import { migration085 } from './085_restore_gate.ts';
+import { migration086 } from './086_perf_report_indexes.ts';
 
 export const ALL_MIGRATIONS = [
   migration001,
@@ -157,5 +160,8 @@ export const ALL_MIGRATIONS = [
   migration076,
   migration077,
   migration078,
-  migration080
+  migration080,
+  migration082,
+  migration085,
+  migration086
 ];

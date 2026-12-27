@@ -1,4 +1,4 @@
-import { roundMoney, toMinorUnits } from '../utils/crypto.ts';
+import { formatDateISO, roundMoney, toMinorUnits } from '../utils/crypto.ts';
 import type { Db } from '../db/database.ts';
 import { getTrialBalance } from './accountingService.ts';
 import { getBaseCurrency } from './fxService.ts';
@@ -7,6 +7,7 @@ import {
   getClosedPeriodNetIncome,
   listPartners
 } from './profitDistributionService.ts';
+import { cairoToday } from './hrService.ts';
 
 /**
  * Owner/partner periodic report (تقارير مالك/شريك أرباح وتوزيع,
@@ -122,7 +123,9 @@ export function parseOwnerPeriod(query: Record<string, unknown>, todayIso?: stri
   }
 
   if (!startDate && !endDate) {
-    const today = todayIso || new Date().toISOString().slice(0, 10);
+    // Cairo today (QA 2026-12-27): Jan 1 00:30 Cairo defaulted to
+    // December's report on the UTC clock.
+    const today = todayIso || cairoToday();
     ({ startDate, endDate } = monthRange(Number(today.slice(0, 4)), Number(today.slice(5, 7))));
   }
   if (!isValidDate(startDate) || !isValidDate(endDate)) {

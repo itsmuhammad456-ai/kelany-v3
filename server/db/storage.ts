@@ -161,6 +161,26 @@ export function parseStoredKey(
   return { bucket, name: key.slice(slash + 1) };
 }
 
+/**
+ * Does a stored DB value belong to `bucket` (QA 2026-12-27)? A row
+ * planted with another bucket's key — a room photo pointing at
+ * `ocr-documents/…` (a guest ID scan), a maintenance photo or OCR
+ * document pointing at `backups/…` — must never be served or deleted
+ * through the wrong feature's route. Canonical keys must name this
+ * bucket; legacy raw paths must sit under this bucket's upload dir.
+ */
+export function storedValueBelongsToBucket(
+  value: string | null | undefined,
+  bucket: string
+): boolean {
+  if (!value) return false;
+  const parsed = parseStoredKey(value);
+  if (parsed) return parsed.bucket === bucket && parsed.name.length > 0;
+  const base = path.resolve(kelanyUploadDir(), bucket);
+  const full = path.resolve(String(value).trim());
+  return full.startsWith(base + path.sep);
+}
+
 /* ------------------------------------------------------------------ */
 /* Local-disk backend                                                  */
 /* ------------------------------------------------------------------ */

@@ -100,6 +100,35 @@ export async function lockDayExclusive(db: Db, propertyId: number): Promise<void
 }
 
 /**
+ * Fiscal-period lock pair (QA 2026-12-27 month/year close): journal
+ * postings take the SHARED lock inside their transaction, fiscal
+ * close/reopen take the EXCLUSIVE lock first — a close can therefore
+ * never freeze a preview while a journal for that period is still in
+ * flight, and a journal arriving during the close waits, then
+ * re-checks and is refused PERIOD_CLOSED. Distinct namespace from
+ * the day lock; lock order is always day-shared (middleware) →
+ * fiscal-shared (posting), and fiscal close takes no day lock, so
+ * the two pairs cannot deadlock against each other.
+ */
+const FISCAL_LOCK_NAMESPACE = 727_002;
+
+/** Shared lock: journal posting in progress. No-op on SQLite. */
+export async function lockFiscalShared(db: Db, propertyId: number): Promise<void> {
+  if (!isPg()) return;
+  await db
+    .prepare('SELECT pg_advisory_xact_lock_shared(?, ?)')
+    .get(FISCAL_LOCK_NAMESPACE, propertyId);
+}
+
+/** Exclusive lock: fiscal close/reopen. No-op on SQLite. */
+export async function lockFiscalExclusive(db: Db, propertyId: number): Promise<void> {
+  if (!isPg()) return;
+  await db
+    .prepare('SELECT pg_advisory_xact_lock(?, ?)')
+    .get(FISCAL_LOCK_NAMESPACE, propertyId);
+}
+
+/**
  * In-transaction enforcement for middleware-guarded money routes:
  * take the shared lock (waits out a concurrent close on Postgres),
  * then re-check that no CLOSED audit covers `date`. Throws

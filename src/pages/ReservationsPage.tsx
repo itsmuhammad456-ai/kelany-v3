@@ -23,7 +23,7 @@ import { MultiCurrencyPaymentModal } from '../components/reservations/MultiCurre
 import { fetchContainers, type ContainerOption } from '../lib/containers';
 import { guestDueOf, type PendingWarning } from '../lib/guestDue';
 import { tentativeDeadlineLabel } from '../lib/bookingConfirmation';
-import { BookingWizardModal } from '../components/reservations/BookingWizardModal';
+import { BookingWizardModal } from '../components/lazyModals';
 import { GroupsView, type GroupRow } from '../components/reservations/GroupsView';
 import { Pagination, usePagination, useViewportPerPage } from '../components/Pagination';
 import {

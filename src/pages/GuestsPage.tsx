@@ -5,7 +5,8 @@ import { Users, Plus, GitMerge, MessageSquarePlus, ScanText, Printer, FileWarnin
 import type { Lang, RouteKey, UserSession } from '../types';
 import { apiFetch, apiUrl, getStoredToken, ApiError } from '../lib/api';
 import { Pagination, paginate, useViewportPerPage } from '../components/Pagination';
-import { OcrScanModal, type OcrConfirmedGuest } from '../components/OcrScanModal';
+import { OcrScanModal } from '../components/lazyModals';
+import type { OcrConfirmedGuest } from '../components/OcrScanModal';
 import { StayDocumentsModal } from '../components/StayDocumentsModal';
 import { OcrImageLightbox } from '../components/OcrImageLightbox';
 import { normalizeWhatsAppPhone } from '../lib/bookingConfirmation';

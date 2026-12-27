@@ -1,4 +1,5 @@
 import type { Db } from '../db/database.ts';
+import { csvCellSafe, safeSpreadsheetText } from '../utils/spreadsheet.ts';
 import { maskNationalId } from './guestMergeService.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 
@@ -390,11 +391,8 @@ export function registerRowCells(row: GuestRegisterRow, index: number): string[]
 
 /** CSV cell: quote when needed; neutralise spreadsheet formula injection. */
 export function csvCell(value: string): string {
-  let v = String(value ?? '');
-  // Leading spaces do not save a formula in Excel, and | starts DDE.
-  if (/^[ \t]*[=+\-@|]/.test(v) || /^[\t\r]/.test(v)) v = `'${v}`;
-  if (/[",\n\r]/.test(v)) v = `"${v.replace(/"/g, '""')}"`;
-  return v;
+  // QA 2026-12-27: shared rule — also %/bidi/;-delimiter (spreadsheet.ts).
+  return csvCellSafe(value);
 }
 
 export function buildRegisterCsv(result: GuestRegisterResult): string {
@@ -412,7 +410,7 @@ export function buildRegisterExcelRows(result: GuestRegisterResult): Array<Recor
     const cells = registerRowCells(row, i);
     const obj: Record<string, string> = {};
     REGISTER_COLUMNS_AR.forEach((col, idx) => {
-      obj[col] = cells[idx];
+      obj[col] = safeSpreadsheetText(cells[idx]);
     });
     return obj;
   });

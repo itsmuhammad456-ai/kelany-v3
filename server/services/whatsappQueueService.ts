@@ -28,6 +28,7 @@
  */
 
 import type { Db } from '../db/database.ts';
+import { neutralizeUrls, stripInvisibleControls } from '../utils/sensitiveText.ts';
 
 export type WhatsAppTemplateCode = 'BOOKING_CONFIRMATION' | 'PRE_ARRIVAL' | 'THANK_YOU';
 export type WhatsAppQueueStatus = 'PENDING' | 'SENT' | 'SKIPPED';
@@ -136,8 +137,14 @@ export function renderWhatsAppTemplate(body: string, vars: WhatsAppTemplateVars)
     if (!canonical) return '';
     const value = (vars as Record<string, unknown>)[canonical];
     // Cap each substituted value: a giant guest/hotel name must not
-    // produce an unsendable message or a multi-KB wa.me link.
-    return value === undefined || value === null ? '' : String(value).slice(0, 200);
+    // produce an unsendable message or a multi-KB wa.me link. Values
+    // are guest-controlled data: strip bidi/zero-width spoofing and
+    // any planted link — the message leaves under the hotel's name
+    // (QA 2026-12-27). The template itself is staff-authored and is
+    // not touched.
+    return value === undefined || value === null
+      ? ''
+      : neutralizeUrls(stripInvisibleControls(String(value))).slice(0, 200);
   });
   return rendered
     .split('\n')
@@ -157,14 +164,24 @@ export function renderWhatsAppTemplate(body: string, vars: WhatsAppTemplateVars)
  */
 export function normalizeWhatsAppPhone(raw?: string | null): string | null {
   if (!raw) return null;
-  const western = String(raw).replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
-  // Letters (e.g. "ext 123" / "x123") mean an extension or junk — merging
-  // those digits would message a wrong number, so refuse outright.
-  if (/[a-zA-Z]/.test(western)) return null;
+  const western = String(raw)
+    .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+    .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+    .replace(/[０-９]/g, (d) => String('０１２３４５６７８９'.indexOf(d)));
+  // Letters in ANY script (e.g. "ext 123", "x123", «تحويلة ٥») mean an
+  // extension or junk — merging those digits would message a wrong
+  // number, so refuse outright (QA 2026-12-27: the Latin-only check
+  // let Arabic extension text merge into a valid-looking number).
+  // Only digits and phone punctuation may remain.
+  if (!/^[+0-9][0-9\s().-]*$/.test(western.trim())) return null;
+  if ((western.match(/\+/g) || []).length > 1) return null;
   const hasIntlPrefix = /^\s*(\+|00)/.test(western);
   let digits = western.replace(/\D/g, '');
   if (!digits) return null;
   if (digits.startsWith('00')) digits = digits.slice(2);
+  // «+20 0100…» — country code AND trunk zero typed together is the
+  // same Egyptian mobile, not a 13-digit stranger.
+  if (/^2001[0125]\d{8}$/.test(digits)) digits = `20${digits.slice(3)}`;
   // Egyptian mobiles only for local forms: 01[0125]xxxxxxxx (010/011/012/015).
   if (/^01\d{9}$/.test(digits)) {
     if (!/^01[0125]\d{8}$/.test(digits)) return null;
@@ -499,9 +516,7 @@ export async function enqueueWhatsApp(
     }
   }
 
-  const dedupKey = params.forceNew
-    ? `WA:${params.templateCode}:${params.bookingId}:manual:${Date.now()}:${Math.floor(Math.random() * 1e6)}`
-    : `WA:${params.templateCode}:${params.bookingId}`;
+  const dedupKey = `WA:${params.templateCode}:${params.bookingId}`;
 
   if (!params.forceNew) {
     const existing = await db
@@ -558,31 +573,58 @@ export async function enqueueWhatsApp(
     skipReason = 'نص الرسالة فارغ بعد تعويض المتغيرات';
   }
 
-  await db
-    .prepare(
-      `INSERT INTO whatsapp_queue
-         (property_id, booking_id, guest_id, template_code, dedup_key, phone,
-          message_body, status, skip_reason, scheduled_for, created_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT (property_id, dedup_key) DO NOTHING`
-    )
-    .run(
-      params.propertyId,
-      params.bookingId,
-      ctx.guestId,
-      params.templateCode,
-      dedupKey,
-      phone || '',
-      messageBody,
-      status,
-      skipReason,
-      params.scheduledFor || '',
-      params.userId ?? null
+  // Manual re-send slots (QA 2026-12-27): the rolling-hour count
+  // above is check-then-insert, so a parallel flood all passed it.
+  // The insert itself now claims one of 3 slot keys for the current
+  // hour bucket under the UNIQUE(property_id, dedup_key) constraint —
+  // at most 3 manual rows per booking+template can ever land, however
+  // many requests race. The rolling count still refuses a 4th within
+  // the hour across a bucket boundary.
+  const candidateKeys = params.forceNew
+    ? [0, 1, 2].map(
+        (slot) => `${dedupKey}:manual:${Math.floor(Date.now() / 3600000)}:${slot}`
+      )
+    : [dedupKey];
+  let insertedKey = '';
+  for (const key of candidateKeys) {
+    const res = await db
+      .prepare(
+        `INSERT INTO whatsapp_queue
+           (property_id, booking_id, guest_id, template_code, dedup_key, phone,
+            message_body, status, skip_reason, scheduled_for, created_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (property_id, dedup_key) DO NOTHING`
+      )
+      .run(
+        params.propertyId,
+        params.bookingId,
+        ctx.guestId,
+        params.templateCode,
+        key,
+        phone || '',
+        messageBody,
+        status,
+        skipReason,
+        params.scheduledFor || '',
+        params.userId ?? null
+      );
+    if (Number((res as { changes?: number }).changes ?? 0) > 0) {
+      insertedKey = key;
+      break;
+    }
+    if (!params.forceNew) insertedKey = key; // lost the race: row exists
+  }
+  if (!insertedKey) {
+    throw new WhatsAppError(
+      'RESEND_RATE_LIMITED',
+      'أُعيد إرسال هذه الرسالة 3 مرات خلال ساعة — انتظر قليلًا قبل إعادة الإرسال حتى لا تزعج النزيل',
+      429
     );
+  }
 
   const row = await db
     .prepare('SELECT id FROM whatsapp_queue WHERE property_id = ? AND dedup_key = ?')
-    .get(params.propertyId, dedupKey);
+    .get(params.propertyId, insertedKey);
   return row ? getQueueRow(db, params.propertyId, Number(row.id)) : null;
 }
 

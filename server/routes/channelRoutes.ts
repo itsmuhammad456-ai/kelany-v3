@@ -5,6 +5,7 @@ import { requireBusinessDayOpen } from '../services/dayLockService.ts';
 import { ChannelError, assertChannelCollected, buildExportIcal, fetchFeedText, generateMonthlySettlement, generatePerReservationSettlement, getChannelById, getChannelOutstanding, importListingFeed, newExportToken, parseIcal, recordPayout, releaseBlockManually, resolveConflict, writeOffVariance } from '../services/channelService.ts';
 import { getActiveCurrencies, getBaseCurrency } from '../services/fxService.ts';
 import { parseStrictMoney } from '../utils/crypto.ts';
+import { pageParams as parsePageParams } from '../utils/pagination.ts';
 
 export const channelRouter = Router();
 
@@ -17,9 +18,8 @@ function handleChannelError(res: Response, err: unknown): void {
 }
 
 function pageParams(req: Request): { limit: number; offset: number } {
-  const limit = Math.min(50, Math.max(1, Number(req.query.limit || 20)));
-  const page = Math.max(1, Number(req.query.page || 1));
-  return { limit, offset: (page - 1) * limit };
+  const { limit, offset } = parsePageParams(req.query as Record<string, unknown>, { defaultLimit: 20, maxLimit: 50 });
+  return { limit, offset };
 }
 
 // ─── Public iCal export (the token IS the credential — no login) ───────────
@@ -527,7 +527,7 @@ channelRouter.get('/channels/bookings/:id/money', requireAuth, requirePermission
 
 // The hard rule (§7.6): a CHANNEL_COLLECTED booking can only be marked
 // collected once the payout is actually recorded. Server-side, 409 until then.
-channelRouter.post('/channels/bookings/:id/collect', requireAuth, requirePermission('reservations.view'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
+channelRouter.post('/channels/bookings/:id/collect', requireAuth, requirePermission('payments.record', 'frontdesk.operate'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   try {

@@ -102,6 +102,37 @@ export async function requireAuth(req: AuthedRequest, res: Response, next: NextF
 
   req.user = user;
   req.sessionToken = token;
+
+  // QA 2026-12-27: OWNER is read-only BY ROLE, enforced centrally.
+  // Per-route permission checks alone leaked writes through read
+  // permissions OWNER legitimately holds (reservations.view ->
+  // channel collect + collections mark-shown, owner_reports.view ->
+  // snapshot store) and through requireAuth-only routes (training
+  // ops). Any non-GET by an OWNER is refused except self-service
+  // (own notifications/push/logout, training exit) and pure
+  // calculations/previews that move no money and store nothing.
+  if (user.roleCode === 'OWNER' && !['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+    const path = String(req.originalUrl || req.url || '').split('?')[0].replace(/\/+$/, '');
+    const selfService =
+      path === '/api/auth/logout' ||
+      path === '/api/notifications/read' ||
+      /^\/api\/notifications\/\d+\/unread$/.test(path) ||
+      path === '/api/notifications/digests' ||
+      path === '/api/notifications/push/subscribe' ||
+      /^\/api\/notifications\/push\/devices\/\d+(\/test)?$/.test(path) ||
+      path === '/api/assistant/ask' ||
+      path === '/api/reservations/calculate' ||
+      /^\/api\/reservations\/bookings\/\d+\/preview$/.test(path) ||
+      path === '/api/cash/containers/transfer/preview' ||
+      path === '/api/training/exit';
+    if (!selfService) {
+      res.status(403).json({
+        error: 'OWNER_READ_ONLY',
+        message: 'دور المالك للعرض فقط — لا يمكن تنفيذ أي تعديل أو عملية مالية من هذا الحساب'
+      });
+      return;
+    }
+  }
   next();
 }
 

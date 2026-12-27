@@ -5,6 +5,8 @@ import fs from 'node:fs';
 import { getDb, withTransaction } from '../db/database.ts';
 import { kelanyUploadDir, ensureDir } from '../utils/paths.ts';
 import { sanitizeImageUpload } from '../utils/uploadMagic.ts';
+import { clampPaginationInt } from '../utils/pagination.ts';
+import { stripInvisibleControls } from '../utils/sensitiveText.ts';
 import {
   STORAGE_BUCKETS,
   StorageError,
@@ -13,9 +15,10 @@ import {
   getObject,
   getStoredObject,
   parseStoredKey,
-  putObject
+  putObject,
+  storedValueBelongsToBucket
 } from '../db/storage.ts';
-import { addDaysISO, formatDateISO, parseStrictMoney, parseStrictRate, roundMoney } from '../utils/crypto.ts';
+import { addDaysISO, formatDateISO, parseStrictInteger, parseStrictMoney, parseStrictRate, roundMoney } from '../utils/crypto.ts';
 import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, tryIdempotentReplay, writeAuditLog } from '../middleware/auth.ts';
 import { latestClose, requireBusinessDayOpen } from '../services/dayLockService.ts';
 import {
@@ -125,6 +128,18 @@ function nowSql(): string {
  * normalize to ISO, and an impossible date is a specific Arabic
  * error naming the field instead of a hidden 500.
  */
+/**
+ * Room/suite capacity (QA 2026-12-27): whole people within sane
+ * bounds. Negative, fractional, NaN or 999999 capacities poisoned
+ * availability answers (the assistant promising beds that do not
+ * exist); undefined keeps the caller's default.
+ */
+function capacityOrNull(value: unknown, max: number): number | null {
+  if (value === undefined || value === null || value === '') return null;
+  const n = typeof value === 'number' ? value : typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value) : Number.NaN;
+  return Number.isInteger(n) && n >= 0 && n <= max ? n : -1;
+}
+
 function guestDateOrThrow(value: unknown, labelAr: string): string | null {
   const parsed = parseGuestDate(value, labelAr);
   if (!parsed.ok) throw new ReservationError('INVALID_DATE', parsed.message, 400);
@@ -152,6 +167,19 @@ const upload = multer({
 });
 
 export const pmsRouter = Router();
+
+/** Strict switch (QA27): "false"/[] must never mean ON. */
+function strictSwitch(raw: unknown): boolean | null {
+  if (raw === true || raw === 1 || raw === '1' || raw === 'true') return true;
+  if (raw === false || raw === 0 || raw === '0' || raw === 'false') return false;
+  return null;
+}
+/** Bounded catalogue text; objects/arrays are not names. */
+function catalogueText(raw: unknown, max = 200): string | null {
+  if (typeof raw !== 'string') return null;
+  const v = raw.trim();
+  return v.length > 0 && v.length <= max ? v : null;
+}
 
 /**
  * Resolve the base→booking FX rate for pricing a booking (creation,
@@ -715,6 +743,13 @@ pmsRouter.get('/rooms/:id/image/:index', requireAuth, requirePermission('rooms.v
   // uploads dir (e.g. `rooms/102-1.jpg`) keep resolving locally, and
   // in Supabase mode are looked up as keys in the room-photos bucket.
   const entry = paths[index];
+  // QA 2026-12-27: never serve another bucket's object (ID scans,
+  // backups) through the room-photo route, however it was planted.
+  const entryKey = parseStoredKey(entry);
+  if (entryKey && entryKey.bucket !== STORAGE_BUCKETS.roomPhotos) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'Room photo not found' });
+    return;
+  }
   let imageBytes: Buffer | null = null;
   try {
     if (parseStoredKey(entry)) {
@@ -964,6 +999,12 @@ pmsRouter.post('/rooms/types', requireAuth, requirePermission('rooms.manage'), a
     res.status(400).json({ error: 'VALIDATION_ERROR', message: 'السعر الأساسي يجب أن يكون رقمًا عاديًا صفرًا أو أكبر وبالقرش بالضبط' });
     return;
   }
+  const maxAdultsN = capacityOrNull(maxAdults, 100);
+  const maxChildrenN = capacityOrNull(maxChildren, 100);
+  if (maxAdultsN === -1 || maxChildrenN === -1) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'سعة الغرفة لازم تكون أعدادًا صحيحة معقولة (بالغين وأطفال) — راجع الأرقام' });
+    return;
+  }
   const typeCode = String(code || `RT${Date.now() % 100000}`).trim();
   const r = await db
     .prepare(
@@ -976,8 +1017,8 @@ pmsRouter.post('/rooms/types', requireAuth, requirePermission('rooms.manage'), a
       nameAr,
       nameEn,
       baseRateN,
-      Number(maxAdults || 2),
-      Number(maxChildren || 1),
+      maxAdultsN ?? 2,
+      maxChildrenN ?? 1,
       JSON.stringify(Array.isArray(amenities) ? amenities : []),
       descriptionAr || '',
       descriptionEn || ''
@@ -1048,7 +1089,11 @@ pmsRouter.patch('/rooms/buildings/:id', requireAuth, requirePermission('rooms.ma
   const vals: Array<string | number | boolean> = [];
   if (nameAr !== undefined) { sets.push('name_ar = ?'); vals.push(nameAr); }
   if (nameEn !== undefined) { sets.push('name_en = ?'); vals.push(nameEn); }
-  if (isActive !== undefined) { sets.push('is_active = ?'); vals.push(isActive ? true : false); }
+  if (isActive !== undefined) {
+    const sw = strictSwitch(isActive);
+    if (sw === null) { res.status(400).json({ error: 'VALIDATION_ERROR', message: 'حالة التفعيل غير صحيحة' }); return; }
+    sets.push('is_active = ?'); vals.push(sw);
+  }
   if (sets.length > 0) await db.prepare(`UPDATE buildings SET ${sets.join(', ')} WHERE id = ?`).run(...vals, id);
   await roomAudit(db, pid, req.user!, 'BUILDING_UPDATED', 'BUILDING', id, old.name_ar, `تم تعديل المبنى: ${old.name_ar} إلى ${nameAr ?? old.name_ar}`, { name_ar: old.name_ar }, { name_ar: nameAr ?? old.name_ar });
   res.json({ ok: true });
@@ -1103,18 +1148,26 @@ pmsRouter.patch('/rooms/types/:id', requireAuth, requirePermission('rooms.manage
     | { name_ar: string; base_rate: number }
     | undefined;
   if (!old) { res.status(404).json({ error: 'NOT_FOUND', message: 'نوع الغرفة غير موجود' }); return; }
-  const baseRateN = baseRate === undefined ? undefined : parseStrictMoney(baseRate, { allowZero: true });
+  const baseRateN = baseRate === undefined ? undefined : parseStrictMoney(baseRate, { allowZero: true, max: 1_000_000 });
   if (baseRateN === null) {
     res.status(400).json({ error: 'VALIDATION_ERROR', message: 'السعر الأساسي يجب أن يكون رقمًا عاديًا صفرًا أو أكبر وبالقرش بالضبط' });
     return;
   }
+  const nameArN = nameAr === undefined ? undefined : catalogueText(nameAr);
+  const nameEnN = nameEn === undefined ? undefined : catalogueText(nameEn);
+  const maxAdultsN = maxAdults === undefined ? undefined : parseStrictInteger(maxAdults, { min: 0, max: 50 });
+  const maxChildrenN = maxChildren === undefined ? undefined : parseStrictInteger(maxChildren, { min: 0, max: 50 });
+  if (nameArN === null || nameEnN === null || maxAdultsN === null || maxChildrenN === null) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'اسم نوع الغرفة والسعة يجب أن تكون قيمًا صحيحة — راجعها وحاول تاني' });
+    return;
+  }
   const sets: string[] = [];
   const vals: Array<string | number> = [];
-  if (nameAr !== undefined) { sets.push('name_ar = ?'); vals.push(nameAr); }
-  if (nameEn !== undefined) { sets.push('name_en = ?'); vals.push(nameEn); }
+  if (nameArN !== undefined) { sets.push('name_ar = ?'); vals.push(nameArN); }
+  if (nameEnN !== undefined) { sets.push('name_en = ?'); vals.push(nameEnN); }
   if (baseRateN !== undefined) { sets.push('base_rate = ?'); vals.push(baseRateN); }
-  if (maxAdults !== undefined) { sets.push('max_adults = ?'); vals.push(Number(maxAdults)); }
-  if (maxChildren !== undefined) { sets.push('max_children = ?'); vals.push(Number(maxChildren)); }
+  if (maxAdultsN !== undefined) { sets.push('max_adults = ?'); vals.push(maxAdultsN); }
+  if (maxChildrenN !== undefined) { sets.push('max_children = ?'); vals.push(maxChildrenN); }
   if (amenities !== undefined) { sets.push('amenities_json = ?'); vals.push(JSON.stringify(Array.isArray(amenities) ? amenities : [])); }
   if (descriptionAr !== undefined) { sets.push('description_ar = ?'); vals.push(descriptionAr); }
   if (descriptionEn !== undefined) { sets.push('description_en = ?'); vals.push(descriptionEn); }
@@ -1190,7 +1243,11 @@ pmsRouter.patch('/rooms/:id', requireAuth, requirePermission('rooms.manage'), as
   }
   if (notes !== undefined) { sets.push('notes = ?'); vals.push(notes); }
   if (status !== undefined) { sets.push('status = ?'); vals.push(status); }
-  if (isActive !== undefined) { sets.push('is_active = ?'); vals.push(isActive ? true : false); }
+  if (isActive !== undefined) {
+    const sw = strictSwitch(isActive);
+    if (sw === null) { res.status(400).json({ error: 'VALIDATION_ERROR', message: 'حالة التفعيل غير صحيحة' }); return; }
+    sets.push('is_active = ?'); vals.push(sw);
+  }
   if (sets.length === 0) { res.json({ ok: true }); return; }
   try {
     await db.prepare(`UPDATE rooms SET ${sets.join(', ')} WHERE id = ?`).run(...vals, id);
@@ -1256,8 +1313,8 @@ pmsRouter.post('/rooms/rate-plans', requireAuth, requirePermission('rooms.manage
     return;
   }
   const multiplierN = multiplier === undefined || multiplier === null || multiplier === '' ? 1.0 : parseStrictRate(multiplier);
-  if (multiplierN === null) {
-    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'معامل السعر يجب أن يكون رقمًا عاديًا أكبر من صفر' });
+  if (multiplierN === null || multiplierN > 10) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'معامل السعر يجب أن يكون رقمًا عاديًا أكبر من صفر ولا يتجاوز ١٠ أضعاف السعر الأساسي' });
     return;
   }
   const fixedRateN = fixedRate === undefined || fixedRate === null || fixedRate === '' ? null : parseStrictMoney(fixedRate, { allowZero: true });
@@ -1312,7 +1369,7 @@ pmsRouter.patch('/rooms/rate-plans/:id', requireAuth, requirePermission('rooms.m
   if (corporateAccountId !== undefined) { sets.push('corporate_account_id = ?'); vals.push(corporateAccountId ? Number(corporateAccountId) : null); }
   if (multiplier !== undefined) {
     const m = parseStrictRate(multiplier);
-    if (m === null) { res.status(400).json({ error: 'VALIDATION_ERROR', message: 'معامل السعر يجب أن يكون رقمًا عاديًا أكبر من صفر' }); return; }
+    if (m === null || m > 10) { res.status(400).json({ error: 'VALIDATION_ERROR', message: 'معامل السعر يجب أن يكون رقمًا عاديًا أكبر من صفر ولا يتجاوز ١٠ أضعاف السعر الأساسي' }); return; }
     sets.push('multiplier = ?'); vals.push(m);
   }
   if (fixedRate !== undefined) {
@@ -1322,7 +1379,11 @@ pmsRouter.patch('/rooms/rate-plans/:id', requireAuth, requirePermission('rooms.m
   }
   if (startDate !== undefined) { sets.push('start_date = ?'); vals.push(startDate || null); }
   if (endDate !== undefined) { sets.push('end_date = ?'); vals.push(endDate || null); }
-  if (isActive !== undefined) { sets.push('is_active = ?'); vals.push(isActive ? true : false); }
+  if (isActive !== undefined) {
+    const sw = strictSwitch(isActive);
+    if (sw === null) { res.status(400).json({ error: 'VALIDATION_ERROR', message: 'حالة التفعيل غير صحيحة' }); return; }
+    sets.push('is_active = ?'); vals.push(sw);
+  }
   if (sets.length > 0) await db.prepare(`UPDATE rate_plans SET ${sets.join(', ')} WHERE id = ?`).run(...vals, id);
   await roomAudit(db, pid, req.user!, 'RATE_PLAN_UPDATED', 'RATE_PLAN', id, old.name_ar, `تم تعديل خطة السعر: ${old.name_ar} (يطبَّق على الحجوزات الجديدة فقط)`);
   res.json({ ok: true });
@@ -1375,6 +1436,12 @@ pmsRouter.post('/rooms/suites', requireAuth, requirePermission('rooms.manage'), 
     res.status(400).json({ error: 'VALIDATION_ERROR', message: 'سعر السويت الكامل يجب أن يكون رقمًا عاديًا أكبر من صفر وبالقرش بالضبط' });
     return;
   }
+  const suiteAdultsN = capacityOrNull(maxAdults, 500);
+  const suiteChildrenN = capacityOrNull(maxChildren, 500);
+  if (suiteAdultsN === -1 || suiteChildrenN === -1) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'سعة السويت لازم تكون أعدادًا صحيحة معقولة (بالغين وأطفال) — راجع الأرقام' });
+    return;
+  }
   const rooms: number[] = Array.isArray(roomIds) ? roomIds.map(Number).filter(Boolean) : [];
   if (rooms.length < 2) {
     res.status(400).json({ error: 'VALIDATION_ERROR', message: 'السويت يجب أن يضم غرفتين على الأقل' });
@@ -1399,7 +1466,7 @@ pmsRouter.post('/rooms/suites', requireAuth, requirePermission('rooms.manage'), 
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(pid, codeVal, nameAr, nameEn, buildingId ? Number(buildingId) : null, floorId ? Number(floorId) : null,
-        wholeRateN, Number(maxAdults || 0), Number(maxChildren || 0), descriptionAr || '', descriptionEn || '');
+        wholeRateN, suiteAdultsN ?? 0, suiteChildrenN ?? 0, descriptionAr || '', descriptionEn || '');
     const id = Number(r.lastInsertRowid);
     for (const [idx, roomId] of rooms.entries()) {
       await db.prepare('INSERT INTO suite_rooms (property_id, suite_id, room_id, sort_order) VALUES (?, ?, ?, ?)')
@@ -1433,11 +1500,20 @@ pmsRouter.patch('/rooms/suites/:id', requireAuth, requirePermission('rooms.manag
   if (buildingId !== undefined) { sets.push('building_id = ?'); vals.push(buildingId ? Number(buildingId) : null); }
   if (floorId !== undefined) { sets.push('floor_id = ?'); vals.push(floorId ? Number(floorId) : null); }
   if (wholeRateN !== undefined) { sets.push('whole_rate = ?'); vals.push(wholeRateN); }
-  if (maxAdults !== undefined) { sets.push('max_adults = ?'); vals.push(Number(maxAdults)); }
-  if (maxChildren !== undefined) { sets.push('max_children = ?'); vals.push(Number(maxChildren)); }
+  if (maxAdults !== undefined || maxChildren !== undefined) {
+    const a = capacityOrNull(maxAdults, 500);
+    const c = capacityOrNull(maxChildren, 500);
+    if (a === -1 || c === -1) { res.status(400).json({ error: 'VALIDATION_ERROR', message: 'سعة السويت لازم تكون أعدادًا صحيحة معقولة (بالغين وأطفال) — راجع الأرقام' }); return; }
+    if (maxAdults !== undefined && a !== null) { sets.push('max_adults = ?'); vals.push(a); }
+    if (maxChildren !== undefined && c !== null) { sets.push('max_children = ?'); vals.push(c); }
+  }
   if (descriptionAr !== undefined) { sets.push('description_ar = ?'); vals.push(descriptionAr); }
   if (descriptionEn !== undefined) { sets.push('description_en = ?'); vals.push(descriptionEn); }
-  if (isActive !== undefined) { sets.push('is_active = ?'); vals.push(isActive ? true : false); }
+  if (isActive !== undefined) {
+    const sw = strictSwitch(isActive);
+    if (sw === null) { res.status(400).json({ error: 'VALIDATION_ERROR', message: 'حالة التفعيل غير صحيحة' }); return; }
+    sets.push('is_active = ?'); vals.push(sw);
+  }
   if (sets.length > 0) await db.prepare(`UPDATE suites SET ${sets.join(', ')} WHERE id = ?`).run(...vals, id);
   if (wholeRateN !== undefined && wholeRateN !== old.whole_rate) {
     await roomAudit(db, pid, req.user!, 'SUITE_PRICE_UPDATED', 'SUITE', id, old.name_ar,
@@ -1595,62 +1671,58 @@ pmsRouter.get('/guests', requireAuth, requirePermission('guests.view'), async (r
   }
   const baseWhere = `g.property_id = ? AND g.merged_into_guest_id IS NULL${searchSql}`;
 
-  // Chip counts over the search-matched set, before the other
-  // filters. Doc/resident flags computed once per row in the inner
-  // select (the CASEs used to re-run the EXISTS probes 3x per guest).
-  const countsRow = await db
+  // QA 2026-12-27 (perf): ONE pass over the search-matched set.
+  // Before: the counts query and the page-ids query each re-ran the
+  // full Arabic-normalisation replace() chain over every guest
+  // (403ms p50 at 6k guests for a name search), and the counts query
+  // ran resident/doc EXISTS probes per guest (73ms even unfiltered).
+  // Now resident/doc flags come from two derived sets joined once,
+  // and counts + filter + page slice are computed in JS over the
+  // matched id/flag rows (small: id + 4 flags). Definitions are the
+  // exact same predicates as GUEST_RESIDENT_EXPR/GUEST_DOC_STATUS_EXPR.
+  const matched = await db
     .prepare(
-      `SELECT COUNT(*) AS all_count,
-         COALESCE(SUM(is_vip), 0) AS vip,
-         COALESCE(SUM(is_black), 0) AS blacklist,
-         COALESCE(SUM(is_res), 0) AS resident,
-         COALESCE(SUM(CASE WHEN ds = 'HAS_DOC' THEN 1 ELSE 0 END), 0) AS has_doc,
-         COALESCE(SUM(CASE WHEN ds = 'NEEDS_REVIEW' THEN 1 ELSE 0 END), 0) AS needs_review,
-         COALESCE(SUM(CASE WHEN ds = 'NO_DOC' THEN 1 ELSE 0 END), 0) AS no_doc
-       FROM (
-         SELECT
-           (CASE WHEN UPPER(COALESCE(g.vip_level, 'STANDARD')) NOT IN ('', 'STANDARD') THEN 1 ELSE 0 END) AS is_vip,
-           (CASE WHEN g.is_blacklisted = true THEN 1 ELSE 0 END) AS is_black,
-           (CASE WHEN ${GUEST_RESIDENT_EXPR} THEN 1 ELSE 0 END) AS is_res,
-           ${GUEST_DOC_STATUS_EXPR} AS ds
-         FROM guests g WHERE ${baseWhere}
-       ) counted`
+      `SELECT g.id AS id,
+         (CASE WHEN UPPER(COALESCE(g.vip_level, 'STANDARD')) NOT IN ('', 'STANDARD') THEN 1 ELSE 0 END) AS is_vip,
+         (CASE WHEN g.is_blacklisted = true THEN 1 ELSE 0 END) AS is_black,
+         (CASE WHEN res.guest_id IS NOT NULL THEN 1 ELSE 0 END) AS is_res,
+         (CASE WHEN COALESCE(doc.lvl, 0) = 2 THEN 'NEEDS_REVIEW'
+               WHEN COALESCE(doc.lvl, 0) = 1 THEN 'HAS_DOC' ELSE 'NO_DOC' END) AS ds
+       FROM guests g
+       LEFT JOIN (
+         SELECT DISTINCT sg.guest_id AS guest_id FROM stay_guests sg
+         JOIN stays s ON s.id = sg.stay_id
+         WHERE s.property_id = ? AND s.status IN ('CHECKED_IN', 'IN_HOUSE')
+       ) res ON res.guest_id = g.id
+       LEFT JOIN (
+         SELECT guest_id,
+           MAX(CASE WHEN status = 'PENDING_REVIEW' THEN 2
+                    WHEN status = 'APPROVED' THEN 1 ELSE 0 END) AS lvl
+         FROM ocr_documents WHERE property_id = ? GROUP BY guest_id
+       ) doc ON doc.guest_id = g.id
+       WHERE ${baseWhere}
+       ORDER BY g.id DESC`
     )
-    .get(pid, ...searchParams) as Record<string, number>;
-  const counts = {
-    all: Number(countsRow.all_count || 0),
-    vip: Number(countsRow.vip || 0),
-    blacklist: Number(countsRow.blacklist || 0),
-    resident: Number(countsRow.resident || 0),
-    hasDoc: Number(countsRow.has_doc || 0),
-    noDoc: Number(countsRow.no_doc || 0),
-    needsReview: Number(countsRow.needs_review || 0)
-  };
-
-  const filterSql: string[] = [];
-  const filterParams: string[] = [];
-  if (filters.docStatus !== 'ALL') {
-    filterSql.push(`${GUEST_DOC_STATUS_EXPR} = ?`);
-    filterParams.push(filters.docStatus);
+    .all(pid, pid, pid, ...searchParams) as Array<{ id: number; is_vip: number; is_black: number; is_res: number; ds: string }>;
+  const counts = { all: matched.length, vip: 0, blacklist: 0, resident: 0, hasDoc: 0, noDoc: 0, needsReview: 0 };
+  for (const r of matched) {
+    counts.vip += Number(r.is_vip || 0);
+    counts.blacklist += Number(r.is_black || 0);
+    counts.resident += Number(r.is_res || 0);
+    if (r.ds === 'HAS_DOC') counts.hasDoc++;
+    else if (r.ds === 'NEEDS_REVIEW') counts.needsReview++;
+    else counts.noDoc++;
   }
-  if (filters.vipOnly) filterSql.push(`UPPER(COALESCE(g.vip_level, 'STANDARD')) NOT IN ('', 'STANDARD')`);
-  if (filters.blacklistOnly) filterSql.push(`g.is_blacklisted = true`);
-  if (filters.residentOnly) filterSql.push(GUEST_RESIDENT_EXPR);
-  const filteredWhere = baseWhere + (filterSql.length ? ` AND ${filterSql.join(' AND ')}` : '');
-
-  const total = filterSql.length === 0
-    ? counts.all
-    : Number(((await db
-        .prepare(`SELECT COUNT(*) AS c FROM guests g WHERE ${filteredWhere}`)
-        .get(pid, ...searchParams, ...filterParams)) as { c: number }).c || 0);
+  const filtered = matched.filter((r) =>
+    (filters.docStatus === 'ALL' || r.ds === filters.docStatus) &&
+    (!filters.vipOnly || Number(r.is_vip) === 1) &&
+    (!filters.blacklistOnly || Number(r.is_black) === 1) &&
+    (!filters.residentOnly || Number(r.is_res) === 1));
+  const total = filtered.length;
   const perPage = Math.min(100, Math.max(1, Math.floor(Number(req.query.perPage ?? req.query.limit ?? 25)) || 25));
   const totalPages = Math.max(1, Math.ceil(total / perPage));
   const page = Math.min(totalPages, Math.max(1, Math.floor(Number(req.query.page ?? 1)) || 1));
-
-  const pageIdRows = await db
-    .prepare(`SELECT g.id FROM guests g WHERE ${filteredWhere} ORDER BY g.id DESC LIMIT ? OFFSET ?`)
-    .all(pid, ...searchParams, ...filterParams, perPage, (page - 1) * perPage) as Array<{ id: number }>;
-  const pageIds = pageIdRows.map((r) => Number(r.id));
+  const pageIds = filtered.slice((page - 1) * perPage, page * perPage).map((r) => Number(r.id));
 
   let guests: Array<Record<string, unknown>> = [];
   if (pageIds.length > 0) {
@@ -1918,7 +1990,7 @@ pmsRouter.post('/guests', requireAuth, requirePermission('guests.manage'), async
   }
   const dob = guestDateOrThrow(b.dateOfBirth, 'تاريخ الميلاد');
   if (dob) {
-    const todayIso = new Date().toISOString().slice(0, 10);
+    const todayIso = formatDateISO(); // Cairo hotel date (QA 2026-12-27)
     const minDob = `${Number(todayIso.slice(0, 4)) - 120}${todayIso.slice(4)}`;
     if (dob > todayIso || dob < minDob) {
       res.status(400).json({ error: 'INVALID_DATE', message: 'تاريخ الميلاد غير منطقي — راجع السنة على البطاقة' });
@@ -2003,7 +2075,16 @@ pmsRouter.post('/guests/:id/notes', requireAuth, requirePermission('guests.manag
   const db = getDb();
   const gid = Number(req.params.id);
   const { noteType, title, details } = req.body || {};
-  if (String(title || '').length > 200 || String(details || '').length > 2000) {
+  if ((title !== undefined && typeof title !== 'string') || (details !== undefined && typeof details !== 'string')) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'الملاحظة لازم تكون نصًا — راجع اللي كتبته' });
+    return;
+  }
+  // Bidi/zero-width stripped at write time (QA 2026-12-27): notes are
+  // echoed in guest lists and assistant answers, where spoofing
+  // characters could disguise text. The words themselves are kept.
+  const cleanTitle = stripInvisibleControls(String(title || '')).trim();
+  const cleanDetails = stripInvisibleControls(String(details || '')).trim();
+  if (cleanTitle.length > 200 || cleanDetails.length > 2000) {
     res.status(400).json({ error: 'VALIDATION_ERROR', message: 'الملاحظة طويلة جدًا — اختصرها وحاول تاني' });
     return;
   }
@@ -2014,7 +2095,7 @@ pmsRouter.post('/guests/:id/notes', requireAuth, requirePermission('guests.manag
   }
   const r = await db
     .prepare('INSERT INTO guest_notes (property_id, guest_id, note_type, title, details, created_by) VALUES (?, ?, ?, ?, ?, ?)')
-    .run(req.user!.propertyId, gid, String(noteType || 'NOTE').slice(0, 50), title || 'ملاحظة', details || '', req.user!.id);
+    .run(req.user!.propertyId, gid, String(noteType || 'NOTE').slice(0, 50), cleanTitle || 'ملاحظة', cleanDetails, req.user!.id);
   res.status(201).json({ id: Number(r.lastInsertRowid) });
 });
 
@@ -2249,7 +2330,11 @@ pmsRouter.get('/ocr/image/:id', requireAuth, requirePermission('ocr.view_pii'), 
   // no public/signed URLs for guest ID documents.
   let storedObj;
   try {
-    storedObj = await getStoredObject(doc.image_path);
+    // QA 2026-12-27: an OCR row planted with another bucket's key
+    // (e.g. a backup) is not a guest document — refuse to serve it.
+    storedObj = storedValueBelongsToBucket(doc.image_path, STORAGE_BUCKETS.ocrDocuments)
+      ? await getStoredObject(doc.image_path)
+      : null;
   } catch (err) {
     if (err instanceof StorageError) {
       res.status(err.status).json({ error: err.code, message: err.message });
@@ -2669,7 +2754,9 @@ pmsRouter.post('/ocr/documents/:id/focus-field', requireAuth, requirePermission(
   if (focusField === 'husbandName' ? template !== 'EGY_ID_BACK' : template !== 'EGY_ID_FRONT') {
     return res.status(400).json({ error: 'FOCUS_NOT_SUPPORTED', message: `field ${focusField} is not supported for template ${template || 'unknown'}` });
   }
-  const storedObj = await getStoredObject(row.image_path).catch((err) => {
+  const storedObj = await (storedValueBelongsToBucket(row.image_path, STORAGE_BUCKETS.ocrDocuments)
+    ? getStoredObject(row.image_path)
+    : Promise.resolve(null)).catch((err) => {
     if (err instanceof StorageError) return null;
     throw err;
   });
@@ -3060,10 +3147,11 @@ pmsRouter.delete('/ocr/documents/:id', requireAuth, requirePermission('ocr.appro
     res.status(404).json({ error: 'NOT_FOUND', message: 'OCR document not found' });
     return;
   }
-  if (doc.image_path) {
+  if (doc.image_path && storedValueBelongsToBucket(doc.image_path, STORAGE_BUCKETS.ocrDocuments)) {
     // Durable storage (Vercel batch 2): deletes the bucket object for
     // key-form paths, the local file for legacy paths. Best effort:
-    // the row delete below still runs.
+    // the row delete below still runs. QA 2026-12-27: a planted
+    // foreign-bucket key (backup/room photo) is never deleted here.
     await deleteStoredObject(doc.image_path);
   }
   await db.prepare('DELETE FROM ocr_documents WHERE id = ?').run(docId);
@@ -5199,13 +5287,26 @@ pmsRouter.patch('/reservations/stays/:id', requireAuth, requirePermission('reser
   // Price the edit in the booking's currency (live rate, resolved before
   // the transaction — see resolveBookingFxRate).
   const stayRow = await db
-    .prepare('SELECT b.currency, s.check_in_date FROM stays s JOIN bookings b ON b.id = s.booking_id WHERE s.id = ? AND s.property_id = ?')
-    .get(Number(req.params.id), req.user!.propertyId) as { currency: string; check_in_date: string } | undefined;
+    .prepare('SELECT b.currency, s.room_id, s.check_in_date, s.check_out_date FROM stays s JOIN bookings b ON b.id = s.booking_id WHERE s.id = ? AND s.property_id = ?')
+    .get(Number(req.params.id), req.user!.propertyId) as { currency: string; room_id: number; check_in_date: string; check_out_date: string } | undefined;
   // Night-audit lock (QA 2026-12-24): same rule as booking edit.
+  // QA 2026-12-27 exception: a checkout-only change (extend/shorten)
+  // whose added/removed nights all fall AFTER the locked day does
+  // not rewrite any closed night — the frozen per-night rates stand
+  // and the delta journal/folio charge dates today. Blocking it
+  // made a Dec 30–Jan 2 guest un-extendable after the Dec 31 close.
   {
     const lock = await latestClose(db, req.user!.propertyId);
     const newIn = typeof req.body?.checkInDate === 'string' ? req.body.checkInDate.slice(0, 10) : null;
-    if (lock && stayRow && (String(stayRow.check_in_date).slice(0, 10) <= lock.audit_date || (newIn !== null && newIn <= lock.audit_date))) {
+    const newOut = typeof req.body?.checkOutDate === 'string' ? req.body.checkOutDate.slice(0, 10) : null;
+    const checkoutOnlyAfterLock = Boolean(
+      lock && stayRow && newOut &&
+      (newIn === null || newIn === String(stayRow.check_in_date).slice(0, 10)) &&
+      (!req.body?.roomId || Number(req.body.roomId) === stayRow.room_id) &&
+      String(stayRow.check_out_date).slice(0, 10) > lock.audit_date &&
+      newOut > lock.audit_date
+    );
+    if (lock && stayRow && !checkoutOnlyAfterLock && (String(stayRow.check_in_date).slice(0, 10) <= lock.audit_date || (newIn !== null && newIn <= lock.audit_date))) {
       res.status(409).json({
         error: 'DAY_CLOSED',
         message: `يوم ${lock.audit_date} مقفول (إقفال ليلي) — لا يمكن تعديل تواريخ إقامة لها ليالٍ في يوم مقفول. التصحيح بعكس العملية أو إعادة فتح المدير لليوم بسبب موثّق`
@@ -6153,7 +6254,7 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
 pmsRouter.get('/frontdesk/recent-activities', requireAuth, requirePermission('frontdesk.operate', 'reservations.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const limit = Math.min(30, Math.max(1, Number(req.query.limit || 15)));
+  const limit = clampPaginationInt(req.query.limit, 15, 1, 30);
   const rows = await db
     .prepare(
       `SELECT id, username, action, message_ar, entity_label, entity_type, entity_id, created_at

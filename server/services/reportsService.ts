@@ -10,9 +10,13 @@
  * - Room revenue / occupancy / ADR / RevPAR come from `stays` + `rooms`
  *   with the same overlap rule the existing /reports/summary uses
  *   (check_in_date <= end AND check_out_date >= start, statuses
- *   CONFIRMED / CHECKED_IN / CHECKED_OUT). A stay's full
- *   total_room_amount is attributed to every range it overlaps, so the
- *   per-room revenue table sums exactly to total room revenue.
+ *   CONFIRMED / CHECKED_IN / CHECKED_OUT). QA 2026-12-27: a stay's
+ *   revenue is prorated by the nights inside the range (cumulative
+ *   piastre rounding, so adjacent ranges sum to the stay total
+ *   exactly) — before, the FULL total was attributed to every range
+ *   it overlapped, so a Dec 30–Jan 2 stay counted 3,000 in December
+ *   AND 3,000 in January. The per-room table still sums exactly to
+ *   total room revenue.
  * - Expenses come from the `expenses` table (APPROVED only in the tab,
  *   with a pending counter), grouped by section / category / currency —
  *   currencies are never mixed 1:1.
@@ -24,6 +28,7 @@
  * No migration, no package.json change, no money movement.
  */
 import { roundMoney } from '../utils/crypto.ts';
+import { csvCellSafe } from '../utils/spreadsheet.ts';
 import { cairoDateString, cairoDayWindowUtc, cairoToday } from './hrService.ts';
 import { propertyTimezone } from './collectionService.ts';
 import type { Db } from '../db/database.ts';
@@ -87,26 +92,31 @@ export function parseReportRange(query: Record<string, unknown>): ReportRange {
 
   if (startRaw || endRaw) {
     if (!isValidDate(startRaw) || !isValidDate(endRaw)) {
-      throw new ReportRangeError('INVALID_RANGE: startDate and endDate must be YYYY-MM-DD');
+      throw new ReportRangeError('تاريخا بداية التقرير ونهايته لازم يكونا يومين حقيقيين بصيغة YYYY-MM-DD (ولا يوجد 29 فبراير إلا في السنة الكبيسة)');
+    }
+    if (Number(startRaw.slice(0, 4)) < 2000 || Number(endRaw.slice(0, 4)) > 2100) {
+      throw new ReportRangeError('سنة التقرير يجب أن تكون بين 2000 و 2100');
     }
     if (startRaw > endRaw) {
-      throw new ReportRangeError('INVALID_RANGE: startDate must not be after endDate');
+      throw new ReportRangeError('تاريخ بداية التقرير بعد تاريخ نهايته — راجع التواريخ');
     }
     const days = daysBetween(startRaw, endRaw);
     if (days > 366) {
-      throw new ReportRangeError('INVALID_RANGE: range must not exceed 366 days');
+      throw new ReportRangeError('مدى التقرير لا يتجاوز سنة واحدة (366 يومًا) — قسّمه على فترتين');
     }
     return { preset: 'custom', startDate: startRaw, endDate: endRaw, days };
   }
 
   if (!(REPORT_PRESETS as string[]).includes(rawPreset) || rawPreset === 'custom') {
-    throw new ReportRangeError(`INVALID_PRESET: preset must be one of 7d, 30d, 90d, 365d, custom`);
+    throw new ReportRangeError('فترة التقرير الجاهزة يجب أن تكون: 7 أو 30 أو 90 أو 365 يومًا، أو فترة مخصصة بتاريخين');
   }
   const days = PRESET_DAYS[rawPreset as Exclude<ReportPreset, 'custom'>];
   return { preset: rawPreset as ReportPreset, startDate: addDays(today, -(days - 1)), endDate: today, days };
 }
 
 interface StayOverlapRow {
+  /** Revenue of the nights inside the range only (prorated, piastre-exact). */
+  rangeRevenue: number;
   stay_id: number;
   room_id: number;
   room_number: string;
@@ -147,7 +157,17 @@ async function overlappingStays(
   return rows.map((r) => {
     const from = r.check_in_date > startDate ? r.check_in_date : startDate;
     const to = r.check_out_date < endPlus1 ? r.check_out_date : endPlus1;
-    return { ...r, nights: daysBetween(from, to) - 1 };
+    const nights = Math.max(0, daysBetween(from, to) - 1);
+    // Prorate total_room_amount over the stay's nights with
+    // cumulative rounding: revenue for nights [a, a+nights) =
+    // round(total*(a+nights)/N) - round(total*a/N), so a partition
+    // of the stay across Dec/Jan sums to the total to the piastre.
+    const totalNights = Math.max(1, daysBetween(r.check_in_date, r.check_out_date) - 1);
+    const nightsBefore = Math.max(0, daysBetween(r.check_in_date, from) - 1);
+    const totalMinor = Math.round(Number(r.total_room_amount || 0) * 100);
+    const cum = (k: number) => Math.round((totalMinor * k) / totalNights);
+    const rangeRevenue = (cum(nightsBefore + nights) - cum(nightsBefore)) / 100;
+    return { ...r, nights, rangeRevenue };
   });
 }
 
@@ -259,7 +279,7 @@ export async function getReportsData(
 
   const stays = await overlappingStays(db, pid, startDate, endDate);
   const roomNights = stays.reduce((s, x) => s + Math.max(0, x.nights), 0);
-  const totalRoomRevenue = roundMoney(stays.reduce((s, x) => s + Number(x.total_room_amount || 0), 0));
+  const totalRoomRevenue = roundMoney(stays.reduce((s, x) => s + x.rangeRevenue, 0));
   const roomNightsAvailable = totalRooms * days;
   const occupancyPct =
     roomNightsAvailable > 0 ? roundMoney((roomNights / roomNightsAvailable) * 100) : 0;
@@ -278,7 +298,7 @@ export async function getReportsData(
       adr: 0
     };
     cur.nights += Math.max(0, s.nights);
-    cur.revenue = roundMoney(cur.revenue + Number(s.total_room_amount || 0));
+    cur.revenue = roundMoney(cur.revenue + s.rangeRevenue);
     byRoom.set(s.room_id, cur);
   }
   const revenueByRoom = [...byRoom.values()]
@@ -286,18 +306,22 @@ export async function getReportsData(
     .sort((a, b) => b.revenue - a.revenue || a.roomNumber.localeCompare(b.roomNumber));
 
   // --- Room-type performance ---
-  const typeIds = await db
-    .prepare('SELECT id, name_ar FROM room_types WHERE property_id = ?')
-    .all(pid) as Array<{ id: number; name_ar: string }>;
-  const roomsPerType = await db
-    .prepare('SELECT room_type_id, COUNT(*) AS cnt FROM rooms WHERE property_id = ? AND is_active = true GROUP BY room_type_id')
-    .all(pid) as Array<{ room_type_id: number; cnt: number }>;
+  // QA 2026-12-27 (perf): independent reads in parallel (Postgres round-trips).
+  const [typeIds, roomsPerType] = await Promise.all([
+    db
+      .prepare('SELECT id, name_ar FROM room_types WHERE property_id = ?')
+      .all(pid) as Promise<Array<{ id: number; name_ar: string }>>,
+    db
+      .prepare('SELECT room_type_id, COUNT(*) AS cnt FROM rooms WHERE property_id = ? AND is_active = true GROUP BY room_type_id')
+      .all(pid) as Promise<Array<{ room_type_id: number; cnt: number }>>
+  ]);
+
   const roomsByType = new Map(roomsPerType.map((r) => [r.room_type_id, r.cnt]));
   const perfByType = new Map<number, { nights: number; revenue: number }>();
   for (const s of stays) {
     const cur = perfByType.get(s.room_type_id) || { nights: 0, revenue: 0 };
     cur.nights += Math.max(0, s.nights);
-    cur.revenue = roundMoney(cur.revenue + Number(s.total_room_amount || 0));
+    cur.revenue = roundMoney(cur.revenue + s.rangeRevenue);
     perfByType.set(s.room_type_id, cur);
   }
   const roomPerformance: RoomTypePerformanceRow[] = typeIds.map((t) => {
@@ -317,22 +341,49 @@ export async function getReportsData(
   });
 
   // --- Daily occupancy series (from the same stays list — one source) ---
+  // QA 2026-12-27 (perf): difference-array sweep instead of
+  // days x stays filtering (365 x 9k = 3.3M comparisons at a year).
+  // A stay occupies date d iff check_in <= d < check_out; clamp to
+  // the range and add +1/-1 at the edges. Identical counts.
+  const occDiff = new Array<number>(days + 1).fill(0);
+  const endPlus1Occ = addDays(endDate, 1);
+  // Date -> day-index cache: stay dates repeat heavily, and
+  // daysBetween() builds two Date objects per call.
+  const dayIndex = new Map<string, number>();
+  const idxOf = (date: string): number => {
+    let v = dayIndex.get(date);
+    if (v === undefined) { v = daysBetween(startDate, date) - 1; dayIndex.set(date, v); }
+    return v;
+  };
+  for (const s of stays) {
+    const lo = s.check_in_date > startDate ? s.check_in_date : startDate;
+    const hi = s.check_out_date < endPlus1Occ ? s.check_out_date : endPlus1Occ;
+    if (lo < hi) {
+      occDiff[idxOf(lo)]++;
+      occDiff[idxOf(hi)]--;
+    }
+  }
   const occupancyDaily: ReportsData['occupancyDaily'] = [];
+  let occupiedRun = 0;
   for (let i = 0; i < days; i++) {
-    const date = addDays(startDate, i);
-    const occupied = stays.filter((s) => s.check_in_date <= date && s.check_out_date > date).length;
+    occupiedRun += occDiff[i];
     occupancyDaily.push({
-      date,
-      occupied,
+      date: addDays(startDate, i),
+      occupied: occupiedRun,
       totalRooms,
-      occupancyPct: totalRooms > 0 ? roundMoney((occupied / totalRooms) * 100) : 0
+      occupancyPct: totalRooms > 0 ? roundMoney((occupiedRun / totalRooms) * 100) : 0
     });
   }
 
   // --- Today strip (owner daily report) ---
-  const todayStays = await overlappingStays(db, pid, today, today);
+  // QA 2026-12-27 (perf): when today is inside the range, today's
+  // overlapping stays are a subset of the range stays already loaded
+  // (same status/date predicate) — no second stays query.
+  const todayStays = today >= startDate && today <= endDate
+    ? stays.filter((s) => s.check_in_date <= today && s.check_out_date >= today)
+    : await overlappingStays(db, pid, today, today);
   const todayRoomRevenue = roundMoney(
-    todayStays.reduce((s, x) => s + Number(x.total_room_amount || 0), 0)
+    todayStays.reduce((s, x) => s + x.rangeRevenue, 0)
   );
   const todayOccupied = todayStays.filter(
     (s) => s.check_in_date <= today && s.check_out_date > today
@@ -382,53 +433,55 @@ export async function getReportsData(
   );
 
   // --- Expenses (approved) by section / category / currency ---
-  const expensesByCategory = await db
-    .prepare(
-      `SELECT e.section AS section, COALESCE(ec.name_ar, '') AS category, e.currency AS currency,
-              COUNT(*) AS count, COALESCE(SUM(e.amount), 0) AS total
-       FROM expenses e LEFT JOIN expense_categories ec ON ec.id = e.category_id
-       WHERE e.property_id = ? AND e.status = 'APPROVED' AND e.expense_date >= ? AND e.expense_date <= ?
-       GROUP BY e.section, ec.name_ar, e.currency ORDER BY total DESC`
-    )
-    .all(pid, startDate, endDate) as ReportsData['expenses']['byCategory'];
-  const expensesBySection = await db
-    .prepare(
-      `SELECT section, currency, COUNT(*) AS count, COALESCE(SUM(amount), 0) AS total
-       FROM expenses WHERE property_id = ? AND status = 'APPROVED'
-         AND expense_date >= ? AND expense_date <= ?
-       GROUP BY section, currency ORDER BY total DESC`
-    )
-    .all(pid, startDate, endDate) as ReportsData['expenses']['bySection'];
-  const expensesPending = await db
-    .prepare(
-      `SELECT COUNT(*) AS count, COALESCE(SUM(amount), 0) AS total FROM expenses
-       WHERE property_id = ? AND status = 'PENDING_APPROVAL' AND expense_date >= ? AND expense_date <= ?`
-    )
-    .get(pid, startDate, endDate) as { count: number; total: number };
+  // QA 2026-12-27 (perf): independent reads in parallel (Postgres round-trips).
+  const [expensesByCategory, expensesBySection, expensesPending, paymentsByMethod, paymentsByStatus, paymentsPending] = await Promise.all([
+    db
+      .prepare(
+        `SELECT e.section AS section, COALESCE(ec.name_ar, '') AS category, e.currency AS currency,
+                COUNT(*) AS count, COALESCE(SUM(e.amount), 0) AS total
+         FROM expenses e LEFT JOIN expense_categories ec ON ec.id = e.category_id
+         WHERE e.property_id = ? AND e.status = 'APPROVED' AND e.expense_date >= ? AND e.expense_date <= ?
+         GROUP BY e.section, ec.name_ar, e.currency ORDER BY total DESC`
+      )
+      .all(pid, startDate, endDate) as Promise<ReportsData['expenses']['byCategory']>,
+    db
+      .prepare(
+        `SELECT section, currency, COUNT(*) AS count, COALESCE(SUM(amount), 0) AS total
+         FROM expenses WHERE property_id = ? AND status = 'APPROVED'
+           AND expense_date >= ? AND expense_date <= ?
+         GROUP BY section, currency ORDER BY total DESC`
+      )
+      .all(pid, startDate, endDate) as Promise<ReportsData['expenses']['bySection']>,
+    db
+      .prepare(
+        `SELECT COUNT(*) AS count, COALESCE(SUM(amount), 0) AS total FROM expenses
+         WHERE property_id = ? AND status = 'PENDING_APPROVAL' AND expense_date >= ? AND expense_date <= ?`
+      )
+      .get(pid, startDate, endDate) as Promise<{ count: number; total: number }>,
+    db
+      .prepare(
+        `SELECT payment_method AS paymentMethod, direction, currency,
+                COUNT(*) AS count, COALESCE(SUM(amount), 0) AS total
+         FROM payments WHERE property_id = ? AND status = 'APPROVED'
+           AND created_at >= ? AND created_at < ?
+         GROUP BY payment_method, direction, currency ORDER BY total DESC`
+      )
+      .all(pid, rangeWin.startSql, rangeWin.endSql) as Promise<ReportsData['payments']['byMethod']>,
+    db
+      .prepare(
+        `SELECT status, COUNT(*) AS count, COALESCE(SUM(amount), 0) AS total
+         FROM payments WHERE property_id = ? AND created_at >= ? AND created_at < ?
+         GROUP BY status ORDER BY total DESC`
+      )
+      .all(pid, rangeWin.startSql, rangeWin.endSql) as Promise<ReportsData['payments']['byStatus']>,
+    db
+      .prepare(
+        `SELECT COUNT(*) AS count, COALESCE(SUM(amount), 0) AS total FROM payments
+         WHERE property_id = ? AND status = 'PENDING_APPROVAL' AND created_at >= ? AND created_at < ?`
+      )
+      .get(pid, rangeWin.startSql, rangeWin.endSql) as Promise<{ count: number; total: number }>
+  ]);
 
-  // --- Payments (approved) by method / direction / currency ---
-  const paymentsByMethod = await db
-    .prepare(
-      `SELECT payment_method AS paymentMethod, direction, currency,
-              COUNT(*) AS count, COALESCE(SUM(amount), 0) AS total
-       FROM payments WHERE property_id = ? AND status = 'APPROVED'
-         AND created_at >= ? AND created_at < ?
-       GROUP BY payment_method, direction, currency ORDER BY total DESC`
-    )
-    .all(pid, rangeWin.startSql, rangeWin.endSql) as ReportsData['payments']['byMethod'];
-  const paymentsByStatus = await db
-    .prepare(
-      `SELECT status, COUNT(*) AS count, COALESCE(SUM(amount), 0) AS total
-       FROM payments WHERE property_id = ? AND created_at >= ? AND created_at < ?
-       GROUP BY status ORDER BY total DESC`
-    )
-    .all(pid, rangeWin.startSql, rangeWin.endSql) as ReportsData['payments']['byStatus'];
-  const paymentsPending = await db
-    .prepare(
-      `SELECT COUNT(*) AS count, COALESCE(SUM(amount), 0) AS total FROM payments
-       WHERE property_id = ? AND status = 'PENDING_APPROVAL' AND created_at >= ? AND created_at < ?`
-    )
-    .get(pid, rangeWin.startSql, rangeWin.endSql) as { count: number; total: number };
 
   // --- Cashbox transfers in range + live box balances ---
   const transferRows = await db
@@ -474,77 +527,85 @@ export async function getReportsData(
     .all(pid) as ReportsData['roomStatus']['byStatus'];
 
   // --- Staff: attendance counts + payroll-run aggregates (no per-employee pay) ---
-  const attendance = await db
-    .prepare(
-      `SELECT e.id AS employeeId, e.full_name AS fullName, e.department AS department,
-              COUNT(DISTINCT CASE WHEN ae.event_type = 'IN' THEN ae.event_date END) AS presentDays,
-              COUNT(CASE WHEN ae.event_type = 'IN' THEN 1 END) AS inEvents,
-              COUNT(DISTINCT CASE WHEN ae.event_type = 'IN' THEN ae.event_date END)
-                - COUNT(DISTINCT CASE WHEN ae.event_type = 'OUT' THEN ae.event_date END) AS missingCheckoutDays
-       FROM employees e
-       LEFT JOIN attendance_events ae
-         ON ae.employee_id = e.id AND ae.property_id = e.property_id
-         AND ae.event_date >= ? AND ae.event_date <= ?
-       WHERE e.property_id = ? AND e.is_active = true
-       GROUP BY e.id ORDER BY e.full_name`
-    )
-    .all(startDate, endDate, pid) as ReportsData['staff']['attendance'];
-  const payrollRuns = await db
-    .prepare(
-      `SELECT period_month AS periodMonth, voucher_number AS voucherNumber, status,
-              employee_count AS employeeCount, gross_total AS grossTotal, net_total AS netTotal
-       FROM payroll_runs WHERE property_id = ? AND period_month >= ? AND period_month <= ?
-       ORDER BY period_month DESC`
-    )
-    .all(pid, startDate.slice(0, 7), endDate.slice(0, 7)) as ReportsData['staff']['payrollRuns'];
-  const openAdvances = await db
-    .prepare(
-      `SELECT COUNT(*) AS count, COALESCE(SUM(remaining), 0) AS remainingTotal FROM employee_advances
-       WHERE property_id = ? AND status IN ('APPROVED','DISBURSED','RECOVERING')`
-    )
-    .get(pid) as { count: number; remainingTotal: number };
+  // QA 2026-12-27 (perf): independent reads in parallel (Postgres round-trips).
+  const [attendance, payrollRuns, openAdvances] = await Promise.all([
+    db
+      .prepare(
+        `SELECT e.id AS employeeId, e.full_name AS fullName, e.department AS department,
+                COUNT(DISTINCT CASE WHEN ae.event_type = 'IN' THEN ae.event_date END) AS presentDays,
+                COUNT(CASE WHEN ae.event_type = 'IN' THEN 1 END) AS inEvents,
+                COUNT(DISTINCT CASE WHEN ae.event_type = 'IN' THEN ae.event_date END)
+                  - COUNT(DISTINCT CASE WHEN ae.event_type = 'OUT' THEN ae.event_date END) AS missingCheckoutDays
+         FROM employees e
+         LEFT JOIN attendance_events ae
+           ON ae.employee_id = e.id AND ae.property_id = e.property_id
+           AND ae.event_date >= ? AND ae.event_date <= ?
+         WHERE e.property_id = ? AND e.is_active = true
+         GROUP BY e.id ORDER BY e.full_name`
+      )
+      .all(startDate, endDate, pid) as Promise<ReportsData['staff']['attendance']>,
+    db
+      .prepare(
+        `SELECT period_month AS periodMonth, voucher_number AS voucherNumber, status,
+                employee_count AS employeeCount, gross_total AS grossTotal, net_total AS netTotal
+         FROM payroll_runs WHERE property_id = ? AND period_month >= ? AND period_month <= ?
+         ORDER BY period_month DESC`
+      )
+      .all(pid, startDate.slice(0, 7), endDate.slice(0, 7)) as Promise<ReportsData['staff']['payrollRuns']>,
+    db
+      .prepare(
+        `SELECT COUNT(*) AS count, COALESCE(SUM(remaining), 0) AS remainingTotal FROM employee_advances
+         WHERE property_id = ? AND status IN ('APPROVED','DISBURSED','RECOVERING')`
+      )
+      .get(pid) as Promise<{ count: number; remainingTotal: number }>
+  ]);
+
 
   // --- Departments: all-time summaries (kept for backward compat) + in-range ---
-  const fbSummary = await db
-    .prepare(
-      `SELECT COUNT(*) AS orders_count, COALESCE(SUM(total_amount), 0) AS total_sales, COALESCE(SUM(total_cost), 0) AS total_cost
-       FROM pos_orders WHERE property_id = ? AND payment_status != 'VOIDED'`
-    )
-    .get(pid) as ReportsData['fbSummary'];
-  const laundrySummary = await db
-    .prepare(
-      `SELECT COUNT(*) AS orders_count, COALESCE(SUM(total_amount), 0) AS total_sales, COALESCE(SUM(total_cost), 0) AS total_cost
-       FROM laundry_orders WHERE property_id = ? AND status != 'CANCELLED'`
-    )
-    .get(pid) as ReportsData['laundrySummary'];
-  const toursSummary = await db
-    .prepare(
-      `SELECT COUNT(*) AS bookings_count, COALESCE(SUM(adults + children), 0) AS participants,
-              COALESCE(SUM(total_amount), 0) AS total_sales, COALESCE(SUM(total_cost), 0) AS total_cost,
-              COALESCE(SUM(commission_amount), 0) AS total_commission
-       FROM tour_bookings WHERE property_id = ? AND status != 'CANCELLED'`
-    )
-    .get(pid) as ReportsData['toursSummary'];
-  const fbRange = await db
-    .prepare(
-      `SELECT COUNT(*) AS orders_count, COALESCE(SUM(total_amount), 0) AS total_sales, COALESCE(SUM(total_cost), 0) AS total_cost
-       FROM pos_orders WHERE property_id = ? AND payment_status != 'VOIDED' AND created_at >= ? AND created_at < ?`
-    )
-    .get(pid, rangeWin.startSql, rangeWin.endSql) as ReportsData['fbRange'];
-  const laundryRange = await db
-    .prepare(
-      `SELECT COUNT(*) AS orders_count, COALESCE(SUM(total_amount), 0) AS total_sales, COALESCE(SUM(total_cost), 0) AS total_cost
-       FROM laundry_orders WHERE property_id = ? AND status != 'CANCELLED' AND received_date >= ? AND received_date <= ?`
-    )
-    .get(pid, startDate, endDate) as ReportsData['laundryRange'];
-  const toursRange = await db
-    .prepare(
-      `SELECT COUNT(*) AS bookings_count, COALESCE(SUM(adults + children), 0) AS participants,
-              COALESCE(SUM(total_amount), 0) AS total_sales, COALESCE(SUM(total_cost), 0) AS total_cost,
-              COALESCE(SUM(commission_amount), 0) AS total_commission
-       FROM tour_bookings WHERE property_id = ? AND status != 'CANCELLED' AND tour_date >= ? AND tour_date <= ?`
-    )
-    .get(pid, startDate, endDate) as ReportsData['toursRange'];
+  // QA 2026-12-27 (perf): independent reads in parallel (Postgres round-trips).
+  const [fbSummary, laundrySummary, toursSummary, fbRange, laundryRange, toursRange] = await Promise.all([
+    db
+      .prepare(
+        `SELECT COUNT(*) AS orders_count, COALESCE(SUM(total_amount), 0) AS total_sales, COALESCE(SUM(total_cost), 0) AS total_cost
+         FROM pos_orders WHERE property_id = ? AND payment_status != 'VOIDED'`
+      )
+      .get(pid) as Promise<ReportsData['fbSummary']>,
+    db
+      .prepare(
+        `SELECT COUNT(*) AS orders_count, COALESCE(SUM(total_amount), 0) AS total_sales, COALESCE(SUM(total_cost), 0) AS total_cost
+         FROM laundry_orders WHERE property_id = ? AND status != 'CANCELLED'`
+      )
+      .get(pid) as Promise<ReportsData['laundrySummary']>,
+    db
+      .prepare(
+        `SELECT COUNT(*) AS bookings_count, COALESCE(SUM(adults + children), 0) AS participants,
+                COALESCE(SUM(total_amount), 0) AS total_sales, COALESCE(SUM(total_cost), 0) AS total_cost,
+                COALESCE(SUM(commission_amount), 0) AS total_commission
+         FROM tour_bookings WHERE property_id = ? AND status != 'CANCELLED'`
+      )
+      .get(pid) as Promise<ReportsData['toursSummary']>,
+    db
+      .prepare(
+        `SELECT COUNT(*) AS orders_count, COALESCE(SUM(total_amount), 0) AS total_sales, COALESCE(SUM(total_cost), 0) AS total_cost
+         FROM pos_orders WHERE property_id = ? AND payment_status != 'VOIDED' AND created_at >= ? AND created_at < ?`
+      )
+      .get(pid, rangeWin.startSql, rangeWin.endSql) as Promise<ReportsData['fbRange']>,
+    db
+      .prepare(
+        `SELECT COUNT(*) AS orders_count, COALESCE(SUM(total_amount), 0) AS total_sales, COALESCE(SUM(total_cost), 0) AS total_cost
+         FROM laundry_orders WHERE property_id = ? AND status != 'CANCELLED' AND received_date >= ? AND received_date <= ?`
+      )
+      .get(pid, startDate, endDate) as Promise<ReportsData['laundryRange']>,
+    db
+      .prepare(
+        `SELECT COUNT(*) AS bookings_count, COALESCE(SUM(adults + children), 0) AS participants,
+                COALESCE(SUM(total_amount), 0) AS total_sales, COALESCE(SUM(total_cost), 0) AS total_cost,
+                COALESCE(SUM(commission_amount), 0) AS total_commission
+         FROM tour_bookings WHERE property_id = ? AND status != 'CANCELLED' AND tour_date >= ? AND tour_date <= ?`
+      )
+      .get(pid, startDate, endDate) as Promise<ReportsData['toursRange']>
+  ]);
+
 
   const bookingsBySource = await db
     .prepare(
@@ -679,13 +740,8 @@ export const REPORT_TABS: ReportTab[] = [
 ];
 
 function csvEscape(value: string | number): string {
-  let s = String(value ?? '');
-  // QA 2026-12-25: neutralise spreadsheet formula injection (staff /
-  // account / category names and transfer descriptions are user-entered;
-  // a cell starting = + - @ | executes in Excel). Numbers stay numbers.
-  if (typeof value === 'string' && (/^[ \t]*[=+\-@|]/.test(s) || /^[\t\r]/.test(s))) s = `'${s}`;
-  if (/[",\n\r]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
-  return s;
+  // QA 2026-12-27: shared rule — also %/bidi/;-delimiter (spreadsheet.ts).
+  return csvCellSafe(value);
 }
 
 function toCsv(headers: string[], rows: Array<Array<string | number>>): string {

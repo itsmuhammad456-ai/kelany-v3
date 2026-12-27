@@ -8,6 +8,7 @@ import type { Db } from '../db/database.ts';
 import { formatDateISO, parseStrictMoney, roundMoney } from '../utils/crypto.ts';
 import { isSafePdf, sanitizeImageUpload, sniffUpload, uploadKeyBelongsToOtherProperty } from '../utils/uploadMagic.ts';
 import { escapeLike } from '../../src/lib/guestSearch.ts';
+import { pageParams } from '../utils/pagination.ts';
 import {
   type AuthedRequest,
   requireAuth,
@@ -342,9 +343,7 @@ expenseRouter.get('/expenses', requireAuth, requirePermission('expenses.view'), 
   const from = req.query.from ? String(req.query.from) : '';
   const to = req.query.to ? String(req.query.to) : '';
   const q = req.query.q ? String(req.query.q).trim() : '';
-  const page = Math.max(1, Number(req.query.page || 1) || 1);
-  const pageSize = Math.min(100, Math.max(1, Number(req.query.pageSize || 10) || 10));
-  const offset = (page - 1) * pageSize;
+  const { limit: pageSize, page, offset } = pageParams(req.query as Record<string, unknown>, { defaultLimit: 10, maxLimit: 100, limitKey: 'pageSize' });
 
   const where = ['e.property_id = ?'];
   const params: Array<string | number> = [pid];

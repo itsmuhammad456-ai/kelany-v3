@@ -1,6 +1,7 @@
 import {
   cacheReadonlyBoard,
   clearPendingIdempotencyKey,
+  idempotencyFingerprint,
   loadPendingIdempotencyKeys,
   offlineKindFor,
   offlineQueue,
@@ -154,7 +155,10 @@ const inFlightWrites = new Map<string, Promise<unknown>>();
 
 function idemFingerprint(path: string, options: RequestInit): string {
   const body = typeof options.body === 'string' ? options.body : '';
-  return `${(options.method || 'POST').toUpperCase()} ${path} ${body}`;
+  // QA 2026-12-27: hash only — the raw body (which may carry sign-off
+  // passwords, e.g. the full shift handover) is never persisted in
+  // the pending-key map nor held as an in-flight map key.
+  return idempotencyFingerprint(options.method || 'POST', path, body);
 }
 function loadPendingKeys(): Record<string, { key: string; at: number }> {
   try { return loadPendingIdempotencyKeys(localStorage); } catch { return {}; }

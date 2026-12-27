@@ -2,7 +2,7 @@ import type { Db } from '../db/database.ts';
 import { addDaysISO, diffDaysISO, formatDateISO, parseStrictMoney, roundMoney } from '../utils/crypto.ts';
 import { type AuthUser, writeArabicAuditLog } from '../middleware/auth.ts';
 import { emitNotification } from './notificationService.ts';
-import { getAccountIdByRole, getCostCenterIdByCode, nextSequenceNumber, postJournalEntry, type JournalLineInput } from './accountingService.ts';
+import { getAccountIdByRole, getCostCenterIdByCode, nextSequenceNumber, postJournalEntry, propertyToday, type JournalLineInput } from './accountingService.ts';
 import { getDb, withTransaction } from '../db/database.ts';
 import { computeChannelMoney, findBlockingBlock, getChannelById, getChannelNightlyRate } from './channelService.ts';
 import { getActiveCurrencies, getBaseCurrency, getHalfDayPercent, getSetting, halfDayAmount, storedRateOrNull, sumInBaseCurrency } from './fxService.ts';
@@ -1464,6 +1464,84 @@ export function seasonalFreezeValues(pricing: { seasonal?: SeasonalPricing }): {
   };
 }
 
+/**
+ * Policy snapshot (migration 082, QA27): the effective tax/service/
+ * city/half-day/cancel/no-show policy frozen onto a stay at creation.
+ * Settings changes steer NEW bookings only; editing/extending an
+ * existing stay re-applies ITS snapshot, never today's settings, so
+ * old nights are never silently repriced. Legacy stays (NULL
+ * snapshot) derive tax/service/city/half-day from their stored
+ * amounts; cancel/no-show fall back to current settings.
+ */
+export interface StayPolicySnapshot {
+  taxRate: number; serviceRate: number; cityTaxRate: number;
+  halfDayPercent: number; cancelFreeDays: number;
+  cancelFeeNights: number; noShowFeeNights: number;
+}
+
+export async function currentPolicySnapshot(db: Db, propertyId: number): Promise<StayPolicySnapshot> {
+  const [tax, booking, halfDayPercent] = await Promise.all([
+    getTaxPolicy(db, propertyId),
+    getBookingPolicy(db, propertyId),
+    getHalfDayPercent(db, propertyId)
+  ]);
+  return {
+    taxRate: tax.taxEnabled ? tax.taxRate : 0,
+    serviceRate: tax.serviceEnabled ? tax.serviceRate : 0,
+    cityTaxRate: tax.cityTaxEnabled ? tax.cityTaxRate : 0,
+    halfDayPercent,
+    cancelFreeDays: booking.cancelFreeDays,
+    cancelFeeNights: booking.cancelFeeNights,
+    noShowFeeNights: booking.noShowFeeNights
+  };
+}
+
+type SnapshotRow = {
+  subtotal_room?: number; tax_amount?: number; service_charge_amount?: number;
+  city_tax_amount?: number; nightly_rate?: number;
+  half_day_before?: number | boolean; half_day_after?: number | boolean;
+  half_day_amount?: number;
+  tax_rate_snapshot?: number | null; service_rate_snapshot?: number | null;
+  city_tax_rate_snapshot?: number | null; half_day_percent_snapshot?: number | null;
+  cancel_free_days_snapshot?: number | null; cancel_fee_nights_snapshot?: number | null;
+  no_show_fee_nights_snapshot?: number | null;
+};
+
+export function policySnapshotFromStay(stay: SnapshotRow, current: StayPolicySnapshot): StayPolicySnapshot {
+  const subtotal = Number(stay.subtotal_room || 0);
+  const derive = (amount: number | undefined) =>
+    subtotal > 0 ? (Number(amount || 0) / subtotal) * 100 : 0;
+  const oldSlots = (stay.half_day_before ? 1 : 0) + (stay.half_day_after ? 1 : 0);
+  const nightly = Number(stay.nightly_rate || 0);
+  return {
+    taxRate: stay.tax_rate_snapshot != null ? Number(stay.tax_rate_snapshot) : derive(stay.tax_amount),
+    serviceRate: stay.service_rate_snapshot != null ? Number(stay.service_rate_snapshot) : derive(stay.service_charge_amount),
+    cityTaxRate: stay.city_tax_rate_snapshot != null ? Number(stay.city_tax_rate_snapshot) : derive(stay.city_tax_amount),
+    halfDayPercent: stay.half_day_percent_snapshot != null
+      ? Number(stay.half_day_percent_snapshot)
+      : oldSlots > 0 && nightly > 0
+        ? (Number(stay.half_day_amount || 0) / (nightly * oldSlots)) * 100
+        : current.halfDayPercent,
+    cancelFreeDays: stay.cancel_free_days_snapshot != null ? Number(stay.cancel_free_days_snapshot) : current.cancelFreeDays,
+    cancelFeeNights: stay.cancel_fee_nights_snapshot != null ? Number(stay.cancel_fee_nights_snapshot) : current.cancelFeeNights,
+    noShowFeeNights: stay.no_show_fee_nights_snapshot != null ? Number(stay.no_show_fee_nights_snapshot) : current.noShowFeeNights
+  };
+}
+
+/** Re-apply a frozen policy to a (re)priced subtotal. */
+export function applyPolicySnapshot<T extends {
+  subtotalRoom: number; taxAmount: number; serviceCharge: number;
+  cityTaxAmount?: number; totalRoomAmount: number;
+}>(pricing: T, snap: StayPolicySnapshot, taxExempt: boolean): T {
+  const taxAmount = taxExempt ? 0 : roundMoney((pricing.subtotalRoom * snap.taxRate) / 100);
+  const serviceCharge = taxExempt ? 0 : roundMoney((pricing.subtotalRoom * snap.serviceRate) / 100);
+  const cityTaxAmount = taxExempt ? 0 : roundMoney((pricing.subtotalRoom * snap.cityTaxRate) / 100);
+  return {
+    ...pricing, taxAmount, serviceCharge, cityTaxAmount,
+    totalRoomAmount: roundMoney(pricing.subtotalRoom + taxAmount + serviceCharge + cityTaxAmount)
+  };
+}
+
 export interface StayInput {
   id?: number;
   roomId: number;
@@ -1780,6 +1858,7 @@ export async function createBooking(
     }
   }
 
+  const policySnap = await currentPolicySnapshot(db, params.propertyId);
   const bookingNumber = await nextSequenceNumber(db, 'bookings', 'booking_number', 'BK', params.propertyId);
   // Channel identity: a booking with a channel defaults to the channel's
   // default collection mode; a DIRECT booking is always PROPERTY_COLLECTED
@@ -1996,8 +2075,11 @@ export async function createBooking(
           tax_amount, service_charge_amount, city_tax_amount, total_room_amount, half_day_before, half_day_after,
           half_day_amount, extra_beds, extra_bed_price, extra_bed_amount, status, notes, suite_id,
           collection_mode, extension_of_stay_id, channel_gross, channel_commission,
-          channel_commission_rate, channel_net_receivable, seasonal_breakdown_json, seasonal_adjustment_amount
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          channel_commission_rate, channel_net_receivable, seasonal_breakdown_json, seasonal_adjustment_amount,
+          tax_rate_snapshot, service_rate_snapshot, city_tax_rate_snapshot, half_day_percent_snapshot,
+          cancel_free_days_snapshot, cancel_fee_nights_snapshot, no_show_fee_nights_snapshot,
+          channel_commission_rate_snapshot
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         params.propertyId,
@@ -2034,7 +2116,10 @@ export async function createBooking(
         isChannelStay && bookingChannel ? bookingChannel.commission_rate : 0,
         channelMoney.net,
         seasonalFreezeValues(pricing).breakdownJson,
-        seasonalFreezeValues(pricing).adjustmentAmount
+        seasonalFreezeValues(pricing).adjustmentAmount,
+        policySnap.taxRate, policySnap.serviceRate, policySnap.cityTaxRate, policySnap.halfDayPercent,
+        policySnap.cancelFreeDays, policySnap.cancelFeeNights, policySnap.noShowFeeNights,
+        isChannelStay && bookingChannel ? bookingChannel.commission_rate : null
       );
 
     const stayId = Number(stayRes.lastInsertRowid);
@@ -2308,6 +2393,9 @@ export type StayUpdateInput = {
   /** True when the booking currency changed: the stored nightly rate is in
    * the OLD currency and must not be reused as an override. */
   forceReprice?: boolean;
+  /** Explicit tax-exempt toggle on the booking: the ONE deliberate
+   *  reprice that adopts today's tax policy (and re-snapshots it). */
+  refreshTaxPolicy?: boolean;
 };
 
 type StayRow = {
@@ -2727,7 +2815,6 @@ async function postStayAdjustmentJournal(
   if (lines.length < 2) return null;
   const je = await postJournalEntry(db, {
     propertyId: args.propertyId,
-    entryDate: formatDateISO(),
     sourceModule: 'FRONT_DESK',
     sourceId: args.stay.id,
     referenceNumber: args.reference,
@@ -2999,6 +3086,15 @@ async function updateStayCore(db: Db, params: StayUpdateInput) {
       // average-rate pricing above and leave the trail untouched.
     }
   }
+  // Frozen policy (082): whatever path priced the subtotal above
+  // (stored rate, room move, seasonal resize, suite, currency change),
+  // tax/service/city re-apply the stay's OWN snapshot — a settings
+  // change since booking never reprices old nights on a mere edit.
+  const currentSnap = await currentPolicySnapshot(db, params.propertyId);
+  const policySnap = params.refreshTaxPolicy
+    ? currentSnap
+    : policySnapshotFromStay(stay as unknown as SnapshotRow, currentSnap);
+  pricing = applyPolicySnapshot(pricing, policySnap, Boolean(stay.tax_exempt));
   const hdCount = (targetHdBefore ? 1 : 0) + (targetHdAfter ? 1 : 0);
   // Explicit half-day total (reference edit model / approved rate
   // override): the derived amount is not used. Negative amounts are
@@ -3015,14 +3111,14 @@ async function updateStayCore(db: Db, params: StayUpdateInput) {
       : hasExplicitHalfDay
         ? resolveExplicitHalfDayAmount({
             nightlyRate: pricing.nightlyRate,
-            percent: await getHalfDayPercent(db, params.propertyId),
+            percent: policySnap.halfDayPercent,
             before: targetHdBefore,
             after: targetHdAfter,
             halfDayAmount: params.halfDayAmount,
             halfDayBeforeAmount: params.halfDayBeforeAmount,
             halfDayAfterAmount: params.halfDayAfterAmount
           })
-        : halfDayAmount(pricing.nightlyRate, await getHalfDayPercent(db, params.propertyId), hdCount);
+        : halfDayAmount(pricing.nightlyRate, policySnap.halfDayPercent, hdCount);
   if (newHalfDayAmount < 0) {
     throw new ReservationError('INVALID_HALF_DAY', 'مبلغ نصف اليوم لا يمكن أن يكون سالبًا', 400);
   }
@@ -3093,7 +3189,7 @@ async function updateStayCore(db: Db, params: StayUpdateInput) {
       if (suiteRow) {
         const siblings = await db
           .prepare(
-            `SELECT id, half_day_before, half_day_after, half_day_amount FROM stays
+            `SELECT id, half_day_before, half_day_after, half_day_amount, nightly_rate FROM stays
            WHERE booking_id = ? AND suite_id = ? AND status NOT IN ('CANCELLED','NO_SHOW')`
           )
           .all(stay.booking_id, staySuiteId) as Array<{
@@ -3102,7 +3198,7 @@ async function updateStayCore(db: Db, params: StayUpdateInput) {
           half_day_after: number;
           half_day_amount: number;
         }>;
-        const pct = await getHalfDayPercent(db, params.propertyId);
+        const pct = policySnap.halfDayPercent;
         // Suite-level half-day = ONE slot (before/after) on the whole
         // rate, not one per child (see suiteHalfDayAmounts). Only
         // reconcile when the siblings' flags are uniform — the case the
@@ -3114,9 +3210,13 @@ async function updateStayCore(db: Db, params: StayUpdateInput) {
         const uniform = flags.every((f) => f.before === flags[0].before && f.after === flags[0].after);
         if (uniform) {
           const slots = (flags[0].before ? 1 : 0) + (flags[0].after ? 1 : 0);
-          // whole_rate is base currency; the half-day amounts are in the
-          // booking currency, so convert first (fxRate = 1 for EGP).
-          const suiteRateBooking = roundMoney(suiteRow.whole_rate * (params.fxRate ?? 1));
+          // QA27: the frozen split rates sum to the suite rate the
+          // guest booked — today's whole_rate must not move the
+          // half-day of an existing suite booking. (Currency change
+          // reprices the split itself, so the sum stays correct.)
+          const suiteRateBooking = roundMoney(
+            siblings.reduce((sum, sib) => sum + (sib.id === stay.id ? pricing.nightlyRate : Number((sib as { nightly_rate?: number }).nightly_rate || 0)), 0)
+          );
           const expected = roundMoney(halfDayAmount(suiteRateBooking, pct, slots));
           const actual = roundMoney(
             siblings.reduce(
@@ -3141,6 +3241,9 @@ async function updateStayCore(db: Db, params: StayUpdateInput) {
          extra_beds = ?, extra_bed_price = ?, extra_bed_amount = ?,
          seasonal_breakdown_json = CASE WHEN ? THEN ? ELSE seasonal_breakdown_json END,
          seasonal_adjustment_amount = CASE WHEN ? THEN ? ELSE seasonal_adjustment_amount END,
+         tax_rate_snapshot = ?, service_rate_snapshot = ?, city_tax_rate_snapshot = ?,
+         half_day_percent_snapshot = ?, cancel_free_days_snapshot = ?,
+         cancel_fee_nights_snapshot = ?, no_show_fee_nights_snapshot = ?,
          updated_at = ?
      WHERE id = ?`
   ).run(
@@ -3168,6 +3271,9 @@ async function updateStayCore(db: Db, params: StayUpdateInput) {
     seasonalFreezeValues(pricing).breakdownJson,
     seasonalTrailDirty,
     seasonalFreezeValues(pricing).adjustmentAmount,
+    policySnap.taxRate, policySnap.serviceRate, policySnap.cityTaxRate,
+    policySnap.halfDayPercent, policySnap.cancelFreeDays,
+    policySnap.cancelFeeNights, policySnap.noShowFeeNights,
     nowSql(),
     stay.id
   );
@@ -3178,15 +3284,18 @@ async function updateStayCore(db: Db, params: StayUpdateInput) {
   // snapshotted rate (never re-read from settings: history is frozen).
   // Property-collected and extension stays carry no channel money.
   if (isChannelCollectedStay) {
-    const chRate =
-      (stay as unknown as { channel_commission_rate?: number }).channel_commission_rate &&
-      Number((stay as unknown as { channel_commission_rate?: number }).channel_commission_rate) > 0
+    const chSnap = (stay as unknown as { channel_commission_rate_snapshot?: number | null }).channel_commission_rate_snapshot;
+    const chRate = chSnap != null
+      ? Number(chSnap)
+      : (stay as unknown as { channel_commission_rate?: number }).channel_commission_rate &&
+          Number((stay as unknown as { channel_commission_rate?: number }).channel_commission_rate) > 0
         ? Number((stay as unknown as { channel_commission_rate?: number }).channel_commission_rate)
         : ((await getChannelById(db, params.propertyId, stay.booking_channel_id!))?.commission_rate ?? 0);
     const money = computeChannelMoney(roundMoney(pricing.subtotalRoom + newHalfDayAmount + extraBed.amount), chRate);
     await db.prepare(
-      `UPDATE stays SET channel_gross = ?, channel_commission = ?, channel_commission_rate = ?, channel_net_receivable = ? WHERE id = ?`
-    ).run(money.gross, money.commission, chRate, money.net, stay.id);
+      `UPDATE stays SET channel_gross = ?, channel_commission = ?, channel_commission_rate = ?, channel_net_receivable = ?,
+         channel_commission_rate_snapshot = COALESCE(channel_commission_rate_snapshot, ?) WHERE id = ?`
+    ).run(money.gross, money.commission, chRate, money.net, chRate, stay.id);
   }
 
   // If checked in and room changed, swap physical room statuses.
@@ -3292,7 +3401,7 @@ async function updateStayCore(db: Db, params: StayUpdateInput) {
       diff,
       roundMoney(taxDiff + svcDiff + cityDiff),
       diff,
-      formatDateISO(),
+      await propertyToday(db, params.propertyId),
       jeId,
       params.user.id
     );
@@ -3335,7 +3444,7 @@ async function updateStayCore(db: Db, params: StayUpdateInput) {
       hdDesc,
       hdDiff,
       hdDiff,
-      formatDateISO(),
+      await propertyToday(db, params.propertyId),
       hdJeId,
       params.user.id
     );
@@ -3381,7 +3490,7 @@ async function updateStayCore(db: Db, params: StayUpdateInput) {
       ebDesc,
       ebDiff,
       ebDiff,
-      formatDateISO(),
+      await propertyToday(db, params.propertyId),
       ebJeId,
       params.user.id
     );
@@ -3726,11 +3835,14 @@ async function checkInOneStay(db: Db, propertyId: number, stay: CheckInStayRow, 
     let channelMoney: { gross: number; commission: number; net: number } | null = null;
     if (isChannelStay && channelRow) {
       const gross = stay.channel_gross > 0 ? stay.channel_gross : roundMoney(stay.subtotal_room + hdAmount + ebAmount);
-      const rate = stay.channel_commission_rate > 0 ? stay.channel_commission_rate : channelRow.commission_rate;
+      const chSnap = (stay as unknown as { channel_commission_rate_snapshot?: number | null }).channel_commission_rate_snapshot;
+      const rate = chSnap != null ? Number(chSnap)
+        : stay.channel_commission_rate > 0 ? stay.channel_commission_rate : channelRow.commission_rate;
       channelMoney = computeChannelMoney(gross, rate);
       await db.prepare(
-        `UPDATE stays SET channel_gross = ?, channel_commission = ?, channel_commission_rate = ?, channel_net_receivable = ? WHERE id = ?`
-      ).run(channelMoney.gross, channelMoney.commission, rate, channelMoney.net, stay.id);
+        `UPDATE stays SET channel_gross = ?, channel_commission = ?, channel_commission_rate = ?, channel_net_receivable = ?,
+           channel_commission_rate_snapshot = COALESCE(channel_commission_rate_snapshot, ?) WHERE id = ?`
+      ).run(channelMoney.gross, channelMoney.commission, rate, channelMoney.net, rate, stay.id);
     }
     const receivableRole = isChannelCollected && channelRow
       ? channelRow.code === 'AIRBNB' ? 'CHANNEL_AR_AIRBNB' : 'CHANNEL_AR_BOOKING_COM'
@@ -3784,7 +3896,6 @@ async function checkInOneStay(db: Db, propertyId: number, stay: CheckInStayRow, 
 
     const je = await postJournalEntry(db, {
       propertyId,
-      entryDate: formatDateISO(),
       sourceModule: 'FRONT_DESK',
       sourceId: stay.id,
       referenceNumber: stay.stay_number,
@@ -3800,7 +3911,6 @@ async function checkInOneStay(db: Db, propertyId: number, stay: CheckInStayRow, 
     if (channelMoney && channelMoney.commission > 0 && channelRow) {
       await postJournalEntry(db, {
         propertyId,
-        entryDate: formatDateISO(),
         sourceModule: 'FRONT_DESK',
         sourceId: stay.id,
         referenceNumber: `${stay.stay_number}-COMM`,
@@ -3851,7 +3961,7 @@ async function checkInOneStay(db: Db, propertyId: number, stay: CheckInStayRow, 
       stay.nightly_rate,
       roundMoney(stay.tax_amount + stay.service_charge_amount + ((stay as { city_tax_amount?: number }).city_tax_amount || 0)),
       stay.total_room_amount,
-      formatDateISO(),
+      await propertyToday(db, propertyId),
       je.id,
       user.id
     );
@@ -3878,7 +3988,7 @@ async function checkInOneStay(db: Db, propertyId: number, stay: CheckInStayRow, 
         hdCount,
         roundMoney(hdAmount / hdCount),
         hdAmount,
-        formatDateISO(),
+        await propertyToday(db, propertyId),
         je.id,
         user.id
       );
@@ -3901,7 +4011,7 @@ async function checkInOneStay(db: Db, propertyId: number, stay: CheckInStayRow, 
         beds * nights,
         roundMoney(stay.extra_bed_price || 0),
         ebAmount,
-        formatDateISO(),
+        await propertyToday(db, propertyId),
         je.id,
         user.id
       );
@@ -4364,12 +4474,14 @@ export async function checkOutStay(
 async function policyCancellationFee(
   db: Db,
   propertyId: number,
-  stay: { check_in_date: string },
+  stay: { check_in_date: string } & SnapshotRow,
   suiteNightlyTotal: number
 ): Promise<number> {
-  const policy = await getBookingPolicy(db, propertyId);
+  // Frozen at booking (082): softening/tightening cancel policy in
+  // Settings never changes the fee of a booking already sold.
+  const snap = policySnapshotFromStay(stay, await currentPolicySnapshot(db, propertyId));
   const daysUntilCheckIn = diffDaysISO(formatDateISO(), stay.check_in_date);
-  return daysUntilCheckIn > policy.cancelFreeDays ? 0 : roundMoney(suiteNightlyTotal * policy.cancelFeeNights);
+  return daysUntilCheckIn > snap.cancelFreeDays ? 0 : roundMoney(suiteNightlyTotal * snap.cancelFeeNights);
 }
 
 export type PolicyCancellationFee = {
@@ -4571,7 +4683,9 @@ export async function cancelStay(
     const cancelCommission = commissionTreatment === 'CHARGED_PARTIAL'
       ? (parseStrictMoney(commissionAmount) as number)
       : commissionTreatment === 'CHARGED'
-        ? roundMoney((cancellationFee * (stay.channel_commission_rate > 0 ? stay.channel_commission_rate : ((await getChannelById(db, propertyId, stay.channel_id!))?.commission_rate ?? 0))) / 100)
+        ? roundMoney((cancellationFee * (((stay as unknown as { channel_commission_rate_snapshot?: number | null }).channel_commission_rate_snapshot) != null
+            ? Number((stay as unknown as { channel_commission_rate_snapshot?: number }).channel_commission_rate_snapshot)
+            : stay.channel_commission_rate > 0 ? stay.channel_commission_rate : ((await getChannelById(db, propertyId, stay.channel_id!))?.commission_rate ?? 0))) / 100)
         : 0;
     await db.prepare("UPDATE stays SET channel_cancel_treatment = ?, channel_cancel_amount = ? WHERE id = ?").run(
       commissionTreatment, cancelCommission, stay.id
@@ -4583,7 +4697,6 @@ export async function cancelStay(
   if (cancellationFee > 0) {
     const je = await postJournalEntry(db, {
       propertyId,
-      entryDate: formatDateISO(),
       sourceModule: 'FRONT_DESK',
       sourceId: stay.id,
       referenceNumber: stay.stay_number,
@@ -4622,7 +4735,7 @@ export async function cancelStay(
       `رسوم إلغاء إقامة غرفة ${stay.room_number}`,
       cancellationFee,
       cancellationFee,
-      formatDateISO(),
+      await propertyToday(db, propertyId),
       je.id,
       user.id
     );
@@ -4775,8 +4888,8 @@ export async function markStayNoShow(
   if (feeOverride !== undefined && feeOverride !== null) {
     noShowFee = assertSaneMoney(feeOverride, 'رسوم عدم الحضور');
   } else {
-    const policy = await getBookingPolicy(db, propertyId);
-    noShowFee = roundMoney(suiteNightlyTotal * policy.noShowFeeNights);
+    const snap = policySnapshotFromStay(stay as unknown as SnapshotRow, await currentPolicySnapshot(db, propertyId));
+    noShowFee = roundMoney(suiteNightlyTotal * snap.noShowFeeNights);
   }
 
   const nsUpd = await db.prepare("UPDATE stays SET status = 'NO_SHOW', updated_at = ? WHERE id = ? AND status IN ('CONFIRMED','TENTATIVE')").run(nowSql(), stay.id);
@@ -4786,7 +4899,6 @@ export async function markStayNoShow(
   if (noShowFee > 0) {
     const je = await postJournalEntry(db, {
       propertyId,
-      entryDate: formatDateISO(),
       sourceModule: 'FRONT_DESK',
       sourceId: stay.id,
       referenceNumber: stay.stay_number,
@@ -4825,7 +4937,7 @@ export async function markStayNoShow(
       `رسوم عدم حضور إقامة غرفة ${stay.room_number}`,
       noShowFee,
       noShowFee,
-      formatDateISO(),
+      await propertyToday(db, propertyId),
       je.id,
       user.id
     );
@@ -6734,6 +6846,11 @@ export async function updateBooking(
       }
     | undefined;
   if (!booking) throw new ReservationError('BOOKING_NOT_FOUND', 'الحجز غير موجود — حدّث الصفحة', 404);
+  // Same 2000-char cap as creation (QA 2026-12-27): edit had none,
+  // and notes are copied into audit before/after.
+  if (params.notes !== undefined && (typeof params.notes !== 'string' || params.notes.length > 2000)) {
+    throw new ReservationError('VALIDATION_ERROR', 'ملاحظات الحجز طويلة جدًا — اختصرها في 2000 حرف كحد أقصى');
+  }
 
   const currency = params.currency ? params.currency.toUpperCase() : booking.currency;
   // A currency change re-prices every stay from base rates at the new
@@ -7192,7 +7309,8 @@ export async function updateBooking(
           reason: params.reason,
           user: params.user,
           fxRate: params.fxRate ?? 1,
-          forceReprice: currencyChanged
+          forceReprice: currencyChanged,
+          refreshTaxPolicy: taxChanged
         });
 
         const messages: string[] = [];
@@ -7263,7 +7381,8 @@ export async function updateBooking(
               reason: params.reason,
               user: params.user,
               fxRate: params.fxRate ?? 1,
-              forceReprice: currencyChanged
+              forceReprice: currencyChanged,
+              refreshTaxPolicy: taxChanged
             });
             const sibMsg = `تم تعديل تواريخ إقامة السويت الكامل (غرفة ${sib.room_number}) من ${sib.check_in_date} → ${sib.check_out_date} إلى ${sibRes.targetIn} → ${sibRes.targetOut}`;
             await auditAr('STAY_MODIFIED', 'STAY', sib.id, sib.stay_number, sibMsg, {
@@ -7362,8 +7481,11 @@ export async function updateBooking(
               tax_amount, service_charge_amount, city_tax_amount, total_room_amount, half_day_before, half_day_after,
               half_day_amount, extra_beds, extra_bed_price, extra_bed_amount, status, notes, collection_mode, extension_of_stay_id,
               channel_gross, channel_commission, channel_commission_rate, channel_net_receivable,
-              seasonal_breakdown_json, seasonal_adjustment_amount
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+              seasonal_breakdown_json, seasonal_adjustment_amount,
+              tax_rate_snapshot, service_rate_snapshot, city_tax_rate_snapshot, half_day_percent_snapshot,
+              cancel_free_days_snapshot, cancel_fee_nights_snapshot, no_show_fee_nights_snapshot,
+              channel_commission_rate_snapshot
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           )
           .run(
             pid,
@@ -7401,7 +7523,13 @@ export async function updateBooking(
             newStayIsChannel && newStayChannel ? newStayChannel.commission_rate : 0,
             newStayMoney.net,
             seasonalFreezeValues(pricing).breakdownJson,
-            seasonalFreezeValues(pricing).adjustmentAmount
+            seasonalFreezeValues(pricing).adjustmentAmount,
+            ...(await (async () => {
+              const snap = await currentPolicySnapshot(db, pid);
+              return [snap.taxRate, snap.serviceRate, snap.cityTaxRate, snap.halfDayPercent,
+                snap.cancelFreeDays, snap.cancelFeeNights, snap.noShowFeeNights,
+                newStayIsChannel && newStayChannel ? newStayChannel.commission_rate : null];
+            })())
           );
         const newStayId = Number(stayRes.lastInsertRowid);
         const assignedGuests = entry.guestIds && entry.guestIds.length > 0 ? entry.guestIds : [booking.primary_guest_id];
@@ -7465,7 +7593,13 @@ export async function updateBooking(
   // service are computed once on the whole-suite total and distributed
   // across the child stays — never priced per room. (updateStayCore prices
   // per stay; for a suite that would drift by cents from the suite total.)
-  if (booking.suite_mode === 'WHOLE' && booking.suite_id) {
+  // QA27: this suite-level reprice reads TODAY's whole_rate + tax
+  // policy — running it on every edit (even notes-only) silently
+  // repriced existing suite bookings after a settings change. Only a
+  // currency change (deliberate reprice in the new currency) runs it;
+  // other edits keep each child's frozen split + policy snapshot via
+  // updateStayCore.
+  if (currencyChanged && booking.suite_mode === 'WHOLE' && booking.suite_id) {
     const liveStays = await db
       .prepare(
         `SELECT id, room_id, check_in_date, check_out_date FROM stays
@@ -7564,6 +7698,8 @@ export async function previewBookingEdit(
   const discountType = params.discountType ?? (booking.discount_type as 'NONE' | 'PERCENT' | 'FIXED');
   const discountValue = params.discountValue ?? booking.discount_value;
   const taxExempt = params.taxExempt ?? Boolean(booking.tax_exempt);
+  const taxToggled = params.taxExempt !== undefined && taxExempt !== Boolean(booking.tax_exempt);
+  const currentSnap = await currentPolicySnapshot(db, pid);
   const modeFlags = params.halfDayMode ? halfDayFlagsFromMode(params.halfDayMode) : null;
 
   const existingStays = await db
@@ -7675,18 +7811,33 @@ export async function previewBookingEdit(
     // Whole-suite stays take their amounts from the suite-level pricing
     // (computed once above); every other stay is priced per room.
     const suitePerRoom = previewSuitePricing?.perRoom.find((p) => p.roomId === roomId);
-    const pricing = suitePerRoom
-      ? {
-          nights: previewSuitePricing!.nights,
-          nightlyRate: suitePerRoom.nightlyRate,
-          subtotalRoom: suitePerRoom.subtotalRoom,
-          taxAmount: suitePerRoom.taxAmount,
-          serviceCharge: suitePerRoom.serviceChargeAmount,
-          cityTaxAmount: suitePerRoom.cityTaxAmount,
-          totalRoomAmount: suitePerRoom.totalRoomAmount,
-          // Whole-suite price is deliberate — never seasonally adjusted.
-          seasonal: { applied: false, reason: 'OVERRIDE' as const, nights: [], subtotal: 0, baseSubtotal: 0, adjustmentTotal: 0, appliedRules: [] }
-        }
+    // QA27: an existing suite stay previews at its FROZEN split rate
+    // (today's whole_rate only reprices on a currency change, exactly
+    // like the save) and its frozen tax policy.
+    const frozenSnap = old && !taxToggled
+      ? policySnapshotFromStay(old as unknown as SnapshotRow, currentSnap)
+      : currentSnap;
+    const suiteNights = validateDateRange(checkIn, checkOut);
+    const rawPricing = suitePerRoom
+      ? (old && !currencyChanged
+        ? {
+            nights: suiteNights,
+            nightlyRate: old.nightly_rate,
+            subtotalRoom: roundMoney(old.nightly_rate * suiteNights),
+            taxAmount: 0, serviceCharge: 0, cityTaxAmount: 0, totalRoomAmount: 0,
+            seasonal: { applied: false, reason: 'OVERRIDE' as const, nights: [], subtotal: 0, baseSubtotal: 0, adjustmentTotal: 0, appliedRules: [] }
+          }
+        : {
+            nights: previewSuitePricing!.nights,
+            nightlyRate: suitePerRoom.nightlyRate,
+            subtotalRoom: suitePerRoom.subtotalRoom,
+            taxAmount: suitePerRoom.taxAmount,
+            serviceCharge: suitePerRoom.serviceChargeAmount,
+            cityTaxAmount: suitePerRoom.cityTaxAmount,
+            totalRoomAmount: suitePerRoom.totalRoomAmount,
+            // Whole-suite price is deliberate — never seasonally adjusted.
+            seasonal: { applied: false, reason: 'OVERRIDE' as const, nights: [], subtotal: 0, baseSubtotal: 0, adjustmentTotal: 0, appliedRules: [] }
+          })
       : // Same override rule as updateStayCore: unchanged room + no override
         // keeps the stored nightly rate; a changed room reprices from the
         // room type / rate plan. On a currency change the stored rate is
@@ -7706,16 +7857,17 @@ export async function previewBookingEdit(
           taxExempt,
           params.fxRate ?? 1
         );
+    const pricing = old ? applyPolicySnapshot(rawPricing, frozenSnap, taxExempt) : rawPricing;
     const hdCount = (hdBefore ? 1 : 0) + (hdAfter ? 1 : 0);
     // Explicit half-day amounts (reference edit model) win over the
     // derived default — resolved against the priced nightly rate, exactly
     // like the save; whole-suite children keep the derived amount (the
     // suite reconciliation below overwrites it, same as the save).
     const hdAmount = suitePerRoom
-      ? halfDayAmount(pricing.nightlyRate, await getHalfDayPercent(db, pid), hdCount)
+      ? halfDayAmount(pricing.nightlyRate, frozenSnap.halfDayPercent, hdCount)
       : resolveExplicitHalfDayAmount({
           nightlyRate: pricing.nightlyRate,
-          percent: await getHalfDayPercent(db, pid),
+          percent: frozenSnap.halfDayPercent,
           before: hdBefore,
           after: hdAfter,
           halfDayAmount: entry.halfDayAmount,
@@ -7763,7 +7915,7 @@ export async function previewBookingEdit(
         (entry.extraBeds === undefined ||
           normalizeExtraBeds(entry.extraBeds) === normalizeExtraBeds(old?.extra_beds ?? 0))
     });
-    const defaultHdAmount = halfDayAmount(pricing.nightlyRate, await getHalfDayPercent(db, pid), hdCount);
+    const defaultHdAmount = halfDayAmount(pricing.nightlyRate, frozenSnap.halfDayPercent, hdCount);
     const halfDayCut = old !== undefined && roundMoney(hdAmount) < roundMoney(defaultHdAmount) - 0.01;
     const requiresApproval =
       old !== undefined &&
@@ -7809,7 +7961,7 @@ export async function previewBookingEdit(
   // Whole-suite half-day: reconcile the per-child amounts so they sum
   // exactly to the suite-level half-day (see suiteHalfDayAmounts) — the
   // preview must match the save, which applies the same fix.
-  if (previewSuitePricing && stayPreviews.length > 0) {
+  if (currencyChanged && previewSuitePricing && stayPreviews.length > 0) {
     const splitRates = stayPreviews.map((sp) => {
       const per = previewSuitePricing.perRoom.find((p) => p.roomId === sp.roomId);
       return per ? per.nightlyRate : 0;

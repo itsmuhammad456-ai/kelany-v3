@@ -300,13 +300,14 @@ export const ShiftHandoverModal: React.FC<ShiftHandoverModalProps> = ({
     setBusy(true);
     setError('');
     try {
-      // NOT idempotent:true — the pending-key fingerprint stores
-      // the request body in localStorage, and this body carries
-      // sign-off passwords (QA 2026-12-26). The server replays a
-      // keyed retry; the UI relies on busy + the per-shift guard
-      // until the fingerprint is hashed.
+      // idempotent:true (QA 2026-12-27): the client fingerprint is
+      // now a hash, so the sign-off passwords in this body are never
+      // persisted; a retry after a lost response replays the
+      // original 201 snapshot from the server instead of hitting
+      // HANDOVER_ALREADY_DONE.
       const out = await apiFetch<{ snapshot: HandoverSnapshot }>(`/api/shifts/${shiftId}/full-handover`, {
         method: 'POST',
+        idempotent: true,
         body: JSON.stringify({
           counts: lines.map((l) => ({ containerId: l.containerId, counted: l.counted })),
           discrepancyReason: reason.trim() || undefined,

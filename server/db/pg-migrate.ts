@@ -247,6 +247,30 @@ const FILES: PgMigrationFile[] = [
     name: 'schema-ag.sql',
     ids: ['080'],
   },
+  {
+    // Migration 082 (QA27 2026-12-27): settings-mid-flight snapshots
+    // on stays + approval_requests (schema-ah.sql).
+    file: 'schema-ah.sql',
+    name: 'schema-ah.sql',
+    ids: ['082'],
+  },
+  {
+    // Migration 085 (QA 2026-12-27): cross-instance restore gate
+    // table (lease claim) so two Vercel instances cannot restore
+    // over each other. (Renamed schema-ai at merge: schema-ah was
+    // taken by migration 082 in the same round.)
+    file: 'schema-ai.sql',
+    name: 'schema-ai.sql',
+    ids: ['085'],
+  },
+  {
+    // Migration 086 (QA 2026-12-27, perf): report/dashboard date
+    // indexes only. Named by round to avoid letter-sequence
+    // collisions with parallel QA teams (081-085 reserved).
+    file: 'schema-qa27-perf.sql',
+    name: 'schema-qa27-perf.sql',
+    ids: ['086'],
+  },
 ];
 
 export async function runPgMigrations(): Promise<string[]> {

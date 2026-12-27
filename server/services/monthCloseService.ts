@@ -1,5 +1,5 @@
 import { roundMoney } from '../utils/crypto.ts';
-import type { Db } from '../db/database.ts';
+import { withTransaction, type Db } from '../db/database.ts';
 import { type AuthUser } from '../middleware/auth.ts';
 import { getAccountIdByRole, getTrialBalance } from './accountingService.ts';
 import {
@@ -126,11 +126,20 @@ export async function monthReview(
         .get(propertyId) as { c: number }
     ).c || 0
   );
-  const tb = await getTrialBalance(db, propertyId);
+  // Snapshot trial balance as of the month's last day (QA
+  // 2026-12-27): the review used the all-time trial balance, so
+  // closing December in January froze January's movements into
+  // December's snapshot. The HR clearing balances (2302/1207/1203)
+  // stay CURRENT on purpose: they answer "is anything still
+  // outstanding after pay" — a December run paid Jan 5 correctly
+  // shows 2302 = 0 here, while the month-end TB still shows the
+  // payable that stood at Dec 31.
+  const tb = await getTrialBalance(db, propertyId, monthStart(periodMonth), monthEnd(periodMonth));
+  const tbCurrent = await getTrialBalance(db, propertyId);
   const glBalances = [
-    { code: '2302', nameAr: 'رواتب مستحقة', ...await accountBalanceByRole(db, propertyId, tb.accounts, 'SALARY_PAYABLE') },
-    { code: '1207', nameAr: 'سلف الموظفين', ...await accountBalanceByRole(db, propertyId, tb.accounts, 'STAFF_ADVANCES') },
-    { code: '1203', nameAr: 'ذمم البوفيه — موظفون', ...await accountBalanceByRole(db, propertyId, tb.accounts, 'STAFF_AR') }
+    { code: '2302', nameAr: 'رواتب مستحقة', ...await accountBalanceByRole(db, propertyId, tbCurrent.accounts, 'SALARY_PAYABLE') },
+    { code: '1207', nameAr: 'سلف الموظفين', ...await accountBalanceByRole(db, propertyId, tbCurrent.accounts, 'STAFF_ADVANCES') },
+    { code: '1203', nameAr: 'ذمم البوفيه — موظفون', ...await accountBalanceByRole(db, propertyId, tbCurrent.accounts, 'STAFF_AR') }
   ];
   const attAgg = await db
     .prepare(
@@ -201,7 +210,11 @@ export async function monthReview(
       messageAr: `ميزان المراجعة غير متوازن (مدين ${tb.totals.total_debit} ≠ دائن ${tb.totals.total_credit}) — لا يُغلق شهر على دفتر غير متوازن`
     });
   }
-  if (periodMonth >= cairoToday().slice(0, 7)) {
+  if (periodMonth > cairoToday().slice(0, 7)) {
+    // QA 2026-12-27: a future month with no employees yet closed
+    // cleanly and then blocked that month's payroll when it arrived.
+    blockers.push({ code: 'FUTURE_MONTH', messageAr: `شهر ${periodMonth} لم يبدأ بعد — لا يمكن إغلاقه من الآن` });
+  } else if (periodMonth === cairoToday().slice(0, 7)) {
     warnings.push('الشهر الحالي لم ينتهِ بعد — الإغلاق الآن يمنع أي تعديل لاحق فيه حتى إعادة الفتح');
   }
   if (run && run.status === 'PAID') {
@@ -246,53 +259,67 @@ export async function closeMonth(
   actor: AuthUser,
   notes?: string
 ): Promise<{ close: MonthCloseRow; review: MonthReview }> {
-  const review = await monthReview(db, propertyId, periodMonth);
-  if (!review.canClose) {
-    const list = review.blockers.map((b) => `${b.code} — ${b.messageAr}`).join('؛ ');
-    throw hrError('MONTH_CLOSE_BLOCKED', `لا يمكن إغلاق شهر ${periodMonth}: ${list}`, 409);
-  }
-  const run = review.run!;
-  const snapshot = {
-    periodMonth,
-    runId: run.id,
-    voucherNumber: run.voucherNumber,
-    grossTotal: run.grossTotal,
-    netTotal: run.netTotal,
-    employeeCount: run.employeeCount,
-    glBalances: review.glBalances,
-    trialBalance: review.trialBalance,
-    attendance: review.attendance,
-    activeEmployees: review.activeEmployees,
-    warnings: review.warnings,
-    closedBy: actor.id,
-    closedAt: new Date().toISOString()
-  };
-  await db.prepare(
-    `INSERT INTO hr_month_closes
-       (property_id, period_month, status, run_id, gross_total, net_total, employee_count,
-        trial_balance_debit, trial_balance_credit, snapshot_json, closed_by, closed_at, notes, updated_at)
-     VALUES (?, ?, 'CLOSED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(property_id, period_month) DO UPDATE SET
-       status = 'CLOSED', run_id = excluded.run_id, gross_total = excluded.gross_total,
-       net_total = excluded.net_total, employee_count = excluded.employee_count,
-       trial_balance_debit = excluded.trial_balance_debit,
-       trial_balance_credit = excluded.trial_balance_credit,
-       snapshot_json = excluded.snapshot_json, closed_by = excluded.closed_by,
-       closed_at = excluded.closed_at, reopened_by = NULL, reopened_at = NULL,
-       reopen_reason = '', notes = excluded.notes, updated_at = excluded.updated_at`
-  ).run(
-    propertyId, periodMonth, run.id, run.grossTotal, run.netTotal, run.employeeCount,
-    review.trialBalance.totalDebit, review.trialBalance.totalCredit,
-    JSON.stringify(snapshot), actor.id, new Date().toISOString(), String(notes || ''), new Date().toISOString()
-  );
-  const close = (await getMonthClose(db, propertyId, periodMonth))!;
-  await logHrArabic(db, {
-    propertyId, user: actor, action: 'HR_MONTH_CLOSED', entityType: 'HR_MONTH_CLOSE', entityId: close.id,
-    entityLabel: periodMonth,
-    messageAr: `تم إغلاق شهر ${periodMonth} للموارد البشرية — مسير ${run.voucherNumber}: إجمالي ${run.grossTotal}، صافي ${run.netTotal}، ${run.employeeCount} موظف — ميزان المراجعة متوازن (${review.trialBalance.totalDebit} = ${review.trialBalance.totalCredit})`,
-    after: { status: 'CLOSED', runId: run.id, grossTotal: run.grossTotal, netTotal: run.netTotal, trialBalanceDebit: review.trialBalance.totalDebit, trialBalanceCredit: review.trialBalance.totalCredit }
+  // QA 2026-12-27: review + insert are one transaction and the
+  // upsert only overwrites a REOPENED row — two concurrent closes
+  // both passed the review and the second silently overwrote the
+  // first close's snapshot/sign-off. A month with no run and no
+  // active employees (new hotel, December before hiring) also
+  // crashed on run.id instead of closing empty.
+  return await withTransaction(async () => {
+    const review = await monthReview(db, propertyId, periodMonth);
+    if (!review.canClose) {
+      const list = review.blockers.map((b) => `${b.code} — ${b.messageAr}`).join('؛ ');
+      throw hrError('MONTH_CLOSE_BLOCKED', `لا يمكن إغلاق شهر ${periodMonth}: ${list}`, 409);
+    }
+    const run = review.run;
+    const snapshot = {
+      periodMonth,
+      runId: run?.id ?? null,
+      voucherNumber: run?.voucherNumber ?? null,
+      grossTotal: run?.grossTotal ?? 0,
+      netTotal: run?.netTotal ?? 0,
+      employeeCount: run?.employeeCount ?? 0,
+      glBalances: review.glBalances,
+      trialBalance: review.trialBalance,
+      attendance: review.attendance,
+      activeEmployees: review.activeEmployees,
+      warnings: review.warnings,
+      closedBy: actor.id,
+      closedAt: new Date().toISOString()
+    };
+    const upsert = await db.prepare(
+      `INSERT INTO hr_month_closes
+         (property_id, period_month, status, run_id, gross_total, net_total, employee_count,
+          trial_balance_debit, trial_balance_credit, snapshot_json, closed_by, closed_at, notes, updated_at)
+       VALUES (?, ?, 'CLOSED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(property_id, period_month) DO UPDATE SET
+         status = 'CLOSED', run_id = excluded.run_id, gross_total = excluded.gross_total,
+         net_total = excluded.net_total, employee_count = excluded.employee_count,
+         trial_balance_debit = excluded.trial_balance_debit,
+         trial_balance_credit = excluded.trial_balance_credit,
+         snapshot_json = excluded.snapshot_json, closed_by = excluded.closed_by,
+         closed_at = excluded.closed_at, reopened_by = NULL, reopened_at = NULL,
+         reopen_reason = '', notes = excluded.notes, updated_at = excluded.updated_at
+       WHERE hr_month_closes.status = 'REOPENED'`
+    ).run(
+      propertyId, periodMonth, run?.id ?? null, run?.grossTotal ?? 0, run?.netTotal ?? 0, run?.employeeCount ?? 0,
+      review.trialBalance.totalDebit, review.trialBalance.totalCredit,
+      JSON.stringify(snapshot), actor.id, new Date().toISOString(), String(notes || ''), new Date().toISOString()
+    );
+    if (upsert.changes !== 1) {
+      throw hrError('ALREADY_CLOSED', `شهر ${periodMonth} أُغلق بالفعل من عملية متزامنة — لم تُستبدل لقطة الإغلاق الأول`, 409);
+    }
+    const close = (await getMonthClose(db, propertyId, periodMonth))!;
+    await logHrArabic(db, {
+      propertyId, user: actor, action: 'HR_MONTH_CLOSED', entityType: 'HR_MONTH_CLOSE', entityId: close.id,
+      entityLabel: periodMonth,
+      messageAr: run
+        ? `تم إغلاق شهر ${periodMonth} للموارد البشرية — مسير ${run.voucherNumber}: إجمالي ${run.grossTotal}، صافي ${run.netTotal}، ${run.employeeCount} موظف — ميزان المراجعة متوازن (${review.trialBalance.totalDebit} = ${review.trialBalance.totalCredit})`
+        : `تم إغلاق شهر ${periodMonth} للموارد البشرية — لا مسير ولا موظفون نشطون في هذا الشهر — ميزان المراجعة متوازن (${review.trialBalance.totalDebit} = ${review.trialBalance.totalCredit})`,
+      after: { status: 'CLOSED', runId: run?.id ?? null, grossTotal: run?.grossTotal ?? 0, netTotal: run?.netTotal ?? 0, trialBalanceDebit: review.trialBalance.totalDebit, trialBalanceCredit: review.trialBalance.totalCredit }
+    });
+    return { close, review: await monthReview(db, propertyId, periodMonth) };
   });
-  return { close, review: await monthReview(db, propertyId, periodMonth) };
 }
 
 export async function reopenMonth(
@@ -312,10 +339,13 @@ export async function reopenMonth(
   if (!row || row.status !== 'CLOSED') {
     throw hrError('NOT_CLOSED', `شهر ${periodMonth} ليس مغلقًا — لا شيء يُعاد فتحه`, 409);
   }
-  await db.prepare(
+  const upd = await db.prepare(
     `UPDATE hr_month_closes SET status = 'REOPENED', reopened_by = ?, reopened_at = ?,
-       reopen_reason = ?, updated_at = ? WHERE id = ? AND property_id = ?`
+       reopen_reason = ?, updated_at = ? WHERE id = ? AND property_id = ? AND status = 'CLOSED'`
   ).run(actor.id, new Date().toISOString(), String(reason).trim(), new Date().toISOString(), row.id, propertyId);
+  if (upd.changes !== 1) {
+    throw hrError('NOT_CLOSED', `شهر ${periodMonth} ليس مغلقًا — تغيّرت حالته أثناء إعادة الفتح`, 409);
+  }
   const reopened = (await getMonthClose(db, propertyId, periodMonth))!;
   await logHrArabic(db, {
     propertyId, user: actor, action: 'HR_MONTH_REOPENED', entityType: 'HR_MONTH_CLOSE', entityId: row.id,

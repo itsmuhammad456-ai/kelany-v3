@@ -4,6 +4,7 @@ import { getDb, withTransaction } from '../db/database.ts';
 import type { Db } from '../db/database.ts';
 import { addDaysISO, formatDateISO, parseStrictMoney, parseStrictRate, roundMoney } from '../utils/crypto.ts';
 import { uploadKeyBelongsToOtherProperty } from '../utils/uploadMagic.ts';
+import { clampPaginationInt, pageParams } from '../utils/pagination.ts';
 import { escapeLike } from '../../src/lib/guestSearch.ts';
 import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, tryIdempotentReplay, writeArabicAuditLog, writeAuditLog } from '../middleware/auth.ts';
 
@@ -17,6 +18,7 @@ import {
   assertCashBoxBaseCurrency,
   checkJournalIntegrity,
   closeFiscalPeriod,
+  ensureCurrentFiscalYears,
   getAccountIdByRole,
   getArAging,
   getCashDrift,
@@ -621,6 +623,11 @@ export async function createPaymentRecord(db: Db, input: CreatePaymentInput) {
       direction,
       containerId: container ? container.id : null,
       expenseAccountId,
+      requireGatewayForCard: Boolean(
+        (await db.prepare('SELECT require_gateway_settlement_for_card FROM properties WHERE id = ?')
+          .get(pid) as { require_gateway_settlement_for_card: number | boolean } | undefined)
+          ?.require_gateway_settlement_for_card
+      ),
       ...(isCreditTopUp ? { creditTopUp: true } : {})
     },
     requestedBy: user.id
@@ -911,9 +918,22 @@ financeRouter.post('/fx/rates', requireAuth, requirePermission('payments.fx_over
   const pid = req.user!.propertyId;
   const base = await getBaseCurrency(db, pid);
   const b = (req.body || {}) as { from?: unknown; to?: unknown; rate?: unknown };
-  const from = String(b.from || '').trim().toUpperCase();
+  // QA27: String(['USD']) === 'USD' smuggled deceptive types, and a
+  // manual rate for a cross pair (USD->EUR) or a fake currency poisoned
+  // later conversions. Manual rates are foreign -> BASE only, for an
+  // active currency of this hotel.
+  if (typeof b.from !== 'string' || (b.to !== undefined && typeof b.to !== 'string')) {
+    throw new AccountingError('VALIDATION_ERROR', 'حدد العملة الأجنبية');
+  }
+  const from = b.from.trim().toUpperCase();
   const to = String(b.to || base).trim().toUpperCase();
   if (!from) throw new AccountingError('VALIDATION_ERROR', 'حدد العملة الأجنبية');
+  if (to !== base) {
+    throw new AccountingError('FX_INVALID_PAIR', `سعر الصرف اليدوي يُدخل مقابل العملة الأساسية (${base}) فقط — اختر ${from} إلى ${base}`);
+  }
+  if (!(await getActiveCurrencies(db, pid)).includes(from)) {
+    throw new AccountingError('FX_INVALID_PAIR', `العملة ${from} غير مفعّلة في إعدادات الفندق — فعّلها من الإعدادات أولاً`);
+  }
   if (from === to) throw new AccountingError('FX_INVALID_RATE', 'سعر الصرف بين عملة ونفسها هو 1 دائمًا — لا حاجة لإدخاله');
   const rate = parseStrictRate(b.rate);
   if (rate === null) {
@@ -1382,19 +1402,58 @@ financeRouter.post('/approvals/:id/decide', requireAuth, requirePermission('appr
 
 financeRouter.post('/approvals/request', requireAuth, requirePermission('reservations.discount', 'cash.operate', 'invoices.manage'), async (req: AuthedRequest, res) => {
   const db = getDb();
+  const pid = req.user!.propertyId;
   const b = req.body || {};
+  // QA 2026-12-27 (auditor tamper): this generic endpoint used to
+  // accept ANY operationType/entity/payload from a cash.operate
+  // holder — a forged JOURNAL_REVERSAL / PAYROLL_RUN /
+  // PROFIT_DISTRIBUTION / CASH_ADJUSTMENT / INVOICE_VOID request
+  // with a display amount of 0.01 executed the real entity amount
+  // when a manager approved it. Every money operation has its own
+  // creation route that builds the entity + amount server-side;
+  // the generic door now admits only the exceptional-discount
+  // request (validated against the booking below) and the no-op
+  // CUSTOM_OP general request.
+  const operationType = String(b.operationType || '');
+  if (!['EXCEPTIONAL_DISCOUNT', 'CUSTOM_OP'].includes(operationType)) {
+    throw new AccountingError(
+      'OPERATION_NOT_ALLOWED',
+      'نوع طلب الاعتماد ده مش بيتنشأ من هنا — كل عملية مالية ليها شاشتها اللي بتبني الطلب بمبلغه الحقيقي',
+      403
+    );
+  }
+  const amount = parseStrictMoney(b.amount) ?? (() => { throw new AccountingError('INVALID_AMOUNT', 'مبلغ طلب الاعتماد يجب أن يكون رقمًا عاديًا أكبر من صفر وبالقرش بالضبط', 400); })();
+  const reason = String(b.reason || '').trim();
+  if (operationType === 'EXCEPTIONAL_DISCOUNT' && reason.length < 3) throw new AccountingError('REASON_REQUIRED', 'سبب طلب الاعتماد مطلوب — اكتبه أولاً', 400);
+  let bookingId: number | null = null;
+  let guestId: number | null = null;
+  if (operationType === 'EXCEPTIONAL_DISCOUNT') {
+    bookingId = Number(b.bookingId || b.entityId || 0);
+    const bk = await db
+      .prepare(`SELECT bk.id, bk.primary_guest_id, bk.status,
+                       COALESCE((SELECT SUM(total_room_amount) FROM stays WHERE booking_id = bk.id AND status NOT IN ('CANCELLED','NO_SHOW')), 0) AS total_amount
+                FROM bookings bk WHERE bk.id = ? AND bk.property_id = ?`)
+      .get(bookingId, pid) as { id: number; primary_guest_id: number; total_amount: number; status: string } | undefined;
+    if (!bk) throw new AccountingError('BOOKING_NOT_FOUND', 'الحجز غير موجود في هذا الفندق', 404);
+    if (['CANCELLED', 'NO_SHOW'].includes(bk.status)) {
+      throw new AccountingError('BOOKING_CLOSED', 'لا خصم على حجز ملغي أو لم يحضر', 409);
+    }
+    if (amount > roundMoney(Number(bk.total_amount || 0))) {
+      throw new AccountingError('DISCOUNT_EXCEEDS_BOOKING', `الخصم أكبر من إجمالي الحجز (${bk.total_amount}) — راجع المبلغ`, 409);
+    }
+    guestId = Number(bk.primary_guest_id);
+  }
   const out = await withTransaction(async () =>
     await createApprovalRequest(db, {
-      propertyId: req.user!.propertyId,
-      operationType: String(b.operationType),
-      entityType: String(b.entityType || 'GENERAL'),
-      entityId: b.entityId || '0',
-      bookingId: b.bookingId ? Number(b.bookingId) : null,
-      guestId: b.guestId ? Number(b.guestId) : null,
-      cashBoxId: b.cashBoxId ? Number(b.cashBoxId) : null,
-      amount: parseStrictMoney(b.amount, { allowZero: true }) ?? (() => { throw new AccountingError('INVALID_AMOUNT', 'مبلغ طلب الاعتماد يجب أن يكون رقمًا عاديًا صفرًا أو أكبر وبالقرش بالضبط', 400); })(),
-      reason: String(b.reason || ''),
-      payload: b.payload || {},
+      propertyId: pid,
+      operationType,
+      entityType: operationType === 'EXCEPTIONAL_DISCOUNT' ? 'BOOKING' : 'GENERAL',
+      entityId: operationType === 'EXCEPTIONAL_DISCOUNT' ? bookingId! : '0',
+      bookingId,
+      guestId,
+      amount,
+      reason,
+      payload: operationType === 'EXCEPTIONAL_DISCOUNT' ? { bookingId } : {},
       requestedBy: req.user!.id
     })
   );
@@ -1811,6 +1870,9 @@ financeRouter.get('/accounting/coa', requireAuth, requirePermission('accounting.
   const pid = req.user!.propertyId;
   const accounts = await db.prepare('SELECT * FROM chart_of_accounts WHERE property_id = ? ORDER BY code ASC').all(pid);
   const costCenters = await db.prepare('SELECT * FROM cost_centers WHERE property_id = ? ORDER BY code ASC').all(pid);
+  // QA 2026-12-27: the new year's periods must exist before its
+  // first journal, or January is unclosable from this page.
+  await ensureCurrentFiscalYears(db, pid);
   const periods = await db.prepare('SELECT * FROM fiscal_periods WHERE property_id = ? ORDER BY start_date DESC').all(pid);
   res.json({ accounts, costCenters, periods });
 });
@@ -1860,9 +1922,21 @@ financeRouter.put('/accounting/coa/:id', requireAuth, requirePermission('account
   const { nameAr, nameEn, accountType, isPostable, parentId, isActive } = req.body || {};
   const out = await withTransaction(async () => {
     const acc = await db.prepare('SELECT * FROM chart_of_accounts WHERE id = ? AND property_id = ?').get(id, pid) as
-      | { id: number; code: string; name_ar: string; name_en: string; account_type: string; system_role: string; is_postable: number }
+      | { id: number; code: string; name_ar: string; name_en: string; account_type: string; system_role: string; is_postable: number; is_active: number; parent_id: number | null }
       | undefined;
     if (!acc) throw new AccountingError('NOT_FOUND', 'الحساب غير موجود', 404);
+    // QA 2026-12-27: an invalid account type used to be stored when
+    // the account had no lines yet (it then vanished from every
+    // statement), and omitted isActive/parentId silently
+    // reactivated a stopped account and detached its parent.
+    if (accountType !== undefined && !['ASSET', 'LIABILITY', 'EQUITY', 'REVENUE', 'EXPENSE'].includes(String(accountType))) {
+      throw new AccountingError('VALIDATION_ERROR', 'نوع الحساب غير صحيح');
+    }
+    for (const [k, v] of [['isPostable', isPostable], ['isActive', isActive]] as const) {
+      if (v !== undefined && typeof v !== 'boolean') {
+        throw new AccountingError('VALIDATION_ERROR', `${k} يجب أن يكون true أو false`);
+      }
+    }
 
     const hasLines = (await db.prepare('SELECT COUNT(*) AS cnt FROM journal_lines WHERE account_id = ?').get(id) as { cnt: number }).cnt > 0;
 
@@ -1879,7 +1953,7 @@ financeRouter.put('/accounting/coa/:id', requireAuth, requirePermission('account
       throw new AccountingError('SYSTEM_ACCOUNT', `الحساب ${acc.code} حساب نظام (${acc.system_role}) ولا يمكن إيقافه`, 409);
     }
 
-    const parent = parentId === null || parentId === undefined || parentId === '' ? null : Number(parentId);
+    const parent = parentId === undefined ? acc.parent_id : parentId === null || parentId === '' ? null : Number(parentId);
     await validateCoaParent(db, pid, parent, id);
 
     await db.prepare(
@@ -1892,7 +1966,7 @@ financeRouter.put('/accounting/coa/:id', requireAuth, requirePermission('account
       accountType || acc.account_type,
       isPostable === undefined ? Boolean(acc.is_postable) : isPostable ? true : false,
       parent,
-      isActive === undefined ? true : isActive ? true : false,
+      isActive === undefined ? Boolean(acc.is_active) : isActive,
       id,
       pid
     );
@@ -1933,8 +2007,9 @@ financeRouter.delete('/accounting/coa/:id', requireAuth, requirePermission('acco
       throw new AccountingError('ACCOUNT_HAS_CHILDREN', `لا يمكن حذف الحساب ${acc.code} — لديه ${childCount} حساب فرعي`, 409);
     }
     const boxCount = (await db.prepare('SELECT COUNT(*) AS cnt FROM cash_boxes WHERE account_id = ?').get(id) as { cnt: number }).cnt;
-    if (boxCount > 0) {
-      throw new AccountingError('ACCOUNT_IN_USE', `لا يمكن حذف الحساب ${acc.code} — مرتبط بخزينة/حساب بنكي`, 409);
+    const containerCount = (await db.prepare('SELECT COUNT(*) AS cnt FROM cash_containers WHERE account_id = ?').get(id) as { cnt: number }).cnt;
+    if (boxCount > 0 || containerCount > 0) {
+      throw new AccountingError('ACCOUNT_IN_USE', `لا يمكن حذف الحساب ${acc.code} — مرتبط بخزينة/حاوية مالية`, 409);
     }
     await db.prepare('DELETE FROM chart_of_accounts WHERE id = ? AND property_id = ?').run(id, pid);
     await writeAuditLog(db, {
@@ -1968,7 +2043,7 @@ financeRouter.post('/accounting/periods/:id/reopen', requireAuth, requirePermiss
   const id = Number(req.params.id);
   // Re-opening is audit-logged and admin/manager-only; the closing
   // journal stays — re-opening only allows new corrective entries.
-  const out = await reopenFiscalPeriod(db, pid, id, req.user!.id, req.user!.username);
+  const out = await reopenFiscalPeriod(db, pid, id, req.user!.id, req.user!.username, String(req.body?.reason || ''));
   res.json({ ok: true, ...out });
 });
 
@@ -1989,9 +2064,7 @@ financeRouter.get('/accounting/journals', requireAuth, requirePermission('accoun
   // P1-9: server-side pagination + free-text search (description /
   // reference / entry number / source id). Numbered pages in the UI.
   const q = req.query.q ? String(req.query.q).trim() : '';
-  const limit = Math.min(Math.max(Number(req.query.limit || 25), 1), 500);
-  const page = Math.max(Number(req.query.page || 1), 1);
-  const offset = (page - 1) * limit;
+  const { limit, page, offset } = pageParams(req.query as Record<string, unknown>, { defaultLimit: 25, maxLimit: 500 });
 
   const where = ['je.property_id = ?'];
   const params: (string | number)[] = [pid];
@@ -2059,9 +2132,7 @@ financeRouter.get('/accounting/transactions', requireAuth, requirePermission('ac
   const activity = req.query.activity ? String(req.query.activity) : '';
   const pendingAge = req.query.pendingAge ? String(req.query.pendingAge) : ''; // 'lt2' | '2-5' | 'gt5'
   const q = req.query.q ? String(req.query.q).trim() : '';
-  const limit = Math.min(Math.max(Number(req.query.limit || 15), 1), 100);
-  const page = Math.max(Number(req.query.page || 1), 1);
-  const offset = (page - 1) * limit;
+  const { limit, page, offset } = pageParams(req.query as Record<string, unknown>, { defaultLimit: 15, maxLimit: 100 });
 
   const where = ['je.property_id = ?'];
   const params: (string | number)[] = [pid];
@@ -2288,9 +2359,7 @@ financeRouter.get('/accounting/ledger', requireAuth, requirePermission('accounti
   const accountId = Number(req.query.accountId || 0);
   const startDate = req.query.startDate ? String(req.query.startDate) : '';
   const endDate = req.query.endDate ? String(req.query.endDate) : '';
-  const limit = Math.min(Math.max(Number(req.query.limit || 50), 1), 300);
-  const page = Math.max(Number(req.query.page || 1), 1);
-  const offset = (page - 1) * limit;
+  const { limit, page, offset } = pageParams(req.query as Record<string, unknown>, { defaultLimit: 50, maxLimit: 300 });
 
   const where = ['je.property_id = ?', "je.status IN ('POSTED','REVERSED')"];
   const params: (string | number)[] = [pid];
@@ -2355,7 +2424,7 @@ financeRouter.get('/accounting/ledger', requireAuth, requirePermission('accounti
 // P1-1: monthly P&L (month columns, last N months).
 financeRouter.get('/accounting/monthly-pnl', requireAuth, requirePermission('accounting.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  const months = Math.min(Math.max(Number(req.query.months || 12), 1), 24);
+  const months = clampPaginationInt(req.query.months, 12, 1, 24);
   res.json(await getMonthlyPnL(db, req.user!.propertyId, months));
 });
 
@@ -2836,6 +2905,19 @@ financeRouter.patch('/cash/boxes/:id', requireAuth, requirePermission('cash.oper
   const out = await withTransaction(async () => {
     const box = await db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(boxId, pid) as CashBoxRow | undefined;
     if (!box) throw new AccountingError('NOT_FOUND', 'الخزينة غير موجودة', 404);
+    // QA 2026-12-27: opening/current balances are ledger facts, not
+    // editable fields — a supplied different value is refused loudly
+    // instead of silently ignored, and relabelling the currency of
+    // a box that holds money/history would restate every balance 1:1
+    // in another currency.
+    for (const k of ['openingBalance', 'opening_balance', 'currentBalance', 'current_balance']) {
+      if (b[k] !== undefined) {
+        const cur = k.startsWith('opening') ? Number((box as unknown as Record<string, unknown>).opening_balance || 0) : Number(box.current_balance || 0);
+        if (Number(b[k]) !== cur) {
+          throw new AccountingError('BALANCE_NOT_EDITABLE', 'الرصيد الافتتاحي/الحالي لا يُعدَّل من هنا — صحّح بقيد محاسبي معتمد عشان يفضل أثره في الدفاتر', 409);
+        }
+      }
+    }
 
     const nameAr = b.nameAr !== undefined || b.name_ar !== undefined ? String(b.nameAr ?? b.name_ar ?? '').trim() : box.name_ar;
     const nameEn = b.nameEn !== undefined || b.name_en !== undefined ? String(b.nameEn ?? b.name_en ?? '').trim() : box.name_en;
@@ -2848,6 +2930,12 @@ financeRouter.patch('/cash/boxes/:id', requireAuth, requirePermission('cash.oper
     const accountRef = b.accountRef !== undefined || b.account_ref !== undefined ? String(b.accountRef ?? b.account_ref ?? '') : box.account_ref;
     const currency = b.currency !== undefined ? String(b.currency || '').trim().toUpperCase() : box.currency;
     if (!currency) throw new AccountingError('VALIDATION_ERROR', 'العملة مطلوبة');
+    if (currency !== box.currency) {
+      const txCount = (await db.prepare('SELECT COUNT(*) AS cnt FROM cash_box_transactions WHERE cash_box_id = ?').get(boxId) as { cnt: number }).cnt;
+      if (roundMoney(box.current_balance) !== 0 || txCount > 0) {
+        throw new AccountingError('CURRENCY_LOCKED', `لا يمكن تغيير عملة ${box.name_ar} — لديها رصيد/حركات مسجلة بعملتها الحالية (${box.currency})`, 409);
+      }
+    }
 
     // Reparenting: explicit null clears the parent; omitted = unchanged.
     let parentId: number | null | undefined = undefined;
@@ -3821,6 +3909,14 @@ financeRouter.patch('/cash/containers/:id', requireAuth, requirePermission('cash
   const b = (req.body || {}) as Record<string, unknown>;
   const out = await withTransaction(async () => {
     const c = await getContainerOrThrow(db, pid, containerId);
+    for (const k of ['openingBalance', 'opening_balance', 'currentBalance', 'current_balance']) {
+      if (b[k] !== undefined && Number(b[k]) !== Number((c as unknown as Record<string, unknown>)[k.startsWith('opening') ? 'opening_balance' : 'current_balance'] || 0)) {
+        throw new AccountingError('BALANCE_NOT_EDITABLE', 'الرصيد الافتتاحي/الحالي لا يُعدَّل من هنا — صحّح بقيد محاسبي معتمد عشان يفضل أثره في الدفاتر', 409);
+      }
+    }
+    if (b.currency !== undefined && String(b.currency).trim().toUpperCase() !== String(c.currency).toUpperCase()) {
+      throw new AccountingError('CURRENCY_LOCKED', `لا يمكن تغيير عملة الحاوية ${c.name_ar} بعد إنشائها (${c.currency})`, 409);
+    }
     const nameAr = b.nameAr !== undefined || b.name_ar !== undefined ? String(b.nameAr ?? b.name_ar ?? '').trim() : c.name_ar;
     const nameEn = b.nameEn !== undefined || b.name_en !== undefined ? String(b.nameEn ?? b.name_en ?? '').trim() : c.name_en;
     if (!nameAr) throw new AccountingError('VALIDATION_ERROR', 'الاسم العربي مطلوب');

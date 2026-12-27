@@ -7,6 +7,7 @@ import { getDb, withTransaction } from '../db/database.ts';
 import { STORAGE_BUCKETS, StorageError, getObject, putObject } from '../db/storage.ts';
 import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, writeArabicAuditLog } from '../middleware/auth.ts';
 import { sanitizeImageUpload, sniffUpload } from '../utils/uploadMagic.ts';
+import { formatDateISO } from '../utils/crypto.ts';
 import {
   assertCountedCash,
   closeShift,
@@ -222,7 +223,7 @@ shiftRouter.post('/shifts/open', requireAuth, requirePermission('shifts.open'), 
 shiftRouter.post('/shifts/close-old', requireAuth, requirePermission('shifts.open'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const today = new Date().toISOString().slice(0, 10);
+  const today = formatDateISO(); // Cairo hotel date (QA 2026-12-27), was UTC
   const closes = (req.body || {}).closes as unknown;
   if (!Array.isArray(closes) || closes.length === 0) {
     res.status(400).json({ error: 'VALIDATION_ERROR', message: 'closes مطلوب — حدّد وردية قديمة واحدة على الأقل' });
@@ -328,7 +329,7 @@ shiftRouter.get('/shifts/current', requireAuth, requirePermission('shifts.view')
 
 shiftRouter.get('/shifts/reconciliation', requireAuth, requirePermission('shifts.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  const date = String((req.query as Record<string, string>).date || new Date().toISOString().slice(0, 10));
+  const date = String((req.query as Record<string, string>).date || formatDateISO());
   res.json(await dailyReconciliation(db, req.user!.propertyId, date));
 });
 

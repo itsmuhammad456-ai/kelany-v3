@@ -3,6 +3,8 @@ import * as XLSX from 'xlsx';
 import { getDb, withTransaction, type Db } from '../db/database.ts';
 import { formatDateISO, parseStrictDecimal, parseStrictInteger, parseStrictMoney, parseStrictRate, roundMoney } from '../utils/crypto.ts';
 import { sniffUpload } from '../utils/uploadMagic.ts';
+import { safeSheetRow } from '../utils/spreadsheet.ts';
+import { pageParams } from '../utils/pagination.ts';
 import { escapeLike } from '../../src/lib/guestSearch.ts';
 import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, writeArabicAuditLog } from '../middleware/auth.ts';
 import { requireBusinessDayOpen } from '../services/dayLockService.ts';
@@ -51,7 +53,7 @@ import {
   MaintenanceError, outOfOrderConflicts, parsePhotoDataUrl, reencodeFaultPhoto,
   roomFaultHistory, updateFault
 } from '../services/maintenanceService.ts';
-import { getStoredObject, putObject, STORAGE_BUCKETS, StorageError } from '../db/storage.ts';
+import { getStoredObject, parseStoredKey, putObject, STORAGE_BUCKETS, StorageError } from '../db/storage.ts';
 import crypto from 'node:crypto';
 
 
@@ -116,7 +118,15 @@ function strictQtyOrThrow(v: unknown, labelAr = 'الكمية', allowZero = fals
 // contributes its uncapped order remaining (a real base-currency
 // figure, no conversion guessed) and its currency is reported in
 // fxUnconvertedCurrencies for the warning.
-async function openRoomBuffetDue(db: Db, pid: number): Promise<{ due: number; fxUnconvertedCurrencies: string[] }> {
+async function openRoomBuffetDue(
+  db: Db,
+  pid: number,
+  // QA 2026-12-27 (perf): caller may pass summaries it already
+  // computed for ALL bookings (fb treasury hotelDue) — the buffet
+  // cap needs the same guestDue/currency for its subset, and
+  // recomputing them was ~half the treasury latency at 9k bookings.
+  prefetchedFins?: Awaited<ReturnType<typeof getBookingFinancialSummaries>>
+): Promise<{ due: number; fxUnconvertedCurrencies: string[] }> {
   const baseCurrency = await getBaseCurrency(db, pid);
   // Per-order payments (migration 017): an order's remaining is its
   // total minus APPROVED payments linked to that order only — a folio
@@ -141,7 +151,7 @@ async function openRoomBuffetDue(db: Db, pid: number): Promise<{ due: number; fx
   // Values identical: getBookingFinancialSummaries is the documented
   // batched twin; a missing booking keeps the old defaults
   // (currency 'EGP', guestDue 0).
-  const fins = await getBookingFinancialSummaries(db, rows.map((r) => Number(r.booking_id)));
+  const fins = prefetchedFins ?? await getBookingFinancialSummaries(db, rows.map((r) => Number(r.booking_id)));
   const rateByCurrency = new Map<string, number | null>();
   for (const r of rows) {
     const fin = fins.get(Number(r.booking_id));
@@ -455,6 +465,22 @@ opsRouter.patch('/fb/menu/:id', requireAuth, requirePermission('fb.manage'), asy
   }
   const { nameAr, nameEn, categoryId, mealPeriod, salePrice, costPrice, itemType, inventoryItemId, stockQtyPerSale, isActive, warehouseId } = req.body || {};
   const type = itemType && ['RECIPE', 'STOCK', 'NON_STOCK'].includes(itemType) ? itemType : it.item_type;
+  // QA27: isActive:"false" kept the item selling; a category/warehouse
+  // of another property could be attached. Strict switch + own scope.
+  let isActiveN: boolean | null = null;
+  if (isActive !== undefined) {
+    if (isActive === true || isActive === 1 || isActive === '1' || isActive === 'true') isActiveN = true;
+    else if (isActive === false || isActive === 0 || isActive === '0' || isActive === 'false') isActiveN = false;
+    else { res.status(400).json({ error: 'VALIDATION_ERROR', message: 'حالة تفعيل الصنف غير صحيحة' }); return; }
+  }
+  if (categoryId) {
+    const cat = await db.prepare('SELECT id FROM menu_categories WHERE id = ? AND property_id = ?').get(Number(categoryId), pid);
+    if (!cat) { res.status(404).json({ error: 'NOT_FOUND', message: 'تصنيف القائمة غير موجود في هذا الفندق' }); return; }
+  }
+  if (warehouseId) {
+    const wh = await db.prepare('SELECT id FROM warehouses WHERE id = ? AND property_id = ?').get(Number(warehouseId), pid);
+    if (!wh) { res.status(404).json({ error: 'NOT_FOUND', message: 'المخزن غير موجود في هذا الفندق' }); return; }
+  }
   await withTransaction(async () => {
     await db.prepare(
       `UPDATE menu_items SET
@@ -474,7 +500,7 @@ opsRouter.patch('/fb/menu/:id', requireAuth, requirePermission('fb.manage'), asy
       type,
       type === 'STOCK' && inventoryItemId ? Number(inventoryItemId) : null,
       type === 'STOCK' ? Number(stockQtyPerSale || 1) : 1,
-      isActive !== undefined ? (isActive ? true : false) : null,
+      isActiveN,
       warehouseId ? Number(warehouseId) : null,
       id,
       pid
@@ -2838,7 +2864,12 @@ opsRouter.get('/fb/treasury', requireAuth, requirePermission('fb.view'), async (
   // Same cap as the manager view: open buffet orders, but never more
   // than the folio's unpaid balance per booking — a fully-paid folio
   // contributes 0 here without anyone archiving the card.
-  const openRoomBuffet = await openRoomBuffetDue(db, pid);
+  // QA 2026-12-27 (perf): one summaries pass for ALL bookings feeds
+  // both the buffet cap below and hotelDue further down (was two
+  // overlapping passes: buffet subset + every booking).
+  const bookingIds = await db.prepare('SELECT id, currency FROM bookings WHERE property_id = ?').all(pid) as Array<{ id: number; currency: string }>;
+  const hotelFins = await getBookingFinancialSummaries(db, bookingIds.map((b) => b.id));
+  const openRoomBuffet = await openRoomBuffetDue(db, pid, hotelFins);
   // Credit customers (migration 013): open cards' remaining — real now,
   // not 0. Buffet-only, shown separately from guest and staff due.
   const creditDue = await creditDueTotal(db, pid);
@@ -2857,11 +2888,7 @@ opsRouter.get('/fb/treasury', requireAuth, requirePermission('fb.view'), async (
   // already reported separately on this page (openRoomBuffetDue's
   // pending is not part of it; see the buffet due split below).
   const baseCurrency = await getBaseCurrency(db, pid);
-  const bookingIds = await db.prepare('SELECT id, currency FROM bookings WHERE property_id = ?').all(pid) as Array<{ id: number; currency: string }>;
-  // QA 2026-12-25 (perf): batched twin instead of one full summary
-  // (~14 queries) per booking ever made — 129k statements / 10.6s
-  // at 9k bookings. Identical balanceDue values.
-  const hotelFins = await getBookingFinancialSummaries(db, bookingIds.map((b) => b.id));
+  // hotelFins/bookingIds computed above (shared with the buffet cap).
   const hotelDueItems = bookingIds.map((b) => ({
     amount: Math.max(0, hotelFins.get(Number(b.id))?.balanceDue ?? 0),
     currency: String(b.currency || baseCurrency)
@@ -4709,8 +4736,7 @@ opsRouter.get('/inventory/low-stock', requireAuth, requirePermission('inventory.
   const db = getDb();
   const pid = req.user!.propertyId;
   const q = String(req.query.search || '').trim();
-  const page = Math.max(1, Number(req.query.page || 1) || 1);
-  const pageSize = Math.min(100, Math.max(1, Number(req.query.pageSize || 20) || 20));
+  const { limit: pageSize, page } = pageParams(req.query as Record<string, unknown>, { defaultLimit: 20, maxLimit: 100, limitKey: 'pageSize' });
   const where = q ? "AND (lower(ii.name_ar) LIKE lower(?) ESCAPE '\\' OR lower(ii.sku) LIKE lower(?) ESCAPE '\\')" : '';
   const params: Array<string | number> = q ? [pid, `%${escapeLike(q)}%`, `%${escapeLike(q)}%`] : [pid];
   const totalRow = (await db
@@ -4734,8 +4760,7 @@ opsRouter.get('/inventory/purchase-requests', requireAuth, requirePermission('in
   const pid = req.user!.propertyId;
   const q = String(req.query.search || '').trim();
   const status = String(req.query.status || '').trim().toUpperCase();
-  const page = Math.max(1, Number(req.query.page || 1) || 1);
-  const pageSize = Math.min(100, Math.max(1, Number(req.query.pageSize || 20) || 20));
+  const { limit: pageSize, page } = pageParams(req.query as Record<string, unknown>, { defaultLimit: 20, maxLimit: 100, limitKey: 'pageSize' });
   const conds: string[] = [];
   const params: Array<string | number> = [];
   if (status) { conds.push('AND po.status = ?'); params.push(status); }
@@ -5022,6 +5047,14 @@ opsRouter.get('/maintenance/tickets/:id/photo', requireAuth, requirePermission('
     .get(Number(req.params.id), req.user!.propertyId) as { photo_path: string | null } | undefined;
   if (!tk?.photo_path) {
     res.status(404).json({ error: 'NOT_FOUND', message: 'لا توجد صورة لهذا البلاغ' });
+    return;
+  }
+  // QA 2026-12-27: fault photos are generated as
+  // room-photos/maintenance-* keys only; a planted foreign key
+  // (guest ID scan, backup) is never served as a fault photo.
+  const photoKey = parseStoredKey(tk.photo_path);
+  if (!photoKey || photoKey.bucket !== STORAGE_BUCKETS.roomPhotos || !photoKey.name.startsWith('maintenance-')) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'صورة البلاغ غير موجودة في التخزين' });
     return;
   }
   try {
@@ -5838,7 +5871,7 @@ opsRouter.get('/hr/overview', requireAuth, requirePermission('hr.view'), async (
   // HR dashboard numbers (new overview fields; the legacy arrays above
   // keep feeding the old page until the frontend replaces it).
   const today = await todayBoard(db, pid);
-  const currentMonth = new Date().toISOString().slice(0, 7);
+  const currentMonth = formatDateISO().slice(0, 7); // Cairo month (QA 2026-12-27)
   const currentRun = await db
     .prepare(`SELECT * FROM payroll_runs WHERE property_id = ? AND period_month = ? ORDER BY id DESC LIMIT 1`)
     .get(pid, currentMonth) as { voucher_number?: string; status?: string; net_total?: number } | undefined;
@@ -6000,9 +6033,9 @@ opsRouter.get('/reports/export', requireAuth, requirePermission('reports.export'
     .all(pid);
 
   const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(tb.accounts), 'TrialBalance');
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(bookings), 'Bookings');
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(payments), 'Payments');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet((tb.accounts as Array<Record<string, unknown>>).map(safeSheetRow)), 'TrialBalance');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet((bookings as Array<Record<string, unknown>>).map(safeSheetRow)), 'Bookings');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet((payments as Array<Record<string, unknown>>).map(safeSheetRow)), 'Payments');
 
   const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
   res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');

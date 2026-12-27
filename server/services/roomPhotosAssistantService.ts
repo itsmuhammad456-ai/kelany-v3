@@ -124,14 +124,29 @@ export function parseRoomImagePaths(imagesJson: unknown): string[] {
   }
   if (!Array.isArray(parsed)) return [];
   const out: string[] = [];
+  const seen = new Set<string>();
   for (const entry of parsed) {
     if (typeof entry !== 'string') continue;
     const p = entry.trim().replace(/\\/g, '/');
-    if (!p) continue;
+    if (!p || p.length > 300) continue;
     // Relative only: no absolute path, no drive letter, no `..`.
     if (p.startsWith('/') || /^[a-zA-Z]:/.test(p)) continue;
     if (p.split('/').includes('..')) continue;
+    // QA 2026-12-27: a planted entry must not point outside the
+    // room-photos bucket — `ocr-documents/…` is a guest ID scan,
+    // `backups/…` a backup snapshot, a URL is not a stored photo.
+    // Legacy relative paths (rooms/102-1.jpg) stay valid.
+    if (p.includes('://') || p.startsWith('//')) continue;
+    const first = p.split('/')[0];
+    if (['ocr-documents', 'expense-receipts', 'payment-proofs', 'backups'].includes(first)) continue;
+    // eslint-disable-next-line no-control-regex
+    if (/[\u0000-\u001F\u007F\u202A-\u202E\u2066-\u2069]/.test(p)) continue;
+    if (seen.has(p)) continue;
+    seen.add(p);
     out.push(p);
+    // The feature caps a room at 12 photos; a planted giant list
+    // must not flood listings/answers.
+    if (out.length >= 12) break;
   }
   return out;
 }

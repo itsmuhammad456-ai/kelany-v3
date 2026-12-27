@@ -152,8 +152,27 @@ export function toMinorUnits(val: number): number {
   return Math.round(val * 100);
 }
 
+/**
+ * Hotel-local calendar date (YYYY-MM-DD) for an instant — Africa/Cairo,
+ * the property timezone default. QA 2026-12-27: this used to be the UTC
+ * date, so every «today» derived from it (169 call sites, including the
+ * journal entry_date default in postJournalEntry and ~40 explicit
+ * entryDate: formatDateISO() postings) landed on the PREVIOUS day for
+ * the first 2–3 hours of every Cairo day: a payment taken 00:30 Cairo
+ * on 1 Jan posted its GL entry dated 31 Dec — wrong month, wrong fiscal
+ * period, invisible to that day's revenue reports. Date-string
+ * arithmetic (addDaysISO/diffDaysISO) stays UTC-based: it operates on
+ * YYYY-MM-DD values, not instants, and is exact.
+ * Residual: a property configured to a non-Cairo timezone still gets
+ * Cairo here (this helper has no db access); paths that already use
+ * todayInPropertyTimezone keep honouring the property setting.
+ */
+const cairoDateFmt = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit'
+});
+
 export function formatDateISO(date: Date = new Date()): string {
-  return date.toISOString().slice(0, 10);
+  return cairoDateFmt.format(date);
 }
 
 export function addDaysISO(dateStr: string, days: number): string {

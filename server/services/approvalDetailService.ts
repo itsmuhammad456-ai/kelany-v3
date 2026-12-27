@@ -1,4 +1,4 @@
-import { roundMoney } from '../utils/crypto.ts';
+import { formatDateISO, roundMoney } from '../utils/crypto.ts';
 import { normalizeStoredKey } from '../db/storage.ts';
 import type { Db } from '../db/database.ts';
 import { type AuthUser, writeArabicAuditLog, writeAuditLog } from '../middleware/auth.ts';
@@ -1015,7 +1015,7 @@ export async function correctPaymentMethod(
     // Sufficiency of the source portion is enforced by applyContainerDelta (409).
     const je = await postJournalEntry(db, {
       propertyId,
-      entryDate: new Date().toISOString().slice(0, 10),
+      entryDate: formatDateISO(), // Cairo hotel date (QA 2026-12-27), was UTC
       sourceModule: 'PAYMENT_METHOD_CORRECTION',
       sourceId: row.entity_id,
       referenceNumber: row.request_number,

@@ -642,8 +642,10 @@ export const AccountingPage: React.FC<{ lang: Lang; property: HotelProperty | nu
   };
 
   const reopenPeriod = async (id: number) => {
+    const reason = window.prompt(ar ? 'سبب إعادة فتح الفترة المحاسبية (يُسجَّل في التدقيق):' : 'Reason for reopening the fiscal period (audit-logged):');
+    if (!reason || reason.trim().length < 3) return;
     try {
-      await apiFetch(`/api/accounting/periods/${id}/reopen`, { method: 'POST', body: '{}' });
+      await apiFetch(`/api/accounting/periods/${id}/reopen`, { method: 'POST', body: JSON.stringify({ reason: reason.trim() }) });
       flash(ar ? 'تمت إعادة فتح الفترة — قيد الإقفال يبقى كما هو في السجلات' : 'Period reopened — the closing journal stays in the books');
       loadBase();
     } catch (err) {

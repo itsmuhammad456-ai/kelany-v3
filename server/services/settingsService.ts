@@ -1,4 +1,4 @@
-import type { Db } from '../db/database.ts';
+import { isPostgres, type Db } from '../db/database.ts';
 import { writeAuditLog } from '../middleware/auth.ts';
 import { getActiveCurrencies, getBaseCurrency, getFxStaleHours, getHalfDayPercent, getSetting, setSetting } from './fxService.ts';
 
@@ -526,6 +526,28 @@ function validateTime(v: string, field: string): string {
 }
 
 /**
+ * Strict boolean setting (QA27 2026-12-27): `updates[f] ? true : false`
+ * turned the string "false" (and [], {}) into ON — a manager/API client
+ * sending tax_enabled:"false" silently enabled tax, and
+ * enable_separation_of_duties:"false" silently enabled SoD. Only a real
+ * boolean, 1/0, or '1'/'0'/'true'/'false' is a switch value.
+ */
+export function strictSettingBool(raw: unknown, field: string): boolean {
+  if (raw === true || raw === 1 || raw === '1' || raw === 'true') return true;
+  if (raw === false || raw === 0 || raw === '0' || raw === 'false') return false;
+  throw new Error(`INVALID_SETTING_${field}`);
+}
+
+/** Bounded plain-text setting: objects/arrays/numbers never become text. */
+function strictSettingText(raw: unknown, field: string, max: number, required = false): string {
+  if (typeof raw !== 'string') throw new Error(`INVALID_SETTING_${field}`);
+  const v = raw.trim();
+  if (required && !v) throw new Error(`INVALID_SETTING_${field}`);
+  if (v.length > max) throw new Error(`INVALID_SETTING_${field}`);
+  return v;
+}
+
+/**
  * Apply a settings update (property columns + KV keys + approval rules).
  * Validates every value; old bookings are untouched — these values only
  * steer future pricing, because stays store their own amounts.
@@ -536,6 +558,17 @@ export async function updateEffectiveSettings(
   body: Record<string, unknown>,
   user: { id: number; username: string }
 ) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('INVALID_SETTING_body');
+  if (body.settings !== undefined && (typeof body.settings !== 'object' || body.settings === null || Array.isArray(body.settings))) {
+    throw new Error('INVALID_SETTING_settings');
+  }
+  // QA27: two managers saving paired settings concurrently on Postgres
+  // (tentative hold/warning, aging tiers) could each validate against
+  // the other's pre-image and land an invalid pair. Lock the property
+  // row for the caller's transaction so settings writes serialize.
+  if (isPostgres()) {
+    await db.prepare('SELECT id FROM properties WHERE id = ? FOR UPDATE').get(propertyId);
+  }
   const before = await getPropertyRow(db, propertyId);
   const updates: Record<string, unknown> = {};
   for (const f of PROPERTY_FIELDS) {
@@ -557,9 +590,26 @@ export async function updateEffectiveSettings(
   if (updates.default_adults !== undefined) updates.default_adults = Math.round(strictSettingNumber(updates.default_adults, 0, 20, 'default_adults'));
   if (updates.default_children !== undefined) updates.default_children = Math.round(strictSettingNumber(updates.default_children, 0, 20, 'default_children'));
   if (updates.currency !== undefined) {
-    const c = String(updates.currency).trim().toUpperCase();
-    if (!/^[A-Z]{3}$/.test(c)) throw new Error('INVALID_SETTING_currency');
+    if (typeof updates.currency !== 'string') throw new Error('INVALID_SETTING_currency');
+    const c = updates.currency.trim().toUpperCase();
+    if (!(ALL_CURRENCIES as readonly string[]).includes(c)) throw new Error('INVALID_SETTING_currency');
     updates.currency = c;
+    // QA27: the base currency is the unit of every stored amount
+    // (bookings, payments, journal, cash boxes). Changing it once any
+    // money/activity exists silently re-labels history (EGP 1800
+    // becomes USD 1800). Only a property with no activity may change.
+    if (c !== String(before.currency || '').toUpperCase()) {
+      const activity = await db.prepare(
+        `SELECT
+           (SELECT COUNT(*) FROM bookings WHERE property_id = ?) +
+           (SELECT COUNT(*) FROM payments WHERE property_id = ?) +
+           (SELECT COUNT(*) FROM journal_entries WHERE property_id = ?) +
+           (SELECT COUNT(*) FROM folio_charges WHERE property_id = ?) +
+           (SELECT COUNT(*) FROM pos_orders WHERE property_id = ?) +
+           (SELECT COUNT(*) FROM payroll_runs WHERE property_id = ?) AS c`
+      ).get(propertyId, propertyId, propertyId, propertyId, propertyId, propertyId) as { c: number };
+      if (Number(activity.c || 0) > 0) throw new Error('SETTINGS_CURRENCY_LOCKED');
+    }
   }
   if (updates.fx_source_primary !== undefined && !FX_SOURCES.includes(updates.fx_source_primary as never)) {
     throw new Error('INVALID_SETTING_fx_source_primary');
@@ -568,7 +618,42 @@ export async function updateEffectiveSettings(
     throw new Error('INVALID_SETTING_fx_source_fallback');
   }
   for (const f of ['tax_enabled', 'service_charge_enabled', 'city_tax_enabled', 'pos_tax_enabled', 'deposit_block_checkin', 'require_gateway_settlement_for_card', 'enable_separation_of_duties', 'allow_negative_stock'] as const) {
-    if (updates[f] !== undefined) updates[f] = updates[f] ? true : false;
+    if (updates[f] !== undefined) updates[f] = strictSettingBool(updates[f], f);
+  }
+  // Text identity fields (QA27): bounded strings only — an object used
+  // to store "[object Object]", a 500-char name / bogus timezone /
+  // script tag landed verbatim and broke screens downstream.
+  if (updates.name_ar !== undefined) updates.name_ar = strictSettingText(updates.name_ar, 'name_ar', 200, true);
+  if (updates.name_en !== undefined) updates.name_en = strictSettingText(updates.name_en, 'name_en', 200, true);
+  for (const f of ['address', 'governate', 'region_city', 'street'] as const) {
+    if (updates[f] !== undefined) updates[f] = strictSettingText(updates[f], f, 500);
+  }
+  for (const f of ['phone', 'tax_number', 'taxpayer_activity_code', 'branch_id', 'building_number', 'postal_code'] as const) {
+    if (updates[f] !== undefined) updates[f] = strictSettingText(updates[f], f, 100);
+  }
+  if (updates.email !== undefined) {
+    updates.email = strictSettingText(updates.email, 'email', 200);
+    if (updates.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(updates.email as string)) {
+      throw new Error('INVALID_SETTING_email');
+    }
+  }
+  if (updates.timezone !== undefined) {
+    updates.timezone = strictSettingText(updates.timezone, 'timezone', 100, true);
+    try {
+      new Intl.DateTimeFormat('en-CA', { timeZone: updates.timezone as string });
+    } catch {
+      throw new Error('INVALID_SETTING_timezone');
+    }
+  }
+  if (updates.default_language !== undefined) {
+    updates.default_language = strictSettingText(updates.default_language, 'default_language', 10, true);
+    if (!['ar', 'en'].includes(updates.default_language as string)) throw new Error('INVALID_SETTING_default_language');
+  }
+  if (updates.date_format !== undefined) {
+    updates.date_format = strictSettingText(updates.date_format, 'date_format', 20, true);
+    if (!['YYYY-MM-DD', 'DD/MM/YYYY', 'MM/DD/YYYY', 'DD-MM-YYYY'].includes(updates.date_format as string)) {
+      throw new Error('INVALID_SETTING_date_format');
+    }
   }
   // Turning tax off must also zero nothing — the rate stays stored so the
   // hotel can turn it back on without re-typing it. The toggle is the
@@ -576,6 +661,12 @@ export async function updateEffectiveSettings(
 
   const kv: Record<string, string> = {};
   const kvBody = (body.settings ?? {}) as Record<string, unknown>;
+  // QA27: an unknown/misplaced key inside settings (e.g. tax_rate
+  // nested there) used to be silently dropped with a 200 — the sender
+  // believed it saved. Refuse it by name instead.
+  for (const k of Object.keys(kvBody)) {
+    if (!(KV_FIELDS as readonly string[]).includes(k)) throw new Error(`INVALID_SETTING_${k}`);
+  }
   for (const k of KV_FIELDS) {
     const v = kvBody[k] !== undefined ? kvBody[k] : body[k];
     if (v === undefined || v === null) continue;
@@ -590,6 +681,28 @@ export async function updateEffectiveSettings(
     if (['1', 'true'].includes(v)) kv.tax_default_on = '1';
     else if (['0', 'false'].includes(v)) kv.tax_default_on = '0';
     else throw new Error('INVALID_SETTING_tax_default_on');
+  }
+  // QA27: these switches were stored verbatim — hr_late_deduction_enabled
+  // "yes" read back as OFF (reader compares === '1'), silently killing
+  // late deductions; hk_zones garbage landed as-is. Strict '0'/'1' only.
+  for (const k of ['hr_late_deduction_enabled', 'hr_advance_earned_cap_enabled',
+    'hk_points_enabled', 'hk_inspection_required', 'hk_require_clean_for_checkin',
+    'onboarding_completed']) {
+    if (kv[k] !== undefined) {
+      const v = String(kv[k]).trim().toLowerCase();
+      if (['1', 'true'].includes(v)) kv[k] = '1';
+      else if (['0', 'false'].includes(v)) kv[k] = '0';
+      else throw new Error(`INVALID_SETTING_${k}`);
+    }
+  }
+  if (kv.hk_zones !== undefined) {
+    let zones: unknown;
+    try { zones = JSON.parse(kv.hk_zones); } catch { throw new Error('INVALID_SETTING_hk_zones'); }
+    if (!Array.isArray(zones) || zones.length > 50 ||
+        zones.some((z) => typeof z !== 'string' || z.trim().length === 0 || z.length > 100)) {
+      throw new Error('INVALID_SETTING_hk_zones');
+    }
+    kv.hk_zones = JSON.stringify(zones.map((z) => (z as string).trim()));
   }
   if (kv.half_day_percent !== undefined) kv.half_day_percent = String(strictSettingNumber(kv.half_day_percent, 0, 100, 'half_day_percent'));
   if (kv.extra_bed_price !== undefined) kv.extra_bed_price = String(strictSettingNumber(kv.extra_bed_price, 0, 1000000, 'extra_bed_price'));
@@ -688,7 +801,11 @@ export async function updateEffectiveSettings(
   // Editable policies (2026-12-21): clamp every rule so a typo in
   // «سياسات الحضور والمرتبات» cannot break payroll.
   const hrNum = (k: string, min: number, max: number, round = false) => {
-    if (kv[k] !== undefined) kv[k] = String(clamp(round ? Math.round(Number(kv[k])) : Number(kv[k]), min, max, k));
+    if (kv[k] === undefined) return;
+    // QA27: Number('0x10')=16, Number('1e1')=10, Number('')=0 smuggled
+    // deceptive text into payroll policy. Plain decimal only.
+    const parsed = strictSettingNumber(kv[k], -1000000, 1000000, k);
+    kv[k] = String(clamp(round ? Math.round(parsed) : parsed, min, max, k));
   };
   hrNum('hr_min_rest_hours', 0, 24); hrNum('hr_no_rest_streak_days', 1, 31, true);
   hrNum('hr_standard_shift_hours', 1, 24); hrNum('hr_device_open_session_max_hours', 1, 48);
@@ -730,13 +847,75 @@ export async function updateEffectiveSettings(
   if (kv.hk_sla_minutes_turnover !== undefined) kv.hk_sla_minutes_turnover = String(Math.round(strictSettingNumber(kv.hk_sla_minutes_turnover, 0, 1440, 'hk_sla_minutes_turnover')));
   if (kv.hk_default_deadline_time !== undefined) kv.hk_default_deadline_time = validateTime(kv.hk_default_deadline_time, 'hk_default_deadline_time');
   if (kv.active_currencies !== undefined) {
-    const list = String(kv.active_currencies).split(',').map((c) => c.trim().toUpperCase()).filter((c) => /^[A-Z]{3}$/.test(c));
+    // QA27: garbage used to be silently filtered and fake currencies
+    // (XXX) accepted; '' stored empty and defaults reappeared. Every
+    // entry must be a supported currency and the base must be present.
+    const list = String(kv.active_currencies).split(',').map((c) => c.trim().toUpperCase()).filter(Boolean);
+    const baseCurrency = String(updates.currency ?? before.currency ?? 'EGP').toUpperCase();
+    if (list.length === 0 || list.some((c) => !(ALL_CURRENCIES as readonly string[]).includes(c)) ||
+        !list.includes(baseCurrency)) {
+      throw new Error('INVALID_SETTING_active_currencies');
+    }
     kv.active_currencies = [...new Set(list)].join(',');
   }
   if (kv.payment_methods_enabled !== undefined) {
-    const list = JSON.parse(kv.payment_methods_enabled) as string[];
-    if (!Array.isArray(list)) throw new Error('INVALID_SETTING_payment_methods_enabled');
-    kv.payment_methods_enabled = JSON.stringify(list.filter((m) => (ALL_PAYMENT_METHODS as readonly string[]).includes(m)));
+    // QA27: '[]' stored empty and getEnabledPaymentMethods fell back to
+    // ALL methods — disabling everything re-enabled everything. At
+    // least one real method, nothing else.
+    let list: unknown;
+    try { list = JSON.parse(kv.payment_methods_enabled); } catch {
+      throw new Error('INVALID_SETTING_payment_methods_enabled');
+    }
+    if (!Array.isArray(list) || list.length === 0 ||
+        list.some((m) => typeof m !== 'string' || !(ALL_PAYMENT_METHODS as readonly string[]).includes(m))) {
+      throw new Error('INVALID_SETTING_payment_methods_enabled');
+    }
+    kv.payment_methods_enabled = JSON.stringify([...new Set(list as string[])]);
+  }
+
+  // Approval rules are validated BEFORE any write (QA27): a bogus role
+  // used to land after property/KV writes and rely on the caller's
+  // transaction to roll back; an omitted second_approver_role_code was
+  // written as NULL, silently downgrading two-level approvals to one
+  // pair of eyes. Omitted = keep; explicit null/'' = clear.
+  type ValidatedRule = {
+    id: number; minAmount: number | null; requiredLevels: number | null;
+    approverRole: string | null; secondRole: string | null | undefined; isActive: boolean | null;
+  };
+  const validatedRules: ValidatedRule[] = [];
+  const rulesRaw = body.approvalRules ?? body.approval_rules;
+  if (rulesRaw !== undefined) {
+    if (!Array.isArray(rulesRaw)) throw new Error('INVALID_SETTING_approvalRules');
+    const seenIds = new Set<number>();
+    for (const r of rulesRaw as Array<Record<string, unknown>>) {
+      if (!r || typeof r !== 'object' || Array.isArray(r)) throw new Error('INVALID_SETTING_approvalRules');
+      const id = strictSettingNumber(r.id, 1, Number.MAX_SAFE_INTEGER, 'approval_rule_id');
+      if (!Number.isInteger(id) || seenIds.has(id)) throw new Error('INVALID_SETTING_approval_rule_id');
+      seenIds.add(id);
+      const existing = await db.prepare('SELECT id FROM approval_rules WHERE id = ? AND property_id = ?')
+        .get(id, propertyId) as { id: number } | undefined;
+      if (!existing) throw new Error('INVALID_SETTING_approval_rule_id');
+      const roleOf = async (raw: unknown, field: string): Promise<string> => {
+        if (typeof raw !== 'string' || !raw.trim()) throw new Error(`INVALID_SETTING_${field}`);
+        const code = raw.trim();
+        const role = await db.prepare('SELECT id FROM roles WHERE code = ?').get(code) as { id: number } | undefined;
+        if (!role) throw new Error(`INVALID_SETTING_${field}`);
+        return code;
+      };
+      validatedRules.push({
+        id,
+        minAmount: r.min_amount !== undefined ? strictSettingNumber(r.min_amount, 0, 1000000000, 'approval_min_amount') : null,
+        requiredLevels: r.required_levels !== undefined
+          ? Math.round(strictSettingNumber(r.required_levels, 1, 2, 'approval_levels')) : null,
+        approverRole: r.approver_role_code !== undefined ? await roleOf(r.approver_role_code, 'approver_role_code') : null,
+        secondRole: r.second_approver_role_code === undefined
+          ? undefined
+          : (r.second_approver_role_code === null || r.second_approver_role_code === ''
+              ? null
+              : await roleOf(r.second_approver_role_code, 'second_approver_role_code')),
+        isActive: r.is_active !== undefined ? strictSettingBool(r.is_active, 'approval_is_active') : null
+      });
+    }
   }
 
   if (Object.keys(updates).length > 0) {
@@ -752,24 +931,19 @@ export async function updateEffectiveSettings(
   for (const [k, v] of Object.entries(kv)) {
     await setSetting(db, propertyId, k, v, user.id);
   }
-  // Approval rules: [{id, min_amount, required_levels, approver_role_code, second_approver_role_code, is_active}]
-  const rules = (body.approvalRules ?? body.approval_rules) as Array<Record<string, unknown>> | undefined;
-  if (Array.isArray(rules)) {
-    for (const r of rules) {
-      if (r.id === undefined) continue;
+  for (const r of validatedRules) {
+    if (r.secondRole === undefined) {
+      await db.prepare(
+        `UPDATE approval_rules SET min_amount = COALESCE(?, min_amount), required_levels = COALESCE(?, required_levels),
+           approver_role_code = COALESCE(?, approver_role_code),
+           is_active = COALESCE(?, is_active) WHERE id = ? AND property_id = ?`
+      ).run(r.minAmount, r.requiredLevels, r.approverRole, r.isActive, r.id, propertyId);
+    } else {
       await db.prepare(
         `UPDATE approval_rules SET min_amount = COALESCE(?, min_amount), required_levels = COALESCE(?, required_levels),
            approver_role_code = COALESCE(?, approver_role_code), second_approver_role_code = ?,
            is_active = COALESCE(?, is_active) WHERE id = ? AND property_id = ?`
-      ).run(
-        r.min_amount !== undefined ? strictSettingNumber(r.min_amount, 0, 1000000000, 'approval_min_amount') : null,
-        r.required_levels !== undefined ? Math.round(strictSettingNumber(r.required_levels, 1, 2, 'approval_levels')) : null,
-        r.approver_role_code !== undefined ? String(r.approver_role_code) : null,
-        r.second_approver_role_code !== undefined ? String(r.second_approver_role_code) : null,
-        r.is_active !== undefined ? (r.is_active ? true : false) : null,
-        Number(r.id),
-        propertyId
-      );
+      ).run(r.minAmount, r.requiredLevels, r.approverRole, r.secondRole, r.isActive, r.id, propertyId);
     }
   }
   const after = await getPropertyRow(db, propertyId);

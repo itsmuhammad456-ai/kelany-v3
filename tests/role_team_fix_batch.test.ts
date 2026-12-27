@@ -87,7 +87,9 @@ test('roles: dashboard/settings/rooms/picker/payslip/owner/profit scoping', asyn
     // reception permissions + picker
     const me = await api('/api/auth/me', { token: rec });
     for (const p of ['hr.view', 'reports.view', 'cash.view']) assert.ok(!me.json.user.permissions.includes(p), p);
-    assert.ok(me.json.user.permissions.includes('hr.attendance.scan'));
+    // QA27: hr.attendance.scan was removed for good (QR gone, migration
+    // 080) — reception must NOT hold it anymore.
+    assert.ok(!me.json.user.permissions.includes('hr.attendance.scan'));
     assert.equal((await api('/api/cash/containers', { token: rec })).status, 403);
     const picker = await api('/api/cash/containers/picker', { token: rec });
     assert.equal(picker.status, 200);
@@ -102,7 +104,7 @@ test('roles: dashboard/settings/rooms/picker/payslip/owner/profit scoping', asyn
     // FDM attendance seed
     const fdm = await login('fd_manager');
     const fdmMe = await api('/api/auth/me', { token: fdm });
-    for (const p of ['hr.attendance.view', 'hr.attendance.scan', 'hr.attendance.manual', 'hr.attendance.correct', 'hr.attendance.approve'])
+    for (const p of ['hr.attendance.view', 'hr.attendance.manual', 'hr.attendance.correct', 'hr.attendance.approve'])
       assert.ok(fdmMe.json.user.permissions.includes(p), p);
     // HK worker vs supervisor + owner seed
     const hkMe = await api('/api/auth/me', { token: hk });

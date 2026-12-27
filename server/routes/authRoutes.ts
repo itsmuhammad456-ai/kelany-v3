@@ -4,6 +4,7 @@ import type { Db } from '../db/database.ts';
 import { formatDateISO, addDaysISO, generateToken, hashPassword, roundMoney, verifyPassword } from '../utils/crypto.ts';
 import { type AuthedRequest, requireAuth, requirePermission, writeAuditLog } from '../middleware/auth.ts';
 import { broadcastEvent } from '../ws.ts';
+import { limitOffsetParams, pageParams } from '../utils/pagination.ts';
 import { getEffectiveSettings, updateEffectiveSettings } from '../services/settingsService.ts';
 import { notificationVisibilityWhere } from '../services/notificationService.ts';
 import { runNotificationDigests } from '../services/notificationDigests.ts';
@@ -629,8 +630,7 @@ authRouter.get('/notifications', requireAuth, async (req: AuthedRequest, res) =>
   // pagination by id DESC (ids are monotonic with creation order) or
   // offset pagination for the center page's numbered pages. Response
   // adds unreadCount (visible unread rows), total and hasMore.
-  const limit = Math.min(Math.max(Number(req.query.limit || 20) || 20, 1), 50);
-  const offset = Math.max(Number(req.query.offset || 0) || 0, 0);
+  const { limit, offset } = limitOffsetParams(req.query as Record<string, unknown>, { defaultLimit: 20, maxLimit: 50 });
   const unreadOnly = req.query.unreadOnly === '1' || req.query.unreadOnly === 'true';
   const before = Number(req.query.before || 0) || 0;
   const categories = String(req.query.category || '')
@@ -772,7 +772,16 @@ authRouter.put('/settings', requireAuth, requirePermission('admin.settings', 'hr
   let body = req.body || {};
   if (!req.user!.permissions.includes('admin.settings')) {
     const hrOnly: Record<string, unknown> = {};
-    const src = (body.settings && typeof body.settings === 'object' ? body.settings : {}) as Record<string, unknown>;
+    const src = (body.settings && typeof body.settings === 'object' && !Array.isArray(body.settings) ? body.settings : {}) as Record<string, unknown>;
+    // QA27: a mixed save used to silently DROP the non-hr keys and
+    // answer 200 — the sender believed tax changed when it did not.
+    // Refuse the whole save in Arabic instead of partial silence.
+    const foreign = [...Object.keys(body), ...Object.keys(src)]
+      .filter((k) => k !== 'settings' && !k.startsWith('hr_'));
+    if (foreign.length > 0) {
+      res.status(403).json({ error: 'FORBIDDEN', message: 'ليس لديك صلاحية لتعديل إعدادات الفندق — صلاحيتك لسياسات الحضور والمرتبات فقط، ولم يُحفظ أي شيء' });
+      return;
+    }
     for (const [k, v] of Object.entries({ ...body, ...src })) {
       if (k.startsWith('hr_')) hrOnly[k] = v;
     }
@@ -791,11 +800,13 @@ authRouter.put('/settings', requireAuth, requirePermission('admin.settings', 'hr
     res.json(result);
   } catch (err) {
     const code = (err as Error).message || 'SETTINGS_ERROR';
-    res.status(400).json({
-      error: code.startsWith('INVALID_SETTING') ? code : 'SETTINGS_ERROR',
-      message: code.startsWith('INVALID_SETTING')
-        ? `قيمة الإعداد غير صحيحة (${code.replace('INVALID_SETTING_', '')}) — راجع الرقم وحاول تاني`
-        : 'تعذّر حفظ الإعدادات — راجع القيم وحاول تاني'
+    res.status(code === 'SETTINGS_CURRENCY_LOCKED' ? 409 : 400).json({
+      error: code.startsWith('INVALID_SETTING') || code === 'SETTINGS_CURRENCY_LOCKED' ? code : 'SETTINGS_ERROR',
+      message: code === 'SETTINGS_CURRENCY_LOCKED'
+        ? 'لا يمكن تغيير العملة الأساسية بعد وجود حجوزات أو مدفوعات أو قيود — كل المبالغ المحفوظة مقوّمة بها، وتغييرها يعيد تسمية الماضي. العملة تُختار عند إنشاء الفندق قبل أي تشغيل'
+        : code.startsWith('INVALID_SETTING')
+          ? `قيمة الإعداد غير صحيحة (${code.replace('INVALID_SETTING_', '')}) — راجع القيمة وحاول تاني، ولم يُحفظ أي شيء`
+          : 'تعذّر حفظ الإعدادات — راجع القيم وحاول تاني'
     });
   }
 });
@@ -1321,11 +1332,7 @@ authRouter.get('/admin/audit-logs', requireAuth, requirePermission('admin.audit'
   const entityType = req.query.entity_type ? String(req.query.entity_type) : '';
   const action = req.query.action ? String(req.query.action) : '';
   const q = req.query.q ? String(req.query.q).trim() : '';
-  const pageSizeRaw = Number(req.query.pageSize || 30);
-  const pageSize = Math.min(Math.max(Number.isFinite(pageSizeRaw) ? pageSizeRaw : 30, 1), 100);
-  const pageRaw = Number(req.query.page || 1);
-  const page = Math.max(Number.isFinite(pageRaw) ? pageRaw : 1, 1);
-  const offset = (page - 1) * pageSize;
+  const { limit: pageSize, page, offset } = pageParams(req.query as Record<string, unknown>, { defaultLimit: 30, maxLimit: 100, limitKey: 'pageSize' });
 
   const where = ['property_id = ?'];
   const params: (string | number)[] = [pid];

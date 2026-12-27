@@ -1,5 +1,6 @@
 import { formatDateISO, roundMoney, toMinorUnits } from '../utils/crypto.ts';
-import { withTransaction } from '../db/database.ts';
+import { isPostgres, withTransaction } from '../db/database.ts';
+import { lockFiscalExclusive, lockFiscalShared } from '../db/dayLockGuard.ts';
 import type { Db } from '../db/database.ts';
 import { writeAuditLog } from '../middleware/auth.ts';
 import { getBaseCurrency, getStoredRate, sumInBaseCurrency } from './fxService.ts';
@@ -29,29 +30,108 @@ export async function getAccountIdByRole(db: Db, propertyId: number, systemRole:
     .prepare('SELECT id FROM chart_of_accounts WHERE property_id = ? AND system_role = ? AND is_active = true LIMIT 1')
     .get(propertyId, systemRole) as { id: number } | undefined;
   if (!row) {
-    throw new AccountingError('ACCOUNT_MISSING', `Missing chart of accounts system role: ${systemRole}`, 500);
+    throw new AccountingError('ACCOUNT_MISSING', `حساب نظام مفقود في دليل الحسابات (${systemRole}) — راجع إعداد الدليل قبل الترحيل`, 500);
   }
   return row.id;
 }
 
+/**
+ * Business "today" in the property timezone (QA 2026-12-27): journal
+ * entry dates used formatDateISO() = the UTC day, so anything posted
+ * 00:00–02:00 Cairo on Jan 1 was dated Dec 31 — into the just-closed
+ * December period (refused, or December revenue/expense if still
+ * open). Every "today" journal date now resolves here.
+ */
+export async function propertyToday(db: Db, propertyId: number, now: Date = new Date()): Promise<string> {
+  const prop = await db.prepare('SELECT timezone FROM properties WHERE id = ?').get(propertyId) as
+    | { timezone: string }
+    | undefined;
+  const timezone = prop?.timezone || 'Africa/Cairo';
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: timezone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).formatToParts(now);
+  const get = (t: string) => parts.find((p) => p.type === t)?.value || '';
+  return `${get('year')}-${get('month')}-${get('day')}`;
+}
+
+export function isRealEntryDate(s: string): boolean {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(s || ''));
+  if (!m) return false;
+  const y = Number(m[1]);
+  if (y < 2000 || y > 2100) return false;
+  const d = new Date(Date.UTC(y, Number(m[2]) - 1, Number(m[3])));
+  return d.getUTCFullYear() === y && d.getUTCMonth() === Number(m[2]) - 1 && d.getUTCDate() === Number(m[3]);
+}
+
+/**
+ * Fiscal periods for a year, created idempotently (QA 2026-12-27):
+ * only the seed year ever existed, so on Jan 1 the new year had NO
+ * monthly periods — January could never be closed and its profit
+ * never distributed, with no UI or route to create them. Ensuring is
+ * safe anywhere: ON CONFLICT DO NOTHING on the
+ * (property, start, end) unique key, existing CLOSED rows untouched.
+ */
+export async function ensureFiscalYearPeriods(db: Db, propertyId: number, year: number): Promise<void> {
+  if (!Number.isInteger(year) || year < 2000 || year > 2100) return;
+  // Fast path: December's row proves the year was ensured (this runs
+  // on every journal posting — one indexed select, not 13 inserts).
+  const existing = await db
+    .prepare('SELECT id FROM fiscal_periods WHERE property_id = ? AND period_name = ? LIMIT 1')
+    .get(propertyId, `${year}-12`);
+  if (existing) return;
+  const ins = db.prepare(
+    `INSERT INTO fiscal_periods (property_id, period_name, start_date, end_date, status)
+     VALUES (?, ?, ?, ?, 'OPEN') ON CONFLICT DO NOTHING`
+  );
+  await ins.run(propertyId, `FY ${year}`, `${year}-01-01`, `${year}-12-31`);
+  for (let m = 1; m <= 12; m++) {
+    const mm = String(m).padStart(2, '0');
+    const lastDay = new Date(Date.UTC(year, m, 0)).getUTCDate();
+    await ins.run(propertyId, `${year}-${mm}`, `${year}-${mm}-01`, `${year}-${mm}-${String(lastDay).padStart(2, '0')}`);
+  }
+}
+
+/** Ensure the Cairo current + next year so January is closable before its first journal. */
+export async function ensureCurrentFiscalYears(db: Db, propertyId: number): Promise<void> {
+  const year = Number((await propertyToday(db, propertyId)).slice(0, 4));
+  await ensureFiscalYearPeriods(db, propertyId, year);
+  await ensureFiscalYearPeriods(db, propertyId, year + 1);
+}
+
 export async function assertOpenFiscalPeriod(db: Db, propertyId: number, entryDate: string): Promise<void> {
+  if (!isRealEntryDate(entryDate)) {
+    throw new AccountingError('VALIDATION_ERROR', 'تاريخ القيد لازم يكون يومًا حقيقيًا بصيغة YYYY-MM-DD', 400);
+  }
+  // First journal of a new year creates that year's periods (above).
+  await ensureFiscalYearPeriods(db, propertyId, Number(entryDate.slice(0, 4)));
+  // A CLOSED period locks its own span AND everything before it
+  // (QA 2026-12-27, same rule as the night audit): closing December
+  // while November was still open used to leave November writable —
+  // a backdated November journal then rewrote the closed year's
+  // opening balances with no trace in December's snapshot. The
+  // correction path is reopen (latest first) or a reversal dated in
+  // an open period.
   const closed = await db
     .prepare(
-      `SELECT id, period_name FROM fiscal_periods
-       WHERE property_id = ? AND start_date <= ? AND end_date >= ? AND status = 'CLOSED' LIMIT 1`
+      `SELECT id, period_name, end_date FROM fiscal_periods
+       WHERE property_id = ? AND end_date >= ? AND status = 'CLOSED'
+       ORDER BY end_date ASC LIMIT 1`
     )
-    .get(propertyId, entryDate, entryDate) as { id: number; period_name: string } | undefined;
+    .get(propertyId, entryDate) as { id: number; period_name: string; end_date: string } | undefined;
 
   if (closed) {
     throw new AccountingError(
       'PERIOD_CLOSED',
-      `Fiscal period "${closed.period_name}" is closed for date ${entryDate}`,
+      `الفترة المحاسبية ${closed.period_name} مقفلة وتقفل كل ما قبلها — لا يمكن ترحيل قيد بتاريخ ${entryDate}. التصحيح بعكس العملية بتاريخ في فترة مفتوحة، أو يعيد المدير فتح الفترة بسبب موثّق`,
       409
     );
   }
 }
 
-export async function nextSequenceNumber(db: Db, table: string, col: string, prefix: string, propertyId: number): Promise<string> {
+export async function nextSequenceNumber(db: Db, table: string, col: string, prefix: string, propertyId: number, yearOverride?: number): Promise<string> {
   // Atomic counter (migration 063, track E stress 2026-12-23).
   // The old SELECT-all + MAX+1 in JS had no lock: on Postgres
   // concurrent transactions cannot see each other's uncommitted
@@ -64,7 +144,12 @@ export async function nextSequenceNumber(db: Db, table: string, col: string, pre
   // use: one inserts base+1, the other conflicts and increments —
   // still distinct). Inside a transaction the increment rolls back
   // with it, so a failed document never burns its number.
-  const year = new Date().getFullYear();
+  // QA 2026-12-27: a journal dated Jan 1 (Cairo) posted in the first
+  // UTC hours of the year took a previous-year JE number; callers
+  // with a document date pass its year so numbering follows the
+  // document, not the server clock. Default is the Cairo year
+  // (formatDateISO is Cairo), never the server/UTC year.
+  const year = yearOverride && Number.isInteger(yearOverride) ? yearOverride : Number(formatDateISO().slice(0, 4));
   const seqKey = `${table}.${col}.${prefix}.${year}`;
   const existing = await db
     .prepare('SELECT last_seq FROM doc_sequences WHERE property_id = ? AND seq_key = ?')
@@ -112,14 +197,18 @@ export async function postJournalEntry(
     // balance / statements only ever count POSTED and REVERSED entries,
     // so a draft can never move money before approval.
     status?: 'DRAFT' | 'POSTED';
+    /** Internal: caller already holds the fiscal exclusive lock (period close). */
+    skipFiscalLock?: boolean;
     lines: JournalLineInput[];
   }
 ): Promise<{ id: number; entryNumber: string; totalDebit: number; totalCredit: number; status: string }> {
-  const entryDate = params.entryDate || formatDateISO();
-  await assertOpenFiscalPeriod(db, params.propertyId, entryDate);
+  const entryDate = params.entryDate || (await propertyToday(db, params.propertyId));
+  if (!isRealEntryDate(entryDate)) {
+    throw new AccountingError('VALIDATION_ERROR', 'تاريخ القيد لازم يكون يومًا حقيقيًا بصيغة YYYY-MM-DD', 400);
+  }
 
   if (!params.lines || params.lines.length < 2) {
-    throw new AccountingError('INVALID_JOURNAL', 'Journal entry must contain at least 2 lines');
+    throw new AccountingError('INVALID_JOURNAL', 'القيد المحاسبي لازم يحتوي على سطرين على الأقل (مدين ودائن)');
   }
 
   let debitMinor = 0;
@@ -137,19 +226,19 @@ export async function postJournalEntry(
       throw new AccountingError('INVALID_JOURNAL', 'قيمة القيد غير صحيحة — المبلغ يجب أن يكون رقمًا محدودًا بالقرش');
     }
     if (d < 0 || c < 0) {
-      throw new AccountingError('NEGATIVE_AMOUNT', 'Journal line debit/credit cannot be negative');
+      throw new AccountingError('NEGATIVE_AMOUNT', 'مدين أو دائن سطر القيد لا يمكن أن يكون سالبًا — راجع اتجاه السطر');
     }
     if ((d > 0 && c > 0) || (d === 0 && c === 0)) {
-      throw new AccountingError('INVALID_LINE', 'Each journal line must have either debit > 0 or credit > 0');
+      throw new AccountingError('INVALID_LINE', 'كل سطر في القيد لازم يكون مدينًا أو دائنًا فقط بمبلغ أكبر من صفر');
     }
     const acc = await db
       .prepare('SELECT id, is_postable, is_active FROM chart_of_accounts WHERE id = ? AND property_id = ?')
       .get(line.accountId, params.propertyId) as { id: number; is_postable: number; is_active: number } | undefined;
     if (!acc || !acc.is_active) {
-      throw new AccountingError('INVALID_ACCOUNT', `Account ID ${line.accountId} not found or inactive`);
+      throw new AccountingError('INVALID_ACCOUNT', `الحساب رقم ${line.accountId} غير موجود أو غير نشط — لا يمكن الترحيل عليه`);
     }
     if (!acc.is_postable) {
-      throw new AccountingError('NON_POSTABLE_ACCOUNT', `Account ID ${line.accountId} is a header account and cannot be posted directly`);
+      throw new AccountingError('NON_POSTABLE_ACCOUNT', `الحساب رقم ${line.accountId} حساب رئيسي لا يُرحَّل عليه مباشرة — اختر حسابًا فرعيًا`);
     }
     debitMinor += toMinorUnits(d);
     creditMinor += toMinorUnits(c);
@@ -161,7 +250,7 @@ export async function postJournalEntry(
   if (debitMinor === 0 || debitMinor !== creditMinor) {
     throw new AccountingError(
       'UNBALANCED_JOURNAL',
-      `Journal entry is unbalanced: debit=${debitMinor / 100}, credit=${creditMinor / 100}`
+      `القيد المحاسبي غير متوازن: المدين ${debitMinor / 100} ≠ الدائن ${creditMinor / 100} — الفرق بالقرش لازم يكون صفرًا`
     );
   }
 
@@ -172,13 +261,19 @@ export async function postJournalEntry(
   // creator (that was the G4 self-approval hole). A posted entry keeps
   // the old default (approved_by = created_by when not given).
   const approvedBy = status === 'DRAFT' ? null : (params.approvedBy ?? params.createdBy);
-  const entryNumber = await nextSequenceNumber(db, 'journal_entries', 'entry_number', 'JE', params.propertyId);
-
   // P1-13: the header + its lines post atomically. withTransaction
   // nests via SAVEPOINT when a caller already opened a transaction,
   // so a mid-post failure can no longer leave a header with totals
-  // and zero lines behind.
+  // and zero lines behind. QA 2026-12-27: the fiscal shared lock +
+  // period re-check live INSIDE the transaction — a period close
+  // (exclusive lock) can no longer commit between the check and the
+  // insert, landing a journal inside a closed month.
   return await withTransaction(async () => {
+    if (!params.skipFiscalLock) await lockFiscalShared(db, params.propertyId);
+    await assertOpenFiscalPeriod(db, params.propertyId, entryDate);
+    const entryNumber = await nextSequenceNumber(
+      db, 'journal_entries', 'entry_number', 'JE', params.propertyId, Number(entryDate.slice(0, 4))
+    );
     const res = await db
       .prepare(
         `INSERT INTO journal_entries (
@@ -248,24 +343,30 @@ export async function postDraftJournalEntry(
     | undefined;
   if (!entry) throw new AccountingError('NOT_FOUND', 'القيد المحاسبي غير موجود', 404);
   if (entry.status !== 'DRAFT') {
-    throw new AccountingError('NOT_DRAFT', `Journal entry ${entry.entry_number} is ${entry.status}, not DRAFT`, 409);
+    throw new AccountingError('NOT_DRAFT', `القيد ${entry.entry_number} حالته ${entry.status} وليس مسودة — لا يمكن ترحيله من جديد`, 409);
   }
   await assertOpenFiscalPeriod(db, propertyId, entry.entry_date);
   const sums = await db
     .prepare('SELECT COALESCE(SUM(debit), 0) AS d, COALESCE(SUM(credit), 0) AS c FROM journal_lines WHERE journal_entry_id = ?')
     .get(entryId) as { d: number; c: number };
   if (toMinorUnits(roundMoney(sums.d)) !== toMinorUnits(roundMoney(sums.c)) || toMinorUnits(roundMoney(sums.d)) === 0) {
-    throw new AccountingError('UNBALANCED_JOURNAL', `Draft journal ${entry.entry_number} no longer balances — refusing to post`, 400);
+    throw new AccountingError('UNBALANCED_JOURNAL', `مسودة القيد ${entry.entry_number} لم تعد متوازنة بالقرش — رُفض الترحيل`, 400);
   }
   if (toMinorUnits(roundMoney(sums.d)) !== toMinorUnits(entry.total_debit)) {
-    throw new AccountingError('JOURNAL_CHANGED', `Draft journal ${entry.entry_number} totals changed since creation — refusing to post`, 409);
+    throw new AccountingError('JOURNAL_CHANGED', `إجمالي مسودة القيد ${entry.entry_number} تغيّر منذ إنشائها — رُفض الترحيل، راجع القيد أولًا`, 409);
   }
 
   return await withTransaction(async () => {
-    await db.prepare(`UPDATE journal_entries SET status = 'POSTED', approved_by = ? WHERE id = ? AND status = 'DRAFT'`).run(
+    await lockFiscalShared(db, propertyId);
+    await assertOpenFiscalPeriod(db, propertyId, entry.entry_date);
+    const upd = await db.prepare(`UPDATE journal_entries SET status = 'POSTED', approved_by = ? WHERE id = ? AND property_id = ? AND status = 'DRAFT'`).run(
       approverId,
-      entryId
+      entryId,
+      propertyId
     );
+    if (upd.changes !== 1) {
+      throw new AccountingError('NOT_DRAFT', `القيد ${entry.entry_number} لم يعد مسودة — تغيّرت حالته أثناء الترحيل`, 409);
+    }
     await writeAuditLog(db, {
       propertyId,
       userId: approverId,
@@ -298,8 +399,16 @@ export async function reverseJournalEntry(
   if (!reason || reason.trim().length < 3) {
     throw new AccountingError('REASON_REQUIRED', 'سبب عكس القيد مطلوب — اكتب السبب أولاً');
   }
+  // QA 2026-12-27: whole reversal in ONE transaction with the
+  // original row locked (Postgres FOR UPDATE; SQLite serialises
+  // writers) + a CAS claim below. Two concurrent reversals used to
+  // both pass the status read and post two reversal entries —
+  // the money moved twice. A failed claim now rolls the reversal
+  // entry back with it instead of orphaning it.
+  return await withTransaction(async () => {
+  const lock = isPostgres() ? ' FOR UPDATE' : '';
   const orig = await db
-    .prepare('SELECT * FROM journal_entries WHERE id = ? AND property_id = ?')
+    .prepare(`SELECT * FROM journal_entries WHERE id = ? AND property_id = ?${lock}`)
     .get(entryId, propertyId) as
     | {
         id: number;
@@ -309,6 +418,7 @@ export async function reverseJournalEntry(
         source_id: string;
         description: string;
         status: string;
+        reversal_of_entry_id: number | null;
         reversed_by_entry_id: number | null;
       }
     | undefined;
@@ -319,6 +429,21 @@ export async function reverseJournalEntry(
   }
   if (orig.status === 'REVERSED' || orig.reversed_by_entry_id) {
     throw new AccountingError('ALREADY_REVERSED', 'تم عكس هذا القيد بالفعل', 409);
+  }
+  if (orig.reversal_of_entry_id) {
+    throw new AccountingError('REVERSAL_OF_REVERSAL', 'هذا القيد نفسه قيد عكس — لا يُعكس العكس؛ صحّح بقيد يدوي جديد باعتماد مدير آخر', 409);
+  }
+  // QA 2026-12-27: reversing a CLOSING journal directly reopened the
+  // revenue/expense accounts in the GL while the period stayed
+  // CLOSED and its distributable profit silently vanished. The only
+  // correction path is reopening the period (reason, audited), then
+  // a corrective entry, then re-closing.
+  if (orig.source_module === 'CLOSING') {
+    throw new AccountingError(
+      'CLOSING_JOURNAL_LOCKED',
+      `القيد ${orig.entry_number} قيد إقفال فترة محاسبية — لا يُعكس مباشرة. أعد فتح الفترة بسبب موثّق أولًا، ثم صحّح بقيد جديد وأعد الإقفال`,
+      409
+    );
   }
 
   const lines = await db
@@ -333,9 +458,16 @@ export async function reverseJournalEntry(
     party_id: number | null;
   }>;
 
+  // Atomic (QA 2026-12-27): two concurrent reversals both passed the
+  // status check and both posted mirror journals; the guarded update
+  // inside the same transaction makes exactly one win and rolls the
+  // loser's mirror back. The reversal is dated in the property
+  // timezone — Jan 1 00:30 Cairo is January, not closed December.
+  // (Merge QA27: single transaction — dept C's outer wrapper already
+  // covers dept A's reversal body; no nested withTransaction.)
   const rev = await postJournalEntry(db, {
     propertyId,
-    entryDate: formatDateISO(),
+    entryDate: await propertyToday(db, propertyId),
     sourceModule: orig.source_module,
     sourceId: orig.source_id,
     referenceNumber: `REV-${orig.entry_number}`,
@@ -355,10 +487,13 @@ export async function reverseJournalEntry(
     }))
   });
 
-  await db.prepare(`UPDATE journal_entries SET status = 'REVERSED', reversed_by_entry_id = ? WHERE id = ?`).run(
-    rev.id,
-    orig.id
-  );
+  const updRev = await db.prepare(
+    `UPDATE journal_entries SET status = 'REVERSED', reversed_by_entry_id = ?
+     WHERE id = ? AND property_id = ? AND status = 'POSTED' AND reversed_by_entry_id IS NULL`
+  ).run(rev.id, orig.id, propertyId);
+  if (updRev.changes !== 1) {
+    throw new AccountingError('ALREADY_REVERSED', 'تم عكس هذا القيد بالفعل من عملية متزامنة — لم يُرحَّل عكس ثانٍ', 409);
+  }
 
   await writeAuditLog(db, {
     propertyId,
@@ -372,6 +507,7 @@ export async function reverseJournalEntry(
   });
 
   return rev;
+  });
 }
 
 /**
@@ -641,11 +777,16 @@ export type MonthlyPnlRow = {
 export async function getMonthlyPnL(db: Db, propertyId: number, months = 12): Promise<{ months: MonthlyPnlRow[]; accounts: Array<{ id: number; code: string; name_ar: string; account_type: string; monthly: Record<string, number> }> }> {
   const n = Math.min(Math.max(Number(months) || 12, 1), 24);
   // Fill months with no movement so the table shows a continuous run.
-  const now = new Date();
+  // Current month in the property timezone (QA 2026-12-27): on Jan 1
+  // 00:30 Cairo the server clock still said December, so the new
+  // year's first month never appeared in the table.
+  const todayIso = await propertyToday(db, propertyId);
+  const curY = Number(todayIso.slice(0, 4));
+  const curM = Number(todayIso.slice(5, 7));
   const allMonths: string[] = [];
   for (let i = n - 1; i >= 0; i--) {
-    const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
-    allMonths.push(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`);
+    const d = new Date(Date.UTC(curY, curM - 1 - i, 1));
+    allMonths.push(`${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`);
   }
   const rows = await db
     .prepare(
@@ -761,7 +902,7 @@ export async function getArAging(db: Db, propertyId: number): Promise<{ rows: Ar
     // stays/bookings shape differs — leave the set empty.
   }
 
-  const today = new Date(formatDateISO());
+  const today = new Date(`${await propertyToday(db, propertyId)}T00:00:00Z`);
   const bucket = (entryDate: string): 'current' | 'd31' | 'd61' | 'd91' => {
     const ageDays = Math.floor((today.getTime() - new Date(entryDate + 'T00:00:00Z').getTime()) / 86400000);
     if (ageDays <= 30) return 'current';
@@ -1119,7 +1260,7 @@ export async function getClosePreview(db: Db, propertyId: number, periodId: numb
   const period = await db.prepare('SELECT * FROM fiscal_periods WHERE id = ? AND property_id = ?').get(periodId, propertyId) as
     | { id: number; period_name: string; start_date: string; end_date: string; status: string }
     | undefined;
-  if (!period) throw new AccountingError('NOT_FOUND', 'Fiscal period not found', 404);
+  if (!period) throw new AccountingError('NOT_FOUND', 'الفترة المحاسبية غير موجودة', 404);
   const tb = await getTrialBalance(db, propertyId, period.start_date, period.end_date);
   const reId = await getAccountIdByRole(db, propertyId, 'RETAINED_EARNINGS');
   const reRow = await db.prepare('SELECT id, code, name_ar FROM chart_of_accounts WHERE id = ?').get(reId) as
@@ -1141,11 +1282,25 @@ export async function getClosePreview(db: Db, propertyId: number, periodId: numb
     // expense is debit-nature (period_debit - period_credit).
     const periodNet = a.account_type === 'REVENUE' ? roundMoney(a.period_credit - a.period_debit) : roundMoney(a.period_debit - a.period_credit);
     if (periodNet === 0) continue;
+    // QA 2026-12-27: an account whose period net runs AGAINST its
+    // nature (refunds/cancellations exceeding revenue, expense
+    // reversals exceeding expense) produced a NEGATIVE closing line
+    // and the whole close died NEGATIVE_AMOUNT — a refund-heavy
+    // December could never close. The closing line simply flips to
+    // the other side; net income arithmetic is unchanged.
     if (a.account_type === 'REVENUE') {
-      closingLines.push({ accountId: a.id, code: a.code, name_ar: a.name_ar, debit: periodNet, credit: 0 });
+      closingLines.push({
+        accountId: a.id, code: a.code, name_ar: a.name_ar,
+        debit: periodNet > 0 ? periodNet : 0,
+        credit: periodNet < 0 ? Math.abs(periodNet) : 0
+      });
       netIncome = roundMoney(netIncome + periodNet);
     } else {
-      closingLines.push({ accountId: a.id, code: a.code, name_ar: a.name_ar, debit: 0, credit: periodNet });
+      closingLines.push({
+        accountId: a.id, code: a.code, name_ar: a.name_ar,
+        debit: periodNet < 0 ? Math.abs(periodNet) : 0,
+        credit: periodNet > 0 ? periodNet : 0
+      });
       netIncome = roundMoney(netIncome - periodNet);
     }
   }
@@ -1176,33 +1331,62 @@ export async function closeFiscalPeriod(
   userId: number,
   username: string
 ): Promise<{ periodId: number; periodName: string; journalEntryId: number | null; journalNumber: string | null; netIncome: number }> {
-  const preview = await getClosePreview(db, propertyId, periodId);
-  if (preview.period.status !== 'OPEN') {
-    throw new AccountingError('PERIOD_NOT_OPEN', `Fiscal period "${preview.period.period_name}" is not OPEN`, 409);
-  }
-  if (!preview.trialBalanceBalanced) {
-    throw new AccountingError(
-      'TB_UNBALANCED',
-      `لا يمكن إقفال الفترة — ميزان المراجعة غير متوازن (مدين ${preview.trialBalanceTotalDebit} ≠ دائن ${preview.trialBalanceTotalCredit})`,
-      409
-    );
-  }
-  if (preview.draftJournalsInPeriod > 0) {
-    throw new AccountingError(
-      'DRAFT_JOURNALS_OPEN',
-      `لا يمكن إقفال الفترة — يوجد ${preview.draftJournalsInPeriod} قيد يدوي مسودة داخل الفترة لم يُبت فيه`,
-      409
-    );
-  }
-  if (!preview.retainedEarningsAccount) {
-    throw new AccountingError('ACCOUNT_MISSING', 'Missing chart of accounts system role: RETAINED_EARNINGS', 500);
-  }
-
+  // QA 2026-12-27: preview + closing journal + status flip are ONE
+  // transaction under the fiscal exclusive lock. Before, the preview
+  // was computed outside any lock and the status update had no
+  // status guard — two concurrent closes both posted a closing
+  // journal (retained earnings credited twice), and a journal
+  // landing between preview and flip was silently left unclosed
+  // inside a closed period.
   return await withTransaction(async () => {
+    await lockFiscalExclusive(db, propertyId);
+    const preview = await getClosePreview(db, propertyId, periodId);
+    if (preview.period.status !== 'OPEN') {
+      throw new AccountingError('PERIOD_NOT_OPEN', `الفترة المحاسبية ${preview.period.period_name} ليست مفتوحة — أُقفلت بالفعل`, 409);
+    }
+    // The FY row is a reporting frame containing the monthly periods
+    // (seed comment: it must never be closed). Closing it posted a
+    // year closing journal AND locked every month inside it, so the
+    // monthly closes/distributions became impossible afterwards.
+    const inner = await db
+      .prepare(
+        `SELECT period_name FROM fiscal_periods
+         WHERE property_id = ? AND id != ? AND start_date >= ? AND end_date <= ?
+           AND NOT (start_date = ? AND end_date = ?)
+         ORDER BY start_date ASC LIMIT 1`
+      )
+      .get(propertyId, periodId, preview.period.start_date, preview.period.end_date, preview.period.start_date, preview.period.end_date) as
+      | { period_name: string }
+      | undefined;
+    if (inner) {
+      throw new AccountingError(
+        'ANNUAL_FRAME_PERIOD',
+        `الفترة ${preview.period.period_name} إطار سنوي يحتوي فترات شهرية (${inner.period_name} وغيرها) — الإقفال يكون للشهور واحدًا واحدًا، وإقفال الإطار السنوي يقفل السنة كلها ويمنع إقفال الشهور وتوزيع أرباحها`,
+        409
+      );
+    }
+    if (!preview.trialBalanceBalanced) {
+      throw new AccountingError(
+        'TB_UNBALANCED',
+        `لا يمكن إقفال الفترة — ميزان المراجعة غير متوازن (مدين ${preview.trialBalanceTotalDebit} ≠ دائن ${preview.trialBalanceTotalCredit})`,
+        409
+      );
+    }
+    if (preview.draftJournalsInPeriod > 0) {
+      throw new AccountingError(
+        'DRAFT_JOURNALS_OPEN',
+        `لا يمكن إقفال الفترة — يوجد ${preview.draftJournalsInPeriod} قيد يدوي مسودة داخل الفترة لم يُبت فيه`,
+        409
+      );
+    }
+    if (!preview.retainedEarningsAccount) {
+      throw new AccountingError('ACCOUNT_MISSING', 'حساب الأرباح المحتجزة (RETAINED_EARNINGS) مفقود من دليل الحسابات', 500);
+    }
+
     let journalEntryId: number | null = null;
     let journalNumber: string | null = null;
     if (preview.closingLines.length > 0) {
-      const reId = preview.retainedEarningsAccount!.id;
+      const reId = preview.retainedEarningsAccount.id;
       const lines: JournalLineInput[] = [];
       for (const cl of preview.closingLines) {
         lines.push({ accountId: cl.accountId, debit: cl.debit, credit: cl.credit, description: `إقفال ${cl.code} — ${preview.period.period_name}` });
@@ -1221,14 +1405,19 @@ export async function closeFiscalPeriod(
         description: `قيد إقفال الفترة ${preview.period.period_name} — إغلاق الإيرادات والمصروفات في الأرباح المحتجزة`,
         createdBy: userId,
         approvedBy: userId,
+        skipFiscalLock: true,
         lines
       });
       journalEntryId = je.id;
       journalNumber = je.entryNumber;
     }
-    await db.prepare(
-      `UPDATE fiscal_periods SET status = 'CLOSED', closed_by = ?, closed_at = ? WHERE id = ? AND property_id = ?`
+    const upd = await db.prepare(
+      `UPDATE fiscal_periods SET status = 'CLOSED', closed_by = ?, closed_at = ?
+       WHERE id = ? AND property_id = ? AND status = 'OPEN'`
     ).run(userId, new Date().toISOString(), periodId, propertyId);
+    if (upd.changes !== 1) {
+      throw new AccountingError('PERIOD_NOT_OPEN', `الفترة المحاسبية ${preview.period.period_name} أُقفلت من عملية متزامنة — لم يُرحَّل قيد إقفال ثانٍ`, 409);
+    }
     await writeAuditLog(db, {
       propertyId,
       userId,
@@ -1242,33 +1431,68 @@ export async function closeFiscalPeriod(
   });
 }
 
-/** Re-open a closed period (admin/manager only, audit-logged). The closing journal stays — re-opening only allows new corrective entries. */
+/**
+ * Re-open a closed period (admin/manager only). QA 2026-12-27: a
+ * recorded reason is now required (it was a silent flag flip), the
+ * flip is status-guarded inside the fiscal exclusive lock, and
+ * reopening goes latest-first — reopening December while January is
+ * closed would leave December writable only on paper (January's
+ * close locks everything before it) and silently unlock it later.
+ * The closing journal stays; re-closing posts only the incremental
+ * correction (the preview nets the original closing journal).
+ */
 export async function reopenFiscalPeriod(
   db: Db,
   propertyId: number,
   periodId: number,
   userId: number,
-  username: string
+  username: string,
+  reason?: string
 ): Promise<{ periodId: number; periodName: string }> {
-  const period = await db.prepare('SELECT * FROM fiscal_periods WHERE id = ? AND property_id = ?').get(periodId, propertyId) as
-    | { id: number; period_name: string; status: string }
-    | undefined;
-  if (!period) throw new AccountingError('NOT_FOUND', 'Fiscal period not found', 404);
-  if (period.status !== 'CLOSED') {
-    throw new AccountingError('PERIOD_NOT_CLOSED', `Fiscal period "${period.period_name}" is not CLOSED`, 409);
+  const cleanReason = String(reason || '').trim();
+  if (cleanReason.length < 3 || cleanReason.length > 2000) {
+    throw new AccountingError('REASON_REQUIRED', 'سبب إعادة فتح الفترة المحاسبية مطلوب وواضح — يُسجَّل في التدقيق', 400);
   }
-  await db.prepare(`UPDATE fiscal_periods SET status = 'OPEN', closed_by = NULL, closed_at = NULL WHERE id = ? AND property_id = ?`).run(
-    periodId,
-    propertyId
-  );
-  await writeAuditLog(db, {
-    propertyId,
-    userId,
-    username,
-    action: 'FISCAL_PERIOD_REOPENED',
-    entityType: 'FISCAL_PERIOD',
-    entityId: periodId,
-    after: { periodName: period.period_name }
+  return await withTransaction(async () => {
+    await lockFiscalExclusive(db, propertyId);
+    const period = await db.prepare('SELECT * FROM fiscal_periods WHERE id = ? AND property_id = ?').get(periodId, propertyId) as
+      | { id: number; period_name: string; start_date: string; end_date: string; status: string }
+      | undefined;
+    if (!period) throw new AccountingError('NOT_FOUND', 'الفترة المحاسبية غير موجودة', 404);
+    if (period.status !== 'CLOSED') {
+      throw new AccountingError('PERIOD_NOT_CLOSED', `الفترة المحاسبية ${period.period_name} ليست مقفلة — لا شيء يُعاد فتحه`, 409);
+    }
+    const later = await db
+      .prepare(
+        `SELECT period_name FROM fiscal_periods
+         WHERE property_id = ? AND id != ? AND status = 'CLOSED' AND start_date > ?
+         ORDER BY start_date ASC LIMIT 1`
+      )
+      .get(propertyId, periodId, period.end_date) as { period_name: string } | undefined;
+    if (later) {
+      throw new AccountingError(
+        'COVERED_BY_LATER_CLOSE',
+        `الفترة ${later.period_name} مقفلة وهي تقفل كل ما قبلها — أعد فتح ${later.period_name} أولًا، ثم ${period.period_name}`,
+        409
+      );
+    }
+    const upd = await db.prepare(
+      `UPDATE fiscal_periods SET status = 'OPEN', closed_by = NULL, closed_at = NULL
+       WHERE id = ? AND property_id = ? AND status = 'CLOSED'`
+    ).run(periodId, propertyId);
+    if (upd.changes !== 1) {
+      throw new AccountingError('PERIOD_NOT_CLOSED', `الفترة المحاسبية ${period.period_name} ليست مقفلة — تغيّرت حالتها أثناء إعادة الفتح`, 409);
+    }
+    await writeAuditLog(db, {
+      propertyId,
+      userId,
+      username,
+      action: 'FISCAL_PERIOD_REOPENED',
+      entityType: 'FISCAL_PERIOD',
+      entityId: periodId,
+      reason: cleanReason,
+      after: { periodName: period.period_name }
+    });
+    return { periodId, periodName: period.period_name };
   });
-  return { periodId, periodName: period.period_name };
 }

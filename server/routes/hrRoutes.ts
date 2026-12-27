@@ -1,5 +1,8 @@
+import { formatDateISO } from '../utils/crypto.ts';
 import { Router } from 'express';
 import { escapeLike } from '../../src/lib/guestSearch.ts';
+import { safeSheetRow } from '../utils/spreadsheet.ts';
+import { limitOffsetParams } from '../utils/pagination.ts';
 import * as XLSX from 'xlsx';
 import { getDb, withTransaction } from '../db/database.ts';
 import {
@@ -89,9 +92,10 @@ function redactRun(detail: { run: Record<string, unknown>; lines: Array<Record<s
   const run = { ...detail.run };
   delete run.gross_total;
   delete run.net_total;
+  delete run.settings_snapshot;
   const lines = detail.lines.map((l) => {
     const c = { ...l };
-    for (const k of ['base_salary', 'allowances', 'gross_salary', 'net_salary', 'overtime_amount', 'late_deduction', 'absence_deduction', 'buffet_deduction', 'advance_installment', 'bonuses', 'advances', 'deductions', 'extra_shifts_amount', 'night_differential_amount', 'early_departure_deduction', 'advance_allocations_json']) delete c[k];
+    for (const k of ['base_salary', 'allowances', 'gross_salary', 'net_salary', 'overtime_amount', 'late_deduction', 'absence_deduction', 'buffet_deduction', 'advance_installment', 'bonuses', 'advances', 'deductions', 'extra_shifts_amount', 'night_differential_amount', 'early_departure_deduction', 'advance_allocations_json', 'buffetRemaining']) delete c[k];
     return c;
   });
   return { run, lines };
@@ -105,8 +109,7 @@ hrRouter.get('/hr/employees', requireAuth, requirePermission('hr.view'), async (
   const search = String(req.query.search || '').trim();
   const department = String(req.query.department || '').trim();
   const status = String(req.query.status || '').trim();
-  const limit = Math.min(200, Math.max(1, Number(req.query.limit || 100)));
-  const offset = Math.max(0, Number(req.query.offset || 0));
+  const { limit, offset } = limitOffsetParams(req.query as Record<string, unknown>, { defaultLimit: 100, maxLimit: 200 });
   const where: string[] = ['property_id = ?'];
   const params: Array<string | number> = [pid];
   if (search) {
@@ -434,7 +437,7 @@ hrRouter.post('/hr/attendance/auto-checkout', requireAuth, requirePermission('hr
 
 hrRouter.get('/hr/employees/:id/leave-balance', requireAuth, requirePermission('hr.attendance.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  const month = String(req.query.month || new Date().toISOString().slice(0, 7));
+  const month = String(req.query.month || formatDateISO().slice(0, 7));
   const att = await computeMonthAttendance(db, req.user!.propertyId, Number(req.params.id), month);
   res.json({
     month, leavePolicy: att.leavePolicy, shiftName: att.shiftName,
@@ -713,6 +716,14 @@ hrRouter.get('/hr/payroll/month-review', requireAuth, requirePermission('hr.view
     // hr.view-only callers, never a fake 0.
     (review.run as unknown as Record<string, unknown>).grossTotal = null;
     (review.run as unknown as Record<string, unknown>).netTotal = null;
+  }
+  if (!canViewSalaries(req.user!)) {
+    // QA 2026-12-27: salary-payable / staff-advance / buffet GL
+    // balances + full trial balance are salary aggregates — same
+    // rule as the run totals above, never shipped to hr.view-only.
+    const r = review as unknown as Record<string, unknown>;
+    r.glBalances = [];
+    r.trialBalance = null;
   }
   res.json({ review });
 });
@@ -1034,8 +1045,8 @@ hrRouter.get('/hr/attendance/month-report/export', requireAuth, requirePermissio
     }
   }
   const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(summary), 'ملخص الشهر');
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(daily), 'تفصيل يومي');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(summary.map(safeSheetRow)), 'ملخص الشهر');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(daily.map(safeSheetRow)), 'تفصيل يومي');
   const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
   res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
   res.setHeader('Content-Disposition', `attachment; filename="attendance-${month}.xlsx"; filename*=UTF-8''${encodeURIComponent(`حضور-${month}.xlsx`)}`);

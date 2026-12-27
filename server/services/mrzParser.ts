@@ -5,6 +5,14 @@
 // the human-review gate must stay in place.
 import { nationalityName } from './countryCodes.ts';
 
+
+/** Hotel-local (Africa/Cairo) YYYY-MM-DD for an instant. */
+function cairoDateOf(now: Date): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit'
+  }).format(now);
+}
+
 export type MrzFormat = 'TD1' | 'TD2' | 'TD3';
 
 export interface MrzFieldResult<T> {
@@ -205,7 +213,7 @@ function tryParse(rawLines: string[], format: MrzFormat, now: Date): RawParse | 
       dateOfBirth: field(dob.iso, dob.valid && dobOk, dobRaw),
       sex: sexCh === 'F' || sexCh === 'M' ? sexCh : null,
       expiryDate: field(exp.iso, exp.valid && expOk, expRaw),
-      expiryExpired: exp.valid ? exp.iso < now.toISOString().slice(0, 10) : false,
+      expiryExpired: exp.valid ? exp.iso < cairoDateOf(now) : false, // Cairo date (QA 2026-12-27)
       personalNumber: personal,
       optionalData: '',
       compositeOk,
@@ -246,7 +254,7 @@ function tryParse(rawLines: string[], format: MrzFormat, now: Date): RawParse | 
     dateOfBirth: field(dob.iso, dob.valid && dobOk, dobRaw),
     sex: sexCh === 'F' || sexCh === 'M' ? sexCh : null,
     expiryDate: field(exp.iso, exp.valid && expOk, expRaw),
-    expiryExpired: exp.valid ? exp.iso < now.toISOString().slice(0, 10) : false,
+    expiryExpired: exp.valid ? exp.iso < cairoDateOf(now) : false, // Cairo date (QA 2026-12-27)
     personalNumber: '',
     optionalData: (l1.slice(15, 30) + l2.slice(18, 29)).replace(/</g, '').trim(),
     compositeOk,

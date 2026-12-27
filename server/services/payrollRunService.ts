@@ -1,7 +1,7 @@
 import { formatDateISO, parseStrictMoney, roundMoney, toMinorUnits } from '../utils/crypto.ts';
 import { isPostgres, type Db } from '../db/database.ts';
 import { type AuthUser } from '../middleware/auth.ts';
-import { AccountingError, getAccountIdByRole, getCostCenterIdByCode, postJournalEntry } from './accountingService.ts';
+import { AccountingError, getAccountIdByRole, getCostCenterIdByCode, postJournalEntry, propertyToday } from './accountingService.ts';
 import {
   applyContainerDelta,
   getBoxIdByDepartment,
@@ -592,6 +592,7 @@ export async function executePayrollRunApproval(
   if (run.status !== 'PENDING_APPROVAL') {
     throw new AccountingError('INVALID_RUN_STATE', `المسير ${run.voucher_number} ليس في حالة انتظار الاعتماد (${run.status})`, 409);
   }
+  await assertMonthOpen(db, propertyId, run.period_month);
   const lines = (await getRunLines(db, propertyId, runId)).filter((l) => !l.excluded);
   const grossTotal = roundMoney(lines.reduce((s, l) => s + Number(l.gross_salary || 0), 0));
   const netTotal = roundMoney(lines.reduce((s, l) => s + Number(l.net_salary || 0), 0));
@@ -619,9 +620,18 @@ export async function executePayrollRunApproval(
     if (bufTotal > 0) {
       creditLines.push({ accountId: await getAccountIdByRole(db, propertyId, 'STAFF_AR'), debit: 0, credit: bufTotal, description: `خصم بوفيه من مسير ${run.voucher_number}` });
     }
+    // QA 2026-12-27: the accrual belongs to the run's month, not the
+    // approval day — a December run approved Jan 5 used to land its
+    // salary expense in January, overstating December profit (and
+    // any December distribution) by the whole payroll. Approved
+    // after month-end it dates to the month's last day (refused in
+    // Arabic if that fiscal period already closed — reopen it or
+    // the expense would silently move months); approved mid-month
+    // it dates today, never in the future.
+    const accrualDate = [await propertyToday(db, propertyId), monthEnd(run.period_month)].sort()[0];
     const je = await postJournalEntry(db, {
       propertyId,
-      entryDate: formatDateISO(),
+      entryDate: accrualDate,
       sourceModule: 'HR_PAYROLL',
       sourceId: run.id,
       referenceNumber: run.voucher_number,
@@ -754,6 +764,7 @@ export async function payRun(
   if (run.status !== 'APPROVED') {
     throw hrError('INVALID_RUN_STATE', `لا يمكن صرف مسير ${run.voucher_number} — حالته ${run.status} (الصرف بعد الاعتماد فقط)`, 409);
   }
+  await assertMonthOpen(db, propertyId, run.period_month);
   const base = await getBaseCurrency(db, propertyId);
   const lines = (await getRunLines(db, propertyId, runId)).filter((l) => !l.excluded);
   // Group net pay by container (run default, per-line override wins).
@@ -794,7 +805,7 @@ export async function payRun(
   if (netTotal > 0) {
     const je = await postJournalEntry(db, {
       propertyId,
-      entryDate: formatDateISO(),
+      entryDate: await propertyToday(db, propertyId),
       sourceModule: 'HR_PAYROLL_PAYMENT',
       sourceId: run.id,
       referenceNumber: run.voucher_number,
@@ -894,7 +905,7 @@ async function mirrorJournal(
   }>;
   const je = await postJournalEntry(db, {
     propertyId,
-    entryDate: formatDateISO(),
+    entryDate: await propertyToday(db, propertyId),
     sourceModule,
     sourceId: entryId,
     referenceNumber,
@@ -943,6 +954,10 @@ export async function reverseRun(
     throw hrError('INVALID_RUN_STATE', `لا يمكن عكس مسير ${run.voucher_number} — حالته ${run.status} (العكس بعد الاعتماد/الصرف فقط)`, 409);
   }
   if (!reason || !String(reason).trim()) throw hrError('VALIDATION_ERROR', 'سبب العكس مطلوب', 400);
+  // QA 2026-12-27: reversing a PAID run after its HR month closed
+  // freed the month and returned the money while the close snapshot
+  // still showed it paid. Reopen the month first (reason, audited).
+  await assertMonthOpen(db, propertyId, run.period_month);
   let reversalJournalEntryId: number | null = null;
   let paymentReversalJournalEntryId: number | null = null;
   if (run.journal_entry_id) {

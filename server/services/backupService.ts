@@ -73,7 +73,10 @@ export const BACKUP_VERSION = 1;
  *  leaves these untouched (never cleared as "missing"). */
 export const BACKUP_EXCLUDED_TABLES = [
   'backups', 'backup_payloads', 'user_sessions',
-  'push_config', 'push_subscriptions', 'schema_migrations'
+  'push_config', 'push_subscriptions', 'schema_migrations',
+  // QA 2026-12-27: the cross-instance restore gate — a snapshot must
+  // never carry or overwrite the live lease row mid-restore.
+  'restore_gate'
 ] as const;
 
 /** Tables whose PRESENCE in a snapshot proves tampering (they were
@@ -1186,11 +1189,82 @@ export async function startBackupScheduler(
  * gate refuses other mutations with an Arabic 503 — a write
  * acknowledged during the pre-restore snapshot window used to be
  * wiped by the restore and absent from the safety copy.
- * Cross-instance (Vercel) concurrency still relies on the Postgres
- * ACCESS EXCLUSIVE locks inside the restore transaction.
+ * Cross-instance (Vercel) concurrency: the DB lease gate below
+ * (migration 085, QA 2026-12-27) refuses a twin restore on another
+ * instance; the Postgres ACCESS EXCLUSIVE locks inside the restore
+ * transaction remain the last line against interleaving writes.
  */
 let restoreChain: Promise<unknown> = Promise.resolve();
 let restoreGateCount = 0;
+
+/**
+ * Cross-instance restore gate (QA 2026-12-27, migration 085): the
+ * in-process lock above cannot see a second Vercel instance. The
+ * gate is one DB row claimed by a single atomic upsert that only
+ * succeeds when no live lease exists — exactly one instance (or
+ * process) restores at a time; the twin is refused fast with an
+ * Arabic 409 instead of queueing and silently overwriting the
+ * winner. The holder renews its lease while working; a crashed
+ * holder's lease expires (10 min) rather than blocking restores
+ * forever. Claim/renew/release are single statements, safe under
+ * the Supabase transaction pooler (no session state).
+ */
+export const RESTORE_GATE_LEASE_MS = 10 * 60 * 1000;
+
+export async function claimRestoreGate(
+  db: Db, holder: string, now: Date = new Date()
+): Promise<boolean> {
+  const nowIso = now.toISOString();
+  const expiresIso = new Date(now.getTime() + RESTORE_GATE_LEASE_MS).toISOString();
+  const row = await db.prepare(
+    `INSERT INTO restore_gate (id, holder, acquired_at, expires_at)
+     VALUES (1, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       holder = excluded.holder,
+       acquired_at = excluded.acquired_at,
+       expires_at = excluded.expires_at
+     WHERE restore_gate.expires_at <= ?
+     RETURNING holder`
+  ).get(holder, nowIso, expiresIso, nowIso) as { holder: string } | undefined;
+  return row?.holder === holder;
+}
+
+export async function renewRestoreGate(
+  db: Db, holder: string, now: Date = new Date()
+): Promise<boolean> {
+  const expiresIso = new Date(now.getTime() + RESTORE_GATE_LEASE_MS).toISOString();
+  const row = await db.prepare(
+    `UPDATE restore_gate SET expires_at = ? WHERE id = 1 AND holder = ?
+     RETURNING holder`
+  ).get(expiresIso, holder) as { holder: string } | undefined;
+  return row?.holder === holder;
+}
+
+export async function releaseRestoreGate(db: Db, holder: string): Promise<void> {
+  await db.prepare('DELETE FROM restore_gate WHERE id = 1 AND holder = ?').run(holder);
+}
+
+/**
+ * Run `fn` holding the cross-instance gate, renewing the lease in
+ * the background. Returns { acquired: false } without running `fn`
+ * when another instance holds a live lease.
+ */
+export async function withCrossInstanceRestoreGate<T>(
+  db: Db, fn: () => Promise<T>
+): Promise<{ acquired: true; value: T } | { acquired: false }> {
+  const holder = `restore-${process.pid}-${randomBytes(8).toString('hex')}`;
+  if (!(await claimRestoreGate(db, holder))) return { acquired: false };
+  const renew = setInterval(() => {
+    void renewRestoreGate(db, holder).catch(() => undefined);
+  }, 60_000);
+  renew.unref?.();
+  try {
+    return { acquired: true, value: await fn() };
+  } finally {
+    clearInterval(renew);
+    await releaseRestoreGate(db, holder).catch(() => undefined);
+  }
+}
 
 export function restoreInProgress(): boolean {
   return restoreGateCount > 0;

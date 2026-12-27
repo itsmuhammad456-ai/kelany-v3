@@ -1,7 +1,8 @@
 /// <reference lib="webworker" />
 import { cleanupOutdatedCaches, precacheAndRoute } from 'workbox-precaching';
 import { registerRoute } from 'workbox-routing';
-import { NetworkOnly } from 'workbox-strategies';
+import { CacheFirst, NetworkOnly } from 'workbox-strategies';
+import { ExpirationPlugin } from 'workbox-expiration';
 
 /**
  * Kelany custom service worker (vite-plugin-pwa `injectManifest`,
@@ -42,6 +43,19 @@ precacheAndRoute(self.__WB_MANIFEST);
 cleanupOutdatedCaches();
 
 registerRoute(({ url }) => url.pathname.startsWith('/api/'), new NetworkOnly());
+
+// QA 2026-12-27 (perf): heavy manager/department page chunks are no
+// longer precached (see vite.config.ts globIgnores). Hashed /assets/
+// files are immutable, so CacheFirst is safe: first visit downloads,
+// later visits (including offline) serve from cache. Precached shell
+// files are handled by precacheAndRoute above and never reach here.
+registerRoute(
+  ({ url, sameOrigin }) => sameOrigin && url.pathname.startsWith('/assets/'),
+  new CacheFirst({
+    cacheName: 'kelany-assets-v1',
+    plugins: [new ExpirationPlugin({ maxEntries: 200, maxAgeSeconds: 60 * 60 * 24 * 30 })]
+  })
+);
 
 self.addEventListener('message', (event) => {
   if (event.data && event.data.type === 'SKIP_WAITING') {

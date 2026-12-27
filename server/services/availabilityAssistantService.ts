@@ -350,8 +350,21 @@ async function buildUnits(args: {
   suitePrice: (s: SuiteListRow, children: SuiteChild[]) => Promise<{ nightly: number; total: number }>;
 }): Promise<Unit[]> {
   const units: Unit[] = [];
+  // QA 2026-12-27 (poisoned data): a room listed twice (duplicate
+  // suite_rooms rows) must not double-count capacity, and a planted
+  // capacity (negative, fractional, 999999) must never let the
+  // assistant promise more beds than a room can hold.
+  const saneCapacity = (adults: unknown, children: unknown): number => {
+    const a = Number(adults ?? 0);
+    const c = Number(children ?? 0);
+    if (!Number.isFinite(a) || !Number.isFinite(c)) return 0;
+    return Math.min(100, Math.max(0, Math.floor(a)) + Math.max(0, Math.floor(c)));
+  };
+  const seenRooms = new Set<number>();
   for (const r of args.free) {
-    const capacity = Number(r.max_adults ?? 0) + Number(r.max_children ?? 0);
+    if (seenRooms.has(Number(r.id))) continue;
+    seenRooms.add(Number(r.id));
+    const capacity = saneCapacity(r.max_adults, r.max_children);
     if (capacity <= 0) continue;
     const { nightly, total } = await args.roomPrice(r);
     units.push({
@@ -372,9 +385,15 @@ async function buildUnits(args: {
   for (const s of args.suites) {
     const avail = args.availBySuite.get(s.id);
     if (!avail?.available) continue;
-    const capacity = Number(s.max_adults ?? 0) + Number(s.max_children ?? 0);
-    if (capacity <= 0) continue;
     const children = avail.children;
+    // A suite cannot sleep more than its physical rooms: declared
+    // capacity above the children sum is poisoned data and is capped
+    // to the sum (declared below the sum is respected — living room).
+    const childrenCapacity = [...new Map(children.map((c) => [c.room_id, c])).values()]
+      .reduce((sum, c) => sum + saneCapacity(c.max_adults, c.max_children), 0);
+    const declared = saneCapacity(s.max_adults, s.max_children);
+    const capacity = declared > 0 ? Math.min(declared, childrenCapacity) : childrenCapacity;
+    if (capacity <= 0) continue;
     const { nightly, total } = await args.suitePrice(s, children);
     const floorName =
       children.length > 0

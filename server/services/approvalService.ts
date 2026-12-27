@@ -90,6 +90,13 @@ export async function createApprovalRequest(
   }
 ) {
   const rule = await getApprovalRule(db, params.propertyId, params.operationType, params.amount);
+  // Snapshot who may decide + effective SoD (migration 082, QA27):
+  // loosening SoD or reassigning the approver role in Settings after
+  // this request is filed must not redirect it or let the requester
+  // self-approve it. Tightening still applies at decision time.
+  const propRow = await db.prepare('SELECT enable_separation_of_duties FROM properties WHERE id = ?')
+    .get(params.propertyId) as { enable_separation_of_duties: number | boolean } | undefined;
+  const sodSnapshot = Boolean(propRow?.enable_separation_of_duties) || Boolean(rule.require_sod);
   const reqNum = await nextSequenceNumber(db, 'approval_requests', 'request_number', 'APR', params.propertyId);
 
   const res = await db
@@ -98,8 +105,9 @@ export async function createApprovalRequest(
         property_id, request_number, operation_type, entity_type, entity_id,
         booking_id, guest_id, supplier_id, cash_box_id, payment_method,
         amount, currency, reason, payload_json, attachments_json,
-        status, current_level, required_levels, requested_by
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', 1, ?, ?)`
+        status, current_level, required_levels, requested_by,
+        approver_role_code_snapshot, second_approver_role_code_snapshot, require_sod_snapshot
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', 1, ?, ?, ?, ?, ?)`
     )
     .run(
       params.propertyId,
@@ -118,7 +126,10 @@ export async function createApprovalRequest(
       JSON.stringify(params.payload),
       JSON.stringify(params.attachments || []),
       rule.required_levels,
-      params.requestedBy
+      params.requestedBy,
+      rule.approver_role_code,
+      rule.second_approver_role_code,
+      sodSnapshot
     );
 
   const approvalId = Number(res.lastInsertRowid);
@@ -223,7 +234,24 @@ export async function decideApprovalRequest(
     .prepare('SELECT enable_separation_of_duties, require_gateway_settlement_for_card FROM properties WHERE id = ?')
     .get(params.propertyId) as { enable_separation_of_duties: number; require_gateway_settlement_for_card: number };
 
-  const rule = await getApprovalRule(db, params.propertyId, reqRow.operation_type, reqRow.amount);
+  const liveRule = await getApprovalRule(db, params.propertyId, reqRow.operation_type, reqRow.amount);
+  // Frozen approver roles (082); legacy requests (NULL snapshot) use
+  // the live rule. require_sod: snapshot OR live (loosening never
+  // retroactively frees a pending request; tightening applies now).
+  const snap = reqRow as unknown as {
+    approver_role_code_snapshot?: string | null;
+    second_approver_role_code_snapshot?: string | null;
+    require_sod_snapshot?: number | boolean | null;
+  };
+  const rule = {
+    ...liveRule,
+    approver_role_code: snap.approver_role_code_snapshot ?? liveRule.approver_role_code,
+    second_approver_role_code: snap.approver_role_code_snapshot != null
+      ? (snap.second_approver_role_code_snapshot ?? null)
+      : liveRule.second_approver_role_code,
+    require_sod: (snap.require_sod_snapshot != null ? Boolean(snap.require_sod_snapshot) : false) ||
+      Boolean(liveRule.require_sod) ? 1 : 0
+  };
 
   // SYSTEM_ADMIN SoD override (owner decision 2026-12-03): the System Admin
   // holds every permission and may decide any pending request, including
@@ -1106,7 +1134,12 @@ async function executeApprovedOperation(
       : null;
     const cashAccountId = container ? container.account_id : cashBox.account_id;
 
-    const isCardNeedingGateway = payment.payment_method === 'CARD' && requireGatewayForCard && payment.direction === 'INBOUND';
+    // Gateway policy frozen at payment recording (payload snapshot,
+  // QA27): toggling require_gateway_settlement_for_card while the
+  // payment awaits approval must not reroute its money.
+  const gatewayFrozen = typeof payload.requireGatewayForCard === 'boolean'
+    ? payload.requireGatewayForCard : requireGatewayForCard;
+  const isCardNeedingGateway = payment.payment_method === 'CARD' && gatewayFrozen && payment.direction === 'INBOUND';
     const receiptNumber = await nextSequenceNumber(db, 'payments', 'receipt_number', 'RCP', propertyId);
 
     // Determine target cash/clearing account & ledger accounts
@@ -1403,6 +1436,32 @@ async function executeApprovedOperation(
     const bookingId = Number(payload.bookingId || reqRow.booking_id);
     const stayId = payload.stayId ? Number(payload.stayId) : null;
     const discountAmount = roundMoney(reqRow.amount);
+    // QA 2026-12-27: re-validate at execution — booking must belong
+    // to this property, and cumulative approved discounts may never
+    // exceed the booking total (stacked discount requests used to
+    // drive guest AR negative, i.e. the hotel owing the guest).
+    const bk = await db
+      .prepare(`SELECT bk.id, bk.primary_guest_id, bk.status,
+                       COALESCE((SELECT SUM(total_room_amount) FROM stays WHERE booking_id = bk.id AND status NOT IN ('CANCELLED','NO_SHOW')), 0) AS total_amount
+                FROM bookings bk WHERE bk.id = ? AND bk.property_id = ?`)
+      .get(bookingId, propertyId) as { id: number; primary_guest_id: number; total_amount: number; status: string } | undefined;
+    if (!bk) throw new ApprovalError('BOOKING_NOT_FOUND', 'الحجز غير موجود في هذا الفندق — لم يُنفَّذ الخصم', 404);
+    if (['CANCELLED', 'NO_SHOW'].includes(bk.status)) {
+      throw new ApprovalError('BOOKING_CLOSED', 'لا خصم على حجز ملغي أو لم يحضر — لم يُنفَّذ الخصم', 409);
+    }
+    const prior = await db
+      .prepare(
+        `SELECT COALESCE(SUM(-total_amount), 0) AS s FROM folio_charges
+         WHERE property_id = ? AND booking_id = ? AND charge_type = 'DISCOUNT' AND total_amount < 0`
+      )
+      .get(propertyId, bookingId) as { s: number };
+    if (roundMoney(Number(prior.s || 0) + discountAmount) > roundMoney(Number(bk.total_amount || 0))) {
+      throw new ApprovalError(
+        'DISCOUNT_EXCEEDS_BOOKING',
+        `مجموع الخصومات المعتمدة على الحجز سيتجاوز إجماليه (${bk.total_amount}) — لم يُنفَّذ الخصم`,
+        409
+      );
+    }
 
     const discAccId = await getAccountIdByRole(db, propertyId, 'EXP_DISCOUNT');
     const guestArId = await getAccountIdByRole(db, propertyId, 'GUEST_AR');
@@ -1417,7 +1476,7 @@ async function executeApprovedOperation(
       approvedBy: approver.id,
       lines: [
         { accountId: discAccId, debit: discountAmount, credit: 0, description: reqRow.reason, costCenterId: await getCostCenterIdByCode(db, propertyId, 'CC-ROOMS') },
-        { accountId: guestArId, debit: 0, credit: discountAmount, description: `Booking #${bookingId}`, partyType: 'GUEST', partyId: reqRow.guest_id }
+        { accountId: guestArId, debit: 0, credit: discountAmount, description: `Booking #${bookingId}`, partyType: 'GUEST', partyId: bk.primary_guest_id }
       ]
     });
 
@@ -1430,7 +1489,7 @@ async function executeApprovedOperation(
       propertyId,
       bookingId,
       stayId,
-      reqRow.guest_id,
+      bk.primary_guest_id,
       String(reqRow.id),
       `خصم استثنائي: ${reqRow.reason}`,
       -discountAmount,

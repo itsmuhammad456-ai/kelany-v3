@@ -319,7 +319,14 @@ roomPhotosRouter.delete('/rooms/:id/photos/:index', requireAuth, canEditPhotos, 
   // shared/planted outside this flow and is never deleted here.
   const parsed = parseStoredKey(outcome.removed);
   if (parsed && parsed.bucket === STORAGE_BUCKETS.roomPhotos) {
-    await deleteStoredObject(outcome.removed);
+    // QA 2026-12-27: the same key planted/shared in another room
+    // (or another property) must survive this room's delete — only
+    // unlink the file when no room references it any more.
+    const holders = (await getDb()
+      .prepare('SELECT images_json FROM rooms WHERE images_json LIKE ? ESCAPE \'\\\'')
+      .all(`%${outcome.removed.replace(/[\\%_]/g, (c) => `\\${c}`)}%`)) as Array<{ images_json: unknown }>;
+    const stillReferenced = holders.some((h) => parseRoomImagePaths(h.images_json).includes(outcome.removed));
+    if (!stillReferenced) await deleteStoredObject(outcome.removed);
   }
   broadcastEvent(pid, 'ROOMS_CHANGED', { roomId });
   res.json({ roomId, roomNumber: outcome.roomNumber, count: outcome.paths.length, max: MAX_ROOM_PHOTOS, photos: photoList(roomId, outcome.paths) });

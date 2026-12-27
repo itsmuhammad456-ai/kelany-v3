@@ -258,7 +258,12 @@ test('G3. Reconciliation overage posts to the gain account; G2/P1 reports; commi
 
 test('P1-6. Real month-end close posts to retained earnings and locks the period', async () => {
   const mgr = await loginAs('manager');
-  const period = getDb().prepare(`SELECT id FROM fiscal_periods WHERE status = 'OPEN' ORDER BY id ASC LIMIT 1`).get() as { id: number };
+  // QA27: close the current MONTHLY period — the FY row is a
+  // reporting frame and closing it is refused (it locked every
+  // month inside it). This test used to pick FY by id order.
+  const period = getDb().prepare(
+    `SELECT id FROM fiscal_periods WHERE status = 'OPEN' AND period_name = strftime('%Y-%m', 'now') LIMIT 1`
+  ).get() as { id: number };
   const preview = await api(`/api/accounting/close-preview/${period.id}`, { token: mgr });
   assert.equal(preview.status, 200, JSON.stringify(preview.json));
   assert.equal(preview.json.trialBalanceBalanced, true);
@@ -292,7 +297,7 @@ test('P1-6. Real month-end close posts to retained earnings and locks the period
   assert.equal(late.status, 409, 'closed period must refuse postings');
 
   // Re-open works (audit-logged) and the closing journal stays.
-  const reopen = await api(`/api/accounting/periods/${period.id}/reopen`, { method: 'POST', token: mgr, body: {} });
+  const reopen = await api(`/api/accounting/periods/${period.id}/reopen`, { method: 'POST', token: mgr, body: { reason: 'إعادة فتح للاختبار QA27' } });
   assert.equal(reopen.status, 200);
   const tb = await api('/api/accounting/trial-balance', { token: mgr });
   assert.equal(tb.json.totals.is_balanced, true);
