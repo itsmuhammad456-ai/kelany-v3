@@ -54,6 +54,16 @@ export function arabicErrorMessage(err) {
   return 'حصل خطأ غير متوقع أثناء المزامنة — هحاول تاني.';
 }
 
+/**
+ * Kelany device tokens are exactly `kdev_` + 43 base64url chars
+ * (48 total). A shorter value is a truncated paste into the setup
+ * console — it can never authenticate, so fail loudly at startup
+ * with the received length instead of a bare 401 from Kelany.
+ */
+export function isValidDeviceToken(token) {
+  return /^kdev_[A-Za-z0-9_-]{43}$/.test(String(token || '').trim());
+}
+
 export const DEFAULT_GRANTED_MINORS = [1, 38, 40, 43, 46, 54, 63, 66, 69, 72, 75, 77];
 export const DEFAULT_FAILED_MINORS = [39, 41, 76];
 
@@ -349,6 +359,10 @@ async function main() {
   ].filter(([, v]) => !v).map(([k]) => k);
   if (missing.length) {
     console.error(`ناقص في ملف .env: ${missing.join('، ')} — انسخ .env.example إلى .env واملأه (شوف README.md)`);
+    process.exit(1);
+  }
+  if (!isValidDeviceToken(cfg.deviceToken)) {
+    console.error(`رمز الجهاز في .env ناقص أو مش مظبوط: وصل ${String(cfg.deviceToken).trim().length} حرف والمفروض 48 حرف بالضبط ويبدأ بـ kdev_ — غالبًا اللصق اتقص. جدّد الرمز من كيلاني وانسخه وشغّل setup.bat reconfigure.`);
     process.exit(1);
   }
   const statePath = path.join(here, 'state.json');

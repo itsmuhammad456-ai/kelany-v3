@@ -8,7 +8,7 @@ import { closeDatabase } from '../server/db/connection.ts';
 import { getDb } from '../server/db/database.ts';
 import { setupWebSocket } from '../server/ws.ts';
 // @ts-expect-error plain-JS agent module, no type declarations
-import { parseAcsEvents } from '../tools/hikvision-sync/sync.mjs';
+import { parseAcsEvents, isValidDeviceToken } from '../tools/hikvision-sync/sync.mjs';
 
 /**
  * Migration 056: Hikvision attendance terminal integration.
@@ -285,6 +285,14 @@ test('sync agent parser: synthetic ISAPI AcsEvent fixture', () => {
   // Tolerant of garbage shapes.
   assert.deepEqual(parseAcsEvents(null).events, []);
   assert.deepEqual(parseAcsEvents({}).events, []);
+});
+
+test('sync agent token shape: exactly 48 chars, truncated paste rejected', () => {
+  assert.equal(isValidDeviceToken('kdev_' + 'A'.repeat(43)), true);
+  assert.equal(isValidDeviceToken('kdev_' + 'A'.repeat(38)), false); // truncated paste
+  assert.equal(isValidDeviceToken('kdev_' + 'A'.repeat(44)), false);
+  assert.equal(isValidDeviceToken(''), false);
+  assert.equal(isValidDeviceToken('not-a-token'), false);
 });
 
 test('payroll from fingerprint punches: present/absent/late feed the salary line', async () => {

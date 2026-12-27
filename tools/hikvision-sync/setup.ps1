@@ -130,12 +130,22 @@ if (-not $keepExisting) {
     Say-Step 'رمز الجهاز من كيلاني:'
     Write-Host 'من كيلاني: الحضور والانصراف، تبويب أجهزة الحضور، إضافة جهاز، وانسخ الرمز.'
     Write-Host 'لو كنت عملت الجهاز قبل كده والرمز ضاع: من نفس التبويب اعمل تجديد الرمز وانسخ الجديد.'
+    # A Kelany device token is exactly 48 chars (kdev_ + 43). Pasting
+    # into a legacy console can silently truncate it, and a truncated
+    # token only fails later as a bare 401 - so validate the exact
+    # length here, and offer the clipboard (where the Copy button in
+    # Kelany put the full token) as the reliable path.
+    $deviceToken = ''
     while ($true) {
+        $clip = ''
+        try { $clip = ([string](Get-Clipboard -Raw)).Trim() } catch { }
+        if ($clip -match '^kdev_[A-Za-z0-9_-]{43}$') {
+            $choice = (Read-Host 'لقيت رمز جهاز كامل في الحافظة (48 حرف) — Enter = استخدمه، أو اكتب 2 = ألصق يدوي').Trim()
+            if ($choice -ne '2') { $deviceToken = $clip; break }
+        }
         $deviceToken = (Read-Secret 'الصق رمز الجهاز هنا بـ Ctrl+V (مش هيظهر)').Trim()
-        if ($deviceToken -match '^kdev_[A-Za-z0-9_-]+$') { break }
-        Say-Warn 'الرمز ده شكله مش رمز جهاز كيلاني (المفروض يبدأ بـ kdev_) — يمكن لصقت حاجة تانية.'
-        $choice = (Read-Host 'Enter = ألصق تاني، أو اكتب 2 = أكمل بيه زي ما هو').Trim()
-        if ($choice -eq '2') { break }
+        if ($deviceToken -match '^kdev_[A-Za-z0-9_-]{43}$') { break }
+        Say-Warn ('الرمز اللي وصل ' + $deviceToken.Length + ' حرف والمفروض 48 حرف بالضبط ويبدأ بـ kdev_ — اللصق اتقص أو دي حاجة تانية. انسخ الرمز من كيلاني بزر «نسخ» وجرّب تاني.')
     }
 
     # ---------- 4) Write .env ----------
