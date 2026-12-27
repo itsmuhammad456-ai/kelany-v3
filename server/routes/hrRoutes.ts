@@ -73,6 +73,7 @@ import { getBaseCurrency } from '../services/fxService.ts';
 import {
   authenticateDevice,
   createDevice,
+  deleteDevice,
   ingestDevicePunches,
   listDevices,
   listUnmappedPunches,
@@ -935,6 +936,17 @@ hrRouter.post('/hr/attendance-devices/:id/regenerate-token', requireAuth, requir
   const out = await withTransaction(async () => {
     const db = getDb();
     return await regenerateDeviceToken(db, req.user!.propertyId, Number(req.params.id), req.user!);
+  });
+  res.json(out);
+});
+
+// Delete a device registration (old duplicates). Same permission as
+// create/regenerate. Punches are detached (device_id = NULL), never
+// deleted — see deleteDevice in deviceAttendanceService.
+hrRouter.delete('/hr/attendance-devices/:id', requireAuth, requirePermission('hr.devices.manage', 'hr.manage'), async (req: AuthedRequest, res) => {
+  const out = await withTransaction(async () => {
+    const db = getDb();
+    return await deleteDevice(db, req.user!.propertyId, Number(req.params.id), req.user!);
   });
   res.json(out);
 });

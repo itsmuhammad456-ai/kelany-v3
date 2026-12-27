@@ -1172,6 +1172,7 @@ function DevicesView({ lang, employees, onMapped }: {
   const [tokenOnce, setTokenOnce] = useState<{ deviceName: string; token: string } | null>(null);
   const [mapChoice, setMapChoice] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
+  const [deleteErr, setDeleteErr] = useState<Record<number, string>>({});
 
   const load = async () => {
     setLoading(true);
@@ -1203,6 +1204,26 @@ function DevicesView({ lang, employees, onMapped }: {
       load();
     } catch (e) {
       setErr(errMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const deleteDevice = async (device: AttendanceDevice) => {
+    if (!window.confirm(ar
+      ? `حذف جهاز «${device.name}» نهائيًا من النظام؟\n\n• رمز الجهاز هيتوقف فورًا، ولو وكيل المزامنة على كمبيوتر الفندق لسه بيستخدم الرمز ده، البصمات هتتوقف لحد ما تحدّث الرمز.\n• البصمات وسجلات الحضور القديمة مش هتتمسح — هتفضل محفوظة كما هي، بس من غير ربط بالجهاز ده.`
+      : `Delete device "${device.name}" permanently?\n\n• Its token stops immediately; if the sync agent on the hotel PC still uses this token, punches stop until you update it.\n• Past punches and attendance records are NOT deleted — they stay as they are, just no longer linked to this device.`)) return;
+    setBusy(true);
+    setDeleteErr((c) => ({ ...c, [device.id]: '' }));
+    setMsg('');
+    try {
+      const r = await apiFetch<{ detachedPunches: number }>(`/api/hr/attendance-devices/${device.id}`, { method: 'DELETE' });
+      setMsg(ar
+        ? `تم حذف جهاز «${device.name}»${r.detachedPunches ? ` — ${r.detachedPunches} بصمة قديمة فضلت محفوظة في السجلات من غير ربط بالجهاز` : ''}.`
+        : `Device "${device.name}" deleted${r.detachedPunches ? ` — ${r.detachedPunches} past punches kept in the records, unlinked from the device` : ''}.`);
+      load();
+    } catch (e) {
+      setDeleteErr((c) => ({ ...c, [device.id]: errMessage(e) }));
     } finally {
       setBusy(false);
     }
@@ -1268,6 +1289,8 @@ function DevicesView({ lang, employees, onMapped }: {
             {d.lastSeenAt ? (ar ? 'متصل' : 'Connected') : (ar ? 'لم يتصل بعد' : 'Never connected')}
           </Chip>
           <button disabled={busy} onClick={() => regenerate(d)} className={btnGhost}>{ar ? 'تجديد الرمز' : 'Regenerate token'}</button>
+          <button disabled={busy} onClick={() => deleteDevice(d)} className="px-2.5 py-1.5 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 text-xs font-bold hover:bg-rose-100 disabled:opacity-50 shrink-0">{ar ? 'حذف الجهاز' : 'Delete device'}</button>
+          {deleteErr[d.id] && <span className="text-[11px] font-semibold text-rose-700 shrink-0">{deleteErr[d.id]}</span>}
         </div>
       ))}
 

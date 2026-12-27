@@ -136,6 +136,43 @@ export async function regenerateDeviceToken(
 }
 
 /**
+ * Delete a registered device (e.g. an old duplicate registration).
+ *
+ * Historical punches are NEVER deleted or broken: device_punch_inbox
+ * rows keep everything (person, time, status, employee and
+ * attendance_event links) and only lose the device attribution
+ * (device_id = NULL — the column is nullable in both dialects).
+ * attendance_events does not reference the device at all, so the
+ * attendance log and payroll history are untouched. Refusing the
+ * delete when punches exist would make old duplicate devices that
+ * actually received punches undeletable, which is exactly the case
+ * this exists for. The audit log preserves the device identity and
+ * how many punches were detached. The device token dies with the
+ * row, so a sync agent still using it gets 401 from then on.
+ */
+export async function deleteDevice(
+  db: Db,
+  propertyId: number,
+  deviceId: number,
+  actor: AuthUser
+): Promise<{ deleted: true; device: { id: number; name: string }; detachedPunches: number }> {
+  const row = await db
+    .prepare('SELECT * FROM attendance_devices WHERE id = ? AND property_id = ?')
+    .get(deviceId, propertyId) as AttendanceDeviceRow | undefined;
+  if (!row) throw devError('NOT_FOUND', 'الجهاز غير موجود', 404);
+  const detached = await db
+    .prepare('UPDATE device_punch_inbox SET device_id = NULL WHERE device_id = ? AND property_id = ?')
+    .run(deviceId, propertyId);
+  await db.prepare('DELETE FROM attendance_devices WHERE id = ? AND property_id = ?').run(deviceId, propertyId);
+  await writeAuditLog(db, {
+    propertyId, userId: actor.id, username: actor.username,
+    action: 'ATTENDANCE_DEVICE_DELETED', entityType: 'ATTENDANCE_DEVICE', entityId: deviceId,
+    before: { name: row.name, model: row.model, serial: row.serial, detachedPunches: Number(detached.changes || 0) }
+  });
+  return { deleted: true, device: { id: deviceId, name: row.name }, detachedPunches: Number(detached.changes || 0) };
+}
+
+/**
  * Resolve a Bearer token to its device, or null. Lookup is by hash;
  * the stored hash is then compared timing-safe as belt-and-braces.
  */
