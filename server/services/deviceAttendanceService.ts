@@ -163,6 +163,12 @@ export async function deleteDevice(
   const detached = await db
     .prepare('UPDATE device_punch_inbox SET device_id = NULL WHERE device_id = ? AND property_id = ?')
     .run(deviceId, propertyId);
+  // Pairing rows reference the device (migration 087): remove them
+  // with the device or the FK blocks the delete. They hold no
+  // history worth keeping — ciphertext is wiped on delivery anyway.
+  try {
+    await db.prepare('DELETE FROM device_pairing_codes WHERE device_id = ?').run(deviceId);
+  } catch { /* table absent on a pre-087 database */ }
   await db.prepare('DELETE FROM attendance_devices WHERE id = ? AND property_id = ?').run(deviceId, propertyId);
   await writeAuditLog(db, {
     propertyId, userId: actor.id, username: actor.username,

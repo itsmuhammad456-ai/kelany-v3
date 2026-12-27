@@ -183,6 +183,15 @@ test('short-code pairing: approve, encrypted delivery, sync 200, single-use, exp
     });
     assert.equal(expiredPoll.status, 410, JSON.stringify(expiredPoll.json));
     assert.match(String(expiredPoll.json.message || ''), /انتهى/);
+
+    // Deleting a previously paired device works (pairing rows must
+    // not FK-block it) and its token dies.
+    const del = await api(`/api/hr/attendance-devices/${deviceId}`, { method: 'DELETE', token: mgr });
+    assert.equal(del.status, 200, JSON.stringify(del.json));
+    const deadSync = await api('/api/devices/attendance/events', {
+      method: 'POST', token: newToken, body: { events: [] }
+    });
+    assert.equal(deadSync.status, 401);
   } finally {
     await close();
   }
