@@ -271,6 +271,13 @@ const FILES: PgMigrationFile[] = [
     name: 'schema-qa27-perf.sql',
     ids: ['086'],
   },
+  {
+    // Migration 087: short-code pairing for the attendance sync
+    // agent (device_pairing_codes, schema-aj.sql).
+    file: 'schema-aj.sql',
+    name: 'schema-aj.sql',
+    ids: ['087'],
+  },
 ];
 
 export async function runPgMigrations(): Promise<string[]> {

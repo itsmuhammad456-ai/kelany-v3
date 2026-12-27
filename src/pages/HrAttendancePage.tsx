@@ -1173,6 +1173,9 @@ function DevicesView({ lang, employees, onMapped }: {
   const [mapChoice, setMapChoice] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
   const [deleteErr, setDeleteErr] = useState<Record<number, string>>({});
+  const [pairDevice, setPairDevice] = useState<AttendanceDevice | null>(null);
+  const [pairCode, setPairCode] = useState('');
+  const [pairErr, setPairErr] = useState('');
 
   const load = async () => {
     setLoading(true);
@@ -1224,6 +1227,34 @@ function DevicesView({ lang, employees, onMapped }: {
       load();
     } catch (e) {
       setDeleteErr((c) => ({ ...c, [device.id]: errMessage(e) }));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submitPair = async () => {
+    if (!pairDevice) return;
+    if (!/^\d{6}$/.test(pairCode.trim())) {
+      setPairErr(ar ? 'اكتب كود الربط المكوّن من 6 أرقام زي ما ظهر على كمبيوتر الاستقبال.' : 'Enter the 6-digit pairing code shown on the reception PC.');
+      return;
+    }
+    setBusy(true);
+    setPairErr('');
+    setErr('');
+    try {
+      // No idempotent flag: pairing approval regenerates the device
+      // token and must never be replayed from a response cache.
+      await apiFetch(`/api/hr/attendance-devices/${pairDevice.id}/pair`, {
+        method: 'POST', body: JSON.stringify({ code: pairCode.trim() })
+      });
+      setMsg(ar
+        ? `تم ربط «${pairDevice.name}» بنجاح — برنامج المزامنة على كمبيوتر الاستقبال هيستلم الإعدادات لوحده ويبدأ يبعت البصمات.`
+        : `"${pairDevice.name}" paired — the sync program on the reception PC will receive its settings automatically and start sending punches.`);
+      setPairDevice(null);
+      setPairCode('');
+      load();
+    } catch (e) {
+      setPairErr(errMessage(e));
     } finally {
       setBusy(false);
     }
@@ -1288,6 +1319,7 @@ function DevicesView({ lang, employees, onMapped }: {
           <Chip cls={d.lastSeenAt ? 'bg-emerald-100 text-emerald-800 border-emerald-200' : 'bg-amber-100 text-amber-800 border-amber-200'}>
             {d.lastSeenAt ? (ar ? 'متصل' : 'Connected') : (ar ? 'لم يتصل بعد' : 'Never connected')}
           </Chip>
+          <button disabled={busy} onClick={() => { setPairDevice(d); setPairCode(''); setPairErr(''); }} className={btnGold}>{ar ? 'ربط بكود قصير' : 'Pair with short code'}</button>
           <button disabled={busy} onClick={() => regenerate(d)} className={btnGhost}>{ar ? 'تجديد الرمز' : 'Regenerate token'}</button>
           <button disabled={busy} onClick={() => deleteDevice(d)} className="px-2.5 py-1.5 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 text-xs font-bold hover:bg-rose-100 disabled:opacity-50 shrink-0">{ar ? 'حذف الجهاز' : 'Delete device'}</button>
           {deleteErr[d.id] && <span className="text-[11px] font-semibold text-rose-700 shrink-0">{deleteErr[d.id]}</span>}
@@ -1333,6 +1365,31 @@ function DevicesView({ lang, employees, onMapped }: {
           onClose={() => setAddOpen(false)}
           onCreated={(deviceName, token) => { setAddOpen(false); setTokenOnce({ deviceName, token }); load(); }}
         />
+      )}
+      {pairDevice && (
+        <ModalShell title={ar ? `ربط «${pairDevice.name}» بكود قصير` : `Pair "${pairDevice.name}" with a short code`} onClose={() => setPairDevice(null)}>
+          <div className="space-y-3">
+            <div className="p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-900/30 text-emerald-800 dark:text-emerald-200 text-xs font-bold">
+              {ar
+                ? 'شغّل برنامج المزامنة على كمبيوتر الاستقبال، هيظهر كود مكوّن من 6 أرقام. اكتبه هنا واضغط «ربط» — البرنامج هيستلم إعداداته لوحده، من غير نسخ أي رمز طويل. الكود صالح 10 دقائق ويُستخدم مرة واحدة.'
+                : 'Run the sync program on the reception PC; it shows a 6-digit code. Type it here and press Pair — the program receives its settings automatically, no long token to copy. The code is valid for 10 minutes and single-use.'}
+            </div>
+            {pairErr && <div className="p-2.5 rounded-lg bg-rose-50 text-rose-700 text-xs font-semibold">{pairErr}</div>}
+            <input
+              value={pairCode}
+              onChange={(e) => setPairCode(e.target.value.replace(/[^0-9]/g, '').slice(0, 6))}
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              placeholder="000000"
+              dir="ltr"
+              className={inputCls + ' text-center text-2xl font-mono tracking-[0.4em]'}
+            />
+            <div className="flex justify-end gap-2">
+              <button onClick={() => setPairDevice(null)} className={btnGhost}>{ar ? 'إلغاء' : 'Cancel'}</button>
+              <button disabled={busy || pairCode.length !== 6} onClick={submitPair} className={btnGold}>{busy ? '…' : ar ? 'ربط' : 'Pair'}</button>
+            </div>
+          </div>
+        </ModalShell>
       )}
       {tokenOnce && (
         <ModalShell title={ar ? `رمز الجهاز — ${tokenOnce.deviceName}` : `Device token — ${tokenOnce.deviceName}`} onClose={() => setTokenOnce(null)}>

@@ -71,6 +71,7 @@ import { getHrSettings, monthStart, nextMonthStart } from '../services/hrService
 import { employeeSeesOwnSalary } from '../services/myBoardService.ts';
 import { getBaseCurrency } from '../services/fxService.ts';
 import {
+  approveDevicePairing,
   authenticateDevice,
   createDevice,
   deleteDevice,
@@ -78,7 +79,9 @@ import {
   listDevices,
   listUnmappedPunches,
   mapDevicePerson,
-  regenerateDeviceToken
+  pollDevicePairing,
+  regenerateDeviceToken,
+  startDevicePairing
 } from '../services/deviceAttendanceService.ts';
 
 export const hrRouter = Router();
@@ -948,6 +951,28 @@ hrRouter.delete('/hr/attendance-devices/:id', requireAuth, requirePermission('hr
     const db = getDb();
     return await deleteDevice(db, req.user!.propertyId, Number(req.params.id), req.user!);
   });
+  res.json(out);
+});
+
+// Short-code pairing (migration 087): the sync agent requests a
+// 6-digit code and polls with its own poll secret; the manager
+// approves the code next to the chosen device. The regenerated
+// device token is delivered encrypted to the agent — it never
+// appears in the manager UI. No idempotency cache on any of these:
+// responses carry pairing secrets / ciphertext.
+hrRouter.post('/devices/pairing/start', async (req, res) => {
+  const out = await withTransaction(async () => startDevicePairing(getDb(), req.body || {}));
+  res.status(201).json(out);
+});
+
+hrRouter.post('/devices/pairing/poll', async (req, res) => {
+  const out = await withTransaction(async () => pollDevicePairing(getDb(), req.body || {}));
+  res.json(out);
+});
+
+hrRouter.post('/hr/attendance-devices/:id/pair', requireAuth, requirePermission('hr.devices.manage', 'hr.manage'), async (req: AuthedRequest, res) => {
+  const out = await withTransaction(async () =>
+    approveDevicePairing(getDb(), req.user!.propertyId, Number(req.params.id), req.body || {}, req.user!));
   res.json(out);
 });
 

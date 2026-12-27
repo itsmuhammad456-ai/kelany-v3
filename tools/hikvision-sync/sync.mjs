@@ -339,6 +339,108 @@ export function acquireSingleInstanceLock(lockPath) {
   return false;
 }
 
+
+/**
+ * Short-code pairing (default setup path — no long token to copy).
+ *
+ * This agent generates an ephemeral ECDH (P-256) keypair, asks
+ * Kelany for a 6-digit pairing code and displays it. The manager
+ * types the code next to the chosen device in Kelany (attendance
+ * devices tab, «ربط بكود قصير»); Kelany regenerates the device
+ * token and returns it encrypted to this agent's public key. The
+ * plaintext token is written ONLY to the token file setup.ps1
+ * asked for (deleted by setup right after reading) — it is never
+ * printed to the console.
+ */
+export async function pairWithKelany(kelanyUrl, options = {}) {
+  const fetchImpl = options.fetchImpl || fetch;
+  const log = options.log || console.log;
+  const pollMs = options.pollMs || 3000;
+  const base = String(kelanyUrl || 'https://kelany-v3.vercel.app').replace(/\/$/, '');
+  const ecdh = crypto.createECDH('prime256v1');
+  const publicKey = ecdh.generateKeys();
+  const startRes = await fetchImpl(`${base}/api/devices/pairing/start`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ publicKey: publicKey.toString('base64url') }),
+    signal: AbortSignal.timeout(20000)
+  });
+  const start = await startRes.json().catch(() => ({}));
+  if (!startRes.ok || !start.code || !start.pairingId || !start.pollSecret) {
+    throw new Error(start.message || 'تعذر بدء الربط مع كيلاني — اتأكد إن النت شغال وجرّب تاني.');
+  }
+  log('');
+  log('==================================================');
+  log(`   كود الربط:  ${start.code}`);
+  log('==================================================');
+  log('افتح كيلاني ← الحضور والانصراف ← أجهزة الحضور،');
+  log('واضغط «ربط بكود قصير» جنب جهاز البصمة واكتب الكود ده.');
+  log(`الكود صالح ${Math.round((start.expiresInSeconds || 600) / 60)} دقائق — مستني الربط...`);
+  const deadline = Date.now() + (Number(start.expiresInSeconds) || 600) * 1000;
+  let lastWaitLog = Date.now();
+  for (;;) {
+    if (Date.now() > deadline) {
+      throw new Error('كود الربط انتهى قبل ما يتربط — شغّل الإعداد تاني عشان يطلع كود جديد.');
+    }
+    await new Promise((r) => setTimeout(r, pollMs));
+    let res;
+    try {
+      res = await fetchImpl(`${base}/api/devices/pairing/poll`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pairingId: start.pairingId, pollSecret: start.pollSecret }),
+        signal: AbortSignal.timeout(20000)
+      });
+    } catch {
+      continue; // transient network drop: keep waiting until expiry
+    }
+    const body = await res.json().catch(() => ({}));
+    if (res.ok && body.status === 'pending') {
+      if (Date.now() - lastWaitLog >= 30000) {
+        lastWaitLog = Date.now();
+        log('لسه مستني إدخال الكود في كيلاني...');
+      }
+      continue;
+    }
+    if (res.ok && body.status === 'approved' && body.encryptedToken && body.serverPublicKey) {
+      const shared = ecdh.computeSecret(Buffer.from(String(body.serverPublicKey), 'base64url'));
+      const key = crypto.createHash('sha256').update(shared).digest();
+      const payload = JSON.parse(String(body.encryptedToken));
+      const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(payload.iv, 'base64url'));
+      decipher.setAuthTag(Buffer.from(payload.tag, 'base64url'));
+      const token = Buffer.concat([
+        decipher.update(Buffer.from(payload.data, 'base64url')),
+        decipher.final()
+      ]).toString('utf8');
+      if (!isValidDeviceToken(token)) {
+        throw new Error('الربط وصل بس الإعدادات مش سليمة — شغّل الإعداد تاني عشان يطلع كود جديد.');
+      }
+      log(`تم الربط بنجاح${body.deviceName ? ` مع «${body.deviceName}»` : ''} — الإعدادات وصلت لوحدها.`);
+      return token;
+    }
+    throw new Error(body.message || 'الربط ما كملش — شغّل الإعداد تاني عشان يطلع كود جديد.');
+  }
+}
+
+async function runPairingMode() {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const env = { ...loadEnv(path.join(here, '.env')), ...process.env };
+  const kelanyUrl = env.KELANY_URL || 'https://kelany-v3.vercel.app';
+  const tokenFileArg = process.argv.indexOf('--token-file');
+  const tokenFile = tokenFileArg >= 0 ? process.argv[tokenFileArg + 1] : '';
+  if (!tokenFile) {
+    console.error('وضع الربط محتاج --token-file من setup.bat — شغّل setup.bat بدل التشغيل اليدوي.');
+    process.exit(1);
+  }
+  try {
+    const token = await pairWithKelany(kelanyUrl);
+    fs.writeFileSync(tokenFile, token, { encoding: 'utf8', mode: 0o600 });
+  } catch (err) {
+    console.error(arabicErrorMessage(err));
+    process.exit(1);
+  }
+}
+
 async function main() {
   const here = path.dirname(fileURLToPath(import.meta.url));
   const env = { ...loadEnv(path.join(here, '.env')), ...process.env };
@@ -381,4 +483,7 @@ async function main() {
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isMain) main();
+if (isMain) {
+  if (process.argv.includes('--pair')) runPairingMode();
+  else main();
+}

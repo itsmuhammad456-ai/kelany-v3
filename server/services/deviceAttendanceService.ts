@@ -564,3 +564,230 @@ export async function mapDevicePerson(
   });
   return { personId, employeeId, backfilled, duplicates, skipped };
 }
+
+// ===== Short-code pairing (migration 087) =====
+//
+// The manager never copies the 48-char device token anymore. The
+// sync agent asks for a pairing, the server shows IT a 6-digit code
+// (the agent displays it on the hotel PC), the manager types that
+// code next to the chosen device in Kelany, and the freshly
+// regenerated device token is delivered to the agent encrypted to
+// its ephemeral ECDH (P-256) public key. The plaintext token never
+// appears in the UI, chat or logs, and the stored ciphertext is
+// wiped on delivery or expiry. Codes live 10 minutes, are
+// single-use, and approval needs hr.devices.manage.
+
+export const PAIRING_TTL_MINUTES = 10;
+const PAIRING_MAX_PENDING = 30;
+const PAIRING_MAX_POLL_ATTEMPTS = 20;
+// Failed manager approvals per actor+property (in-memory; the
+// endpoint already needs a manager session, this just slows a
+// hijacked session guessing 6-digit codes).
+const pairingApproveFailures = new Map<string, { count: number; windowStart: number }>();
+
+interface PairingRow {
+  id: number;
+  code_hash: string;
+  poll_secret_hash: string;
+  agent_public_key: string;
+  status: string;
+  property_id: number | null;
+  device_id: number | null;
+  encrypted_token: string;
+  server_public_key: string;
+  attempts: number;
+  expires_at: string;
+}
+
+function sha256Hex(value: string): string {
+  return crypto.createHash('sha256').update(String(value), 'utf8').digest('hex');
+}
+
+async function expireStalePairings(db: Db): Promise<void> {
+  await db
+    .prepare(
+      `UPDATE device_pairing_codes
+       SET status = 'expired', code_hash = '', encrypted_token = '', server_public_key = ''
+       WHERE status IN ('pending','approved') AND expires_at <= ?`
+    )
+    .run(new Date().toISOString());
+}
+
+export async function startDevicePairing(
+  db: Db,
+  input: { publicKey?: unknown }
+): Promise<{ pairingId: number; code: string; pollSecret: string; expiresAt: string; expiresInSeconds: number }> {
+  const publicKeyB64 = String(input.publicKey || '').trim();
+  let publicKey: Buffer;
+  try {
+    publicKey = Buffer.from(publicKeyB64, 'base64url');
+  } catch {
+    publicKey = Buffer.alloc(0);
+  }
+  if (publicKey.length !== 65 || publicKey[0] !== 0x04) {
+    throw devError('VALIDATION_ERROR', 'طلب الربط غير صالح — حدّث برنامج المزامنة وجرّب تاني');
+  }
+  await expireStalePairings(db);
+  const pending = await db
+    .prepare(`SELECT COUNT(*) AS c FROM device_pairing_codes WHERE status = 'pending'`)
+    .get() as { c: number };
+  if (Number(pending.c) >= PAIRING_MAX_PENDING) {
+    throw devError('PAIRING_BUSY', 'في طلبات ربط كتير مفتوحة دلوقتي — استنى دقائق وجرّب تاني', 429);
+  }
+  const pollSecret = crypto.randomBytes(32).toString('base64url');
+  const expiresAt = new Date(Date.now() + PAIRING_TTL_MINUTES * 60000).toISOString();
+  // 6-digit code, unique among pending pairings.
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+    try {
+      const res = await db
+        .prepare(
+          `INSERT INTO device_pairing_codes (code_hash, poll_secret_hash, agent_public_key, status, expires_at)
+           VALUES (?, ?, ?, 'pending', ?)`
+        )
+        .run(sha256Hex(code), sha256Hex(pollSecret), publicKeyB64, expiresAt);
+      return {
+        pairingId: Number(res.lastInsertRowid),
+        code,
+        pollSecret,
+        expiresAt,
+        expiresInSeconds: PAIRING_TTL_MINUTES * 60
+      };
+    } catch (err) {
+      // Unique pending-code collision: draw another code.
+      if (!/unique|duplicate/i.test(String((err as Error)?.message || err))) throw err;
+    }
+  }
+  throw devError('PAIRING_BUSY', 'تعذر إنشاء كود ربط دلوقتي — جرّب تاني بعد دقيقة', 429);
+}
+
+export async function approveDevicePairing(
+  db: Db,
+  propertyId: number,
+  deviceId: number,
+  input: { code?: unknown },
+  actor: AuthUser
+): Promise<{ paired: true; device: Record<string, unknown> }> {
+  const code = String(input.code || '').trim();
+  if (!/^\d{6}$/.test(code)) {
+    throw devError('VALIDATION_ERROR', 'كود الربط لازم يكون 6 أرقام زي ما ظهر على كمبيوتر الاستقبال');
+  }
+  const failKey = `${propertyId}:${actor.id}`;
+  const now = Date.now();
+  const failures = pairingApproveFailures.get(failKey);
+  if (failures && now - failures.windowStart < 10 * 60000 && failures.count >= 10) {
+    throw devError('PAIRING_LOCKED', 'محاولات ربط كتير غلط — استنى 10 دقائق وجرّب تاني', 429);
+  }
+  const device = await db
+    .prepare('SELECT * FROM attendance_devices WHERE id = ? AND property_id = ?')
+    .get(deviceId, propertyId) as AttendanceDeviceRow | undefined;
+  if (!device) throw devError('NOT_FOUND', 'الجهاز غير موجود', 404);
+  await expireStalePairings(db);
+  const pairing = await db
+    .prepare(`SELECT * FROM device_pairing_codes WHERE code_hash = ? AND status = 'pending'`)
+    .get(sha256Hex(code)) as PairingRow | undefined;
+  if (!pairing) {
+    const entry = failures && now - failures.windowStart < 10 * 60000
+      ? failures
+      : { count: 0, windowStart: now };
+    entry.count += 1;
+    pairingApproveFailures.set(failKey, entry);
+    throw devError('PAIRING_CODE_INVALID', 'كود الربط غلط أو انتهى — شغّل الإعداد على كمبيوتر الاستقبال عشان يطلع كود جديد واكتبه هنا', 400);
+  }
+  // Fresh device token; the old one dies immediately, exactly like
+  // regenerate-token. Plaintext is encrypted to the agent's
+  // ephemeral key and never returned to the manager.
+  const token = newDeviceToken();
+  const serverEcdh = crypto.createECDH('prime256v1');
+  const serverPublicKey = serverEcdh.generateKeys();
+  const shared = serverEcdh.computeSecret(Buffer.from(pairing.agent_public_key, 'base64url'));
+  const key = crypto.createHash('sha256').update(shared).digest();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const data = Buffer.concat([cipher.update(token, 'utf8'), cipher.final()]);
+  const encryptedToken = JSON.stringify({
+    iv: iv.toString('base64url'),
+    tag: cipher.getAuthTag().toString('base64url'),
+    data: data.toString('base64url')
+  });
+  await db.prepare('UPDATE attendance_devices SET token_hash = ? WHERE id = ?').run(hashDeviceToken(token), deviceId);
+  const updated = await db
+    .prepare(
+      `UPDATE device_pairing_codes
+       SET status = 'approved', property_id = ?, device_id = ?, encrypted_token = ?,
+           server_public_key = ?, approved_by = ?, approved_at = ?
+       WHERE id = ? AND status = 'pending'`
+    )
+    .run(propertyId, deviceId, encryptedToken, serverPublicKey.toString('base64url'), actor.id, new Date().toISOString(), pairing.id);
+  if (!Number(updated.changes || 0)) {
+    throw devError('PAIRING_CODE_INVALID', 'كود الربط اتستخدم أو انتهى — شغّل الإعداد عشان يطلع كود جديد', 409);
+  }
+  pairingApproveFailures.delete(failKey);
+  await writeAuditLog(db, {
+    propertyId, userId: actor.id, username: actor.username,
+    action: 'ATTENDANCE_DEVICE_PAIRED', entityType: 'ATTENDANCE_DEVICE', entityId: deviceId,
+    after: { name: device.name, method: 'short_code' }
+  });
+  return { paired: true, device: publicDevice(device) };
+}
+
+export async function pollDevicePairing(
+  db: Db,
+  input: { pairingId?: unknown; pollSecret?: unknown }
+): Promise<Record<string, unknown>> {
+  const pairingId = Number(input.pairingId);
+  const pollSecret = String(input.pollSecret || '');
+  if (!pairingId || !pollSecret) {
+    throw devError('VALIDATION_ERROR', 'طلب الربط غير صالح — شغّل الإعداد من الأول');
+  }
+  await expireStalePairings(db);
+  const pairing = await db
+    .prepare('SELECT * FROM device_pairing_codes WHERE id = ?')
+    .get(pairingId) as PairingRow | undefined;
+  if (!pairing) throw devError('NOT_FOUND', 'طلب الربط مش موجود — شغّل الإعداد من الأول عشان يطلع كود جديد', 404);
+  const presented = Buffer.from(sha256Hex(pollSecret), 'utf8');
+  const stored = Buffer.from(String(pairing.poll_secret_hash || ''), 'utf8');
+  if (presented.length !== stored.length || !crypto.timingSafeEqual(presented, stored)) {
+    const attempts = Number(pairing.attempts || 0) + 1;
+    if (attempts >= PAIRING_MAX_POLL_ATTEMPTS && pairing.status === 'pending') {
+      await db
+        .prepare(`UPDATE device_pairing_codes SET status = 'expired', code_hash = '', encrypted_token = '', attempts = ? WHERE id = ?`)
+        .run(attempts, pairingId);
+    } else {
+      await db.prepare('UPDATE device_pairing_codes SET attempts = ? WHERE id = ?').run(attempts, pairingId);
+    }
+    throw devError('PAIRING_UNAUTHORIZED', 'طلب الربط غير صالح — شغّل الإعداد من الأول', 401);
+  }
+  if (pairing.status === 'pending') {
+    return { status: 'pending', expiresAt: pairing.expires_at };
+  }
+  if (pairing.status === 'approved') {
+    // Deliver exactly once, then wipe the ciphertext + code.
+    const delivered = await db
+      .prepare(
+        `UPDATE device_pairing_codes
+         SET status = 'consumed', code_hash = '', encrypted_token = '', server_public_key = ''
+         WHERE id = ? AND status = 'approved'`
+      )
+      .run(pairingId);
+    if (!Number(delivered.changes || 0)) {
+      throw devError('PAIRING_CONSUMED', 'كود الربط اتستخدم خلاص — لو الربط ما كملش شغّل الإعداد عشان يطلع كود جديد', 410);
+    }
+    const device = pairing.device_id
+      ? await db.prepare('SELECT name FROM attendance_devices WHERE id = ?').get(pairing.device_id) as { name: string } | undefined
+      : undefined;
+    return {
+      status: 'approved',
+      deviceName: device?.name || '',
+      encryptedToken: pairing.encrypted_token,
+      serverPublicKey: pairing.server_public_key
+    };
+  }
+  throw devError(
+    pairing.status === 'consumed' ? 'PAIRING_CONSUMED' : 'PAIRING_EXPIRED',
+    pairing.status === 'consumed'
+      ? 'كود الربط اتستخدم خلاص — لو الربط ما كملش شغّل الإعداد عشان يطلع كود جديد'
+      : 'كود الربط انتهى — شغّل الإعداد على كمبيوتر الاستقبال عشان يطلع كود جديد',
+    410
+  );
+}

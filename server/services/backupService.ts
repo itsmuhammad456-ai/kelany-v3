@@ -76,7 +76,10 @@ export const BACKUP_EXCLUDED_TABLES = [
   'push_config', 'push_subscriptions', 'schema_migrations',
   // QA 2026-12-27: the cross-instance restore gate — a snapshot must
   // never carry or overwrite the live lease row mid-restore.
-  'restore_gate'
+  'restore_gate',
+  // Short-code device pairing rows carry an encrypted device token
+  // for minutes — never snapshot them.
+  'device_pairing_codes'
 ] as const;
 
 /** Tables whose PRESENCE in a snapshot proves tampering (they were

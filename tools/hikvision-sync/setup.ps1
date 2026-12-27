@@ -69,8 +69,8 @@ function Read-EnvFile([string]$Path) {
 
 Write-Host ''
 Write-Host '=== ربط جهاز البصمة بكيلاني ===' -ForegroundColor Cyan
-Write-Host 'هسألك 3 حاجات بس: عنوان الجهاز، كلمة سره، ورمز كيلاني.'
-Write-Host 'كلمة السر والرمز مش هيظهروا وانت بتكتبهم، ومش هيتبعتوا لحد.'
+Write-Host 'هسألك عنوان الجهاز وكلمة سره بس، وبعدها هيظهر كود ربط قصير تكتبه في كيلاني.'
+Write-Host 'كلمة السر مش هتظهر وانت بتكتبها، ومش هتتبعت لحد.'
 
 # ---------- 1) Node.js ----------
 $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
@@ -127,25 +127,43 @@ if (-not $keepExisting) {
 
     $devicePass = Read-Secret 'كلمة سر الجهاز (مش هتظهر وانت بتكتب)'
 
-    Say-Step 'رمز الجهاز من كيلاني:'
-    Write-Host 'من كيلاني: الحضور والانصراف، تبويب أجهزة الحضور، إضافة جهاز، وانسخ الرمز.'
-    Write-Host 'لو كنت عملت الجهاز قبل كده والرمز ضاع: من نفس التبويب اعمل تجديد الرمز وانسخ الجديد.'
-    # A Kelany device token is exactly 48 chars (kdev_ + 43). Pasting
-    # into a legacy console can silently truncate it, and a truncated
-    # token only fails later as a bare 401 - so validate the exact
-    # length here, and offer the clipboard (where the Copy button in
-    # Kelany put the full token) as the reliable path.
+    Say-Step 'ربط البرنامج بكيلاني بكود قصير:'
+    Write-Host 'هيظهر كود من 6 أرقام — اكتبه في كيلاني: الحضور والانصراف، أجهزة الحضور، «ربط بكود قصير» جنب الجهاز.'
+    Write-Host 'البرنامج هيستلم إعداداته لوحده، من غير نسخ أي رمز طويل.'
+    $pairChoice = (Read-Host 'Enter = الربط بالكود القصير (الأسهل)، أو اكتب 2 = إدخال الرمز الطويل يدويًا').Trim()
     $deviceToken = ''
-    while ($true) {
-        $clip = ''
-        try { $clip = ([string](Get-Clipboard -Raw)).Trim() } catch { }
-        if ($clip -match '^kdev_[A-Za-z0-9_-]{43}$') {
-            $choice = (Read-Host 'لقيت رمز جهاز كامل في الحافظة (48 حرف) — Enter = استخدمه، أو اكتب 2 = ألصق يدوي').Trim()
-            if ($choice -ne '2') { $deviceToken = $clip; break }
+    if ($pairChoice -ne '2') {
+        $tokenFile = Join-Path $Here '.pairing-token.tmp'
+        if (Test-Path $tokenFile) { Remove-Item $tokenFile -Force }
+        $ErrorActionPreference = 'Continue'
+        & node sync.mjs --pair --token-file $tokenFile
+        $pairExit = $LASTEXITCODE
+        $ErrorActionPreference = 'Stop'
+        if ($pairExit -eq 0 -and (Test-Path $tokenFile)) {
+            $deviceToken = ([System.IO.File]::ReadAllText($tokenFile, [System.Text.Encoding]::UTF8)).Trim()
+            Remove-Item $tokenFile -Force
         }
-        $deviceToken = (Read-Secret 'الصق رمز الجهاز هنا بـ Ctrl+V (مش هيظهر)').Trim()
-        if ($deviceToken -match '^kdev_[A-Za-z0-9_-]{43}$') { break }
-        Say-Warn ('الرمز اللي وصل ' + $deviceToken.Length + ' حرف والمفروض 48 حرف بالضبط ويبدأ بـ kdev_ — اللصق اتقص أو دي حاجة تانية. انسخ الرمز من كيلاني بزر «نسخ» وجرّب تاني.')
+        if ($deviceToken -notmatch '^kdev_[A-Za-z0-9_-]{43}$') {
+            $deviceToken = ''
+            Say-Warn 'الربط بالكود ما كملش — تقدر تجرب تاني، أو تدخل الرمز الطويل يدويًا دلوقتي.'
+        }
+    }
+    if (-not $deviceToken) {
+        Write-Host 'الطريقة اليدوية: من كيلاني، أجهزة الحضور، تجديد الرمز، وانسخ الرمز بزر «نسخ».'
+        # A Kelany device token is exactly 48 chars (kdev_ + 43).
+        # Pasting into a legacy console can silently truncate it, so
+        # validate the exact length and offer the clipboard path.
+        while ($true) {
+            $clip = ''
+            try { $clip = ([string](Get-Clipboard -Raw)).Trim() } catch { }
+            if ($clip -match '^kdev_[A-Za-z0-9_-]{43}$') {
+                $choice = (Read-Host 'لقيت رمز جهاز كامل في الحافظة (48 حرف) — Enter = استخدمه، أو اكتب 2 = ألصق يدوي').Trim()
+                if ($choice -ne '2') { $deviceToken = $clip; break }
+            }
+            $deviceToken = (Read-Secret 'الصق رمز الجهاز هنا بـ Ctrl+V (مش هيظهر)').Trim()
+            if ($deviceToken -match '^kdev_[A-Za-z0-9_-]{43}$') { break }
+            Say-Warn ('الرمز اللي وصل ' + $deviceToken.Length + ' حرف والمفروض 48 حرف بالضبط ويبدأ بـ kdev_ — اللصق اتقص أو دي حاجة تانية. انسخ الرمز من كيلاني بزر «نسخ» وجرّب تاني.')
+        }
     }
 
     # ---------- 4) Write .env ----------
