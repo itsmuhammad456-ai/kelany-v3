@@ -11,11 +11,12 @@
 import type { Db } from '../db/database.ts';
 import { formatDateISO, parseStrictDecimal, parseStrictMoney, roundMoney } from '../utils/crypto.ts';
 import { type AuthUser, writeArabicAuditLog } from '../middleware/auth.ts';
-import { assertCashBoxBaseCurrency, getAccountIdByRole, getCostCenterIdByCode, nextSequenceNumber, postJournalEntry, type JournalLineInput } from './accountingService.ts';
+import { getAccountIdByRole, getCostCenterIdByCode, nextSequenceNumber, postJournalEntry, type JournalLineInput } from './accountingService.ts';
 import { ReservationError } from './reservationService.ts';
 import { getBaseCurrency, getStoredRate } from './fxService.ts';
 import { recordStockMovement } from './inventoryService.ts';
-import { applyContainerDelta, assertContainerCurrency, getBoxIdByDepartment, resolveCashTarget, type ResolvedCashTarget } from './cashContainerService.ts';
+import { applyContainerDelta, getBoxIdByDepartment, resolveCashTarget, type ResolvedCashTarget } from './cashContainerService.ts';
+import { assertPosContainerCurrency, payFxResponse, posFxColumns, posFxLabelAr, resolvePosPaymentFx, settlePosFx, type PosFx } from './paymentFxService.ts';
 import { broadcastEvent } from '../ws.ts';
 import { assertBusinessDayOpen } from './dayLockService.ts';
 
@@ -276,7 +277,7 @@ export async function createFbOrder(
   pid: number,
   user: FbOrderUser,
   body: Record<string, unknown>
-): Promise<{ statusCode: number; body: { orderId: number; orderNumber: string; totalAmount: number; totalCost: number; journalEntryId: number | null; lossWarning: boolean } }> {
+): Promise<{ statusCode: number; body: { orderId: number; orderNumber: string; totalAmount: number; totalCost: number; journalEntryId: number | null; lossWarning: boolean; payment?: ReturnType<typeof payFxResponse> } }> {
   // Night-audit lock (QA 2026-12-24): no buffet order may be created
   // into a closed business day — route, repeat and discount-approval
   // execution all pass through here.
@@ -525,12 +526,43 @@ export async function createFbOrder(
   // amounts are base currency, and crediting a foreign box 1:1
   // misstates it.
   let effectiveCashTarget: ResolvedCashTarget | null = null;
-  if (payStatus === 'PAID_DIRECT') {
+  // Direct collection in an enabled currency (migration 092): the
+  // guest may hand over dollars for a base-priced order. The rate
+  // is resolved/frozen here (source + time), the collection is
+  // capped at the order total, and the change is information only
+  // — returned in the response, never stored. A tender that does
+  // not cover the total refuses: a direct order is paid in full at
+  // the till (partial lives on room/staff/credit accounts).
+  let directFx: PosFx | null = null;
+  if (payStatus === 'PAID_DIRECT' && totalAmount > 0) {
+    const baseCurrency = await getBaseCurrency(db, pid);
+    const payCurrency = String(b.paymentCurrency || b.currency || baseCurrency).trim().toUpperCase();
+    if (payCurrency !== baseCurrency.toUpperCase() && b.tenderedAmount === undefined && b.originalAmount === undefined) {
+      throw new ReservationError('VALIDATION_ERROR', `اكتب المبلغ المستلم بعملة ${payCurrency} أولاً — إجمالي الطلب ${totalAmount} ${baseCurrency}`, 400);
+    }
+    const resolved = await resolvePosPaymentFx(db, pid, user, {
+      currency: payCurrency,
+      tenderedAmount: b.tenderedAmount,
+      originalAmount: b.originalAmount,
+      amount: payCurrency === baseCurrency.toUpperCase() ? (b.amount ?? totalAmount) : undefined,
+      exchangeRate: b.exchangeRate,
+      staleRateConfirmed: b.staleRateConfirmed === true
+    });
+    directFx = settlePosFx(resolved, baseCurrency, resolved.tenderedAmount, totalAmount);
+    if (directFx.tenderedBaseAmount < totalAmount - 0.005) {
+      const needed = directFx.currency === baseCurrency
+        ? `${totalAmount} ${baseCurrency}`
+        : `${Math.ceil((totalAmount / directFx.exchangeRate) * 100) / 100} ${directFx.currency} تقريبًا بسعر ${directFx.exchangeRate}`;
+      throw new ReservationError(
+        'INSUFFICIENT_TENDER',
+        `المبلغ المستلم ${directFx.tenderedAmount} ${directFx.currency} (= ${directFx.tenderedBaseAmount} ${baseCurrency}) لا يغطي إجمالي الطلب ${totalAmount} ${baseCurrency} — المطلوب ${needed}، أو سجّل الطلب على حساب الغرفة/الموظف/الآجل للدفع الجزئي`,
+        409
+      );
+    }
     const fbBoxId = await getBoxIdByDepartment(db, pid, 'FB');
     effectiveCashTarget = await resolveCashTarget(db, pid, { containerId, cashBoxId: fbBoxId ?? cashBoxId });
     if (!effectiveCashTarget) throw new Error('اختر الحاوية أولاً لإتمام الدفع.');
-    if (effectiveCashTarget.container) await assertContainerCurrency(db, pid, effectiveCashTarget.container, await getBaseCurrency(db, pid));
-    else await assertCashBoxBaseCurrency(db, pid, effectiveCashTarget.box);
+    assertPosContainerCurrency(effectiveCashTarget, directFx);
   }
   const effectiveCashBox = effectiveCashTarget?.box;
   const effectiveContainer = effectiveCashTarget?.container ?? null;
@@ -583,7 +615,7 @@ export async function createFbOrder(
           entryDate: formatDateISO(),
           sourceModule: 'FB_POS',
           referenceNumber: orderNumber,
-          description: `طلب مطعم/بوفيه ${orderNumber}`,
+          description: directFx && directFx.currency !== directFx.baseCurrency ? `طلب مطعم/بوفيه ${orderNumber} — دُفع ${posFxLabelAr(directFx)}` : `طلب مطعم/بوفيه ${orderNumber}`,
           createdBy: user.id,
           lines: jeLines
         })
@@ -599,9 +631,11 @@ export async function createFbOrder(
         property_id, order_number, order_type, booking_id, stay_id, guest_id, customer_name,
         subtotal, discount_amount, discount_reason, tax_amount, total_amount, total_cost, payment_status, cash_box_id, journal_entry_id, created_by,
         buyer_type, staff_employee_id, staff_pay_status, credit_customer_id, credit_pay_status,
-        is_archived, archived_at
+        is_archived, archived_at,
+        pay_currency, pay_original_amount, pay_exchange_rate, pay_exchange_rate_source,
+        pay_exchange_rate_at, pay_exchange_rate_stale, pay_manual_rate_override
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?, ?)`
+        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       pid,
@@ -627,7 +661,10 @@ export async function createFbOrder(
       isCredit ? creditCustomer!.id : null,
       isCredit ? 'ON_ACCOUNT' : 'SETTLED',
       archivedNow,
-      archivedNow ? new Date().toISOString() : null
+      archivedNow ? new Date().toISOString() : null,
+      ...(directFx
+        ? (() => { const c = posFxColumns(directFx); return [c.pay_currency, c.pay_original_amount, c.pay_exchange_rate, c.pay_exchange_rate_source, c.pay_exchange_rate_at, c.pay_exchange_rate_stale, c.pay_manual_rate_override]; })()
+        : [null, null, null, '', null, false, false])
     );
 
   const orderId = Number(ordRes.lastInsertRowid);
@@ -692,20 +729,30 @@ export async function createFbOrder(
     // CHECK (amount > 0), so the whole movement is skipped.
     // The box is always resolved now (front-desk box when the caller
     // picked none), so the balance and the GL move together.
+    // The container/box moves by the COLLECTED amount in its own
+    // currency (2.40 USD into the USD container); the journal above
+    // stays base-currency (120 EGP) and the container transaction
+    // carries the frozen rate + converted amount — never 1:1.
+    const collectedOriginal = directFx ? directFx.originalAmount : totalAmount;
     if (effectiveContainer) {
-      await applyContainerDelta(db, pid, effectiveContainer, totalAmount, {
+      await applyContainerDelta(db, pid, effectiveContainer, collectedOriginal, {
         txType: 'DEPOSIT', boxTxType: 'RECEIPT',
-        description: `مبيعات POS ${orderNumber}`,
+        description: directFx && directFx.currency !== directFx.baseCurrency
+          ? `مبيعات POS ${orderNumber} — ${posFxLabelAr(directFx)}`
+          : `مبيعات POS ${orderNumber}`,
         journalEntryId: je ? je.id : null, boxId: effectiveCashBox!.id, userId: user.id,
-        referenceType: 'POS_ORDER', referenceId: String(orderId)
+        referenceType: 'POS_ORDER', referenceId: String(orderId),
+        fxRate: directFx && directFx.currency !== directFx.baseCurrency ? directFx.exchangeRate : null,
+        fxSource: directFx ? directFx.exchangeRateSource : '',
+        amountConverted: totalAmount
       });
     } else {
-      const newBal = roundMoney(effectiveCashBox!.current_balance + totalAmount);
+      const newBal = roundMoney(effectiveCashBox!.current_balance + collectedOriginal);
       await db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, effectiveCashBox!.id);
       await db.prepare(
         `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, journal_entry_id, created_by)
          VALUES (?, ?, 'RECEIPT', ?, ?, ?, 'POS_ORDER', ?, ?, ?, ?)`
-      ).run(pid, effectiveCashBox!.id, totalAmount, totalAmount, newBal, String(orderId), `مبيعات POS ${orderNumber}`, je ? je.id : null, user.id);
+      ).run(pid, effectiveCashBox!.id, collectedOriginal, collectedOriginal, newBal, String(orderId), `مبيعات POS ${orderNumber}`, je ? je.id : null, user.id);
     }
   }
 
@@ -723,7 +770,7 @@ export async function createFbOrder(
     type: 'ORDER',
     reference: orderNumber,
     amount: totalAmount,
-    descriptionAr: `طلب بوفيه ${orderNumber} — ${buyerLabel} — ${resolvedLines.map((l) => `${l.nameAr} × ${l.qty}`).join('، ')} — الإجمالي ${totalAmount}`,
+    descriptionAr: `طلب بوفيه ${orderNumber} — ${buyerLabel} — ${resolvedLines.map((l) => `${l.nameAr} × ${l.qty}`).join('، ')} — الإجمالي ${totalAmount}${directFx && directFx.currency !== directFx.baseCurrency ? ` — دُفع ${posFxLabelAr(directFx)}` : ''}`,
     userId: user.id
   });
   if (isCredit) {
@@ -756,5 +803,5 @@ export async function createFbOrder(
   }
 
   broadcastEvent(pid, 'FB_ORDER_CREATED', { orderId, orderNumber, totalAmount });
-  return { statusCode: 201, body: { orderId, orderNumber, totalAmount, totalCost, journalEntryId: je ? je.id : null, lossWarning } };
+  return { statusCode: 201, body: { orderId, orderNumber, totalAmount, totalCost, journalEntryId: je ? je.id : null, lossWarning, ...(directFx ? { payment: payFxResponse(directFx) } : {}) } };
 }

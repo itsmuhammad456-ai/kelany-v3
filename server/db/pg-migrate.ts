@@ -306,6 +306,14 @@ const FILES: PgMigrationFile[] = [
     name: 'schema-an.sql',
     ids: ['091'],
   },
+  {
+    // Migration 092: buffet & laundry payments in enabled currencies
+    // (pay_* FX columns on pos_orders / laundry_orders /
+    // staff_buffet_payments / fb_credit_payments, schema-ao.sql).
+    file: 'schema-ao.sql',
+    name: 'schema-ao.sql',
+    ids: ['092'],
+  },
 ];
 
 export async function runPgMigrations(): Promise<string[]> {

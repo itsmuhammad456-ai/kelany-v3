@@ -8,6 +8,7 @@ import { containerLabel, containersForCurrency, fetchContainers, type ContainerO
 import { Pagination, paginate, usePagination, useViewportPerPage } from '../components/Pagination';
 import { errMessage } from '../lib/errors';
 import { cairoToday } from '../lib/dates';
+import { FxCurrencyPicker, usePosFx } from '../components/payments/FxCurrencyPicker';
 
 // Popup modal (the house style: management screens use popups, not inline forms).
 const PopupModal: React.FC<{ title: string; onClose: () => void; children: React.ReactNode }> = ({ title, onClose, children }) => (
@@ -88,6 +89,7 @@ type LaundryOrder = {
   received_date: string; expected_delivery_date: string; created_at: string;
   processing_at: string | null; ready_at: string | null; delivered_at: string | null;
   incident_notes?: string; has_incident?: number; items: LaundryItem[];
+  pay_currency?: string | null; pay_original_amount?: number | null; pay_exchange_rate?: number | null;
 };
 
 export const LaundryPage: React.FC<{ lang: Lang; property: HotelProperty | null; refreshSignal: number }> = ({
@@ -137,7 +139,15 @@ export const LaundryPage: React.FC<{ lang: Lang; property: HotelProperty | null;
    *  the laundry can be paid from the guest's credit instead of the
    *  folio — the server reserves the balance at creation (409 when
    *  the credit does not cover it). */
-  const [newBillingMode, setNewBillingMode] = useState<'ROOM_CHARGE' | 'GUEST_CREDIT'>('ROOM_CHARGE');
+  const [newBillingMode, setNewBillingMode] = useState<'ROOM_CHARGE' | 'GUEST_CREDIT' | 'DIRECT_PAYMENT'>('ROOM_CHARGE');
+  // Direct laundry payment in an enabled currency (migration 092).
+  const laundryFx = usePosFx(cur);
+  const [payCurrency, setPayCurrency] = useState(cur);
+  const [payTendered, setPayTendered] = useState('');
+  const [payStaleConfirmed, setPayStaleConfirmed] = useState(false);
+  const [containers, setContainers] = useState<ContainerOption[]>([]);
+  const [payContainerId, setPayContainerId] = useState<number | null>(null);
+  const [currencyCollections, setCurrencyCollections] = useState<Array<{ currency: string; original_total: number; base_total: number; orders_count: number }>>([]);
   const [newExpected, setNewExpected] = useState(() => cairoToday());
   const [newRows, setNewRows] = useState<Array<{ serviceId: number; qty: string }>>([{ serviceId: 0, qty: '1' }]);
   const [stepModal, setStepModal] = useState<null | { order: LaundryOrder; next: string }>(null);
@@ -145,15 +155,23 @@ export const LaundryPage: React.FC<{ lang: Lang; property: HotelProperty | null;
   const [incidentNotes, setIncidentNotes] = useState('');
 
   const load = async () => {
-    const [s, o, b, meRes, setRes] = await Promise.all([
+    const [s, o, cntRes, b, meRes, setRes] = await Promise.all([
       apiFetch<{ services: LaundryService[] }>('/api/laundry/services'),
-      apiFetch<{ orders: LaundryOrder[] }>('/api/laundry/orders'),
+      apiFetch<{ orders: LaundryOrder[]; currencyCollections?: Array<{ currency: string; original_total: number; base_total: number; orders_count: number }> }>('/api/laundry/orders'),
+      fetchContainers().catch(() => [] as ContainerOption[]),
       apiFetch<{ bookings: typeof bookings }>('/api/reservations/bookings').catch(() => ({ bookings: [] })),
       apiFetch<{ user: UserSession }>('/api/auth/me').catch(() => ({ user: null as unknown as UserSession })),
       apiFetch<{ settings: Record<string, string> }>('/api/settings').catch(() => ({ settings: {} as Record<string, string> }))
     ]);
     setServices(s.services);
     setOrders(o.orders);
+    setCurrencyCollections(o.currencyCollections || []);
+    setContainers(cntRes);
+    setPayContainerId((prev) => {
+      const list = containersForCurrency(cntRes, payCurrency);
+      if (prev && list.some((c) => c.id === prev)) return prev;
+      return list.find((c) => c.kind === 'CASH')?.id ?? list[0]?.id ?? null;
+    });
     setBookings(b.bookings || []);
     setPolicy(policyFromSettings(setRes.settings));
     setCanDeleteLaundry(Boolean(meRes.user?.permissions?.includes('laundry.operate')));
@@ -173,14 +191,23 @@ export const LaundryPage: React.FC<{ lang: Lang; property: HotelProperty | null;
     if (items.length === 0) return;
     setMsg('');
     try {
-      const res = await apiFetch<{ orderNumber: string; totalAmount: number; guestCredit?: { availableAfter: number } }>('/api/laundry/orders', {
+      const directPay = !newBookingId || newBillingMode === 'DIRECT_PAYMENT';
+      const res = await apiFetch<{ orderNumber: string; totalAmount: number; guestCredit?: { availableAfter: number }; payment?: { currency: string; tenderedAmount: number; exchangeRate: number; baseAmount: number; changeBaseAmount: number } }>('/api/laundry/orders', {
         method: 'POST',
         idempotent: true,
         body: JSON.stringify({
           bookingId: newBookingId || null,
-          billingMode: newBookingId ? newBillingMode : 'DIRECT_PAYMENT',
+          billingMode: directPay ? 'DIRECT_PAYMENT' : newBillingMode,
           expectedDeliveryDate: newExpected,
-          items
+          items,
+          ...(directPay
+            ? {
+                containerId: payContainerId ?? undefined,
+                paymentCurrency: payCurrency,
+                tenderedAmount: payTendered ? Number(payTendered) : undefined,
+                staleRateConfirmed: payStaleConfirmed || undefined
+              }
+            : {})
         })
       });
       setNewModal(false);
@@ -188,10 +215,12 @@ export const LaundryPage: React.FC<{ lang: Lang; property: HotelProperty | null;
       setMsg(
         newBookingId && newBillingMode === 'GUEST_CREDIT'
           ? `${ar ? 'تم إنشاء طلب اللاندري من رصيد الضيف (بانتظار اعتماد المدير):' : 'Laundry order created from guest credit (pending manager approval):'} ${res.orderNumber} — ${fmtMoney(res.totalAmount, cur)}${res.guestCredit ? ` — ${ar ? 'المتبقي في رصيده' : 'Credit left'} ${fmtMoney(res.guestCredit.availableAfter, cur)}` : ''}`
-          : newBookingId
+          : newBookingId && newBillingMode !== 'DIRECT_PAYMENT'
             ? `${ar ? 'تم إنشاء طلب اللاندري وإضافته على حساب النزيل (فوليو) عند الإنشاء:' : 'Laundry order created and charged to the guest folio:'} ${res.orderNumber} — ${fmtMoney(res.totalAmount, cur)}`
-            : `${ar ? 'تم إنشاء طلب لاندري (دفع مباشر):' : 'Laundry order created (direct payment):'} ${res.orderNumber} — ${fmtMoney(res.totalAmount, cur)}`
+            : `${ar ? 'تم إنشاء طلب لاندري (دفع مباشر):' : 'Laundry order created (direct payment):'} ${res.orderNumber} — ${fmtMoney(res.totalAmount, cur)}${res.payment && res.payment.currency !== cur ? ` — ${ar ? 'دُفع' : 'paid'} ${fmtMoney(res.payment.tenderedAmount, res.payment.currency)} ${ar ? 'بسعر' : 'at'} ${res.payment.exchangeRate}` : ''}${res.payment && res.payment.changeBaseAmount > 0 ? ` — ${ar ? 'الباقي للعميل' : 'Change'} ${fmtMoney(res.payment.changeBaseAmount, cur)}` : ''}`
       );
+      setPayTendered('');
+      setPayStaleConfirmed(false);
       load();
     } catch (err) {
       setMsg(errMessage(err));
@@ -328,6 +357,15 @@ export const LaundryPage: React.FC<{ lang: Lang; property: HotelProperty | null;
         )}
       </div>
       {msg && <div className="p-2.5 rounded-lg bg-emerald-50 text-emerald-800 text-xs font-semibold">{msg}</div>}
+      {currencyCollections.length > 0 && (
+        <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border text-xs font-bold flex flex-wrap gap-x-4 gap-y-1">
+          <span>{ar ? 'تحصيل اللاندري المباشر اليوم بالعملات:' : 'Direct laundry collections today by currency:'}</span>
+          {currencyCollections.map((c) => (
+            <span key={c.currency}>{c.currency}: {fmtMoney(c.original_total, c.currency)}{c.currency !== cur ? ` = ${fmtMoney(c.base_total, cur)}` : ''} ({c.orders_count})</span>
+          ))}
+          <span>{ar ? 'الإجمالي الأساسي:' : 'Base total:'} {fmtMoney(currencyCollections.reduce((sum, c) => sum + Number(c.base_total || 0), 0), cur)}</span>
+        </div>
+      )}
 
       {/* Tabs: orders pipeline / price list */}
       <div className="flex gap-2 text-xs font-bold">
@@ -515,7 +553,12 @@ export const LaundryPage: React.FC<{ lang: Lang; property: HotelProperty | null;
                           : ar ? '• دفع مباشر' : '• Direct payment'}
                       </span>
                     </div>
-                    <div className="font-extrabold">{fmtMoney(o.total_amount, cur)}</div>
+                    <div className="font-extrabold text-end">
+                      {fmtMoney(o.total_amount, cur)}
+                      {o.pay_currency && o.pay_currency !== cur && o.pay_original_amount ? (
+                        <div className="text-[11px] text-blue-600">{ar ? 'دُفع' : 'Paid'} {fmtMoney(o.pay_original_amount, o.pay_currency)} {ar ? 'بسعر' : 'at'} {o.pay_exchange_rate}</div>
+                      ) : null}
+                    </div>
                   </div>
 
                   {/* Items: pieces × price per piece */}
@@ -658,9 +701,10 @@ export const LaundryPage: React.FC<{ lang: Lang; property: HotelProperty | null;
             {newBookingId > 0 && (
               <label className="block">
                 <span className="font-bold block mb-1">{ar ? 'طريقة التحصيل' : 'Billing'}</span>
-                <select value={newBillingMode} onChange={(e) => setNewBillingMode(e.target.value as 'ROOM_CHARGE' | 'GUEST_CREDIT')} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800">
+                <select value={newBillingMode} onChange={(e) => setNewBillingMode(e.target.value as 'ROOM_CHARGE' | 'GUEST_CREDIT' | 'DIRECT_PAYMENT')} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800">
                   <option value="ROOM_CHARGE">{ar ? 'على حساب النزيل (فوليو)' : 'Guest folio (room charge)'}</option>
                   <option value="GUEST_CREDIT">{ar ? 'من رصيد العميل' : 'From guest credit'}</option>
+                  <option value="DIRECT_PAYMENT">{ar ? 'دفع مباشر الآن (نقدي / عملة)' : 'Pay now (cash / currency)'}</option>
                 </select>
                 {newBillingMode === 'GUEST_CREDIT' && (
                   <span className="block mt-1 text-[11px] text-emerald-600 font-bold">
@@ -670,6 +714,68 @@ export const LaundryPage: React.FC<{ lang: Lang; property: HotelProperty | null;
                   </span>
                 )}
               </label>
+            )}
+            {(!newBookingId || newBillingMode === 'DIRECT_PAYMENT') && (
+              <div className="space-y-2 p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-900/20">
+                {laundryFx.currencies.length > 1 && (
+                  <FxCurrencyPicker
+                    baseCurrency={cur}
+                    currencies={laundryFx.currencies}
+                    value={payCurrency}
+                    onChange={(c) => {
+                      laundryFx.ensureRate(c);
+                      setPayCurrency(c);
+                      setPayStaleConfirmed(false);
+                      const list = containersForCurrency(containers, c);
+                      setPayContainerId(list.find((x) => x.kind === 'CASH')?.id ?? list[0]?.id ?? null);
+                    }}
+                    rateInfo={laundryFx.rates[payCurrency]}
+                    staleConfirmed={payStaleConfirmed}
+                    onStaleConfirmed={setPayStaleConfirmed}
+                    ar={ar}
+                  />
+                )}
+                {payCurrency !== cur && (
+                  <label className="block">
+                    <span className="font-bold block mb-1">{ar ? `المبلغ المستلم (${payCurrency})` : `Tendered (${payCurrency})`}</span>
+                    <input
+                      type="text" inputMode="decimal" value={payTendered}
+                      onChange={(e) => setPayTendered(e.target.value.replace(/[^0-9.]/g, ''))}
+                      placeholder={laundryFx.rateFor(payCurrency) ? String(Math.ceil((newTotal / (laundryFx.rateFor(payCurrency) || 1)) * 100) / 100) : '0.00'}
+                      className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800 font-extrabold"
+                    />
+                    {payTendered && laundryFx.rateFor(payCurrency) ? (
+                      <span className="text-[11px] font-bold text-blue-600">
+                        {`= ${fmtMoney(Number((Number(payTendered) * (laundryFx.rateFor(payCurrency) || 0)).toFixed(2)), cur)}`}
+                        {Number(payTendered) * (laundryFx.rateFor(payCurrency) || 0) > newTotal
+                          ? ` — ${ar ? 'الباقي' : 'Change'} ${fmtMoney(Number((Number(payTendered) * (laundryFx.rateFor(payCurrency) || 0) - newTotal).toFixed(2)), cur)}`
+                          : ''}
+                      </span>
+                    ) : null}
+                    {laundryFx.rateBlockAr(payCurrency, payStaleConfirmed) && (
+                      <span className="block text-[11px] font-bold text-rose-600">{laundryFx.rateBlockAr(payCurrency, payStaleConfirmed)}</span>
+                    )}
+                  </label>
+                )}
+                <label className="block">
+                  <span className="font-bold block mb-1">{ar ? 'حاوية التحصيل' : 'Collection container'}</span>
+                  <select
+                    value={payContainerId ?? ''}
+                    onChange={(e) => setPayContainerId(Number(e.target.value) || null)}
+                    className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800"
+                  >
+                    <option value="">{ar ? 'اختر الحاوية' : 'Choose container'}</option>
+                    {containersForCurrency(containers, payCurrency).map((c) => (
+                      <option key={c.id} value={c.id}>{containerLabel(c, ar)}</option>
+                    ))}
+                  </select>
+                  {containersForCurrency(containers, payCurrency).length === 0 && (
+                    <span className="block mt-1 text-[11px] font-bold text-rose-600">
+                      {ar ? `لا توجد حاوية بعملة ${payCurrency} — أنشئ حاوية ${payCurrency} من صفحة الخزينة أولاً` : `No ${payCurrency} container — create one from the Cash page first`}
+                    </span>
+                  )}
+                </label>
+              </div>
             )}
             <div className="space-y-2">
               <div className="font-bold">{ar ? 'الأصناف والقطع (سعر القطعة يُحسب تلقائياً من الخدمة)' : 'Items & pieces (price per piece from the service)'}</div>
@@ -705,7 +811,10 @@ export const LaundryPage: React.FC<{ lang: Lang; property: HotelProperty | null;
               </div>
             </div>
             <div className="flex gap-2">
-              <button className="flex-1 py-2 rounded-lg bg-amber-500 text-slate-950 font-bold">{ar ? 'تسجيل الطلب' : 'Create Order'}</button>
+              <button
+                disabled={(!newBookingId || newBillingMode === 'DIRECT_PAYMENT') && payCurrency !== cur && newTotal > 0 && (!payTendered || laundryFx.rateBlockAr(payCurrency, payStaleConfirmed) !== null)}
+                className="flex-1 py-2 rounded-lg bg-amber-500 text-slate-950 font-bold disabled:opacity-40"
+              >{ar ? 'تسجيل الطلب' : 'Create Order'}</button>
               <button type="button" onClick={() => setNewModal(false)} className="px-4 py-2 rounded-lg border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
             </div>
           </form>

@@ -1089,6 +1089,8 @@ async function executeApprovedOperation(
           currency: string | null;
           original_amount: number | null;
           amount_booking_currency: number | null;
+          exchange_rate: number | null;
+          exchange_rate_source: string | null;
           status: string;
           gateway_status: string;
           recorded_by: number;
@@ -1264,7 +1266,12 @@ async function executeApprovedOperation(
           boxId: payment.cash_box_id,
           userId: approver.id,
           referenceType: 'PAYMENT',
-          referenceId: String(payment.id)
+          referenceId: String(payment.id),
+          // Frozen FX on the container movement too (migration 092):
+          // treasury reports read rate + converted base from here.
+          fxRate: payment.exchange_rate && Number(payment.exchange_rate) !== 1 ? Number(payment.exchange_rate) : null,
+          fxSource: payment.exchange_rate_source || '',
+          amountConverted: Number(payment.amount)
         });
       } else {
         const baseCurrency = await getBaseCurrency(db, propertyId);

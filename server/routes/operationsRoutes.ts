@@ -6,7 +6,7 @@ import { sniffUpload } from '../utils/uploadMagic.ts';
 import { safeSheetRow } from '../utils/spreadsheet.ts';
 import { pageParams } from '../utils/pagination.ts';
 import { escapeLike } from '../../src/lib/guestSearch.ts';
-import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, writeArabicAuditLog } from '../middleware/auth.ts';
+import { type AuthedRequest, requireAuth, requirePermission, runIdempotent, tryIdempotentReplay, writeArabicAuditLog } from '../middleware/auth.ts';
 import { requireBusinessDayOpen } from '../services/dayLockService.ts';
 import { assertCashBoxBaseCurrency, getAccountIdByRole, getCostCenterIdByCode, getFinancialStatements, getTrialBalance, nextSequenceNumber, postJournalEntry, reverseJournalEntry, type JournalLineInput } from '../services/accountingService.ts';
 import { buildReportCsv, getReportsData, parseReportRange, REPORT_TABS, ReportRangeError, type ReportTab } from '../services/reportsService.ts';
@@ -14,7 +14,8 @@ import { getBookingFinancialSummary, getBookingFinancialSummaries, ReservationEr
 import { getBaseCurrency, storedRateOrNull, sumInBaseCurrency } from '../services/fxService.ts';
 import { InventoryError, evaluateLowStock, recordStockMovement } from '../services/inventoryService.ts';
 import { cancelPurchaseRequest, createPurchaseRequest, decidePurchaseRequest, receivePurchaseOrder } from '../services/purchaseRequestService.ts';
-import { applyContainerDelta, assertContainerCurrency, containerLiveBalance, getBoxIdByDepartment, getDefaultContainerForBox, getPortionBalance, resolveCashTarget, type ContainerRow, type ResolvedCashTarget } from '../services/cashContainerService.ts';
+import { applyContainerDelta, assertContainerCurrency, containerAmountForPayment, containerLiveBalance, getBoxIdByDepartment, getDefaultContainerForBox, getPortionBalance, resolveCashTarget, type ContainerRow, type ResolvedCashTarget } from '../services/cashContainerService.ts';
+import { assertPosContainerCurrency, payFxResponse, posFxColumns, posFxLabelAr, resolvePosPaymentFx, settlePosFx, type PosFx } from '../services/paymentFxService.ts';
 import { broadcastEvent } from '../ws.ts';
 import { emitNotification } from '../services/notificationService.ts';
 import {
@@ -63,16 +64,108 @@ export const opsRouter = Router();
 // active, base-currency (checked by caller) and either shared or
 // primary-owned by that department's box. Picking the main bank /
 // treasury wallet from laundry/tours is refused in Arabic.
-function assertDeptContainer(container: { is_active?: unknown; is_shared?: unknown; primary_box_id?: unknown; name_ar?: string } | null, deptBoxId: number | null, deptAr: string): void {
+async function assertDeptContainer(db: Db, pid: number, container: { id?: unknown; is_active?: unknown; is_shared?: unknown; primary_box_id?: unknown; name_ar?: string } | null, deptBoxId: number | null, deptAr: string): Promise<void> {
   if (!container) return;
   const active = container.is_active === true || Number(container.is_active) === 1;
   if (!active) throw new ReservationError('CONTAINER_INACTIVE', 'الحاوية المختارة غير نشطة — اختر حاوية أخرى', 409);
   const shared = container.is_shared === true || Number(container.is_shared) === 1;
   if (!shared && deptBoxId && Number(container.primary_box_id || 0) !== Number(deptBoxId)) {
-    throw new ReservationError('CONTAINER_FORBIDDEN', `الحاوية «${container.name_ar || ''}» ليست من حاويات ${deptAr} — اختر النقدية المشتركة أو حاوية القسم`, 403);
+    // A container LINKED to the department box by a portion row is a
+    // department container too (migration 092: the seeded USD cash
+    // container's primary box is the main treasury, but it carries a
+    // portion for every department box — laundry USD must land in
+    // the laundry/front-desk portion of it, not be refused).
+    const portion = container.id
+      ? await db.prepare('SELECT id FROM cash_box_containers WHERE property_id = ? AND container_id = ? AND cash_box_id = ?').get(pid, Number(container.id), deptBoxId)
+      : undefined;
+    if (!portion) {
+      throw new ReservationError('CONTAINER_FORBIDDEN', `الحاوية «${container.name_ar || ''}» ليست من حاويات ${deptAr} — اختر النقدية المشتركة أو حاوية القسم`, 403);
+    }
   }
 }
 const isManagerRole = (u: { roleCode?: string }) => u.roleCode === 'HOTEL_MANAGER' || u.roleCode === 'SYSTEM_ADMIN';
+
+/**
+ * Buffet/laundry collection container backstop (migration 092):
+ * the picked container must be in the payment currency itself
+ * (USD into the USD container). createPaymentRecord alone would
+ * also accept a base container (bank-settlement rule for booking
+ * payments) — POS cash in dollars must never land converted in
+ * the base till. No container picked + foreign currency refuses
+ * in Arabic instead of silently defaulting to the base container.
+ */
+/**
+ * Buffet collections in a period split BY CURRENCY (migration 092):
+ * foreign originals stay in their currency with the base equivalent
+ * alongside — never summed 1:1. Sources: per-order folio payments
+ * (approved + pending, like methodFlow), credit collections, staff
+ * collections, and PAID_DIRECT till sales (no payment row). Refunds
+ * subtract in their own currency. Rows before 092 are base currency.
+ */
+async function fbCurrencyFlow(db: Db, pid: number, from: string, toExclusive: string) {
+  const base = await getBaseCurrency(db, pid);
+  const byCur = new Map<string, { currency: string; originalTotal: number; baseTotal: number; count: number }>();
+  const add = (currency: string, original: number, baseAmt: number, count: number) => {
+    const cur = String(currency || base).toUpperCase();
+    const row = byCur.get(cur) || { currency: cur, originalTotal: 0, baseTotal: 0, count: 0 };
+    row.originalTotal = roundMoney(row.originalTotal + original);
+    row.baseTotal = roundMoney(row.baseTotal + baseAmt);
+    row.count += count;
+    byCur.set(cur, row);
+  };
+  const payRows = await db.prepare(
+    `SELECT currency AS cur,
+            COALESCE(SUM(CASE WHEN direction = 'REFUND' THEN -COALESCE(original_amount, amount) ELSE COALESCE(original_amount, amount) END), 0) AS orig,
+            COALESCE(SUM(CASE WHEN direction = 'REFUND' THEN -amount ELSE amount END), 0) AS base_amt,
+            COUNT(*) AS n
+     FROM payments
+     WHERE property_id = ? AND pos_order_id IS NOT NULL AND direction IN ('INBOUND', 'REFUND')
+       AND status IN ('APPROVED', 'PENDING_APPROVAL') AND created_at >= ? AND created_at < ?
+     GROUP BY currency`
+  ).all(pid, from, toExclusive) as Array<{ cur: string; orig: number; base_amt: number; n: number }>;
+  for (const r of payRows) add(r.cur, Number(r.orig || 0), Number(r.base_amt || 0), Number(r.n || 0));
+  for (const table of ['fb_credit_payments', 'staff_buffet_payments']) {
+    const rows = await db.prepare(
+      `SELECT COALESCE(pay_currency, ?) AS cur,
+              COALESCE(SUM(COALESCE(pay_original_amount, amount)), 0) AS orig,
+              COALESCE(SUM(amount), 0) AS base_amt, COUNT(*) AS n
+       FROM ${table} WHERE property_id = ? AND created_at >= ? AND created_at < ?
+       GROUP BY COALESCE(pay_currency, ?)`
+    ).all(base, pid, from, toExclusive, base) as Array<{ cur: string; orig: number; base_amt: number; n: number }>;
+    for (const r of rows) add(r.cur, Number(r.orig || 0), Number(r.base_amt || 0), Number(r.n || 0));
+  }
+  const directRows = await db.prepare(
+    `SELECT COALESCE(pay_currency, ?) AS cur,
+            COALESCE(SUM(COALESCE(pay_original_amount, total_amount)), 0) AS orig,
+            COALESCE(SUM(total_amount), 0) AS base_amt, COUNT(*) AS n
+     FROM pos_orders
+     WHERE property_id = ? AND payment_status = 'PAID_DIRECT' AND created_at >= ? AND created_at < ?
+     GROUP BY COALESCE(pay_currency, ?)`
+  ).all(base, pid, from, toExclusive, base) as Array<{ cur: string; orig: number; base_amt: number; n: number }>;
+  for (const r of directRows) add(r.cur, Number(r.orig || 0), Number(r.base_amt || 0), Number(r.n || 0));
+  const currencies = [...byCur.values()].sort((a, b) => a.currency.localeCompare(b.currency));
+  return {
+    baseCurrency: base,
+    currencies,
+    baseTotal: roundMoney(currencies.reduce((sum, c) => sum + c.baseTotal, 0))
+  };
+}
+
+async function assertPosContainerChoice(db: Db, pid: number, containerId: unknown, fx: PosFx): Promise<void> {
+  if (containerId === undefined || containerId === null || containerId === '') {
+    if (fx.currency !== fx.baseCurrency) {
+      throw new ReservationError(
+        'CONTAINER_REQUIRED',
+        `اختر حاوية بعملة ${fx.currency} أولاً — دفعة ${fx.currency} لازم تدخل حاوية ${fx.currency}، ولو مش موجودة أنشئها من صفحة الخزينة`,
+        400
+      );
+    }
+    return;
+  }
+  const container = await db.prepare('SELECT * FROM cash_containers WHERE id = ? AND property_id = ?').get(Number(containerId), pid) as ContainerRow | undefined;
+  if (!container) throw new ReservationError('CONTAINER_NOT_FOUND', 'الحاوية غير موجودة — حدّث الصفحة واختر من جديد', 404);
+  assertPosContainerCurrency({ container, box: { currency: fx.currency } }, fx);
+}
 
 // QA 2026-12-26 — strict client money (closes the 2026-12-25 open
 // item): '0x10'/true/[50]/'1e9'/blank/Arabic-thousands used to
@@ -1077,6 +1170,7 @@ opsRouter.get('/fb/credit-customers', requireAuth, requirePermission('fb.view'),
 // exceed the remaining balance. When the remaining hits 0 the card
 // closes automatically and its orders are archived.
 opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('fb.operate'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
+  if (await tryIdempotentReplay(req, res)) return;
   await runIdempotent(req, res, async (db: Db) => {
     const pid = req.user!.propertyId;
     const customerId = Number(req.params.id);
@@ -1093,9 +1187,11 @@ opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('f
     if (cc.status !== 'OPEN') {
       throw new ReservationError('CREDIT_CARD_CLOSED', 'هذا الكارت مغلق بالفعل — لا يمكن الدفع عليه', 409);
     }
-    const amt = strictMoneyOrThrow(amount, 'المبلغ');
-    if (amt <= 0) throw new ReservationError('VALIDATION_ERROR', 'المبلغ يجب أن يكون أكبر من صفر.', 400);
     const bal = await (await creditBalance(db, pid, customerId));
+    // Enabled-currency collection (migration 092): resolve/freeze
+    // the rate against the card remaining; amt is the BASE amount.
+    let fx = await resolvePosPaymentFx(db, pid, req.user!, req.body || {}, { dueBase: bal.remaining });
+    let amt = fx.accountingAmount;
     if (amt > bal.remaining) {
       throw new ReservationError(
         'PAYMENT_EXCEEDS_REMAINING',
@@ -1125,6 +1221,10 @@ opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('f
         `SELECT COALESCE(SUM(amount), 0) AS t FROM fb_credit_payments WHERE pos_order_id = ? AND property_id = ?`
       ).get(payOrderId, pid) as { t: number };
       const orderRemaining = roundMoney(Number(payOrder.total_amount || 0) - Number(linkedPaid.t || 0));
+      // Paying ONE order: the tender caps at THIS order's remaining
+      // (the excess is change), not at the whole card's.
+      fx = settlePosFx(fx, fx.baseCurrency, fx.tenderedAmount, orderRemaining);
+      amt = fx.accountingAmount;
       if (amt > orderRemaining) {
         throw new ReservationError(
           'PAYMENT_EXCEEDS_REMAINING',
@@ -1142,15 +1242,14 @@ opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('f
     const cb = target.box;
     const container = target.container;
     const cashName = container ? container.name_ar : cb.name_ar;
-    if (container) await assertContainerCurrency(db, pid, container, await getBaseCurrency(db, pid));
-    else await assertCashBoxBaseCurrency(db, pid, cb);
+    assertPosContainerCurrency(target, fx);
 
     const je = await postJournalEntry(db, {
       propertyId: pid,
       entryDate: formatDateISO(),
       sourceModule: 'FB_CREDIT',
       referenceNumber: `CRDPAY-${customerId}-${Date.now()}`,
-      description: `تحصيل بوفيه آجل من العميل ${cc.name_ar}`,
+      description: fx.currency !== fx.baseCurrency ? `تحصيل بوفيه آجل من العميل ${cc.name_ar} — ${posFxLabelAr(fx)}` : `تحصيل بوفيه آجل من العميل ${cc.name_ar}`,
       createdBy: req.user!.id,
       lines: [
         { accountId: target.cashAccountId, debit: amt, credit: 0, description: `تحصيل آجل — ${cc.name_ar}`, partyType: 'CREDIT_CUSTOMER', partyId: customerId },
@@ -1159,24 +1258,30 @@ opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('f
     });
     let newBal: number;
     if (container) {
-      newBal = await applyContainerDelta(db, pid, container, amt, {
+      newBal = await applyContainerDelta(db, pid, container, fx.originalAmount, {
         txType: 'DEPOSIT', boxTxType: 'RECEIPT',
-        description: `تحصيل بوفيه آجل ${cc.name_ar}`,
+        description: fx.currency !== fx.baseCurrency ? `تحصيل بوفيه آجل ${cc.name_ar} — ${posFxLabelAr(fx)}` : `تحصيل بوفيه آجل ${cc.name_ar}`,
         journalEntryId: je.id, boxId: cb.id, userId: req.user!.id,
-        referenceType: 'CREDIT_BUFFET', referenceId: String(customerId)
+        referenceType: 'CREDIT_BUFFET', referenceId: String(customerId),
+        fxRate: fx.currency !== fx.baseCurrency ? fx.exchangeRate : null,
+        fxSource: fx.exchangeRateSource, amountConverted: amt
       });
     } else {
-      newBal = roundMoney(cb.current_balance + amt);
+      newBal = roundMoney(cb.current_balance + fx.originalAmount);
       await db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, cb.id);
       await db.prepare(
         `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, journal_entry_id, created_by)
          VALUES (?, ?, 'RECEIPT', ?, ?, ?, 'CREDIT_BUFFET', ?, ?, ?, ?)`
-      ).run(pid, cb.id, amt, amt, newBal, String(customerId), `تحصيل بوفيه آجل ${cc.name_ar}`, je.id, req.user!.id);
+      ).run(pid, cb.id, fx.originalAmount, fx.originalAmount, newBal, String(customerId), `تحصيل بوفيه آجل ${cc.name_ar}`, je.id, req.user!.id);
     }
+    const fxCols = posFxColumns(fx);
     await db.prepare(
-      `INSERT INTO fb_credit_payments (property_id, customer_id, amount, payment_method, cash_box_id, container_id, journal_entry_id, notes, created_by, pos_order_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(pid, customerId, amt, method, cb.id, container ? container.id : null, je.id, notes || '', req.user!.id, payOrderId);
+      `INSERT INTO fb_credit_payments (property_id, customer_id, amount, payment_method, cash_box_id, container_id, journal_entry_id, notes, created_by, pos_order_id,
+        pay_currency, pay_original_amount, pay_exchange_rate, pay_exchange_rate_source, pay_exchange_rate_at, pay_exchange_rate_stale, pay_manual_rate_override)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(pid, customerId, amt, method, cb.id, container ? container.id : null, je.id, notes || '', req.user!.id, payOrderId,
+      fxCols.pay_currency, fxCols.pay_original_amount, fxCols.pay_exchange_rate, fxCols.pay_exchange_rate_source,
+      fxCols.pay_exchange_rate_at, fxCols.pay_exchange_rate_stale, fxCols.pay_manual_rate_override);
 
     const after = await (await creditBalance(db, pid, customerId));
     let closed = false;
@@ -1225,7 +1330,7 @@ opsRouter.post('/fb/credit-customers/:id/pay', requireAuth, requirePermission('f
       after: { amount: amt, remaining: after.remaining, closed }
     });
     broadcastEvent(pid, 'FB_CREDIT_PAID', { customerId, amount: amt, remaining: after.remaining, closed });
-    return { body: { ok: true, remaining: after.remaining, closed, orderSettled, journalEntryId: je.id } };
+    return { body: { ok: true, remaining: after.remaining, closed, orderSettled, journalEntryId: je.id, payment: payFxResponse(fx) } };
   });
   return;
 });
@@ -1562,24 +1667,39 @@ opsRouter.patch('/fb/orders/:id', requireAuth, requirePermission('fb.operate'), 
     // only if the drawer holds it — applyContainerDelta refuses 409.
     if (ord.payment_status === 'PAID_DIRECT' && totalAmount !== oldTotal) {
       const delta = roundMoney(totalAmount - oldTotal);
+      // Migration 092: a foreign-paid order's container holds the
+      // foreign amount — the edit delta moves in THAT currency at
+      // the frozen pay rate, never the base delta 1:1.
+      const payRate = Number((ord as any).pay_exchange_rate || 0);
+      const payCurrency = String((ord as any).pay_currency || '');
+      const baseCur = await getBaseCurrency(txDb, pid);
+      const foreignPaid = payCurrency && payCurrency !== baseCur && payRate > 0;
+      const deltaOriginal = foreignPaid ? Math.round((delta / payRate) * 100) / 100 : delta;
       if (editContainer) {
-        await applyContainerDelta(txDb, pid, editContainer, delta, {
+        await applyContainerDelta(txDb, pid, editContainer, deltaOriginal, {
           txType: delta > 0 ? 'DEPOSIT' : 'WITHDRAWAL', boxTxType: delta > 0 ? 'RECEIPT' : 'PAYMENT',
-          description: `تعديل طلب ${ord.order_number}: فرق ${delta}`,
+          description: foreignPaid ? `تعديل طلب ${ord.order_number}: فرق ${deltaOriginal} ${payCurrency} بسعر ${payRate} = ${delta} ${baseCur}` : `تعديل طلب ${ord.order_number}: فرق ${delta}`,
           journalEntryId: je ? je.id : null, boxId: editBoxId ?? ord.cash_box_id ?? 1, userId: req.user!.id,
-          referenceType: 'POS_ORDER_EDIT', referenceId: String(orderId)
+          referenceType: 'POS_ORDER_EDIT', referenceId: String(orderId),
+          fxRate: foreignPaid ? payRate : null,
+          fxSource: foreignPaid ? String((ord as any).pay_exchange_rate_source || '') : '',
+          amountConverted: delta
         });
       } else if (ord.cash_box_id) {
         const cb = await txDb.prepare('SELECT current_balance, name_ar FROM cash_boxes WHERE id = ?').get(ord.cash_box_id) as { current_balance: number; name_ar: string };
-        const newBal = roundMoney(cb.current_balance + delta);
+        const newBal = roundMoney(cb.current_balance + deltaOriginal);
         if (newBal < 0) {
-          throw new ReservationError('INSUFFICIENT_CASH', `لا يمكن تعديل الطلب — الرصيد في ${cb.name_ar} (${cb.current_balance}) أقل من فرق التعديل ${-delta}`, 409);
+          throw new ReservationError('INSUFFICIENT_CASH', `لا يمكن تعديل الطلب — الرصيد في ${cb.name_ar} (${cb.current_balance}) أقل من فرق التعديل ${-deltaOriginal}`, 409);
         }
         await txDb.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, ord.cash_box_id);
         await txDb.prepare(
           `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, journal_entry_id, created_by)
            VALUES (?, ?, ?, ?, ?, ?, 'POS_ORDER_EDIT', ?, ?, ?, ?)`
-        ).run(pid, ord.cash_box_id, delta > 0 ? 'RECEIPT' : 'PAYMENT', Math.abs(delta), delta, newBal, String(orderId), `تعديل طلب ${ord.order_number}: فرق ${delta}`, je ? je.id : null, req.user!.id);
+        ).run(pid, ord.cash_box_id, delta > 0 ? 'RECEIPT' : 'PAYMENT', Math.abs(deltaOriginal), deltaOriginal, newBal, String(orderId), `تعديل طلب ${ord.order_number}: فرق ${deltaOriginal}`, je ? je.id : null, req.user!.id);
+      }
+      if (foreignPaid) {
+        await txDb.prepare('UPDATE pos_orders SET pay_original_amount = ? WHERE id = ?')
+          .run(Math.round((totalAmount / payRate) * 100) / 100, orderId);
       }
     }
     // 7. Replace lines + totals; kitchen ticket goes back to NEW.
@@ -1803,10 +1923,12 @@ opsRouter.post('/fb/external-purchase', requireAuth, requirePermission('fb.opera
 // flow: a pending payment does NOT reduce the order's remaining until
 // the manager approves it, and a rejected payment never counts.
 // Unpaid orders simply stay in the card's remaining — that IS the
-// deferral. The amount is in the BASE currency (order totals are
-// base currency); the folio conversion to the booking currency is
-// handled by createPaymentRecord.
+// deferral. The order total is priced in the BASE currency; the
+// COLLECTION may be in any enabled currency (migration 092) — the
+// rate is frozen on the payment row and the folio conversion to
+// the booking currency is handled by resolvePosPaymentFx.
 opsRouter.post('/fb/orders/:id/pay', requireAuth, requirePermission('fb.operate'), async (req: AuthedRequest, res) => {
+  if (await tryIdempotentReplay(req, res)) return;
   const db = getDb();
   const pid = req.user!.propertyId;
   const orderId = Number(req.params.id);
@@ -1829,8 +1951,6 @@ opsRouter.post('/fb/orders/:id/pay', requireAuth, requirePermission('fb.operate'
   if (order.is_archived) {
     throw new ReservationError('ORDER_ARCHIVED', 'هذا الطلب مؤرشف (الكارت مغلق) ولا يمكن الدفع عليه', 409);
   }
-  const amt = strictMoneyOrThrow((req.body as Record<string, unknown>)?.amount, 'المبلغ');
-  if (!(amt > 0)) throw new ReservationError('VALIDATION_ERROR', 'المبلغ يجب أن يكون أكبر من صفر.', 400);
   const paidRow = await db.prepare(
     `SELECT COALESCE(SUM(CASE WHEN direction = 'REFUND' THEN -amount ELSE amount END), 0) AS t FROM payments
      WHERE pos_order_id = ? AND property_id = ? AND status = 'APPROVED' AND direction IN ('INBOUND', 'REFUND') AND gateway_status != 'PENDING_GATEWAY'`
@@ -1848,20 +1968,32 @@ opsRouter.post('/fb/orders/:id/pay', requireAuth, requirePermission('fb.operate'
      WHERE service_type = 'FB' AND service_order_id = ? AND property_id = ? AND type = 'SPEND' AND status IN ('PENDING_APPROVAL', 'APPROVED')`
   ).get(orderId, pid) as { t: number };
   const remaining = roundMoney(Number(order.total_amount || 0) - Number(paidRow?.t || 0) - Number(pendingRow?.t || 0) - Number(creditSpendRow?.t || 0));
+  const base = await getBaseCurrency(db, pid);
+  // FX resolved BEFORE the idempotent transaction (same pattern as
+  // POST /payments): enabled currency only, rate frozen with source
+  // + time, tender capped at the order remaining, change info only.
+  const fx = await resolvePosPaymentFx(db, pid, req.user!, (req.body || {}) as Record<string, unknown>, {
+    dueBase: remaining,
+    bookingId: order.booking_id
+  });
+  const amt = fx.accountingAmount;
+  if (!(amt > 0)) throw new ReservationError('VALIDATION_ERROR', 'المبلغ يجب أن يكون أكبر من صفر.', 400);
   if (amt > remaining) {
     throw new ReservationError(
       'PAYMENT_EXCEEDS_REMAINING',
-      `المبلغ ${amt} أكبر من المتبقي على الطلب ${order.order_number} (${remaining}) — لا يمكن تحصيل أكثر من المتبقي`,
+      `المبلغ ${amt} ${base} أكبر من المتبقي على الطلب ${order.order_number} (${remaining} ${base}) — لا يمكن تحصيل أكثر من المتبقي`,
       409
     );
   }
-  const base = await getBaseCurrency(db, pid);
   // ===== Pay from the guest's credit (migration 041) =====
   // No cash moves: the spend is recorded (reservation holds at once)
   // and the manager's approval posts the internal journal Dr 2304 /
   // Cr GUEST_AR. No container, no reference, no proof photo — there
   // is no money arriving, only the guest's own balance being used.
   if (String((req.body as Record<string, unknown>)?.paymentMethod || '') === 'GUEST_CREDIT') {
+    if (fx.currency !== base) {
+      throw new ReservationError('GUEST_CREDIT_BASE_ONLY', `رصيد العميل بالعملة الأساسية (${base}) فقط — اختر ${base} للدفع من الرصيد، أو ادفع نقدًا بعملة ${fx.currency}`, 409);
+    }
     if (!order.guest_id) {
       throw new ReservationError('GUEST_CREDIT_NO_GUEST', 'هذا الطلب بلا ضيف — لا يوجد رصيد يُصرف منه', 409);
     }
@@ -1936,15 +2068,7 @@ opsRouter.post('/fb/orders/:id/pay', requireAuth, requirePermission('fb.operate'
   // The client-sent cashBoxId (if any) is ignored: the box comes from
   // the source, never from the payment window.
   const fbBoxId = await getBoxIdByDepartment(db, pid, 'FB');
-  // FX is resolved BEFORE the idempotent transaction: the live fetch is
-  // async and runIdempotent's callback is synchronous (same pattern as
-  // POST /payments in financeRoutes).
-  const fx = await resolvePaymentFx(db, pid, req.user!, {
-    currency: base,
-    originalAmount: amt,
-    amount: amt,
-    bookingId: order.booking_id
-  });
+  await assertPosContainerChoice(db, pid, (req.body as Record<string, unknown>)?.containerId, fx);
   await runIdempotent(req, res, async (txDb: Db) => {
     const pay = await createPaymentRecord(txDb, {
       propertyId: pid,
@@ -1969,7 +2093,7 @@ opsRouter.post('/fb/orders/:id/pay', requireAuth, requirePermission('fb.operate'
       entityType: 'BOOKING',
       entityId: order.booking_id,
       entityLabel: order.booking_number,
-      messageAr: `تم تسجيل دفع ${amt} ${base} لطلب البوفيه ${order.order_number} (حجز ${order.booking_number}) — بانتظار اعتماد المدير، المتبقي على الطلب بعد الدفع ${roundMoney(remaining - amt)}`,
+      messageAr: `تم تسجيل دفع ${posFxLabelAr(fx)} لطلب البوفيه ${order.order_number} (حجز ${order.booking_number}) — بانتظار اعتماد المدير، المتبقي على الطلب بعد الدفع ${roundMoney(remaining - amt)} ${base}`,
       after: { orderId, orderNumber: order.order_number, amount: amt, remainingAfter: roundMoney(remaining - amt), pendingApproval: true }
     });
     await logFbOperation(txDb, {
@@ -1977,7 +2101,7 @@ opsRouter.post('/fb/orders/:id/pay', requireAuth, requirePermission('fb.operate'
       type: 'ORDER',
       reference: order.order_number,
       amount: amt,
-      descriptionAr: `دفع طلب بوفيه ${order.order_number} بقيمة ${amt} ${base} — بانتظار اعتماد المدير`,
+      descriptionAr: `دفع طلب بوفيه ${order.order_number} بقيمة ${posFxLabelAr(fx)} — بانتظار اعتماد المدير`,
       userId: req.user!.id
     });
     broadcastEvent(pid, 'FB_ORDER_PAID', { orderId, bookingId: order.booking_id, amount: amt, remainingAfter: roundMoney(remaining - amt) });
@@ -1989,7 +2113,8 @@ opsRouter.post('/fb/orders/:id/pay', requireAuth, requirePermission('fb.operate'
         orderNumber: order.order_number,
         amount: amt,
         remainingAfter: roundMoney(remaining - amt),
-        pendingApproval: true
+        pendingApproval: true,
+        payment: payFxResponse(fx)
       }
     };
   });
@@ -2011,6 +2136,7 @@ opsRouter.post('/fb/orders/:id/pay', requireAuth, requirePermission('fb.operate'
 // account tables, not in folio payments. Offline / mobile POS is NOT
 // built — it needs a sync queue and is a separate project.
 opsRouter.post('/fb/orders/:id/refund', requireAuth, requirePermission('fb.operate'), async (req: AuthedRequest, res) => {
+  if (await tryIdempotentReplay(req, res)) return;
   const db = getDb();
   const pid = req.user!.propertyId;
   const orderId = Number(req.params.id);
@@ -2035,8 +2161,6 @@ opsRouter.post('/fb/orders/:id/refund', requireAuth, requirePermission('fb.opera
   // often comes AFTER the card closed. The refund posts against the
   // folio, so the refunded amount becomes due on the booking again
   // and is collected through the folio payment flow.
-  const amt = strictMoneyOrThrow((req.body as Record<string, unknown>)?.amount, 'المبلغ');
-  if (!(amt > 0)) throw new ReservationError('VALIDATION_ERROR', 'المبلغ يجب أن يكون أكبر من صفر.', 400);
   const reason = String((req.body as Record<string, unknown>)?.reason || '').trim();
   if (!reason) {
     throw new ReservationError('REFUND_REASON_REQUIRED', 'الاسترداد يحتاج سبباً — اكتب سبب الاسترداد قبل الحفظ', 400);
@@ -2052,21 +2176,26 @@ opsRouter.post('/fb/orders/:id/refund', requireAuth, requirePermission('fb.opera
   // their collected amount is the order total itself.
   const collected = order.payment_status === 'PAID_DIRECT' ? Number(order.total_amount || 0) : Number(sums.approved_in || 0);
   const refundable = roundMoney(collected - Number(sums.approved_ref || 0) - Number(sums.pending_ref || 0));
+  const base = await getBaseCurrency(db, pid);
+  const fbBoxId = await getBoxIdByDepartment(db, pid, 'FB');
+  // Refund in an enabled currency too (migration 092): the foreign
+  // amount leaves the same-currency container on approval; the
+  // journal/folio stay base-currency at the frozen rate.
+  const fx = await resolvePosPaymentFx(db, pid, req.user!, (req.body || {}) as Record<string, unknown>, {
+    dueBase: refundable,
+    bookingId: order.booking_id || undefined,
+    noCap: true
+  });
+  const amt = fx.accountingAmount;
+  if (!(amt > 0)) throw new ReservationError('VALIDATION_ERROR', 'المبلغ يجب أن يكون أكبر من صفر.', 400);
   if (amt > refundable) {
     throw new ReservationError(
       'REFUND_EXCEEDS_COLLECTED',
-      `المبلغ ${amt} أكبر من المبلغ القابل للاسترداد على الطلب ${order.order_number} (${refundable}) — لا يمكن استرداد أكثر مما تم تحصيله`,
+      `المبلغ ${amt} ${base} أكبر من المبلغ القابل للاسترداد على الطلب ${order.order_number} (${refundable} ${base}) — لا يمكن استرداد أكثر مما تم تحصيله`,
       409
     );
   }
-  const base = await getBaseCurrency(db, pid);
-  const fbBoxId = await getBoxIdByDepartment(db, pid, 'FB');
-  const fx = await resolvePaymentFx(db, pid, req.user!, {
-    currency: base,
-    originalAmount: amt,
-    amount: amt,
-    bookingId: order.booking_id || undefined
-  });
+  await assertPosContainerChoice(db, pid, (req.body as Record<string, unknown>)?.containerId, fx);
   await runIdempotent(req, res, async (txDb: Db) => {
     const pay = await createPaymentRecord(txDb, {
       propertyId: pid,
@@ -2092,7 +2221,7 @@ opsRouter.post('/fb/orders/:id/refund', requireAuth, requirePermission('fb.opera
       entityType: 'BOOKING',
       entityId: order.booking_id || orderId,
       entityLabel: order.booking_number || order.order_number,
-      messageAr: `تم تسجيل استرداد جزئي ${amt} ${base} لطلب البوفيه ${order.order_number} — السبب: ${reason} — بانتظار اعتماد المدير، القابل للاسترداد بعد هذا الطلب ${roundMoney(refundable - amt)}`,
+      messageAr: `تم تسجيل استرداد جزئي ${posFxLabelAr(fx)} لطلب البوفيه ${order.order_number} — السبب: ${reason} — بانتظار اعتماد المدير، القابل للاسترداد بعد هذا الطلب ${roundMoney(refundable - amt)}`,
       after: { orderId, orderNumber: order.order_number, amount: amt, reason, refundableAfter: roundMoney(refundable - amt), pendingApproval: true }
     });
     await logFbOperation(txDb, {
@@ -2100,7 +2229,7 @@ opsRouter.post('/fb/orders/:id/refund', requireAuth, requirePermission('fb.opera
       type: 'ORDER',
       reference: order.order_number,
       amount: -amt,
-      descriptionAr: `استرداد جزئي لطلب بوفيه ${order.order_number} بقيمة ${amt} ${base} — ${reason} — بانتظار اعتماد المدير`,
+      descriptionAr: `استرداد جزئي لطلب بوفيه ${order.order_number} بقيمة ${posFxLabelAr(fx)} — ${reason} — بانتظار اعتماد المدير`,
       userId: req.user!.id
     });
     broadcastEvent(pid, 'FB_ORDER_REFUNDED', { orderId, bookingId: order.booking_id, amount: amt, refundableAfter: roundMoney(refundable - amt) });
@@ -2130,6 +2259,7 @@ opsRouter.post('/fb/orders/:id/refund', requireAuth, requirePermission('fb.opera
 // remaining via the approved per-order payments — the card never asks
 // for money that was already collected.
 opsRouter.post('/fb/cards/:bookingId/pay', requireAuth, requirePermission('fb.operate'), async (req: AuthedRequest, res) => {
+  if (await tryIdempotentReplay(req, res)) return;
   const db = getDb();
   const pid = req.user!.propertyId;
   const bookingId = Number(req.params.bookingId);
@@ -2160,18 +2290,27 @@ opsRouter.post('/fb/cards/:bookingId/pay', requireAuth, requirePermission('fb.op
     .map((o) => ({ ...o, remaining: roundMoney(Number(o.total_amount || 0) - Number(o.paid_amount || 0) - Number(o.pending_amount || 0)) }))
     .filter((o) => o.remaining > 0);
   const cardRemaining = roundMoney(withRemaining.reduce((s, o) => s + o.remaining, 0));
-  const amt = strictMoneyOrThrow((req.body as Record<string, unknown>)?.amount, 'المبلغ');
-  if (!(amt > 0)) throw new ReservationError('VALIDATION_ERROR', 'المبلغ يجب أن يكون أكبر من صفر.', 400);
   if (cardRemaining <= 0) {
     throw new ReservationError('CARD_ALREADY_PAID', 'لا يوجد متبقي بوفيه على هذه البطاقة', 409);
   }
+  const base = await getBaseCurrency(db, pid);
+  // Enabled-currency collection (migration 092): one frozen rate for
+  // the whole card payment; amt is the BASE collected amount, capped
+  // at the card remaining, the excess tender is change (info only).
+  const fx = await resolvePosPaymentFx(db, pid, req.user!, (req.body || {}) as Record<string, unknown>, {
+    dueBase: cardRemaining,
+    bookingId
+  });
+  const amt = fx.accountingAmount;
+  if (!(amt > 0)) throw new ReservationError('VALIDATION_ERROR', 'المبلغ يجب أن يكون أكبر من صفر.', 400);
   if (amt > cardRemaining) {
     throw new ReservationError(
       'PAYMENT_EXCEEDS_REMAINING',
-      `المبلغ ${amt} أكبر من متبقي البوفيه على البطاقة (${cardRemaining}) — لا يمكن تحصيل أكثر من المتبقي`,
+      `المبلغ ${amt} ${base} أكبر من متبقي البوفيه على البطاقة (${cardRemaining} ${base}) — لا يمكن تحصيل أكثر من المتبقي`,
       409
     );
   }
+  await assertPosContainerChoice(db, pid, (req.body as Record<string, unknown>)?.containerId, fx);
   // P2-1 — FIFO override: the cashier may name which orders a payment
   // covers (guest disputes one order, pays the others). When
   // `allocations` is given it must list open orders of this card, each
@@ -2209,31 +2348,35 @@ opsRouter.post('/fb/cards/:bookingId/pay', requireAuth, requirePermission('fb.op
       );
     }
   }
-  const base = await getBaseCurrency(db, pid);
   // Buffet flow (migration 023): every allocation is recorded against
   // the FB box (see the per-order pay endpoint) — the client-sent
   // cashBoxId, if any, is ignored.
   const fbBoxId = await getBoxIdByDepartment(db, pid, 'FB');
-  // FX is resolved BEFORE the idempotent transaction (same pattern as
-  // the per-order pay endpoint).
-  const fx = await resolvePaymentFx(db, pid, req.user!, {
-    currency: base,
-    originalAmount: amt,
-    amount: amt,
-    bookingId
-  });
   await runIdempotent(req, res, async (txDb: Db) => {
     let left = amt;
-    const allocations: Array<{ orderId: number; orderNumber: string; amount: number }> = [];
+    const allocations: Array<{ orderId: number; orderNumber: string; amount: number; originalAmount: number; currency: string }> = [];
     // P2-1: a chosen allocation is honoured in the cashier's order;
     // otherwise the classic FIFO walk over the open orders.
     const walk = chosenAlloc
       ? chosenAlloc.map((a) => ({ ...a, remaining: a.amount }))
       : withRemaining;
-    for (const o of walk) {
+    // Foreign original splits proportionally; the LAST allocation
+    // takes the original remainder so no cent is lost or invented.
+    let originalLeft = fx.originalAmount;
+    const fxDecimals = fx.currency === 'KWD' || fx.currency === 'BHD' || fx.currency === 'OMR' || fx.currency === 'JOD' ? 3 : 2;
+    const roundFx = (n: number) => Math.round(n * 10 ** fxDecimals) / 10 ** fxDecimals;
+    for (let wi = 0; wi < walk.length; wi++) {
+      const o = walk[wi];
       if (left <= 0) break;
       const alloc = roundMoney(Math.min(o.remaining, left));
       if (alloc <= 0) continue;
+      const isLastAlloc = roundMoney(left - alloc) <= 0;
+      const allocOriginal = fx.currency === base
+        ? alloc
+        : isLastAlloc
+          ? roundFx(originalLeft)
+          : roundFx((fx.originalAmount / amt) * alloc);
+      originalLeft = roundFx(originalLeft - allocOriginal);
       await createPaymentRecord(txDb, {
         propertyId: pid,
         user: req.user!,
@@ -2248,16 +2391,16 @@ opsRouter.post('/fb/cards/:bookingId/pay', requireAuth, requirePermission('fb.op
           posOrderId: o.id
         },
         fx: {
-          // Per-allocation FX: the payment amount IS the allocation;
-          // bookingAmount scales linearly with it (the conversion is a
-          // straight rate multiply, so the ratio is exact up to cents).
+          // Per-allocation FX: accounting IS the allocation (base);
+          // the foreign original splits proportionally (last takes
+          // the remainder) and bookingAmount scales linearly.
           ...fx,
-          originalAmount: alloc,
+          originalAmount: allocOriginal,
           accountingAmount: alloc,
           bookingAmount: roundMoney((fx.bookingAmount / amt) * alloc)
         }
       });
-      allocations.push({ orderId: o.id, orderNumber: o.order_number, amount: alloc });
+      allocations.push({ orderId: o.id, orderNumber: o.order_number, amount: alloc, originalAmount: allocOriginal, currency: fx.currency });
       left = roundMoney(left - alloc);
     }
     await writeArabicAuditLog(txDb, {
@@ -2268,7 +2411,7 @@ opsRouter.post('/fb/cards/:bookingId/pay', requireAuth, requirePermission('fb.op
       entityType: 'BOOKING',
       entityId: bookingId,
       entityLabel: booking.booking_number,
-      messageAr: `تم تسجيل دفع ${amt} ${base} على بطاقة بوفيه الحجز ${booking.booking_number} (${booking.guest_name_ar}) — موزعة على ${allocations.length} طلب (${allocations.map((a) => `${a.orderNumber}: ${a.amount}`).join('، ')}) — بانتظار اعتماد المدير، متبقي البوفيه على البطاقة بعد الدفع ${roundMoney(cardRemaining - amt)}`,
+      messageAr: `تم تسجيل دفع ${posFxLabelAr(fx)} على بطاقة بوفيه الحجز ${booking.booking_number} (${booking.guest_name_ar}) — موزعة على ${allocations.length} طلب (${allocations.map((a) => `${a.orderNumber}: ${a.amount}`).join('، ')}) — بانتظار اعتماد المدير، متبقي البوفيه على البطاقة بعد الدفع ${roundMoney(cardRemaining - amt)}`,
       after: { bookingId, bookingNumber: booking.booking_number, amount: amt, allocations, remainingAfter: roundMoney(cardRemaining - amt), pendingApproval: true }
     });
     await logFbOperation(txDb, {
@@ -2276,7 +2419,7 @@ opsRouter.post('/fb/cards/:bookingId/pay', requireAuth, requirePermission('fb.op
       type: 'ORDER',
       reference: booking.booking_number,
       amount: amt,
-      descriptionAr: `دفع بطاقة بوفيه ${booking.booking_number} بقيمة ${amt} ${base} — بانتظار اعتماد المدير`,
+      descriptionAr: `دفع بطاقة بوفيه ${booking.booking_number} بقيمة ${posFxLabelAr(fx)} — بانتظار اعتماد المدير`,
       userId: req.user!.id
     });
     broadcastEvent(pid, 'FB_CARD_PAID', { bookingId, amount: amt, remainingAfter: roundMoney(cardRemaining - amt) });
@@ -2288,7 +2431,8 @@ opsRouter.post('/fb/cards/:bookingId/pay', requireAuth, requirePermission('fb.op
         amount: amt,
         allocations,
         remainingAfter: roundMoney(cardRemaining - amt),
-        pendingApproval: true
+        pendingApproval: true,
+        payment: payFxResponse(fx)
       }
     };
   });
@@ -2474,21 +2618,30 @@ opsRouter.post('/fb/orders/:id/void', requireAuth, requirePermission('fb.operate
       const cTx = order.journal_entry_id
         ? (await db
             .prepare(
-              `SELECT container_id, cash_box_id FROM cash_container_transactions WHERE property_id = ? AND journal_entry_id = ? AND tx_type = 'DEPOSIT' ORDER BY id DESC LIMIT 1`
+              `SELECT container_id, cash_box_id, signed_amount, fx_rate, fx_source, amount_converted FROM cash_container_transactions WHERE property_id = ? AND journal_entry_id = ? AND tx_type = 'DEPOSIT' ORDER BY id DESC LIMIT 1`
             )
-            .get(pid, order.journal_entry_id) as { container_id: number; cash_box_id: number } | undefined)
+            .get(pid, order.journal_entry_id) as { container_id: number; cash_box_id: number; signed_amount: number; fx_rate: number | null; fx_source: string; amount_converted: number | null } | undefined)
         : undefined;
       if (cTx) {
         const voidContainer = await db.prepare('SELECT * FROM cash_containers WHERE id = ? AND property_id = ?').get(cTx.container_id, pid) as ContainerRow | undefined;
         if (voidContainer) {
+          // Collected amount in the container's OWN currency — a
+          // USD-paid order voids its dollars out, never the base
+          // total 1:1 (migration 092). pay_original_amount is kept
+          // current by edits; legacy orders fall back to the sale
+          // deposit row's signed amount.
+          const payOriginal = Number((order as any).pay_original_amount || 0);
+          const netOriginal = payOriginal > 0 ? payOriginal : Number(cTx.signed_amount || order.total_amount);
           // applyContainerDelta refuses (INSUFFICIENT_CASH 409) when
           // the portion holds less than the order — same guard as the
           // old box-balance check, now against the right drawer.
-          await applyContainerDelta(db, pid, voidContainer, -order.total_amount, {
+          await applyContainerDelta(db, pid, voidContainer, -netOriginal, {
             txType: 'WITHDRAWAL', boxTxType: 'PAYMENT',
             description: `إلغاء طلب ${order.order_number}: ${why}`,
             boxId: cTx.cash_box_id, userId: req.user!.id,
-            referenceType: 'POS_VOID', referenceId: String(orderId)
+            referenceType: 'POS_VOID', referenceId: String(orderId),
+            fxRate: cTx.fx_rate ?? null, fxSource: cTx.fx_source || '',
+            amountConverted: cTx.amount_converted ?? null
           });
         }
       } else {
@@ -2496,20 +2649,21 @@ opsRouter.post('/fb/orders/:id/void', requireAuth, requirePermission('fb.operate
         // the legacy box-only reversal.
         const cbTx = await db
           .prepare(
-            `SELECT cash_box_id FROM cash_box_transactions WHERE property_id = ? AND reference_type = 'POS_ORDER' AND reference_id = ? ORDER BY id DESC LIMIT 1`
+            `SELECT cash_box_id, signed_amount FROM cash_box_transactions WHERE property_id = ? AND reference_type = 'POS_ORDER' AND reference_id = ? ORDER BY id DESC LIMIT 1`
           )
-          .get(pid, String(orderId)) as { cash_box_id: number } | undefined;
+          .get(pid, String(orderId)) as { cash_box_id: number; signed_amount: number } | undefined;
         if (cbTx) {
+          const voidOriginal = Number(cbTx.signed_amount || order.total_amount);
           const cb = await db.prepare('SELECT current_balance, name_ar FROM cash_boxes WHERE id = ?').get(cbTx.cash_box_id) as { current_balance: number; name_ar: string };
-          const newBal = roundMoney(cb.current_balance - order.total_amount);
+          const newBal = roundMoney(cb.current_balance - voidOriginal);
           if (newBal < 0) {
-            throw new ReservationError('INSUFFICIENT_CASH', `لا يمكن إلغاء الطلب — الرصيد في ${cb.name_ar} (${cb.current_balance}) أقل من قيمة الطلب ${order.total_amount}`, 409);
+            throw new ReservationError('INSUFFICIENT_CASH', `لا يمكن إلغاء الطلب — الرصيد في ${cb.name_ar} (${cb.current_balance}) أقل من قيمة الطلب ${voidOriginal}`, 409);
           }
           await db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, cbTx.cash_box_id);
           await db.prepare(
             `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, created_by)
              VALUES (?, ?, 'PAYMENT', ?, ?, ?, 'POS_VOID', ?, ?, ?)`
-          ).run(pid, cbTx.cash_box_id, order.total_amount, -order.total_amount, newBal, String(orderId), `إلغاء طلب ${order.order_number}: ${why}`, req.user!.id);
+          ).run(pid, cbTx.cash_box_id, voidOriginal, -voidOriginal, newBal, String(orderId), `إلغاء طلب ${order.order_number}: ${why}`, req.user!.id);
         }
       }
     }
@@ -2688,6 +2842,7 @@ opsRouter.get('/fb/staff', requireAuth, requirePermission('fb.view'), async (req
 // If the payment clears the whole remaining balance, the employee's
 // open on-account orders flip to SETTLED.
 opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.operate'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
+  if (await tryIdempotentReplay(req, res)) return;
   await runIdempotent(req, res, async (db: Db) => {
     const pid = req.user!.propertyId;
     const employeeId = Number(req.params.employeeId);
@@ -2701,10 +2856,11 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
       | { id: number; full_name: string }
       | undefined;
     if (!emp) throw new ReservationError('VALIDATION_ERROR', 'الموظف غير موجود — حدّث الصفحة وحاول تاني', 400);
-    const amt = strictMoneyOrThrow(amount, 'المبلغ');
-    if (amt <= 0) throw new ReservationError('VALIDATION_ERROR', 'المبلغ يجب أن يكون أكبر من صفر.', 400);
     const bal = await (await staffBalance(db, pid, employeeId));
-    if (amt > bal.remaining) throw new ReservationError('VALIDATION_ERROR', `المبلغ أكبر من متبقي الموظف (${bal.remaining})`, 400);
+    // Enabled-currency collection (migration 092); amt is BASE.
+    let fx = await resolvePosPaymentFx(db, pid, req.user!, req.body || {}, { dueBase: bal.remaining });
+    let amt = fx.accountingAmount;
+    if (amt > bal.remaining) throw new ReservationError('VALIDATION_ERROR', `المبلغ أكبر من متبقي الموظف (${bal.remaining} ${fx.baseCurrency})`, 400);
     // P1-3 (Track 2): pay ONE staff order, linked via pos_order_id.
     const payOrderId = orderId ? Number(orderId) : null;
     let payOrder: { id: number; order_number: string; total_amount: number; payment_status: string; staff_pay_status: string; is_archived: number } | undefined;
@@ -2724,6 +2880,8 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
         `SELECT COALESCE(SUM(amount), 0) AS t FROM staff_buffet_payments WHERE pos_order_id = ? AND property_id = ?`
       ).get(payOrderId, pid) as { t: number };
       const orderRemaining = roundMoney(Number(payOrder.total_amount || 0) - Number(linkedPaid.t || 0));
+      fx = settlePosFx(fx, fx.baseCurrency, fx.tenderedAmount, orderRemaining);
+      amt = fx.accountingAmount;
       if (amt > orderRemaining) {
         throw new ReservationError(
           'PAYMENT_EXCEEDS_REMAINING',
@@ -2741,15 +2899,14 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
     const cb = target.box;
     const container = target.container;
     const cashName = container ? container.name_ar : cb.name_ar;
-    if (container) await assertContainerCurrency(db, pid, container, await getBaseCurrency(db, pid));
-    else await assertCashBoxBaseCurrency(db, pid, cb);
+    assertPosContainerCurrency(target, fx);
 
     const je = await postJournalEntry(db, {
       propertyId: pid,
       entryDate: formatDateISO(),
       sourceModule: 'FB_STAFF',
       referenceNumber: `STFPAY-${employeeId}-${Date.now()}`,
-      description: `تحصيل بوفيه من الموظف ${emp.full_name}`,
+      description: fx.currency !== fx.baseCurrency ? `تحصيل بوفيه من الموظف ${emp.full_name} — ${posFxLabelAr(fx)}` : `تحصيل بوفيه من الموظف ${emp.full_name}`,
       createdBy: req.user!.id,
       lines: [
         { accountId: target.cashAccountId, debit: amt, credit: 0, description: `تحصيل بوفيه — ${emp.full_name}`, partyType: 'EMPLOYEE', partyId: employeeId },
@@ -2757,24 +2914,30 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
       ]
     });
     if (container) {
-      await applyContainerDelta(db, pid, container, amt, {
+      await applyContainerDelta(db, pid, container, fx.originalAmount, {
         txType: 'DEPOSIT', boxTxType: 'RECEIPT',
-        description: `تحصيل بوفيه موظف ${emp.full_name}`,
+        description: fx.currency !== fx.baseCurrency ? `تحصيل بوفيه موظف ${emp.full_name} — ${posFxLabelAr(fx)}` : `تحصيل بوفيه موظف ${emp.full_name}`,
         journalEntryId: je.id, boxId: cb.id, userId: req.user!.id,
-        referenceType: 'STAFF_BUFFET', referenceId: String(employeeId)
+        referenceType: 'STAFF_BUFFET', referenceId: String(employeeId),
+        fxRate: fx.currency !== fx.baseCurrency ? fx.exchangeRate : null,
+        fxSource: fx.exchangeRateSource, amountConverted: amt
       });
     } else {
-      const newBal = roundMoney(cb.current_balance + amt);
+      const newBal = roundMoney(cb.current_balance + fx.originalAmount);
       await db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, cb.id);
       await db.prepare(
         `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, journal_entry_id, created_by)
          VALUES (?, ?, 'RECEIPT', ?, ?, ?, 'STAFF_BUFFET', ?, ?, ?, ?)`
-      ).run(pid, cb.id, amt, amt, newBal, String(employeeId), `تحصيل بوفيه موظف ${emp.full_name}`, je.id, req.user!.id);
+      ).run(pid, cb.id, fx.originalAmount, fx.originalAmount, newBal, String(employeeId), `تحصيل بوفيه موظف ${emp.full_name}`, je.id, req.user!.id);
     }
+    const fxCols = posFxColumns(fx);
     await db.prepare(
-      `INSERT INTO staff_buffet_payments (property_id, employee_id, amount, payment_method, cash_box_id, container_id, journal_entry_id, notes, created_by, pos_order_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(pid, employeeId, amt, method, cb.id, container ? container.id : null, je.id, notes || '', req.user!.id, payOrderId);
+      `INSERT INTO staff_buffet_payments (property_id, employee_id, amount, payment_method, cash_box_id, container_id, journal_entry_id, notes, created_by, pos_order_id,
+        pay_currency, pay_original_amount, pay_exchange_rate, pay_exchange_rate_source, pay_exchange_rate_at, pay_exchange_rate_stale, pay_manual_rate_override)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(pid, employeeId, amt, method, cb.id, container ? container.id : null, je.id, notes || '', req.user!.id, payOrderId,
+      fxCols.pay_currency, fxCols.pay_original_amount, fxCols.pay_exchange_rate, fxCols.pay_exchange_rate_source,
+      fxCols.pay_exchange_rate_at, fxCols.pay_exchange_rate_stale, fxCols.pay_manual_rate_override);
 
     const after = await (await staffBalance(db, pid, employeeId));
     // Auto-archive: when the payment clears the whole remaining
@@ -2835,7 +2998,7 @@ opsRouter.post('/fb/staff/:employeeId/pay', requireAuth, requirePermission('fb.o
         : `تم تحصيل ${amt} من حساب البوفيه للموظف ${emp.full_name} — المتبقي ${after.remaining}`,
       after: { amount: amt, remaining: after.remaining, closed: staffClosed }
     });
-    return { body: { ok: true, remaining: after.remaining, closed: staffClosed, orderSettled, journalEntryId: je.id } };
+    return { body: { ok: true, remaining: after.remaining, closed: staffClosed, orderSettled, journalEntryId: je.id, payment: payFxResponse(fx) } };
   });
   return;
 });
@@ -3082,7 +3245,10 @@ opsRouter.get('/fb/treasury', requireAuth, requirePermission('fb.view'), async (
        WHERE fs.property_id = ? ORDER BY fs.id DESC LIMIT 20`
     )
     .all(pid) : [];
+  const todayIso = formatDateISO();
+  const tomorrowIso = new Date(new Date(`${todayIso}T00:00:00Z`).getTime() + 86400000).toISOString().slice(0, 10);
   res.json({
+    currencyFlowToday: await fbCurrencyFlow(db, pid, todayIso, tomorrowIso),
     buffetWallet: buffetWallet ? { id: buffetWallet.id, code: buffetWallet.code, nameAr: buffetWallet.name_ar, balance: buffetWallet.current_balance, currency: buffetWallet.currency } : null,
     hotelTreasury: canTreasury && hotelTreasury ? { id: hotelTreasury.id, code: hotelTreasury.code, nameAr: hotelTreasury.name_ar, balance: hotelTreasury.current_balance, currency: hotelTreasury.currency } : null,
     buffetDue,
@@ -3488,6 +3654,7 @@ opsRouter.get('/fb/manager', requireAuth, requirePermission('fb.view'), async (r
       other: methodFlow.other,
       total: roundMoney(methodFlow.cash + methodFlow.card + methodFlow.wallet + methodFlow.payroll + methodFlow.other)
     },
+    currencyFlow: await fbCurrencyFlow(db, pid, from, toExclusive),
     dueSplit: { guests: guestDue.due, staff: staffDue, credit: creditDue, buffetDue: roundMoney(guestDue.due + staffDue + creditDue), fxUnconvertedCurrencies: guestDue.fxUnconvertedCurrencies },
     lowStock,
     purchaseList,
@@ -3881,17 +4048,25 @@ opsRouter.post('/fb/shift/close', requireAuth, requirePermission('fb.operate'), 
     // container portions existed have no such row and keep the legacy
     // treatment (counted as cash — they were cash-box sales).
     // Direct-pay sales by container kind (walk-in + staff pay-now).
-    const directByKind = await db
+    // Traced in EVERY currency (migration 092): a USD till sale is
+    // traced money in the USD container — it must not fall into the
+    // legacy-cash bucket below and inflate the base drawer. Only
+    // base-currency rows feed the drawer/kind figures; foreign rows
+    // are reported separately in methodBreakdown.currencies.
+    const directByKindAll = await db
       .prepare(
-        `SELECT cc.kind AS kind, COALESCE(SUM(po.total_amount), 0) AS t
+        `SELECT cc.kind AS kind, cc.currency AS cur,
+                COALESCE(SUM(po.total_amount), 0) AS t,
+                COALESCE(SUM(COALESCE(po.pay_original_amount, po.total_amount)), 0) AS orig
          FROM pos_orders po
          JOIN cash_container_transactions cct ON cct.journal_entry_id = po.journal_entry_id AND cct.tx_type = 'DEPOSIT'
          JOIN cash_containers cc ON cc.id = cct.container_id
          WHERE po.property_id = ? AND po.payment_status = 'PAID_DIRECT' AND po.created_at >= ?
-           ${boxClause('po.cash_box_id')} AND cc.currency = ?
-         GROUP BY cc.kind`
+           ${boxClause('po.cash_box_id')}
+         GROUP BY cc.kind, cc.currency`
       )
-      .all(pid, shift.opened_at, ...boxParams, baseCurrency) as Array<{ kind: string; t: number }>;
+      .all(pid, shift.opened_at, ...boxParams) as Array<{ kind: string; cur: string; t: number; orig: number }>;
+    const directByKind = directByKindAll.filter((r) => String(r.cur || '').toUpperCase() === baseCurrency.toUpperCase());
     const directTotal = await db
       .prepare(
         `SELECT COALESCE(SUM(total_amount), 0) AS t FROM pos_orders
@@ -3901,7 +4076,7 @@ opsRouter.post('/fb/shift/close', requireAuth, requirePermission('fb.operate'), 
       .get(pid, shift.opened_at, ...boxParams) as { t: number };
     const kindSum = (rows: Array<{ kind: string; t: number }>, kinds: string[]) =>
       roundMoney(rows.filter((r) => kinds.includes(r.kind)).reduce((s, r) => s + Number(r.t || 0), 0));
-    const directTracedTotal = roundMoney(directByKind.reduce((s, r) => s + Number(r.t || 0), 0));
+    const directTracedTotal = roundMoney(directByKindAll.reduce((s, r) => s + Number(r.t || 0), 0));
     // Untraced (legacy) direct sales are cash, as before.
     const directLegacyCash = roundMoney(Math.max(0, Number(directTotal.t || 0) - directTracedTotal));
     const directCash = roundMoney(kindSum(directByKind, ['CASH']) + directLegacyCash);
@@ -3910,18 +4085,40 @@ opsRouter.post('/fb/shift/close', requireAuth, requirePermission('fb.operate'), 
     const directOther = roundMoney(directTracedTotal - kindSum(directByKind, ['CASH', 'BANK', 'WALLET', 'INSTAPAY', 'FAWRY']));
     // Staff + credit collections, grouped by their recorded method
     // (CASH only reaches the drawer; CARD/WALLET go to bank/wallet).
-    const byMethod = async (table: string) =>
+    const byMethodAll = async (table: string) =>
       await db
         .prepare(
-          `SELECT payment_method AS m, COALESCE(SUM(amount), 0) AS t FROM ${table}
+          `SELECT payment_method AS m, COALESCE(pay_currency, ?) AS cur,
+                  COALESCE(SUM(amount), 0) AS t,
+                  COALESCE(SUM(COALESCE(pay_original_amount, amount)), 0) AS orig
+           FROM ${table}
            WHERE property_id = ? AND created_at >= ? ${boxClause('cash_box_id')}
-           GROUP BY payment_method`
+           GROUP BY payment_method, COALESCE(pay_currency, ?)`
         )
-        .all(pid, shift.opened_at, ...boxParams) as Array<{ m: string; t: number }>;
-    const staffByMethod = await byMethod('staff_buffet_payments');
-    const creditByMethod = await byMethod('fb_credit_payments');
+        .all(baseCurrency, pid, shift.opened_at, ...boxParams, baseCurrency) as Array<{ m: string; cur: string; t: number; orig: number }>;
+    const staffByMethodAll = await byMethodAll('staff_buffet_payments');
+    const creditByMethodAll = await byMethodAll('fb_credit_payments');
+    // Drawer figures are BASE-currency only; foreign collections sit
+    // in their own container and are listed per currency below.
+    const baseOnly = (rows: Array<{ m: string; cur: string; t: number; orig: number }>) =>
+      rows.filter((r) => String(r.cur || '').toUpperCase() === baseCurrency.toUpperCase());
+    const staffByMethod = baseOnly(staffByMethodAll);
+    const creditByMethod = baseOnly(creditByMethodAll);
     const methodSum = (rows: Array<{ m: string; t: number }>, m: string) =>
       roundMoney(rows.filter((r) => r.m === m).reduce((s, r) => s + Number(r.t || 0), 0));
+    const shiftCurrencies = (() => {
+      const map = new Map<string, { currency: string; originalTotal: number; baseTotal: number }>();
+      const add = (cur: string, orig: number, baseAmt: number) => {
+        const c = String(cur || baseCurrency).toUpperCase();
+        const row = map.get(c) || { currency: c, originalTotal: 0, baseTotal: 0 };
+        row.originalTotal = roundMoney(row.originalTotal + orig);
+        row.baseTotal = roundMoney(row.baseTotal + baseAmt);
+        map.set(c, row);
+      };
+      for (const r of directByKindAll) add(r.cur, Number(r.orig || 0), Number(r.t || 0));
+      for (const r of [...staffByMethodAll, ...creditByMethodAll]) add(r.cur, Number(r.orig || 0), Number(r.t || 0));
+      return [...map.values()].sort((a, b) => a.currency.localeCompare(b.currency));
+    })();
     const staffCash = methodSum(staffByMethod, 'CASH');
     const staffWallet = methodSum(staffByMethod, 'WALLET');
     const staffPayroll = methodSum(staffByMethod, 'PAYROLL');
@@ -3976,7 +4173,10 @@ opsRouter.post('/fb/shift/close', requireAuth, requirePermission('fb.operate'), 
       staff: { cash: staffCash, wallet: staffWallet, payroll: staffPayroll },
       credit: { cash: creditCash, card: creditCard, wallet: creditWallet },
       externalPurchases: { cash: externalOutCash, total: roundMoney(Number(externalTotal.t || 0)) },
-      settlementsOut: settlementsOutAmt
+      settlementsOut: settlementsOutAmt,
+      // Collections split by currency (original + base equivalent);
+      // the expected drawer above is base-currency cash only.
+      currencies: shiftCurrencies
     };
     const difference = roundMoney(counted - expected);
     await db.prepare(
@@ -4221,10 +4421,26 @@ opsRouter.get('/laundry/orders', requireAuth, requirePermission('laundry.view'),
     ...o,
     items: await db.prepare('SELECT * FROM laundry_order_items WHERE laundry_order_id = ?').all(o.id)
   })));
-  res.json({ orders: enriched });
+  // Today's direct collections split by currency (migration 092):
+  // foreign originals stay in their currency, base total alongside —
+  // never summed 1:1. Rows before 092 (pay_currency NULL) are base.
+  const base = await getBaseCurrency(db, req.user!.propertyId);
+  const currencyCollections = await db.prepare(
+    `SELECT COALESCE(pay_currency, ?) AS currency,
+            COALESCE(SUM(COALESCE(pay_original_amount, total_amount)), 0) AS original_total,
+            COALESCE(SUM(total_amount), 0) AS base_total,
+            COUNT(*) AS orders_count
+     FROM laundry_orders
+     WHERE property_id = ? AND billing_mode = 'DIRECT_PAYMENT' AND status != 'CANCELLED'
+       AND received_date = ?
+     GROUP BY COALESCE(pay_currency, ?)
+     ORDER BY currency`
+  ).all(base, req.user!.propertyId, formatDateISO(), base);
+  res.json({ orders: enriched, baseCurrency: base, currencyCollections });
 });
 
 opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operate'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
+  if (await tryIdempotentReplay(req, res)) return;
   await runIdempotent(req, res, async (db: Db) => {
     const pid = req.user!.propertyId;
     const { bookingId, stayId, expectedDeliveryDate, billingMode, items } = req.body || {};
@@ -4296,17 +4512,47 @@ opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operat
     // updated NO box balance and left no cash transaction — cash
     // received existed only in GL 1102, invisible in every drawer.
     let laundryTarget: ResolvedCashTarget | null = null;
-    if (billingMode === 'DIRECT_PAYMENT') {
+    let laundryFx: PosFx | null = null;
+    if (billingMode === 'DIRECT_PAYMENT' && totalAmount > 0) {
       const { cashBoxId, containerId } = req.body || {};
+      // Enabled-currency collection (migration 092): the guest may
+      // hand over dollars for a base-priced laundry order. Rate
+      // frozen (source + time), collection capped at the total,
+      // change information only. A tender below the total refuses —
+      // direct laundry is paid in full at the till; partial lives
+      // on the room folio (ROOM_CHARGE).
+      const base = await getBaseCurrency(db, pid);
+      const payCurrency = String(req.body?.paymentCurrency || req.body?.currency || base).trim().toUpperCase();
+      if (payCurrency !== base.toUpperCase() && req.body?.tenderedAmount === undefined && req.body?.originalAmount === undefined) {
+        throw new ReservationError('VALIDATION_ERROR', `اكتب المبلغ المستلم بعملة ${payCurrency} أولاً — إجمالي اللاندري ${totalAmount} ${base}`, 400);
+      }
+      const resolvedFx = await resolvePosPaymentFx(db, pid, req.user!, {
+        currency: payCurrency,
+        tenderedAmount: req.body?.tenderedAmount,
+        originalAmount: req.body?.originalAmount,
+        amount: payCurrency === base.toUpperCase() ? (req.body?.amount ?? totalAmount) : undefined,
+        exchangeRate: req.body?.exchangeRate,
+        staleRateConfirmed: req.body?.staleRateConfirmed === true
+      });
+      laundryFx = settlePosFx(resolvedFx, base, resolvedFx.tenderedAmount, totalAmount);
+      if (laundryFx.tenderedBaseAmount < totalAmount - 0.005) {
+        const needed = laundryFx.currency === base
+          ? `${totalAmount} ${base}`
+          : `${Math.ceil((totalAmount / laundryFx.exchangeRate) * 100) / 100} ${laundryFx.currency} تقريبًا بسعر ${laundryFx.exchangeRate}`;
+        throw new ReservationError(
+          'INSUFFICIENT_TENDER',
+          `المبلغ المستلم ${laundryFx.tenderedAmount} ${laundryFx.currency} (= ${laundryFx.tenderedBaseAmount} ${base}) لا يغطي إجمالي اللاندري ${totalAmount} ${base} — المطلوب ${needed}، أو سجّل الطلب على حساب الغرفة للدفع لاحقًا`,
+          409
+        );
+      }
       // Laundry flow (migration 023): direct cash lands in the
       // LAUNDRY box's portion of the picked container — never the
       // front-desk drawer the old CASH_FRONT_DESK default resolved.
       const laundryBoxId = await getBoxIdByDepartment(db, pid, 'LAUNDRY');
       laundryTarget = await resolveCashTarget(db, pid, { containerId, cashBoxId: laundryBoxId ?? cashBoxId });
       if (!laundryTarget) throw new ReservationError('VALIDATION_ERROR', 'اختر الحاوية أولاً لتحصيل اللاندري نقدًا', 400);
-      assertDeptContainer(laundryTarget.container, laundryBoxId, 'اللاندري');
-      if (laundryTarget.container) await assertContainerCurrency(db, pid, laundryTarget.container, await getBaseCurrency(db, pid));
-      else await assertCashBoxBaseCurrency(db, pid, laundryTarget.box);
+      await assertDeptContainer(db, pid, laundryTarget.container, laundryBoxId, 'اللاندري');
+      assertPosContainerCurrency(laundryTarget, laundryFx);
     }
     const laundryBox = laundryTarget?.box;
     const laundryContainer = laundryTarget?.container ?? null;
@@ -4316,7 +4562,7 @@ opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operat
       entryDate: formatDateISO(),
       sourceModule: 'LAUNDRY',
       referenceNumber: orderNumber,
-      description: `خدمة لاندري ${orderNumber}`,
+      description: laundryFx && laundryFx.currency !== laundryFx.baseCurrency ? `خدمة لاندري ${orderNumber} — دُفع ${posFxLabelAr(laundryFx)}` : `خدمة لاندري ${orderNumber}`,
       createdBy: req.user!.id,
       lines: [
         { accountId: debitAcc, debit: totalAmount, credit: 0, partyType: guestId ? 'GUEST' : '', partyId: guestId ? Number(guestId) : null },
@@ -4328,8 +4574,10 @@ opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operat
       .prepare(
         `INSERT INTO laundry_orders (
           property_id, order_number, booking_id, stay_id, room_id, guest_id, received_date,
-          expected_delivery_date, billing_mode, total_amount, total_cost, journal_entry_id, created_by
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          expected_delivery_date, billing_mode, total_amount, total_cost, journal_entry_id, created_by,
+          pay_currency, pay_original_amount, pay_exchange_rate, pay_exchange_rate_source,
+          pay_exchange_rate_at, pay_exchange_rate_stale, pay_manual_rate_override
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         pid,
@@ -4344,7 +4592,10 @@ opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operat
         totalAmount,
         totalCost,
         je.id,
-        req.user!.id
+        req.user!.id,
+        ...(laundryFx
+          ? (() => { const c = posFxColumns(laundryFx); return [c.pay_currency, c.pay_original_amount, c.pay_exchange_rate, c.pay_exchange_rate_source, c.pay_exchange_rate_at, c.pay_exchange_rate_stale, c.pay_manual_rate_override]; })()
+          : [null, null, null, '', null, false, false])
       );
 
     const oid = Number(ins.lastInsertRowid);
@@ -4359,21 +4610,23 @@ opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operat
       );
     }
 
-    if (billingMode === 'DIRECT_PAYMENT' && laundryBox) {
+    if (billingMode === 'DIRECT_PAYMENT' && laundryBox && laundryFx) {
       if (laundryContainer) {
-        await applyContainerDelta(db, pid, laundryContainer, totalAmount, {
+        await applyContainerDelta(db, pid, laundryContainer, laundryFx.originalAmount, {
           txType: 'DEPOSIT', boxTxType: 'RECEIPT',
-          description: `تحصيل لاندري ${orderNumber}`,
+          description: laundryFx.currency !== laundryFx.baseCurrency ? `تحصيل لاندري ${orderNumber} — ${posFxLabelAr(laundryFx)}` : `تحصيل لاندري ${orderNumber}`,
           journalEntryId: je.id, boxId: laundryBox.id, userId: req.user!.id,
-          referenceType: 'LAUNDRY', referenceId: String(oid)
+          referenceType: 'LAUNDRY', referenceId: String(oid),
+          fxRate: laundryFx.currency !== laundryFx.baseCurrency ? laundryFx.exchangeRate : null,
+          fxSource: laundryFx.exchangeRateSource, amountConverted: totalAmount
         });
       } else {
-        const newBal = roundMoney(laundryBox.current_balance + totalAmount);
+        const newBal = roundMoney(laundryBox.current_balance + laundryFx.originalAmount);
         await db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, laundryBox.id);
         await db.prepare(
           `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, journal_entry_id, created_by)
            VALUES (?, ?, 'RECEIPT', ?, ?, ?, 'LAUNDRY', ?, ?, ?, ?)`
-        ).run(pid, laundryBox.id, totalAmount, totalAmount, newBal, String(oid), `تحصيل لاندري ${orderNumber}`, je.id, req.user!.id);
+        ).run(pid, laundryBox.id, laundryFx.originalAmount, laundryFx.originalAmount, newBal, String(oid), `تحصيل لاندري ${orderNumber}`, je.id, req.user!.id);
       }
     }
 
@@ -4437,7 +4690,7 @@ opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operat
     }
 
     broadcastEvent(pid, 'LAUNDRY_CHANGED', { orderId: oid });
-    return { statusCode: 201, body: { orderId: oid, orderNumber, totalAmount, ...(creditSpend ? { guestCredit: true, ...creditSpend, pendingApproval: true } : {}) } };
+    return { statusCode: 201, body: { orderId: oid, orderNumber, totalAmount, ...(laundryFx ? { payment: payFxResponse(laundryFx) } : {}), ...(creditSpend ? { guestCredit: true, ...creditSpend, pendingApproval: true } : {}) } };
   });
 });
 
@@ -4486,17 +4739,27 @@ opsRouter.patch('/laundry/orders/:id/status', requireAuth, requirePermission('la
       }
       await tx.prepare(`UPDATE folio_charges SET total_amount=0, unit_price=0, quantity=0, description=description || ' (ملغى)' WHERE property_id=? AND source_module='LAUNDRY' AND source_id=?`).run(pid, String(oid));
       if (order.billing_mode === 'DIRECT_PAYMENT') {
-        const ctx = await tx.prepare(`SELECT * FROM cash_container_transactions WHERE property_id=? AND reference_type='LAUNDRY' AND reference_id=? AND signed_amount>0 ORDER BY id DESC LIMIT 1`).get(pid, String(oid)) as any;
+        // Container movements carry no reference columns — the sale
+        // deposit is found by the order's journal entry (same lookup
+        // as the buffet void). The old reference_type query threw
+        // "no such column" on SQLite, so cancelling a direct-paid
+        // laundry order always failed.
+        const ctx = order.journal_entry_id
+          ? await tx.prepare(`SELECT * FROM cash_container_transactions WHERE property_id=? AND journal_entry_id=? AND signed_amount>0 ORDER BY id DESC LIMIT 1`).get(pid, order.journal_entry_id) as any
+          : undefined;
         if (ctx) {
           const cont = await tx.prepare('SELECT * FROM cash_containers WHERE id=? AND property_id=?').get(ctx.container_id, pid) as any;
-          if (cont) await applyContainerDelta(tx, pid, cont, -Number(order.total_amount), { txType:'WITHDRAWAL', boxTxType:'PAYMENT', description:`إلغاء لاندري ${order.order_number} — ${why}`, journalEntryId: order.journal_entry_id, boxId: ctx.cash_box_id, userId: req.user!.id, referenceType:'LAUNDRY_CANCEL', referenceId:String(oid) });
+          // Reverse the ORIGINAL signed amount in the container's
+          // currency (migration 092): a USD-paid order takes its
+          // dollars back out, never the base total 1:1.
+          if (cont) await applyContainerDelta(tx, pid, cont, -Number(ctx.signed_amount), { txType:'WITHDRAWAL', boxTxType:'PAYMENT', description:`إلغاء لاندري ${order.order_number} — ${why}`, journalEntryId: order.journal_entry_id, boxId: ctx.cash_box_id, userId: req.user!.id, referenceType:'LAUNDRY_CANCEL', referenceId:String(oid), fxRate: ctx.fx_rate ?? null, fxSource: ctx.fx_source || '', amountConverted: ctx.amount_converted ?? null });
         } else {
           const btx = await tx.prepare(`SELECT * FROM cash_box_transactions WHERE property_id=? AND reference_type='LAUNDRY' AND reference_id=? AND signed_amount>0 ORDER BY id DESC LIMIT 1`).get(pid, String(oid)) as any;
           if (btx) {
             const box = await tx.prepare('SELECT * FROM cash_boxes WHERE id=?').get(btx.cash_box_id) as any;
-            const nb = roundMoney(Number(box.current_balance)-Number(order.total_amount));
+            const nb = roundMoney(Number(box.current_balance)-Number(btx.signed_amount));
             await tx.prepare('UPDATE cash_boxes SET current_balance=? WHERE id=?').run(nb, box.id);
-            await tx.prepare(`INSERT INTO cash_box_transactions (property_id,cash_box_id,tx_type,amount,signed_amount,balance_after,reference_type,reference_id,description,journal_entry_id,created_by) VALUES (?,?, 'PAYMENT', ?, ?, ?, 'LAUNDRY_CANCEL', ?, ?, ?, ?)`).run(pid, box.id, order.total_amount, -Number(order.total_amount), nb, String(oid), `إلغاء لاندري ${order.order_number} — ${why}`, order.journal_entry_id, req.user!.id);
+            await tx.prepare(`INSERT INTO cash_box_transactions (property_id,cash_box_id,tx_type,amount,signed_amount,balance_after,reference_type,reference_id,description,journal_entry_id,created_by) VALUES (?,?, 'PAYMENT', ?, ?, ?, 'LAUNDRY_CANCEL', ?, ?, ?, ?)`).run(pid, box.id, btx.signed_amount, -Number(btx.signed_amount), nb, String(oid), `إلغاء لاندري ${order.order_number} — ${why}`, order.journal_entry_id, req.user!.id);
           }
         }
       }
@@ -4610,7 +4873,7 @@ opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'
       const toursBoxId = await getBoxIdByDepartment(db, pid, 'TOURS');
       tourTarget = await resolveCashTarget(db, pid, { containerId, cashBoxId: toursBoxId ?? cashBoxId });
       if (!tourTarget) throw new ReservationError('VALIDATION_ERROR', 'اختر الحاوية أولاً لتحصيل الرحلة نقدًا', 400);
-      assertDeptContainer(tourTarget.container, toursBoxId, 'الرحلات');
+      await assertDeptContainer(db, pid, tourTarget.container, toursBoxId, 'الرحلات');
       if (tourTarget.container) await assertContainerCurrency(db, pid, tourTarget.container, await getBaseCurrency(db, pid));
       else await assertCashBoxBaseCurrency(db, pid, tourTarget.box);
     }

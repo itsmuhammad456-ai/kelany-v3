@@ -8,6 +8,7 @@ import { Pagination, paginate, usePagination, useViewportPerPage } from '../comp
 import { SofPaymentModal, type SofPayMethod, type SofPayResult } from '../components/SofPaymentModal';
 import { PrintModal } from '../components/PrintModal';
 import { errMessage } from '../lib/errors';
+import { FxCurrencyPicker, usePosFx } from '../components/payments/FxCurrencyPicker';
 
 // ===== HOTEL BUFFET / RESTAURANT CASHIER =====
 // Layout copied from the "سيوف POS" cashier screenshot Muhammad sent,
@@ -89,6 +90,7 @@ type ManagerData = {
   date: string; from?: string; to?: string; sales: number; cost: number; profit: number; discounts: number; ordersCount: number;
   comparison?: { from: string; to: string; sales: number; profit: number; ordersCount: number };
   methodFlow?: { cash: number; card: number; wallet: number; payroll: number; other: number; total: number };
+  currencyFlow?: { baseCurrency: string; currencies: Array<{ currency: string; originalTotal: number; baseTotal: number; count: number }>; baseTotal: number };
   dueSplit: { guests: number; staff: number; credit: number; buffetDue: number; fxUnconvertedCurrencies?: string[] };
   lowStock: Array<{ warehouse_id: number; warehouse_name_ar: string; warehouse_code: string; item_id: number; sku: string; name_ar: string; uom: string; reorder_level: number; avg_cost: number; pack_size: number; pack_unit: string; quantity: number }>;
   purchaseList: Array<{ item_id: number; name_ar: string; uom: string; total_qty: number; target_qty: number; to_buy: number; packs_to_buy: number; pack_unit: string; est_cost: number; forecast_qty?: number }>;
@@ -144,6 +146,7 @@ type TreasuryData = {
   hotelTreasury: { id: number; code: string; nameAr: string; balance: number; currency: string } | null;
   buffetDue: number; staffDue: number; openRoomBuffet: number; creditDue: number; hotelDue: number | null;
   fxUnconvertedCurrencies?: string[];
+  currencyFlowToday?: { baseCurrency: string; currencies: Array<{ currency: string; originalTotal: number; baseTotal: number; count: number }>; baseTotal: number };
   settlements: { id: number; settlement_number: string; from_name_ar: string; to_name_ar: string; amount: number; created_at: string }[];
 };
 type FbLogRow = { id: number; log_date: string; operation_type: string; reference_number: string; amount: number; description_ar: string; employee_name?: string };
@@ -482,7 +485,13 @@ export const FbPage: React.FC<{
   // never a cash box — the box is derived from it on the server.
   const [containers, setContainers] = useState<ContainerOption[]>([]);
   const [containerId, setContainerId] = useState<number | null>(null);
-  const baseContainers = containersForCurrency(containers, cur);
+  // Direct-pay currency (migration 092): walk-in / staff pay-now may
+  // hand over any enabled currency; the container follows it.
+  const directFx = usePosFx(cur);
+  const [directCurrency, setDirectCurrency] = useState(cur);
+  const [directTendered, setDirectTendered] = useState('');
+  const [directStaleConfirmed, setDirectStaleConfirmed] = useState(false);
+  const baseContainers = containersForCurrency(containers, directCurrency);
   const [msg, setMsg] = useState('');
   const [cardModal, setCardModal] = useState<null | { kind: 'close' | 'reopen'; card: PosCard }>(null);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -503,7 +512,7 @@ export const FbPage: React.FC<{
     setCreditCards(cRes.creditCards || []);
     setContainers(cntRes);
     setContainerId((prev) => {
-      const base = containersForCurrency(cntRes, cur);
+      const base = containersForCurrency(cntRes, directCurrency);
       if (prev && base.some((c) => c.id === prev)) return prev;
       const fbCash = base.find((c) => c.kind === 'CASH' && c.boxes.some((b) => b.box_code === 'CB-FB'));
       const fdCash = base.find((c) => c.kind === 'CASH' && c.boxes.some((b) => b.box_code === 'CB-FD'));
@@ -605,15 +614,22 @@ export const FbPage: React.FC<{
   const splitTenders = (r: SofPayResult) =>
     r.tenders && r.tenders.length > 0
       ? r.tenders
-      : [{ method: r.method, containerId: r.containerId, amount: r.amount }];
-  const splitMethodsLabel = (r: SofPayResult) => splitTenders(r).map((t) => `${methodLabel(t.method)} ${fmtMoney(t.amount, cur)}`).join(' + ');
+      : [{ method: r.method, containerId: r.containerId, amount: r.amount, currency: r.currency, originalAmount: r.originalAmount, tenderedAmount: r.tenderedAmount, staleRateConfirmed: r.staleRateConfirmed, reference: '', proofPhotoPath: '' }];
+  const splitMethodsLabel = (r: SofPayResult) => splitTenders(r).map((t) => `${methodLabel(t.method)} ${t.currency && t.currency !== cur ? `${fmtMoney(t.originalAmount, t.currency)} = ` : ''}${fmtMoney(t.amount, cur)}`).join(' + ');
+  // FX fields every buffet collection sends (migration 092): the
+  // payment currency + tendered amount; the server freezes the rate.
+  const fxBody = (t: ReturnType<typeof splitTenders>[number]) => ({
+    currency: t.currency || cur,
+    tenderedAmount: t.tenderedAmount ?? t.amount,
+    staleRateConfirmed: t.staleRateConfirmed || undefined
+  });
   // Reprint a receipt from stored rows (P1-4): the receipt exists
   // only in the moment after payment otherwise. Change is never
   // stored, so a reprint shows the stored paid/remaining only.
   const reprintOrder = async (orderId: number) => {
     try {
       const d = await apiFetch<{
-        order: PosOrder & { lines: PosLine[]; order_number: string; total_amount: number; payment_status: string; guest_name_ar?: string; credit_name?: string; staff_name?: string; booking_number?: string };
+        order: PosOrder & { lines: PosLine[]; order_number: string; total_amount: number; payment_status: string; guest_name_ar?: string; credit_name?: string; staff_name?: string; booking_number?: string; pay_currency?: string | null; pay_original_amount?: number | null; pay_exchange_rate?: number | null };
         folioPayments: Array<{ amount: number; status: string; direction?: string }>;
         creditPayments: Array<{ amount: number }>;
         staffPayments: Array<{ amount: number }>;
@@ -632,7 +648,10 @@ export const FbPage: React.FC<{
         ar ? `إيصال بوفيه — ${d.order.order_number} (إعادة طباعة)` : `Buffet receipt — ${d.order.order_number} (reprint)`,
         [
           ...(d.order.guest_name_ar || d.order.credit_name || d.order.staff_name ? [{ label: ar ? 'العميل' : 'Customer', value: String(d.order.guest_name_ar || d.order.credit_name || d.order.staff_name) }] : []),
-          ...d.order.lines.map((l) => ({ label: `${ar ? l.name_ar : l.name_en} × ${l.quantity}`, value: fmtMoney(l.line_total, cur) }))
+          ...d.order.lines.map((l) => ({ label: `${ar ? l.name_ar : l.name_en} × ${l.quantity}`, value: fmtMoney(l.line_total, cur) })),
+          ...(d.order.pay_currency && d.order.pay_currency !== cur && d.order.pay_original_amount
+            ? [{ label: ar ? 'الدفع' : 'Paid', value: `${fmtMoney(d.order.pay_original_amount, d.order.pay_currency)} ${ar ? 'بسعر' : 'at'} ${d.order.pay_exchange_rate} = ${fmtMoney(total, cur)}` }]
+            : [])
         ],
         total, paidShown, 0, Math.max(0, Number((total - paidShown).toFixed(2)))
       );
@@ -653,7 +672,7 @@ export const FbPage: React.FC<{
       for (const t of splitTenders(r)) {
         res = await apiFetch<{ remaining: number; closed: boolean }>(`/api/fb/credit-customers/${creditPayModal.card.id}/pay`, {
           method: 'POST', idempotent: true,
-          body: JSON.stringify({ amount: t.amount, containerId: t.containerId, paymentMethod: t.method, gatewayReference: t.reference || '', proofPhotoPath: t.proofPhotoPath || '', notes: '', orderId: creditPayModal.order?.id })
+          body: JSON.stringify({ amount: t.amount, ...fxBody(t), containerId: t.containerId, paymentMethod: t.method, gatewayReference: t.reference || '', proofPhotoPath: t.proofPhotoPath || '', notes: '', orderId: creditPayModal.order?.id })
         });
       }
       if (!res) throw new Error('No payment recorded');
@@ -735,7 +754,7 @@ export const FbPage: React.FC<{
       for (const t of splitTenders(r)) {
         res = await apiFetch<{ amount: number; remainingAfter: number; pendingApproval: boolean; creditAvailableAfter?: number }>(
           `/api/fb/orders/${orderPayModal.order.id}/pay`,
-          { method: 'POST', idempotent: true, body: JSON.stringify({ amount: t.amount, containerId: t.containerId, paymentMethod: t.method, gatewayReference: t.reference || '', proofPhotoPath: t.proofPhotoPath || '' }) }
+          { method: 'POST', idempotent: true, body: JSON.stringify({ amount: t.amount, ...fxBody(t), containerId: t.containerId, paymentMethod: t.method, gatewayReference: t.reference || '', proofPhotoPath: t.proofPhotoPath || '' }) }
         );
       }
       if (!res) throw new Error('No payment recorded');
@@ -801,7 +820,7 @@ export const FbPage: React.FC<{
       for (const t of splitTenders(r)) {
         const one = await apiFetch<{ amount: number; remainingAfter: number; allocations: Array<{ orderNumber: string; amount: number }>; pendingApproval: boolean }>(
           `/api/fb/cards/${cardPayModal.card.bookingId}/pay`,
-          { method: 'POST', idempotent: true, body: JSON.stringify({ amount: t.amount, containerId: t.containerId, paymentMethod: t.method, gatewayReference: t.reference || '', proofPhotoPath: t.proofPhotoPath || '', allocations: sliceFor(t.amount) }) }
+          { method: 'POST', idempotent: true, body: JSON.stringify({ amount: t.amount, ...fxBody(t), containerId: t.containerId, paymentMethod: t.method, gatewayReference: t.reference || '', proofPhotoPath: t.proofPhotoPath || '', allocations: sliceFor(t.amount) }) }
         );
         allAllocations.push(...one.allocations);
         res = one;
@@ -1115,7 +1134,7 @@ export const FbPage: React.FC<{
       return { name: it ? (ar ? it.name_ar : it.name_en) : '', qty: q, total: (it?.sale_price || 0) * q };
     });
     try {
-      const r = await apiFetch<{ orderId?: number; orderNumber?: string; totalAmount?: number; lossWarning?: boolean; pendingApproval?: boolean; requestNumber?: string; discountAmount?: number }>('/api/fb/orders', {
+      const r = await apiFetch<{ orderId?: number; orderNumber?: string; totalAmount?: number; lossWarning?: boolean; pendingApproval?: boolean; requestNumber?: string; discountAmount?: number; payment?: { currency: string; originalAmount: number; tenderedAmount: number; exchangeRate: number; baseAmount: number; changeBaseAmount: number; changeOriginalAmount: number } }>('/api/fb/orders', {
         method: 'POST',
         idempotent: true,
         body: JSON.stringify({
@@ -1126,6 +1145,16 @@ export const FbPage: React.FC<{
           creditCustomerId: isCredit ? creditId : undefined,
           customerName: isCredit ? (activeCredit?.nameAr || '') : isWalkIn ? (customerName.trim() || 'عميل عام') : '',
           containerId: containerId ?? undefined,
+          // Direct-pay FX (migration 092) — only walk-in / staff
+          // pay-now collect at the till; room/credit/staff-account
+          // orders carry no payment currency.
+          ...((isWalkIn || (isStaff && staffPayMode === 'PAY_NOW')) && draftTotal > 0
+            ? {
+                paymentCurrency: directCurrency,
+                tenderedAmount: directTendered ? Number(directTendered) : undefined,
+                staleRateConfirmed: directStaleConfirmed || undefined
+              }
+            : {}),
           items,
           discountAmount: draftDiscount,
           discountReason: discountReasons[activeKey] || undefined,
@@ -1163,10 +1192,15 @@ export const FbPage: React.FC<{
           [
             { label: ar ? 'العميل' : 'Customer', value: activeLabel },
             ...draftReceiptLines,
+            ...(r.payment && r.payment.currency !== cur
+              ? [{ label: ar ? 'الدفع' : 'Paid', value: `${fmtMoney(r.payment.tenderedAmount, r.payment.currency)} ${ar ? 'بسعر' : 'at'} ${r.payment.exchangeRate} = ${fmtMoney(r.payment.baseAmount, cur)}` }]
+              : []),
             { label: ar ? 'حاوية التحصيل' : 'Collection container', value: containerId ? (containers.find((c) => c.id === containerId) ? containerLabel(containers.find((c) => c.id === containerId)!, ar) : '—') : '—' }
           ],
-          r.totalAmount!, r.totalAmount!, 0, 0
+          r.totalAmount!, r.totalAmount!, r.payment?.changeBaseAmount || 0, 0
         );
+        setDirectTendered('');
+        setDirectStaleConfirmed(false);
       } else {
         setKotModal({ orderId: r.orderId!, orderNumber: r.orderNumber!, label: activeLabel, lines: draftKotLines });
       }
@@ -1347,7 +1381,7 @@ export const FbPage: React.FC<{
       for (const t of splitTenders(r)) {
         res = await apiFetch<{ remaining: number }>(`/api/fb/staff/${staffPayModal.acc.id}/pay`, {
           method: 'POST', idempotent: true,
-          body: JSON.stringify({ amount: t.amount, containerId: t.containerId, paymentMethod: t.method, gatewayReference: t.reference || '', proofPhotoPath: t.proofPhotoPath || '', orderId: staffPayModal.order?.id })
+          body: JSON.stringify({ amount: t.amount, ...fxBody(t), containerId: t.containerId, paymentMethod: t.method, gatewayReference: t.reference || '', proofPhotoPath: t.proofPhotoPath || '', orderId: staffPayModal.order?.id })
         });
       }
       if (!res) throw new Error('No payment recorded');
@@ -2385,6 +2419,45 @@ export const FbPage: React.FC<{
                 to the FB sub-box (CB-FB), else the front-desk box. Room
                 charges post to the room folio; this only picks the till
                 that receives walk-in cash. */}
+            {(isWalkIn || (isStaff && staffPayMode === 'PAY_NOW')) && directFx.currencies.length > 1 && (
+              <FxCurrencyPicker
+                baseCurrency={cur}
+                currencies={directFx.currencies}
+                value={directCurrency}
+                onChange={(c) => {
+                  directFx.ensureRate(c);
+                  setDirectCurrency(c);
+                  setDirectStaleConfirmed(false);
+                  const list = containersForCurrency(containers, c);
+                  setContainerId(list.find((x) => x.kind === 'CASH')?.id ?? list[0]?.id ?? null);
+                }}
+                rateInfo={directFx.rates[directCurrency]}
+                staleConfirmed={directStaleConfirmed}
+                onStaleConfirmed={setDirectStaleConfirmed}
+                ar={ar}
+              />
+            )}
+            {(isWalkIn || (isStaff && staffPayMode === 'PAY_NOW')) && directCurrency !== cur && (
+              <label className="block">
+                <span className="font-bold block mb-1">{ar ? `المبلغ المستلم (${directCurrency})` : `Tendered (${directCurrency})`}</span>
+                <input
+                  type="text" inputMode="decimal" value={directTendered}
+                  onChange={(e) => setDirectTendered(e.target.value.replace(/[^0-9.]/g, ''))}
+                  placeholder={directFx.rateFor(directCurrency) ? String(Math.ceil((draftTotal / (directFx.rateFor(directCurrency) || 1)) * 100) / 100) : '0.00'}
+                  className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800 font-extrabold"
+                />
+                {directTendered && directFx.rateFor(directCurrency) && (
+                  <span className="text-[11px] font-bold text-blue-600">
+                    {ar
+                      ? `= ${fmtMoney(Number((Number(directTendered) * (directFx.rateFor(directCurrency) || 0)).toFixed(2)), cur)} — الإجمالي ${fmtMoney(draftTotal, cur)}${Number(directTendered) * (directFx.rateFor(directCurrency) || 0) > draftTotal ? ` — الباقي ${fmtMoney(Number((Number(directTendered) * (directFx.rateFor(directCurrency) || 0) - draftTotal).toFixed(2)), cur)}` : ''}`
+                      : `= ${fmtMoney(Number((Number(directTendered) * (directFx.rateFor(directCurrency) || 0)).toFixed(2)), cur)} — total ${fmtMoney(draftTotal, cur)}`}
+                  </span>
+                )}
+                {directFx.rateBlockAr(directCurrency, directStaleConfirmed) && (
+                  <span className="block text-[11px] font-bold text-rose-600">{directFx.rateBlockAr(directCurrency, directStaleConfirmed)}</span>
+                )}
+              </label>
+            )}
             {(isWalkIn || (isStaff && staffPayMode === 'PAY_NOW')) && baseContainers.length > 0 && (
               <label className="block">
                 <span className="font-bold block mb-1">{ar ? 'حاوية التحصيل (الدفع المباشر)' : 'Collection container (direct pay)'}</span>
@@ -2401,7 +2474,7 @@ export const FbPage: React.FC<{
             )}
             {(isWalkIn || (isStaff && staffPayMode === 'PAY_NOW')) && baseContainers.length === 0 && (
               <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 text-[11px] font-semibold">
-                {ar ? `لا توجد حاوية بعملة ${cur} — أنشئ حاوية بهذه العملة من صفحة الخزينة (النقدية) أولاً، فالدفع المباشر يحتاج حاوية بنفس العملة.` : `No container in ${cur} — create one from the Cash page first; direct pay needs a same-currency container.`}
+                {ar ? `لا توجد حاوية بعملة ${directCurrency} — أنشئ حاوية بهذه العملة من صفحة الخزينة (النقدية) أولاً، فالدفع المباشر يحتاج حاوية بنفس العملة.` : `No container in ${directCurrency} — create one from the Cash page first; direct pay needs a same-currency container.`}
               </div>
             )}
             {!isWalkIn && !isStaff && !isCredit && (
@@ -2514,7 +2587,7 @@ export const FbPage: React.FC<{
             </button>
             <button
               onClick={submitOrder}
-              disabled={cartEntries.length === 0}
+              disabled={cartEntries.length === 0 || ((isWalkIn || (isStaff && staffPayMode === 'PAY_NOW')) && directCurrency !== cur && draftTotal > 0 && (!directTendered || directFx.rateBlockAr(directCurrency, directStaleConfirmed) !== null))}
               className="w-full py-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-white font-extrabold text-base flex items-center justify-center gap-2 disabled:opacity-40"
             >
               <CreditCard className="w-5 h-5" />
@@ -2747,6 +2820,21 @@ export const FbPage: React.FC<{
                   )}
                 </div>
               </div>
+              {treasury.currencyFlowToday && treasury.currencyFlowToday.currencies.length > 0 && (
+                <div className="bg-white dark:bg-slate-900 rounded-xl border p-4 text-xs space-y-1">
+                  <div className="font-extrabold text-sm">{ar ? 'تحصيل البوفيه اليوم بالعملات' : 'Buffet collections today by currency'}</div>
+                  {treasury.currencyFlowToday.currencies.map((c) => (
+                    <div key={c.currency} className="flex justify-between gap-2">
+                      <span>{c.currency} ({c.count} {ar ? 'عملية' : 'payments'})</span>
+                      <b>{fmtMoney(c.originalTotal, c.currency)}{c.currency !== cur ? ` = ${fmtMoney(c.baseTotal, cur)}` : ''}</b>
+                    </div>
+                  ))}
+                  <div className="flex justify-between gap-2 pt-1 border-t">
+                    <span className="font-extrabold">{ar ? 'الإجمالي بالعملة الأساسية' : 'Base-currency total'}</span>
+                    <b>{fmtMoney(treasury.currencyFlowToday.baseTotal, cur)}</b>
+                  </div>
+                </div>
+              )}
               <div className="bg-white dark:bg-slate-900 rounded-xl border p-4 text-xs space-y-2">
                 <div className="font-bold">{ar ? 'تسوية من محفظة البوفيه إلى الخزينة الرئيسية' : 'Settle from Buffet Wallet to Main Treasury'}</div>
                 <div className="flex flex-wrap gap-2">
@@ -2823,6 +2911,23 @@ export const FbPage: React.FC<{
                   <div className="bg-violet-50 dark:bg-violet-900/20 rounded-xl border p-3"><div className="text-slate-500 font-bold">{ar ? 'محافظ داخل' : 'Wallet in'}</div><div className="text-base font-extrabold">{fmtMoney(managerData.methodFlow.wallet, cur)}</div></div>
                   <div className="bg-white dark:bg-slate-900 rounded-xl border p-3"><div className="text-slate-500 font-bold">{ar ? 'خصم من الراتب' : 'Payroll deduction'}</div><div className="text-base font-extrabold">{fmtMoney(managerData.methodFlow.payroll, cur)}</div></div>
                   <div className="bg-white dark:bg-slate-900 rounded-xl border p-3"><div className="text-slate-500 font-bold">{ar ? 'إجمالي التحصيل' : 'Total collected'}</div><div className="text-base font-extrabold">{fmtMoney(managerData.methodFlow.total, cur)}</div></div>
+                </div>
+              )}
+              {/* Collections split by currency (migration 092): foreign
+                  originals in their currency + base equivalent + total. */}
+              {managerData.currencyFlow && managerData.currencyFlow.currencies.length > 0 && (
+                <div className="bg-white dark:bg-slate-900 rounded-xl border p-3 text-xs space-y-1">
+                  <div className="font-extrabold">{ar ? 'تحصيل الفترة بالعملات' : 'Period collections by currency'}</div>
+                  {managerData.currencyFlow.currencies.map((c) => (
+                    <div key={c.currency} className="flex justify-between gap-2">
+                      <span>{c.currency} ({c.count} {ar ? 'عملية' : 'payments'})</span>
+                      <b>{fmtMoney(c.originalTotal, c.currency)}{c.currency !== cur ? ` = ${fmtMoney(c.baseTotal, cur)}` : ''}</b>
+                    </div>
+                  ))}
+                  <div className="flex justify-between gap-2 pt-1 border-t">
+                    <span className="font-extrabold">{ar ? 'الإجمالي بالعملة الأساسية' : 'Base-currency total'}</span>
+                    <b>{fmtMoney(managerData.currencyFlow.baseTotal, cur)}</b>
+                  </div>
                 </div>
               )}
               {/* Manager dashboard in two columns on desktop (shift + purchase
