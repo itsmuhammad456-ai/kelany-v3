@@ -77,6 +77,7 @@ export const PERMISSIONS_SEED = [
   { code: 'tours.operate', module: 'tours', name_ar: 'حجز وإدارة الرحلات', name_en: 'Operate Tours' },
   { code: 'tours.settle', module: 'tours', name_ar: 'سداد شركات الرحلات', name_en: 'Settle Tour Suppliers' },
   { code: 'tours.profit.view', module: 'tours', name_ar: 'عرض تكلفة وأرباح الرحلات', name_en: 'View Tour Costs & Profit' },
+  { code: 'tours.manage', module: 'tours', name_ar: 'إدارة كتالوج الرحلات', name_en: 'Manage Tour Catalog' },
   // Inventory & Procurement
   { code: 'inventory.view', module: 'inventory', name_ar: 'عرض المخازن والمشتريات', name_en: 'View Inventory & Procurement' },
   { code: 'inventory.operate', module: 'inventory', name_ar: 'استلام وصرف وتحويل وجرد المخزون', name_en: 'Operate Inventory & POs' },

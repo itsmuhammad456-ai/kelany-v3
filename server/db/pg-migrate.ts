@@ -321,6 +321,13 @@ const FILES: PgMigrationFile[] = [
     name: 'schema-ap.sql',
     ids: ['093'],
   },
+  {
+    // Migration 094: tours catalog + direct-collection FX freeze +
+    // supplier snapshot on tour_bookings (schema-aq.sql).
+    file: 'schema-aq.sql',
+    name: 'schema-aq.sql',
+    ids: ['094'],
+  },
 ];
 
 export async function runPgMigrations(): Promise<string[]> {

@@ -58,6 +58,10 @@ export interface TourControlRow {
   settled: number;
   due: number;
   settlementStatus: SettlementStatus;
+  /** Frozen direct-collection FX (migration 094); null = base / folio. */
+  payCurrency: string | null;
+  payOriginalAmount: number | null;
+  payExchangeRate: number | null;
 }
 
 export interface TourControlResult {
@@ -129,17 +133,17 @@ export async function getTourControl(
     params.push(filters.to);
   }
   if (filters.supplierId) {
-    conditions.push('t.supplier_id = ?');
+    conditions.push('COALESCE(tb.supplier_id, t.supplier_id) = ?');
     params.push(filters.supplierId);
   }
   const rows = (await db
     .prepare(
       `SELECT tb.*, t.name_ar AS tour_name_ar, t.name_en AS tour_name_en,
-              t.supplier_id AS supplier_id, s.name AS supplier_name,
+              COALESCE(tb.supplier_id, t.supplier_id) AS supplier_id, s.name AS supplier_name,
               bk.booking_number AS booking_number, bk.currency AS booking_currency
        FROM tour_bookings tb
        JOIN tours t ON t.id = tb.tour_id
-       LEFT JOIN suppliers s ON s.id = t.supplier_id
+       LEFT JOIN suppliers s ON s.id = COALESCE(tb.supplier_id, t.supplier_id)
        LEFT JOIN bookings bk ON bk.id = tb.booking_id
        WHERE ${conditions.join(' AND ')}
        ORDER BY tb.tour_date DESC, tb.id DESC`
@@ -210,7 +214,10 @@ export async function getTourControl(
       folio,
       settled,
       due,
-      settlementStatus: status
+      settlementStatus: status,
+      payCurrency: r.pay_currency ? String(r.pay_currency) : null,
+      payOriginalAmount: r.pay_original_amount === null || r.pay_original_amount === undefined ? null : roundMoney(Number(r.pay_original_amount)),
+      payExchangeRate: r.pay_exchange_rate === null || r.pay_exchange_rate === undefined ? null : Number(r.pay_exchange_rate)
     });
   }
 
@@ -221,14 +228,14 @@ export async function getTourControl(
               COALESCE((
                 SELECT SUM(tb3.total_cost) FROM tour_bookings tb3
                 JOIN tours t3 ON t3.id = tb3.tour_id
-                WHERE tb3.property_id = ? AND t3.supplier_id = s.id AND tb3.status != 'CANCELLED'
+                WHERE tb3.property_id = ? AND COALESCE(tb3.supplier_id, t3.supplier_id) = s.id AND tb3.status != 'CANCELLED'
               ), 0) AS cost,
               COALESCE((
                 SELECT SUM(a.amount) FROM tour_settlement_allocations a
                 JOIN tour_supplier_settlements st ON st.id = a.settlement_id
                 JOIN tour_bookings tb2 ON tb2.id = a.tour_booking_id
                 JOIN tours t2 ON t2.id = tb2.tour_id
-                WHERE st.property_id = ? AND t2.supplier_id = s.id
+                WHERE st.property_id = ? AND COALESCE(tb2.supplier_id, t2.supplier_id) = s.id
               ), 0) AS settled
        FROM suppliers s
        WHERE s.property_id = ?
@@ -324,7 +331,7 @@ export async function getTourProfitReport(
     params.push(filters.to);
   }
   if (filters.supplierId) {
-    conditions.push('t.supplier_id = ?');
+    conditions.push('COALESCE(tb.supplier_id, t.supplier_id) = ?');
     params.push(filters.supplierId);
   }
   if (filters.tourId) {
@@ -363,12 +370,12 @@ export async function getTourProfitReport(
                 JOIN tour_supplier_settlements st ON st.id = a.settlement_id
                 JOIN tour_bookings tb2 ON tb2.id = a.tour_booking_id
                 JOIN tours t2 ON t2.id = tb2.tour_id
-                WHERE st.property_id = ? AND t2.supplier_id = t.supplier_id
+                WHERE st.property_id = ? AND COALESCE(tb2.supplier_id, t2.supplier_id) = COALESCE(tb.supplier_id, t.supplier_id)
               ), 0) AS settled
        FROM tour_bookings tb JOIN tours t ON t.id = tb.tour_id
-       LEFT JOIN suppliers s ON s.id = t.supplier_id
+       LEFT JOIN suppliers s ON s.id = COALESCE(tb.supplier_id, t.supplier_id)
        WHERE ${where}
-       GROUP BY t.supplier_id, s.id, s.name ORDER BY revenue DESC`
+       GROUP BY COALESCE(tb.supplier_id, t.supplier_id), s.id, s.name ORDER BY revenue DESC`
     )
     .all(propertyId, ...params)) as Array<{ id: number; label: string; bookings: number; participants: number; revenue: number; cost: number; commission: number; settled: number }>;
 
@@ -602,7 +609,7 @@ export async function recordSupplierSettlement(
       `SELECT tb.id AS id, tb.tour_booking_number AS num, tb.total_cost AS cost,
               COALESCE((SELECT SUM(a.amount) FROM tour_settlement_allocations a WHERE a.tour_booking_id = tb.id), 0) AS settled
        FROM tour_bookings tb JOIN tours t ON t.id = tb.tour_id
-       WHERE tb.property_id = ? AND t.supplier_id = ? AND tb.status != 'CANCELLED'
+       WHERE tb.property_id = ? AND COALESCE(tb.supplier_id, t.supplier_id) = ? AND tb.status != 'CANCELLED'
        ORDER BY tb.tour_date ASC, tb.id ASC`
     )
     .all(propertyId, params.supplierId)) as Array<{ id: number; num: string; cost: number; settled: number }>;
@@ -716,4 +723,99 @@ export async function recordSupplierSettlement(
 
     return { settlementId, settlementNumber, amount, journalEntryId: je.id, allocations };
   });
+}
+
+/**
+ * Numbers-first overview for the redesigned tours page (2026-12-28).
+ * One read model over the SAME sources as the control view: period
+ * totals come from getTourControl rows, today/upcoming/open-due/
+ * overdue from plain aggregates over tour_bookings minus settlement
+ * allocations. Profit/due figures are computed here; the route
+ * strips them for viewers without tours.profit.view.
+ */
+export interface TourOverview {
+  today: string;
+  period: { from: string; to: string };
+  kpis: {
+    todayBookings: number;
+    todayPax: number;
+    upcoming7Bookings: number;
+    upcoming7Pax: number;
+    periodBookings: number;
+    periodRevenue: number;
+    periodDirectCollected: number;
+    periodOnFolio: number;
+    periodProfit: number;
+    periodMarginPct: number;
+    periodCommission: number;
+    openDue: number;
+    openDueBookings: number;
+    overdueDue: number;
+    overdueBookings: number;
+  };
+  nextTours: Array<{ id: number; tourBookingNumber: string; tourNameAr: string; tourDate: string; customerName: string; pax: number; totalAmount: number }>;
+  rows: TourControlRow[];
+  suppliers: Array<{ id: number; name: string; openDue: number }>;
+}
+
+export async function getTourOverview(
+  db: Db,
+  propertyId: number,
+  filters: { from?: string; to?: string }
+): Promise<TourOverview> {
+  const today = formatDateISO();
+  const from = filters.from || `${today.slice(0, 8)}01`;
+  const to = filters.to || today;
+  const control = await getTourControl(db, propertyId, {});
+  const periodRows = control.rows.filter((r) => r.tourDate >= from && r.tourDate <= to);
+  const sum = (rows: TourControlRow[], f: (r: TourControlRow) => number) =>
+    roundMoney(rows.reduce((s, r) => s + f(r), 0));
+  const revenue = sum(periodRows, (r) => r.totalAmount);
+  const profit = roundMoney(revenue - sum(periodRows, (r) => r.totalCost));
+  const in7 = new Date(`${today}T00:00:00Z`);
+  in7.setUTCDate(in7.getUTCDate() + 7);
+  const in7Iso = in7.toISOString().slice(0, 10);
+  const todayRows = control.rows.filter((r) => r.tourDate === today);
+  const upcomingRows = control.rows.filter((r) => r.tourDate > today && r.tourDate <= in7Iso);
+  const openRows = control.rows.filter((r) => r.due > 0);
+  const overdueRows = openRows.filter((r) => r.tourDate < today);
+  const nextTours = control.rows
+    .filter((r) => r.tourDate >= today)
+    .sort((a, b) => (a.tourDate === b.tourDate ? a.id - b.id : a.tourDate < b.tourDate ? -1 : 1))
+    .slice(0, 5)
+    .map((r) => ({
+      id: r.id,
+      tourBookingNumber: r.tourBookingNumber,
+      tourNameAr: r.tourNameAr,
+      tourDate: r.tourDate,
+      customerName: r.customerName,
+      pax: r.adults + r.children,
+      totalAmount: r.totalAmount
+    }));
+  return {
+    today,
+    period: { from, to },
+    kpis: {
+      todayBookings: todayRows.length,
+      todayPax: todayRows.reduce((s, r) => s + r.adults + r.children, 0),
+      upcoming7Bookings: upcomingRows.length,
+      upcoming7Pax: upcomingRows.reduce((s, r) => s + r.adults + r.children, 0),
+      periodBookings: periodRows.length,
+      periodRevenue: revenue,
+      periodDirectCollected: sum(periodRows, (r) =>
+        r.collectedNote === 'DIRECT' || r.collectedNote === 'CREDIT_APPROVED' ? r.collected : 0
+      ),
+      periodOnFolio: sum(periodRows, (r) => (r.collectedNote === 'FOLIO' ? r.totalAmount : 0)),
+      periodProfit: profit,
+      periodMarginPct: revenue > 0 ? roundMoney((profit / revenue) * 100) : 0,
+      periodCommission: sum(periodRows, (r) => r.commissionAmount),
+      openDue: sum(openRows, (r) => r.due),
+      openDueBookings: openRows.length,
+      overdueDue: sum(overdueRows, (r) => r.due),
+      overdueBookings: overdueRows.length
+    },
+    nextTours,
+    rows: control.rows.slice(0, 300),
+    suppliers: control.suppliers
+  };
 }

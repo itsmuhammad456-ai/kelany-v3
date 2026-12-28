@@ -44,7 +44,7 @@ import { createPaymentRecord, resolvePaymentFx } from './financeRoutes.ts';
 import { assertMenuItemStockLinked, createFbOrder, creditBalance, deductFbStock, folioAmountInBookingCurrency, logFbOperation, repeatLastFbOrder } from '../services/fbOrderService.ts';
 import { createApprovalRequest } from '../services/approvalService.ts';
 import { createSpendTx, getGuestCreditBalance } from '../services/guestCreditService.ts';
-import { getTourControl, getTourProfitReport, listTourSettlements, recordSupplierSettlement } from '../services/tourControlService.ts';
+import { getTourControl, getTourOverview, getTourProfitReport, listTourSettlements, recordSupplierSettlement } from '../services/tourControlService.ts';
 import { canViewSalaries, createEmployee, stripSalaryFields } from '../services/hrService.ts';
 import { todayBoard } from '../services/attendanceService.ts';
 import { pointsLeaderboard } from '../services/payrollRunService.ts';
@@ -4805,15 +4805,144 @@ opsRouter.patch('/laundry/orders/:id/status', requireAuth, requirePermission('la
 });
 
 // ===== TOURS =====
+const canSeeTourProfit = (req: AuthedRequest) =>
+  req.user!.permissions.some((x: string) => ['tours.profit.view', 'tours.settle', 'accounting.view'].includes(x)) || isManagerRole(req.user!);
+
 opsRouter.get('/tours', requireAuth, requirePermission('tours.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
+  // Booking cards offer ACTIVE tours only; the manager's catalog
+  // (?all=1, tours.manage) also sees deactivated ones to reactivate.
+  const wantAll = String((req.query as Record<string, string>).all || '') === '1';
+  const canManage = req.user!.permissions.includes('tours.manage') || isManagerRole(req.user!);
   const tours = await db
     .prepare(
-      `SELECT t.*, s.name AS supplier_name FROM tours t LEFT JOIN suppliers s ON s.id = t.supplier_id WHERE t.property_id = ?`
+      `SELECT t.*, s.name AS supplier_name FROM tours t LEFT JOIN suppliers s ON s.id = t.supplier_id
+       WHERE t.property_id = ? ${wantAll && canManage ? '' : 'AND t.is_active = true'}
+       ORDER BY t.is_active DESC, t.name_ar`
     )
     .all(req.user!.propertyId) as Array<Record<string, unknown>>;
-  const canProfit = req.user!.permissions.some((x:string)=>['tours.profit.view','tours.settle','accounting.view'].includes(x)) || isManagerRole(req.user!);
+  const canProfit = canSeeTourProfit(req);
   res.json({ tours: canProfit ? tours : tours.map((t)=>{ const c={...t}; delete c.cost_per_person; delete c.commission_percent; return c; }) });
+});
+
+// ===== TOURS CATALOG (migration 094): manager adds/edits/deactivates.
+// Prices/cost/company freeze on each booking row, so a catalog edit
+// only ever affects FUTURE bookings. Deactivate, never delete: past
+// bookings keep pointing at their tour.
+function tourCatalogFields(body: Record<string, unknown>, partial: boolean) {
+  const out: Record<string, unknown> = {};
+  const money = (key: string, labelAr: string) => {
+    if (body[key] === undefined) return;
+    const n = parseStrictMoney(body[key], { allowZero: true });
+    if (n === null) throw new ReservationError('INVALID_AMOUNT', `${labelAr} يجب أن يكون رقمًا صفرًا أو أكبر وبالقرش بالضبط`, 400);
+    out[key] = n;
+  };
+  if (body.nameAr !== undefined || !partial) {
+    const nameAr = String(body.nameAr || '').trim();
+    if (!nameAr) throw new ReservationError('VALIDATION_ERROR', 'اسم الرحلة بالعربي مطلوب', 400);
+    out.name_ar = nameAr.slice(0, 120);
+  }
+  if (body.nameEn !== undefined) out.name_en = String(body.nameEn || '').trim().slice(0, 120);
+  if (body.guideName !== undefined) out.guide_name = String(body.guideName || '').trim().slice(0, 120);
+  if (body.transportInfo !== undefined) out.transport_info = String(body.transportInfo || '').trim().slice(0, 200);
+  if (body.supplierId !== undefined) {
+    out.supplier_id = body.supplierId === null || body.supplierId === '' ? null : Number(body.supplierId);
+    if (out.supplier_id !== null && (!Number.isInteger(out.supplier_id) || (out.supplier_id as number) <= 0)) {
+      throw new ReservationError('VALIDATION_ERROR', 'شركة التنفيذ غير صحيحة — اختر شركة من الكروت', 400);
+    }
+  }
+  if (body.capacity !== undefined) {
+    const cap = parseStrictInteger(body.capacity, { min: 1, max: 500 });
+    if (cap === null) throw new ReservationError('VALIDATION_ERROR', 'السعة يجب أن تكون عددًا صحيحًا من 1 إلى 500', 400);
+    out.capacity = cap;
+  }
+  money('adultPrice', 'سعر البالغ'); if (out.adultPrice !== undefined) { out.adult_price = out.adultPrice; delete out.adultPrice; }
+  money('childPrice', 'سعر الطفل'); if (out.childPrice !== undefined) { out.child_price = out.childPrice; delete out.childPrice; }
+  money('costPerPerson', 'تكلفة الفرد'); if (out.costPerPerson !== undefined) { out.cost_per_person = out.costPerPerson; delete out.costPerPerson; }
+  if (body.commissionPercent !== undefined) {
+    const pct = parseStrictDecimal(body.commissionPercent, { allowZero: true, max: 100 });
+    if (pct === null || pct < 0) throw new ReservationError('VALIDATION_ERROR', 'نسبة العمولة يجب أن تكون من 0 إلى 100', 400);
+    out.commission_percent = pct;
+  }
+  if (body.isActive !== undefined) out.is_active = body.isActive === true;
+  return out;
+}
+
+async function assertTourSupplier(db: Db, pid: number, supplierId: unknown) {
+  if (supplierId === null || supplierId === undefined) return;
+  const sup = await db.prepare('SELECT id FROM suppliers WHERE id = ? AND property_id = ?').get(Number(supplierId), pid);
+  if (!sup) throw new ReservationError('VALIDATION_ERROR', 'شركة التنفيذ غير موجودة — حدّث الصفحة واختر من جديد', 400);
+}
+
+opsRouter.post('/tours', requireAuth, requirePermission('tours.manage'), async (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  try {
+    const fields = tourCatalogFields(req.body || {}, false);
+    await assertTourSupplier(db, pid, fields.supplier_id);
+    const code = `TOUR-${Date.now().toString(36).toUpperCase()}`;
+    const ins = await db.prepare(
+      `INSERT INTO tours (property_id, code, name_ar, name_en, supplier_id, guide_name, transport_info, capacity, adult_price, child_price, cost_per_person, commission_percent, is_active)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(pid, code, fields.name_ar, fields.name_en || fields.name_ar, fields.supplier_id ?? null,
+      fields.guide_name || '', fields.transport_info || '', fields.capacity ?? 20,
+      fields.adult_price ?? 0, fields.child_price ?? 0, fields.cost_per_person ?? 0,
+      fields.commission_percent ?? 0, fields.is_active === false ? false : true);
+    const id = Number(ins.lastInsertRowid);
+    await writeArabicAuditLog(db, {
+      propertyId: pid, userId: req.user!.id, username: req.user!.username,
+      action: 'TOUR_CATALOG_CREATED', entityType: 'TOUR', entityId: id, entityLabel: code,
+      messageAr: `تمت إضافة رحلة «${fields.name_ar}» إلى الكتالوج بسعر بالغ ${fields.adult_price ?? 0}`,
+      after: { code, ...fields }
+    });
+    res.status(201).json({ ok: true, tourId: id, code });
+  } catch (err) {
+    if (err instanceof ReservationError) { res.status(err.statusCode || 400).json({ error: err.code, message: err.message }); return; }
+    throw err;
+  }
+});
+
+opsRouter.patch('/tours/:id', requireAuth, requirePermission('tours.manage'), async (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  try {
+    const tour = await db.prepare('SELECT * FROM tours WHERE id = ? AND property_id = ?').get(Number(req.params.id), pid) as Record<string, unknown> | undefined;
+    if (!tour) { res.status(404).json({ error: 'NOT_FOUND', message: 'الرحلة غير موجودة في الكتالوج' }); return; }
+    const fields = tourCatalogFields(req.body || {}, true);
+    if (Object.keys(fields).length === 0) { res.status(400).json({ error: 'NO_CHANGES', message: 'لا توجد تعديلات للحفظ' }); return; }
+    await assertTourSupplier(db, pid, fields.supplier_id);
+    const cols = Object.keys(fields);
+    await db.prepare(`UPDATE tours SET ${cols.map((c) => `${c} = ?`).join(', ')} WHERE id = ? AND property_id = ?`)
+      .run(...cols.map((c) => fields[c] as string | number | boolean | null), Number(tour.id), pid);
+    await writeArabicAuditLog(db, {
+      propertyId: pid, userId: req.user!.id, username: req.user!.username,
+      action: fields.is_active === false ? 'TOUR_CATALOG_DEACTIVATED' : 'TOUR_CATALOG_UPDATED',
+      entityType: 'TOUR', entityId: Number(tour.id), entityLabel: String(tour.code),
+      messageAr: fields.is_active === false
+        ? `تم إيقاف رحلة «${tour.name_ar}» من الكتالوج — الحجوزات السابقة بأسعارها المجمدة كما هي`
+        : `تم تعديل رحلة «${tour.name_ar}» في الكتالوج — يسري على الحجوزات الجديدة فقط`,
+      before: { name_ar: tour.name_ar, adult_price: tour.adult_price, child_price: tour.child_price, cost_per_person: tour.cost_per_person, supplier_id: tour.supplier_id, is_active: tour.is_active },
+      after: fields
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    if (err instanceof ReservationError) { res.status(err.statusCode || 400).json({ error: err.code, message: err.message }); return; }
+    throw err;
+  }
+});
+
+// Numbers-first overview: KPIs + booking rows in ONE call. Profit/due
+// figures are stripped server-side for viewers without profit rights.
+opsRouter.get('/tours/overview', requireAuth, requirePermission('tours.view'), async (req: AuthedRequest, res) => {
+  const q = req.query as Record<string, string | undefined>;
+  const overview = await getTourOverview(getDb(), req.user!.propertyId, { from: q.from || undefined, to: q.to || undefined });
+  if (canSeeTourProfit(req)) { res.json(overview); return; }
+  res.json({
+    ...overview,
+    kpis: { ...overview.kpis, periodProfit: null, periodMarginPct: null, periodCommission: null, openDue: null, openDueBookings: null, overdueDue: null, overdueBookings: null },
+    suppliers: overview.suppliers.map((x) => ({ id: x.id, name: x.name, openDue: null })),
+    rows: overview.rows.map((r) => ({ ...r, totalCost: null, commissionAmount: null, settled: null, due: null, settlementStatus: null }))
+  });
 });
 
 opsRouter.get('/tours/bookings', requireAuth, requirePermission('tours.view'), async (req: AuthedRequest, res) => {
@@ -4836,9 +4965,12 @@ opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'
     const pid = req.user!.propertyId;
     const { tourId, tourDate, bookingId, stayId, guestId, customerName, adults, children, billingMode, cashBoxId, containerId, participants } = req.body || {};
     const tour = await db.prepare('SELECT * FROM tours WHERE id = ? AND property_id = ?').get(Number(tourId), pid) as
-      | { id: number; name_ar: string; capacity: number; adult_price: number; child_price: number; cost_per_person: number; commission_percent: number }
+      | { id: number; name_ar: string; supplier_id: number | null; is_active: boolean | number; capacity: number; adult_price: number; child_price: number; cost_per_person: number; commission_percent: number }
       | undefined;
     if (!tour) throw new ReservationError('VALIDATION_ERROR', 'الرحلة غير موجودة — حدّث الصفحة وحاول تاني', 400);
+    if (!(tour.is_active === true || Number(tour.is_active) === 1)) {
+      throw new ReservationError('TOUR_INACTIVE', `رحلة «${tour.name_ar}» موقوفة في الكتالوج — اختر رحلة مفعّلة أو فعّلها من الكتالوج أولاً`, 409);
+    }
 
     const ad = parseStrictInteger(adults ?? 1, { min: 1, max: 200 });
     const ch = parseStrictInteger(children ?? 0, { min: 0, max: 200 });
@@ -4883,7 +5015,38 @@ opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'
     // front-desk container) and debit that container's account; the
     // container must be base-currency.
     let tourTarget: ResolvedCashTarget | null = null;
+    let tourFx: PosFx | null = null;
     if (billingMode === 'DIRECT_PAYMENT') {
+      // Enabled-currency collection (migration 094, same rules as
+      // buffet/laundry 092): the guest may hand over dollars for a
+      // base-priced tour. Rate frozen with source + time, collection
+      // capped at the total, change information only, and a tender
+      // below the total refuses — direct is paid in full at the till;
+      // paying later lives on the folio (ROOM_CHARGE).
+      const base = await getBaseCurrency(db, pid);
+      const payCurrency = String(req.body?.paymentCurrency || req.body?.currency || base).trim().toUpperCase();
+      if (payCurrency !== base.toUpperCase() && req.body?.tenderedAmount === undefined && req.body?.originalAmount === undefined) {
+        throw new ReservationError('VALIDATION_ERROR', `اكتب المبلغ المستلم بعملة ${payCurrency} أولاً — إجمالي الرحلة ${totalAmount} ${base}`, 400);
+      }
+      const resolvedFx = await resolvePosPaymentFx(db, pid, req.user!, {
+        currency: payCurrency,
+        tenderedAmount: req.body?.tenderedAmount,
+        originalAmount: req.body?.originalAmount,
+        amount: payCurrency === base.toUpperCase() ? (req.body?.amount ?? totalAmount) : undefined,
+        exchangeRate: req.body?.exchangeRate,
+        staleRateConfirmed: req.body?.staleRateConfirmed === true
+      });
+      tourFx = settlePosFx(resolvedFx, base, resolvedFx.tenderedAmount, totalAmount);
+      if (tourFx.tenderedBaseAmount < totalAmount - 0.005) {
+        const needed = tourFx.currency === base
+          ? `${totalAmount} ${base}`
+          : `${Math.ceil((totalAmount / tourFx.exchangeRate) * 100) / 100} ${tourFx.currency} تقريبًا بسعر ${tourFx.exchangeRate}`;
+        throw new ReservationError(
+          'INSUFFICIENT_TENDER',
+          `المبلغ المستلم ${tourFx.tenderedAmount} ${tourFx.currency} (= ${tourFx.tenderedBaseAmount} ${base}) لا يغطي إجمالي الرحلة ${totalAmount} ${base} — المطلوب ${needed}، أو سجّل الرحلة على فاتورة النزيل للدفع لاحقًا`,
+          409
+        );
+      }
       // Tours flow (migration 023): direct cash lands in the TOURS
       // box's portion of the picked container — never the front-desk
       // drawer the old CASH_FRONT_DESK default resolved.
@@ -4891,8 +5054,7 @@ opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'
       tourTarget = await resolveCashTarget(db, pid, { containerId, cashBoxId: toursBoxId ?? cashBoxId });
       if (!tourTarget) throw new ReservationError('VALIDATION_ERROR', 'اختر الحاوية أولاً لتحصيل الرحلة نقدًا', 400);
       await assertDeptContainer(db, pid, tourTarget.container, toursBoxId, 'الرحلات');
-      if (tourTarget.container) await assertContainerCurrency(db, pid, tourTarget.container, await getBaseCurrency(db, pid));
-      else await assertCashBoxBaseCurrency(db, pid, tourTarget.box);
+      assertPosContainerCurrency(tourTarget, tourFx);
     }
     const tourBox = tourTarget?.box;
     const tourContainer = tourTarget?.container ?? null;
@@ -4902,7 +5064,7 @@ opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'
       entryDate: formatDateISO(),
       sourceModule: 'TOURS',
       referenceNumber: num,
-      description: `حجز رحلة ${tour.name_ar} (${num})`,
+      description: tourFx && tourFx.currency !== tourFx.baseCurrency ? `حجز رحلة ${tour.name_ar} (${num}) — دُفع ${posFxLabelAr(tourFx)}` : `حجز رحلة ${tour.name_ar} (${num})`,
       createdBy: req.user!.id,
       lines: [
         { accountId: debitAcc, debit: totalAmount, credit: 0, partyType: guestId ? 'GUEST' : '', partyId: guestId ? Number(guestId) : null },
@@ -4914,8 +5076,10 @@ opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'
       .prepare(
         `INSERT INTO tour_bookings (
           property_id, tour_booking_number, tour_id, tour_date, booking_id, stay_id, guest_id, customer_name,
-          adults, children, total_amount, total_cost, commission_amount, billing_mode, participants_json, journal_entry_id, created_by
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          adults, children, total_amount, total_cost, commission_amount, billing_mode, participants_json, journal_entry_id, created_by,
+          supplier_id, pay_currency, pay_original_amount, pay_exchange_rate, pay_exchange_rate_source,
+          pay_exchange_rate_at, pay_exchange_rate_stale, pay_manual_rate_override
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         pid,
@@ -4934,7 +5098,11 @@ opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'
         billingMode || 'ROOM_CHARGE',
         JSON.stringify(participants || []),
         je.id,
-        req.user!.id
+        req.user!.id,
+        tour.supplier_id ?? null,
+        ...(tourFx
+          ? (() => { const c = posFxColumns(tourFx); return [c.pay_currency, c.pay_original_amount, c.pay_exchange_rate, c.pay_exchange_rate_source, c.pay_exchange_rate_at, c.pay_exchange_rate_stale, c.pay_manual_rate_override]; })()
+          : [null, null, null, '', null, false, false])
       );
 
     const tid = Number(ins.lastInsertRowid);
@@ -4950,20 +5118,22 @@ opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'
          VALUES (?, ?, ?, ?, 'TOUR', 'TOURS', ?, ?, 1, ?, 0, ?, ?, ?, ?)`
       ).run(pid, Number(bookingId), stayId ? Number(stayId) : null, guestId ? Number(guestId) : null, String(tid), `رحلة ${tour.name_ar} (${num})`, folioTotal, folioTotal, formatDateISO(), je.id, req.user!.id);
     } else if (billingMode === 'DIRECT_PAYMENT' && tourBox) {
-      if (tourContainer) {
-        await applyContainerDelta(db, pid, tourContainer, totalAmount, {
+      if (tourContainer && tourFx) {
+        await applyContainerDelta(db, pid, tourContainer, tourFx.originalAmount, {
           txType: 'DEPOSIT', boxTxType: 'RECEIPT',
-          description: `تحصيل رحلة ${num}`,
+          description: tourFx.currency !== tourFx.baseCurrency ? `تحصيل رحلة ${num} — ${posFxLabelAr(tourFx)}` : `تحصيل رحلة ${num}`,
           journalEntryId: je.id, boxId: tourBox.id, userId: req.user!.id,
-          referenceType: 'TOUR', referenceId: String(tid)
+          referenceType: 'TOUR', referenceId: String(tid),
+          fxRate: tourFx.currency !== tourFx.baseCurrency ? tourFx.exchangeRate : null,
+          fxSource: tourFx.exchangeRateSource, amountConverted: totalAmount
         });
       } else {
-        const newBal = roundMoney(tourBox.current_balance + totalAmount);
+        const newBal = roundMoney(tourBox.current_balance + (tourFx ? tourFx.originalAmount : totalAmount));
         await db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBal, tourBox.id);
         await db.prepare(
           `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, journal_entry_id, created_by)
            VALUES (?, ?, 'RECEIPT', ?, ?, ?, 'TOUR', ?, ?, ?, ?)`
-        ).run(pid, tourBox.id, totalAmount, totalAmount, newBal, String(tid), `تحصيل رحلة ${num}`, je.id, req.user!.id);
+        ).run(pid, tourBox.id, tourFx ? tourFx.originalAmount : totalAmount, tourFx ? tourFx.originalAmount : totalAmount, newBal, String(tid), `تحصيل رحلة ${num}`, je.id, req.user!.id);
       }
     }
 
@@ -5015,7 +5185,7 @@ opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'
     }
 
     const canProfit = req.user!.permissions.some((x:string)=>['tours.profit.view','tours.settle','accounting.view'].includes(x)) || isManagerRole(req.user!);
-    return { statusCode: 201, body: { tourBookingId: tid, tourBookingNumber: num, totalAmount, ...(canProfit ? { commissionAmount } : {}), ...(tourCreditSpend ? { guestCredit: true, ...tourCreditSpend, pendingApproval: true } : {}) } };
+    return { statusCode: 201, body: { tourBookingId: tid, tourBookingNumber: num, totalAmount, ...(tourFx ? { payment: payFxResponse(tourFx) } : {}), ...(canProfit ? { commissionAmount, totalCost } : {}), ...(tourCreditSpend ? { guestCredit: true, ...tourCreditSpend, pendingApproval: true } : {}) } };
   });
 });
 
