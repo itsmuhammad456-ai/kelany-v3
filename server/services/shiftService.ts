@@ -326,10 +326,18 @@ export async function openShift(
   // Night-audit lock: no new shift inside a closed business day.
   await assertBusinessDayOpen(db, propertyId);
   const open = await db
-    .prepare(`SELECT id FROM fd_shifts WHERE property_id = ? AND status = 'OPEN' LIMIT 1`)
-    .get(propertyId) as { id: number } | undefined;
+    .prepare(
+      `SELECT s.id, s.opened_at, u.full_name AS opened_by_name
+       FROM fd_shifts s LEFT JOIN users u ON u.id = s.opened_by
+       WHERE s.property_id = ? AND s.status = 'OPEN' LIMIT 1`
+    )
+    .get(propertyId) as { id: number; opened_at: string; opened_by_name: string | null } | undefined;
   if (open) {
-    throw new AccountingError('SHIFT_ALREADY_OPEN', 'توجد وردية مفتوحة بالفعل — أغلقها أولاً قبل فتح وردية جديدة', 409);
+    throw new AccountingError(
+      'SHIFT_ALREADY_OPEN',
+      `في وردية مفتوحة بالفعل باسم ${open.opened_by_name || 'زميلك'} من ${String(open.opened_at).slice(11, 16)} — مينفعش ورديتين مفتوحين في نفس الوقت. لازم تتقفل وتتسلم الأول قبل فتح وردية جديدة.`,
+      409
+    );
   }
   const fdBoxId = await fdBoxIdOrThrow(db, propertyId);
   const openingSystem = await fdBaseCashPortionTotal(db, propertyId, fdBoxId);
@@ -347,12 +355,35 @@ export async function openShift(
     expenseId: Number(wmRow.expense_id || 0),
     containerTxId: Number(wmRow.container_tx_id || 0)
   };
-  const res = await db
-    .prepare(
-      `INSERT INTO fd_shifts (property_id, shift_number, shift_name, shift_date, cash_box_id, status, opened_by, opened_at, opening_cash_counted, opening_cash_system, method_breakdown_json)
-       VALUES (?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?)`
-    )
-    .run(propertyId, shiftNumber, shiftName, formatDateISO(), fdBoxId, user.id, nowSql(), counted, openingSystem, JSON.stringify({ buckets: [], openingWatermarks }));
+  let res;
+  try {
+    res = await db
+      .prepare(
+        `INSERT INTO fd_shifts (property_id, shift_number, shift_name, shift_date, cash_box_id, status, opened_by, opened_at, opening_cash_counted, opening_cash_system, method_breakdown_json)
+         VALUES (?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?)`
+      )
+      .run(propertyId, shiftNumber, shiftName, formatDateISO(), fdBoxId, user.id, nowSql(), counted, openingSystem, JSON.stringify({ buckets: [], openingWatermarks }));
+  } catch (e) {
+    // Concurrency backstop (migration 091 partial unique index):
+    // two simultaneous opens — exactly one lands, the other gets
+    // the same clear Arabic refusal naming the winner.
+    const msg = String((e as Error)?.message || '');
+    if (/unique|duplicate/i.test(msg)) {
+      const winner = await db
+        .prepare(
+          `SELECT s.opened_at, u.full_name AS opened_by_name
+           FROM fd_shifts s LEFT JOIN users u ON u.id = s.opened_by
+           WHERE s.property_id = ? AND s.status = 'OPEN' LIMIT 1`
+        )
+        .get(propertyId) as { opened_at: string; opened_by_name: string | null } | undefined;
+      throw new AccountingError(
+        'SHIFT_ALREADY_OPEN',
+        `في وردية مفتوحة بالفعل${winner ? ` باسم ${winner.opened_by_name || 'زميلك'} من ${String(winner.opened_at).slice(11, 16)}` : ''} — مينفعش ورديتين مفتوحين في نفس الوقت. لازم تتقفل وتتسلم الأول قبل فتح وردية جديدة.`,
+        409
+      );
+    }
+    throw e;
+  }
   const shift = await getShiftOrThrow(db, propertyId, Number(res.lastInsertRowid));
   await writeArabicAuditLog(db, {
     propertyId,

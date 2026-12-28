@@ -67,9 +67,11 @@ function makeApi(baseUrl: string) {
 type Api = ReturnType<typeof makeApi>;
 const ARABIC = /[\u0600-\u06FF]/;
 
-async function loginAs(api: Api, username: string): Promise<string> {
+async function loginAs(api: Api, username: string, withShift = true): Promise<string> {
   const res = await api('/api/auth/login', { method: 'POST', body: { username, password: 'Kelany@2026' } });
   assert.equal(res.status, 200, `login ${username}: ${JSON.stringify(res.json)}`);
+  // Shift gate (2026-12-28): receptionist writes need his open shift.
+  if (username === 'reception' && withShift) await api('/api/shifts/open', { method: 'POST', token: String(res.json.token), body: { shiftName: 'MORNING', openingCashCounted: 0 } });
   return String(res.json.token);
 }
 const today = () => new Date().toISOString().slice(0, 10);
@@ -366,7 +368,7 @@ test('I6. Shift open / custody / full handover / close: keyed replay, keyless cu
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
-    const rec = await loginAs(api, 'reception');
+    const rec = await loginAs(api, 'reception', false); // I6 opens itself
     const openBody = { shiftName: 'MORNING', openingCashCounted: 0 };
     const o1 = await api('/api/shifts/open', { method: 'POST', token: rec, headers: { 'Idempotency-Key': 'qa26-i6-open' }, body: openBody });
     assert.equal(o1.status, 201, JSON.stringify(o1.json));
@@ -620,6 +622,8 @@ test('I10. Triple resend storm (concurrent + sequential, mixed users) and cross-
     // clone reception into a second test property and open its
     // shift with the same key/body property 1 used.
     const openBody = { shiftName: 'MORNING', openingCashCounted: 0 };
+    const cur = await api('/api/shifts/current', { token: rec }); // auto-opened at login (shift gate)
+    await api(`/api/shifts/${cur.json.shift.id}/close`, { method: 'POST', token: rec, body: { countedCash: 0 } });
     const o1 = await api('/api/shifts/open', { method: 'POST', token: rec, headers: { 'Idempotency-Key': 'qa26-i10-open' }, body: openBody });
     assert.equal(o1.status, 201, JSON.stringify(o1.json));
     const prop = db().prepare(

@@ -43,6 +43,8 @@ async function boot() {
   const login = async (u: string, pw = 'Kelany@2026') => {
     const r = await api('/api/auth/login', { method: 'POST', body: { username: u, password: pw } });
     assert.equal(r.status, 200, `${u}: ${r.text}`);
+    // Shift gate (2026-12-28): receptionist writes need his open shift.
+    if (u === 'reception') await api('/api/shifts/open', { method: 'POST', token: String((r.json as { token: string }).token), body: { shiftName: 'MORNING', openingCashCounted: 0 } });
     return String(r.json.token);
   };
   const close = async () => {

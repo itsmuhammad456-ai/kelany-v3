@@ -54,6 +54,8 @@ async function call(baseUrl: string, token: string | null, method: string, p: st
 async function login(baseUrl: string, username: string): Promise<string> {
   const r = await call(baseUrl, null, 'POST', '/api/auth/login', { username, password: 'Kelany@2026' });
   assert.equal(r.status, 200, `login ${username}: ${JSON.stringify(r.json)}`);
+  // Shift gate (2026-12-28): receptionist writes need his open shift.
+  if (username === 'reception') await call(baseUrl, String(r.json.token), 'POST', '/api/shifts/open', { shiftName: 'MORNING', openingCashCounted: 0 });
   return r.json.token;
 }
 function findBackupFile(uploadDir: string, fileName: string): string {

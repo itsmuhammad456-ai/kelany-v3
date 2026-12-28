@@ -52,9 +52,12 @@ type Api = ReturnType<typeof makeApi>;
 type Res = { status: number; json: Record<string, any> };
 const ARABIC = /[\u0600-\u06FF]/;
 
-async function loginAs(api: Api, username: string): Promise<string> {
+async function loginAs(api: Api, username: string, withShift = true): Promise<string> {
   const res = await api('/api/auth/login', { method: 'POST', body: { username, password: 'Kelany@2026' } });
   assert.equal(res.status, 200, `login ${username}: ${JSON.stringify(res.json)}`);
+  // Shift gate (2026-12-28): receptionist writes need his open
+  // shift; withShift=false for tests that open/race shifts themselves.
+  if (username === 'reception' && withShift) await api('/api/shifts/open', { method: 'POST', token: String(res.json.token), body: { shiftName: 'MORNING', openingCashCounted: 0 } });
   return String(res.json.token);
 }
 const today = () => new Date().toISOString().slice(0, 10);
@@ -414,10 +417,10 @@ test('C6. Shift handover storm + payments, and night close storm + payments', as
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
-    const rec = await loginAs(api, 'reception');
+    const rec = await loginAs(api, 'reception', false);
     const mgr = await loginAs(api, 'manager');
     const { containerId, fdBoxId } = await cashIds(api, mgr);
-    const { bookingId } = await checkedIn(api, rec);
+    const { bookingId } = await checkedIn(api, mgr) /* reception opens his shift below */;
     const fdBefore = portion('CNT-CB-FB', 'CB-FD');
 
     const open = await api('/api/shifts/open', { method: 'POST', token: rec, body: { shiftName: 'MORNING', openingCashCounted: fdBefore } });
@@ -496,7 +499,7 @@ test('C6. Shift handover storm + payments, and night close storm + payments', as
         'no payment slipped in after the close snapshot');
     }
     const afterClose = await api('/api/payments', {
-      method: 'POST', token: rec, headers: { 'Idempotency-Key': 'qa25-c6-after-close' },
+      method: 'POST', token: mgr, headers: { 'Idempotency-Key': 'qa25-c6-after-close' },
       body: { bookingId, guestId: 1, containerId, cashBoxId: fdBoxId, paymentMethod: 'CASH', amount: 10, notes: 'QA25 after close' }
     });
     assert.equal(afterClose.status, 409, `payment into a closed day must refuse: ${JSON.stringify(afterClose.json)}`);

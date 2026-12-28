@@ -5,6 +5,7 @@ import {
 } from 'lucide-react';
 import type { Lang } from '../types';
 import { apiFetch, ApiError } from '../lib/api';
+import { GuestCallPanel } from '../components/GuestCallPanel';
 import {
   isOpenStatus, statusLabel, statusTone, portalServiceIcon, portalServiceColor,
   formatPortalMoney,
@@ -278,10 +279,12 @@ export const GuestPortalPage: React.FC<{
   };
 
   const cartItems = useMemo(
-    () => (data?.menu || []).filter((m) => (cart[m.id] || 0) > 0),
+    () => (data?.menu || []).filter((m) => m.available !== false && (cart[m.id] || 0) > 0),
     [data, cart]
   );
-  const cartTotal = cartItems.reduce((sum, m) => sum + m.price * (cart[m.id] || 0), 0);
+  const cartQty = (id: number, maxQty?: number | null) =>
+    Math.min(cart[id] || 0, Math.min(20, maxQty == null ? 20 : maxQty));
+  const cartTotal = cartItems.reduce((sum, m) => sum + m.price * cartQty(m.id, m.availableQty), 0);
 
   const hotel = ar ? data?.hotelNameAr || data?.hotelNameEn : data?.hotelNameEn || data?.hotelNameAr;
   const guide = data?.guide;
@@ -542,6 +545,9 @@ export const GuestPortalPage: React.FC<{
                 </div>
               )}
 
+              {/* ===== Voice call to reception (WebRTC, no number) ===== */}
+              <GuestCallPanel token={token} ar={ar} />
+
               {/* ===== Room service (housekeeping + maintenance) ===== */}
               {roomServices.length > 0 && (
                 <Section title={ar ? 'خدمة الغرفة' : 'Room Service'} icon={<ConciergeBell className="w-5 h-5 text-amber-600" />}>
@@ -582,12 +588,19 @@ export const GuestPortalPage: React.FC<{
                         </div>
                         <div className="space-y-2">
                           {data.menu.map((item) => {
-                            const qty = cart[item.id] || 0;
+                            const soldOut = item.available === false;
+                            const maxQty = Math.min(20, item.availableQty == null ? 20 : item.availableQty);
+                            const qty = soldOut ? 0 : Math.min(cart[item.id] || 0, maxQty);
                             return (
-                              <div key={item.id} className="flex items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-3">
+                              <div key={item.id} className={`flex items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-3 ${soldOut ? 'opacity-60' : ''}`}>
                                 <div className="flex-1 min-w-0">
                                   <div className="font-extrabold text-sm truncate">{ar ? item.nameAr || item.nameEn : item.nameEn || item.nameAr}</div>
                                   {item.category ? <div className="text-xs text-slate-500">{item.category}</div> : null}
+                                  {soldOut ? (
+                                    <div className="text-xs font-extrabold text-rose-600">{ar ? 'نفد — مش متاح دلوقتي' : 'Sold out — not available now'}</div>
+                                  ) : item.availableQty != null && item.availableQty <= 5 ? (
+                                    <div className="text-xs font-bold text-amber-600">{ar ? `باقي ${item.availableQty} بس` : `Only ${item.availableQty} left`}</div>
+                                  ) : null}
                                 </div>
                                 <div className="font-extrabold text-sm whitespace-nowrap">{formatPortalMoney(item.price, currency, ar)}</div>
                                 <div className="flex items-center gap-1">
@@ -600,9 +613,9 @@ export const GuestPortalPage: React.FC<{
                                   </button>
                                   <span className="w-7 text-center font-black">{qty}</span>
                                   <button
-                                    type="button" aria-label={ar ? 'زود' : 'More'}
-                                    onClick={() => setCart((c) => ({ ...c, [item.id]: Math.min(20, qty + 1) }))}
-                                    className="w-9 h-9 rounded-lg bg-amber-500 text-slate-950 flex items-center justify-center font-black"
+                                    type="button" aria-label={ar ? 'زود' : 'More'} disabled={soldOut || qty >= maxQty}
+                                    onClick={() => setCart((c) => ({ ...c, [item.id]: Math.min(maxQty, qty + 1) }))}
+                                    className="w-9 h-9 rounded-lg bg-amber-500 text-slate-950 flex items-center justify-center font-black disabled:opacity-30"
                                   >
                                     <Plus className="w-4 h-4" />
                                   </button>
@@ -622,7 +635,7 @@ export const GuestPortalPage: React.FC<{
                             const ok = await send(svcKey(buffetService), {
                               serviceId: buffetService.id,
                               type: buffetService.code,
-                              items: cartItems.map((m) => ({ menuItemId: m.id, quantity: cart[m.id] }))
+                              items: cartItems.map((m) => ({ menuItemId: m.id, quantity: cartQty(m.id, m.availableQty) }))
                             }, receivedText(buffetService));
                             if (ok) setCart({});
                           }}

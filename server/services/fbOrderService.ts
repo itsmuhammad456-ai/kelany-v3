@@ -360,6 +360,17 @@ export async function createFbOrder(
         }
       | undefined;
     if (!mi) throw new Error('صنف القائمة غير موجود — حدّث القائمة واختر صنفًا تاني.');
+    // A deactivated menu item must not sell through ANY path (till,
+    // repeat-last, guest portal) — is_active is the manager's off
+    // switch and the portal menu already hides it; the order core is
+    // the last line of defence.
+    if (!(mi as { is_active?: boolean | number }).is_active) {
+      throw new ReservationError(
+        'MENU_ITEM_INACTIVE',
+        `الصنف «${mi.name_ar}» موقوف في قائمة البوفيه — لا يمكن بيعه قبل أن يفعّله المدير`,
+        409
+      );
+    }
     // QA 2026-12-26: quantity multiplies money and stock — a
     // negative/NaN/[2]/'0x2' quantity must never become an order.
     const qty = parseStrictDecimal(line.quantity ?? 1, { max: 100_000 });

@@ -37,6 +37,10 @@ export interface PortalMenuItem {
   nameEn: string;
   price: number;
   category: string;
+  /** Live from the real buffet menu stock: false = sold out («نفد»). */
+  available?: boolean;
+  /** How many can still be ordered; null = unlimited (non-stock). */
+  availableQty?: number | null;
 }
 
 export interface PortalMyRequest {

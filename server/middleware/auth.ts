@@ -183,6 +183,63 @@ export async function requireAuth(req: AuthedRequest, res: Response, next: NextF
       return;
     }
   }
+  // Muhammad, 2026-12-28: «موظف الاستقبال يبقى قراءة فقط لزم يكون
+  // وردية مفتوحه» — a receptionist without an OPEN shift in his own
+  // name is read-only server-side across EVERY write feature his
+  // permissions allow (booking, buffet order, payment, expense,
+  // check-in/out, guest requests, notes/tasks…): he cannot work the
+  // desk until he opens/receives his shift. Reading, searching and
+  // navigation stay open. Exempt: HOTEL_MANAGER / SYSTEM_ADMIN (no
+  // shift, per Muhammad), FRONT_DESK_MANAGER (supervision — receives
+  // envelopes and closes colleagues' shifts), and every other role
+  // (housekeeping/maintenance/buffet/accountant keep their own work;
+  // the gate is on the receptionist role only). Allowed while gated:
+  // opening/closing/receiving/handing over a shift, self-service
+  // (logout, own notifications/push), and pure calculations/previews
+  // that store nothing.
+  if (user.roleCode === 'RECEPTIONIST' && !['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+    const path = String(req.originalUrl || req.url || '').split('?')[0].replace(/\/+$/, '');
+    const allowed =
+      path === '/api/auth/logout' ||
+      path === '/api/notifications/read' ||
+      /^\/api\/notifications\/\d+\/unread$/.test(path) ||
+      path === '/api/notifications/digests' ||
+      path === '/api/notifications/push/subscribe' ||
+      /^\/api\/notifications\/push\/devices\/\d+(\/test)?$/.test(path) ||
+      path === '/api/assistant/ask' ||
+      path === '/api/reservations/calculate' ||
+      /^\/api\/reservations\/bookings\/\d+\/preview$/.test(path) ||
+      path === '/api/cash/containers/transfer/preview' ||
+      path === '/api/ocr/check-frame' ||
+      path === '/api/shifts/open' ||
+      path === '/api/shifts/close-old' ||
+      /^\/api\/shifts\/\d+\/(close|receive|handovers|full-handover)$/.test(path) ||
+      // Accepting custody / recording the handover is part of
+      // receiving the shift itself — the incoming receptionist
+      // cannot have his own open shift yet (one open at a time).
+      /^\/api\/shifts\/handovers\/\d+\/accept$/.test(path) ||
+      path === '/api/frontdesk/handovers';
+    if (!allowed) {
+      const open = await db
+        .prepare(
+          `SELECT s.id, s.opened_by, s.opened_at, u.full_name AS opened_by_name
+           FROM fd_shifts s LEFT JOIN users u ON u.id = s.opened_by
+           WHERE s.property_id = ? AND s.status = 'OPEN' ORDER BY s.opened_at DESC LIMIT 1`
+        )
+        .get(user.propertyId) as
+        | { id: number; opened_by: number; opened_at: string; opened_by_name: string | null }
+        | undefined;
+      if (!open || Number(open.opened_by) !== Number(user.id)) {
+        res.status(403).json({
+          error: 'SHIFT_REQUIRED',
+          message: open
+            ? `أنت في وضع القراءة فقط — الوردية المفتوحة دلوقتي باسم ${open.opened_by_name || 'زميلك'} من ${String(open.opened_at).slice(11, 16)}. لازم تستلم/تفتح ورديتك الأول من صفحة الورديات عشان تقدر تعمل حجز أو طلب بوفيه أو أي عملية.`
+            : 'أنت في وضع القراءة فقط — مفيش وردية مفتوحة باسمك. افتح ورديتك الأول من صفحة الورديات (عدّ الدرج واستلم) عشان تقدر تعمل حجز أو طلب بوفيه أو أي عملية.'
+        });
+        return;
+      }
+    }
+  }
   next();
 }
 

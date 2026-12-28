@@ -193,6 +193,33 @@ const Collapsible: React.FC<{ title: string; summary?: string; children: React.R
   );
 };
 
+/** Tappable choice cards — no dropdowns anywhere in the wizard. */
+const ChoiceCards: React.FC<{
+  options: Array<{ value: string; label: string }>;
+  value: string;
+  onPick: (value: string) => void;
+  disabled?: boolean;
+}> = ({ options, value, onPick, disabled }) => (
+  <div className="flex flex-wrap gap-1.5" role="group">
+    {options.map(o => (
+      <button
+        key={o.value}
+        type="button"
+        aria-pressed={value === o.value}
+        disabled={disabled}
+        onClick={() => onPick(o.value)}
+        className={`px-3 py-2 rounded-xl border text-xs font-bold cursor-pointer transition-colors disabled:opacity-50 ${
+          value === o.value
+            ? 'bg-blue-600 text-white border-blue-600'
+            : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-blue-300'
+        }`}
+      >
+        {o.label}
+      </button>
+    ))}
+  </div>
+);
+
 export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
   open, lang, baseCurrency, ratePlans, bookingSources, corporateAccounts, groups, initialGroupId, initialCheckInDate, initialCheckOutDate, initialRoomId, initialGuestId, user, onClose, onCreated
 }) => {
@@ -853,7 +880,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
         ? prev
         : [{ id: snap.id, guest_code: '', full_name: snap.name, full_name_ar: snap.name, phone: snap.phone, id_number: '' }, ...prev]));
     }
-    setStep(d.stays.length > 0 ? d.step : 1);
+    setStep(d.stays.length > 0 ? Math.min(2, d.step) : 1);
     setError('');
     // Re-verify the draft rooms against live availability for the
     // draft dates (taken rooms drop out with a notice).
@@ -1152,7 +1179,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
     if (selectedGuest?.is_blacklisted && armedBlacklistGuestId !== selectedGuest.id) {
       setArmedBlacklistGuestId(selectedGuest.id);
       setStep(2);
-      setError(ar ? '⚠ هذا الضيف في القائمة السوداء — راجع السبب، واضغط «التالي» مرة أخرى للمتابعة رغم التحذير.' : '⚠ This guest is blacklisted — check the reason, then press Next again to continue.');
+      setError(ar ? '⚠ هذا الضيف في القائمة السوداء — راجع السبب، واضغط «تأكيد وحفظ الحجز» مرة أخرى للمتابعة رغم التحذير.' : '⚠ This guest is blacklisted — check the reason, then press Confirm again to continue.');
       return;
     }
     if (stays.length === 0) { setError(ar ? 'اختر غرفة واحدة على الأقل' : 'Select at least one room'); return; }
@@ -1282,13 +1309,13 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
     }
   };
 
-  // D-3 — 3 steps: Dates & Rooms, Guest & Pricing, Review & Confirm.
-  // (Was 7: Dates / Available / Rooms config / Guests / Pricing /
-  // Review / Confirm — the same fields, grouped, with the price
-  // summary pinned above the body on every step.)
+  // 2 steps (Muhammad, 2026-12-28: «نموذج الحجز بقى زحمة»):
+  // Dates & Rooms, then Guest & Pricing with the review folded into
+  // a «تفاصيل المراجعة» section and confirm in the same footer —
+  // one whole screen and one click less, nothing removed.
   const stepsList = ar
-    ? ['التواريخ والغرف', 'النزيل والأسعار', 'المراجعة والتأكيد']
-    : ['Dates & Rooms', 'Guest & Pricing', 'Review & Confirm'];
+    ? ['التواريخ والغرف', 'النزيل والأسعار والتأكيد']
+    : ['Dates & Rooms', 'Guest, Pricing & Confirm'];
 
   if (!open) return null;
 
@@ -1304,7 +1331,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
           <button onClick={requestClose} aria-label={ar ? 'إغلاق' : 'Close'} className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"><X className="w-5 h-5" /></button>
         </div>
 
-        {/* 3-Step Stepper */}
+        {/* 2-Step Stepper */}
         {!createdBooking && (<div className="px-5 py-2 bg-slate-50 dark:bg-slate-800/50 border-b border-slate-200 dark:border-slate-800 flex items-center gap-1.5 overflow-x-auto">
           {stepsList.map((label, idx) => {
             const num = idx + 1;
@@ -1349,7 +1376,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
             picked, so the receptionist always sees the money. Hidden on
             step 2: the body already shows the same remaining/total there,
             and the bar costs 37px the no-scroll step-2 layout needs. */}
-        {!createdBooking && stays.length > 0 && !datesStale && step !== 2 && (
+        {!createdBooking && stays.length > 0 && !datesStale && step === 1 && (
           <div className="px-5 py-2 bg-blue-50/80 dark:bg-blue-900/20 border-b border-blue-100 dark:border-blue-900/40 flex flex-wrap items-center gap-x-4 gap-y-0.5 text-xs">
             <span className="font-bold text-slate-700 dark:text-slate-200">
               {stays.length} {ar ? 'غرفة' : 'room(s)'} • {nights} {ar ? 'ليلة' : 'night(s)'}
@@ -1439,7 +1466,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                 <span className="text-[11px] text-slate-500">{nights > 0 ? (ar ? `${nights} ليلة • المغادرة ${checkOut}` : `${nights} night(s) • out ${checkOut}`) : ''}</span>
               </div>
               <p className="text-[11px] text-slate-500">
-                {ar ? 'سيعرض النظام الغرف المتاحة فعلياً فقط لهذه الفترة، مرتبة حسب عدد النزلاء: المناسبة بالضبط أولاً ثم الأكبر — اختر غرفة أو أكثر، ثم خصّص كل غرفة بالأسفل.' : 'Only actually available rooms will be shown for this range, ranked by guest count: exact fit first, then larger — pick one or more rooms, then configure each one below.'}
+                {ar ? 'الغرف المتاحة فعليًا بس، المناسبة لعدد النزلاء الأول — اختر غرفة أو أكتر.' : 'Actually available rooms only, best fit first — pick one or more.'}
               </p>
               {datesStale && (
                 <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 text-xs font-semibold">
@@ -1460,8 +1487,8 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                   </div>
                   <p className="text-[11px] text-slate-500">
                     {ar
-                      ? 'كل غرفة في السويت لها سعرها وتُحجز منفردة إذا كانت فاضية، والسويت الكامل له سعره الخاص ولا يُحجز إلا إذا كانت كل غرفه فاضية في نفس التواريخ. لو غرفة واحدة محجوزة، باقي الغرف تتحجز منفردة لكن السويت الكامل يتقفل.'
-                      : 'Each room in a suite has its own price and is bookable individually when free; the whole suite has its own price and is bookable only when every room is free for the dates. If one room is booked, the others stay bookable individually but the whole suite closes.'}
+                      ? 'السويت الكامل بسعره الخاص وبيتقفل لو غرفة منه محجوزة — باقي الغرف تتحجز منفردة عادي.'
+                      : 'Whole suite at its own price; it closes if one room is booked — the rest stay bookable individually.'}
                   </p>
                   {availSuites.map(suite => {
                     const roomsSum = suite.children.reduce((a, c) => a + (c.effective_rate || 0), 0);
@@ -1669,13 +1696,13 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                     <div className="mt-0.5">{ar ? 'السبب: ' : 'Reason: '}{selectedGuest.blacklist_reason || (ar ? 'بدون سبب مسجل — راجع المدير' : 'No reason on file — check with the manager')}</div>
                     <div className="mt-1 font-bold">
                       {armedBlacklistGuestId === selectedGuest.id
-                        ? (ar ? 'اضغط «التالي» مرة أخرى للمتابعة رغم التحذير.' : 'Press Next again to continue despite the warning.')
+                        ? (ar ? 'اضغط «تأكيد وحفظ الحجز» مرة أخرى للمتابعة رغم التحذير.' : 'Press Confirm again to continue despite the warning.')
                         : (ar ? 'راجع المدير قبل إتمام الحجز — المتابعة تحتاج تأكيدًا ثانيًا.' : 'Check with the manager before booking — continuing needs a second confirmation.')}
                     </div>
                   </div>
                 ) : null}
                 <div className="grid grid-cols-2 gap-2 max-h-[100px] overflow-y-auto">
-                  {guests.map(g => (
+                  {(guestSearch.trim() ? guests : guests.slice(0, 6)).map(g => (
                     <button key={g.id} type="button" onClick={() => { setPrimaryGuestId(g.id); setArmedBlacklistGuestId(null); }}
                       className={`p-2 rounded-xl border text-start cursor-pointer min-w-0 ${primaryGuestId === g.id ? 'border-blue-600 bg-blue-50 dark:bg-blue-900/30' : g.is_blacklisted ? 'border-red-300 dark:border-red-700' : 'border-slate-200 dark:border-slate-700'}`}>
                       <div className="font-bold truncate">
@@ -1725,10 +1752,14 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
               <div className="font-extrabold text-sm text-slate-800 dark:text-slate-100">{ar ? 'مصدر الحجز وحالته' : 'Booking source & status'}</div>
               <div>
                 <label className="label">{ar ? 'مصدر الحجز' : 'Booking source'}</label>
-                <select value={bookingSourceId ?? ''} onChange={e => setBookingSourceId(e.target.value ? Number(e.target.value) : null)} className="input">
-                  <option value="">{ar ? 'مباشر (حضور / هاتف)' : 'Direct (walk-in / phone)'}</option>
-                  {bookingSources.map(bs => <option key={bs.id} value={bs.id}>{ar ? bs.name_ar : bs.name_en}</option>)}
-                </select>
+                <ChoiceCards
+                  value={bookingSourceId == null ? '' : String(bookingSourceId)}
+                  onPick={v => setBookingSourceId(v ? Number(v) : null)}
+                  options={[
+                    { value: '', label: ar ? 'مباشر (حضور / هاتف)' : 'Direct (walk-in / phone)' },
+                    ...bookingSources.map(bs => ({ value: String(bs.id), label: ar ? bs.name_ar : bs.name_en }))
+                  ]}
+                />
               </div>
               {selectedChannel && (
                 <div className="rounded-lg border-2 border-amber-300 bg-amber-50 dark:bg-amber-950/30 px-2 py-1.5">
@@ -1739,10 +1770,14 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-1.5">
                     <div>
                       <label className="label">{ar ? 'من يحصّل؟' : 'Who collects?'}</label>
-                      <select value={collectionMode} onChange={e => setCollectionMode(e.target.value as typeof collectionMode)} className="input">
-                        <option value="CHANNEL_COLLECTED">{ar ? 'القناة تحصل (الحساب عند القناة)' : 'Channel collects (receivable from channel)'}</option>
-                        <option value="PROPERTY_COLLECTED">{ar ? 'الدفع في الفندق' : 'Pay at property'}</option>
-                      </select>
+                      <ChoiceCards
+                        value={collectionMode}
+                        onPick={v => setCollectionMode(v as typeof collectionMode)}
+                        options={[
+                          { value: 'CHANNEL_COLLECTED', label: ar ? 'القناة تحصل' : 'Channel collects' },
+                          { value: 'PROPERTY_COLLECTED', label: ar ? 'الدفع في الفندق' : 'Pay at property' }
+                        ]}
+                      />
                     </div>
                     <div>
                       <label className="label">{ar ? 'كود حجز القناة (اختياري)' : 'Channel reservation code (optional)'}</label>
@@ -1766,11 +1801,11 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                     {ar ? 'قيد الانتظار' : 'Tentative'}
                   </button>
                 </div>
-                <p className="text-[11px] text-slate-500 mt-1">
-                  {bookingStatus === 'TENTATIVE'
-                    ? (ar ? `قيد الانتظار يحجز الغرفة ولا يُحسب إيرادًا مؤكدًا — مهلة التأكيد ${tentativeHoldHours} ساعة من دلوقتي (وبحد أقصى يوم الوصول 6 مساءً بتوقيت القاهرة)، وبعدها يُحرَّر تلقائيًا. تقدر تأكده بضغطة واحدة بعد الحفظ أو من صفحة الحجز.` : `Tentative holds the room and does not count as confirmed revenue — confirmation deadline ${tentativeHoldHours}h from now (at most arrival day 18:00 Cairo), then it is released automatically. Confirm it in one tap after saving or from the booking page.`)
-                    : (ar ? 'مؤكد: الحجز نهائي ويُحسب في الإيرادات والتقارير من دلوقتي.' : 'Confirmed: final booking, counted in revenue and reports right away.')}
-                </p>
+                {bookingStatus === 'TENTATIVE' && (
+                  <p className="text-[11px] text-amber-600 font-semibold mt-1">
+                    {ar ? `قيد الانتظار يحجز الغرفة من غير إيراد مؤكد — أكّده خلال ${tentativeHoldHours} ساعة (بحد أقصى يوم الوصول 6 مساءً) وإلا يُحرَّر تلقائيًا.` : `Tentative holds the room without confirmed revenue — confirm within ${tentativeHoldHours}h (at most arrival day 18:00) or it releases automatically.`}
+                  </p>
+                )}
               </div>
             </div>
           )}
@@ -1901,7 +1936,7 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
               visible without opening it. Nothing was removed. */}
           {step === 2 && (
             <div className="space-y-2">
-              <div className="font-extrabold text-sm text-slate-800 dark:text-slate-100">{ar ? 'خيارات إضافية — كل خيار يفتح لوحده' : 'More options — each opens on its own'}</div>
+              <div className="font-extrabold text-sm text-slate-800 dark:text-slate-100">{ar ? 'خيارات إضافية' : 'More options'}</div>
               <Collapsible title={ar ? 'المرافقون لكل غرفة' : 'Room companions'} summary={stays.some(st => st.guestIds.length > 0) ? (ar ? `مُعيَّن ${stays.reduce((a, st) => a + st.guestIds.length, 0)} مرافق` : `${stays.reduce((a, st) => a + st.guestIds.length, 0)} assigned`) : (ar ? 'اختياري — بدون مرافقين' : 'Optional — none assigned')}>
               {stays.length > 0 && (
                 <div className="space-y-2 text-xs">
@@ -1986,41 +2021,44 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                 </div>
               )}
               </Collapsible>
-              <Collapsible title={ar ? 'العملة وخطة السعر' : 'Currency & rate plan'} summary={`${currency}${ratePlanId ? ` • ${ar ? ratePlans.find(rp => rp.id === ratePlanId)?.name_ar : ratePlans.find(rp => rp.id === ratePlanId)?.name_en}` : ` • ${ar ? 'السعر الأساسي' : 'Standard rate'}`}`}>
+              <Collapsible title={ar ? 'خيارات السعر' : 'Pricing options'} summary={`${currency}${discountType !== 'NONE' && discountValue > 0 ? (ar ? ` • خصم ${discountType === 'PERCENT' ? `${discountValue}%` : fmtMoney(discountValue, currency)}` : ` • discount ${discountType === 'PERCENT' ? `${discountValue}%` : fmtMoney(discountValue, currency)}`) : ''}${applyTax ? (ar ? ' • ضريبة وخدمة' : ' • tax & service') : ''}${halfDayMode !== 'NONE' ? (ar ? ' • نصف يوم' : ' • half-day') : ''}${ratePlanId ? ` • ${ar ? ratePlans.find(rp => rp.id === ratePlanId)?.name_ar : ratePlans.find(rp => rp.id === ratePlanId)?.name_en}` : ''}`}>
+              <div className="space-y-2"><div className="font-extrabold text-[11px] text-slate-500">{ar ? 'العملة وخطة السعر' : 'Currency & rate plan'}</div>
               <div className="grid grid-cols-2 gap-3 text-xs">
                 <div>
                   <label className="label">{ar ? 'العملة' : 'Currency'}</label>
-                  <select value={currency} onChange={e => setCurrency(e.target.value)} className="input">
-                    {CURRENCIES.map(c => <option key={c} value={c}>{c}</option>)}
-                  </select>
+                  <ChoiceCards
+                    value={currency}
+                    onPick={setCurrency}
+                    options={CURRENCIES.map(c => ({ value: c, label: c }))}
+                  />
                 </div>
                 <div>
                   <label className="label">{ar ? 'خطة السعر' : 'Rate Plan'}</label>
-                  <select value={ratePlanId ?? ''} onChange={e => setRatePlanId(e.target.value ? Number(e.target.value) : null)} className="input">
-                    <option value="">{ar ? 'السعر الأساسي' : 'Standard Rate'}</option>
-                    {ratePlans.map(rp => <option key={rp.id} value={rp.id}>{ar ? rp.name_ar : rp.name_en} ({rp.meal_plan})</option>)}
-                  </select>
+                  <ChoiceCards
+                    value={ratePlanId == null ? '' : String(ratePlanId)}
+                    onPick={v => setRatePlanId(v ? Number(v) : null)}
+                    options={[
+                      { value: '', label: ar ? 'السعر الأساسي' : 'Standard Rate' },
+                      ...ratePlans.map(rp => ({ value: String(rp.id), label: `${ar ? rp.name_ar : rp.name_en} (${rp.meal_plan})` }))
+                    ]}
+                  />
                 </div>
               </div>
-              </Collapsible>
-              <Collapsible title={ar ? 'المجموعة' : 'Group'} summary={groupId ? groups.find(g => g.id === groupId)?.group_name : (ar ? 'بدون مجموعة' : 'No group')}>
-              <div className="text-xs">
-                <label className="label">{ar ? 'المجموعة' : 'Group'}</label>
-                <select value={groupId ?? ''} onChange={e => setGroupId(e.target.value ? Number(e.target.value) : null)} className="input">
-                  <option value="">{ar ? 'بدون مجموعة' : 'No Group'}</option>
-                  {groups.map(g => <option key={g.id} value={g.id}>{g.group_name} ({g.group_code})</option>)}
-                </select>
               </div>
-              </Collapsible>
-              <Collapsible title={ar ? 'الخصم والضريبة' : 'Discount & tax'} summary={discountType !== 'NONE' && discountValue > 0 ? (ar ? `خصم ${discountType === 'PERCENT' ? `${discountValue}%` : fmtMoney(discountValue, currency)}${applyTax ? ' + ضريبة وخدمة' : ''}` : `Discount ${discountType === 'PERCENT' ? `${discountValue}%` : fmtMoney(discountValue, currency)}${applyTax ? ' + tax & service' : ''}`) : applyTax ? (ar ? 'ضريبة وخدمة مفعّلة' : 'Tax & service on') : (ar ? 'بدون خصم — بدون ضريبة' : 'No discount — no tax')}>
+              <div className="space-y-2"><div className="font-extrabold text-[11px] text-slate-500">{ar ? 'الخصم والضريبة' : 'Discount & tax'}</div>
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 items-end text-xs">
                 <div>
                   <label className="label">{ar ? 'نوع الخصم' : 'Discount Type'}</label>
-                  <select value={discountType} disabled={!canDiscount} onChange={e => setDiscountType(e.target.value as typeof discountType)} className="input disabled:opacity-50">
-                    <option value="NONE">{ar ? 'بدون خصم' : 'None'}</option>
-                    <option value="PERCENT">{ar ? 'نسبة مئوية %' : 'Percentage %'}</option>
-                    <option value="FIXED">{ar ? 'مبلغ ثابت' : 'Fixed Amount'}</option>
-                  </select>
+                  <ChoiceCards
+                    value={discountType}
+                    disabled={!canDiscount}
+                    onPick={v => setDiscountType(v as typeof discountType)}
+                    options={[
+                      { value: 'NONE', label: ar ? 'بدون خصم' : 'None' },
+                      { value: 'PERCENT', label: ar ? 'نسبة %' : 'Percent %' },
+                      { value: 'FIXED', label: ar ? 'مبلغ ثابت' : 'Fixed amount' }
+                    ]}
+                  />
                   {!canDiscount && <p className="text-[11px] text-amber-600 font-semibold mt-1">{ar ? 'تغيير الخصم من صلاحيات المدير.' : 'Changing the discount is manager-only.'}</p>}
                 </div>
                 <div>
@@ -2050,8 +2088,8 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                 )}
               </div>
               {discountIssueText && <p className="text-[11px] text-rose-600 font-bold mt-1">{discountIssueText}</p>}
-              </Collapsible>
-              <Collapsible title={ar ? 'نصف يوم' : 'Half-day'} summary={halfDayMode === 'NONE' ? (ar ? 'بدون نصف يوم' : 'No half-day') : halfDayMode === 'BEFORE' ? (ar ? 'قبل الوصول (دخول مبكر)' : 'Before arrival (early check-in)') : halfDayMode === 'AFTER' ? (ar ? 'بعد المغادرة (خروج متأخر)' : 'After departure (late check-out)') : (ar ? 'قبل الوصول وبعد المغادرة' : 'Before + after')}>
+              </div>
+              <div className="space-y-2"><div className="font-extrabold text-[11px] text-slate-500">{ar ? 'نصف يوم' : 'Half-day'}</div>
 
               {/* Half-day: independent adjustable line (reference model).
                   Default = none unless requested; each enabled slot has
@@ -2060,12 +2098,16 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                 <div className="font-bold text-amber-800 dark:text-amber-200">{ar ? 'نصف يوم (بند مستقل بسعر قابل للتعديل)' : 'Half-day (independent adjustable line)'}</div>
                 <div>
                   <label className="label">{ar ? 'نصف اليوم' : 'Half-day'}</label>
-                  <select value={halfDayMode} onChange={e => setHalfDayMode(e.target.value as typeof halfDayMode)} className="input">
-                    <option value="NONE">{ar ? 'بدون نصف يوم' : 'No half-day'}</option>
-                    <option value="BEFORE">{ar ? 'نصف يوم قبل الوصول (دخول مبكر)' : 'Half-day before arrival (early check-in)'}</option>
-                    <option value="AFTER">{ar ? 'نصف يوم بعد المغادرة (خروج متأخر)' : 'Half-day after departure (late check-out)'}</option>
-                    <option value="BOTH">{ar ? 'نصف يوم قبل الوصول وبعد المغادرة' : 'Half-day before + after'}</option>
-                  </select>
+                  <ChoiceCards
+                    value={halfDayMode}
+                    onPick={v => setHalfDayMode(v as typeof halfDayMode)}
+                    options={[
+                      { value: 'NONE', label: ar ? 'بدون نصف يوم' : 'No half-day' },
+                      { value: 'BEFORE', label: ar ? 'قبل الوصول (دخول مبكر)' : 'Before arrival (early)' },
+                      { value: 'AFTER', label: ar ? 'بعد المغادرة (خروج متأخر)' : 'After departure (late)' },
+                      { value: 'BOTH', label: ar ? 'قبل وبعد' : 'Before + after' }
+                    ]}
+                  />
                   <p className="text-[11px] text-slate-500 mt-1">
                     {ar
                       ? 'يُحسب بسعر نسبة من الليلة حسب سياسة الفندق، ويحجز الغرفة اليوم الإضافي في التقويم، ويظهر منفصلاً في المراجعة والفاتورة.'
@@ -2107,23 +2149,42 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                 })}
                 {isWholeSuite && hdSlots > 0 && <p className="text-[11px] text-slate-500">{ar ? 'حجز سويت كامل — نصف اليوم يُحسب مرة واحدة على سعر السويت.' : 'Whole-suite booking — half-day is priced once on the suite rate.'}</p>}
               </div>
+              </div>
               </Collapsible>
-              <Collapsible title={ar ? 'حساب شركة وملاحظات' : 'Corporate & notes'} summary={corpId ? corporateAccounts.find(c => c.id === corpId)?.name : notes.trim() ? notes.trim().slice(0, 40) : (ar ? 'فردي — بدون ملاحظات' : 'Individual — no notes')}>
+              <Collapsible title={ar ? 'خيارات تانية' : 'More options'} summary={[groupId ? groups.find(g => g.id === groupId)?.group_name : null,corpId ? corporateAccounts.find(c => c.id === corpId)?.name : null,notes.trim() ? notes.trim().slice(0, 30) : null,payLater ? (ar ? 'دفع آجل' : 'Pay later') : null].filter(Boolean).join(' • ') || (ar ? 'مجموعة / شركة / ملاحظات / تذكير تحصيل' : 'Group / corporate / notes / reminder')}>
+              <div className="space-y-2"><div className="font-extrabold text-[11px] text-slate-500">{ar ? 'المجموعة' : 'Group'}</div>
+              <div className="text-xs">
+                <label className="label">{ar ? 'المجموعة' : 'Group'}</label>
+                <ChoiceCards
+                  value={groupId == null ? '' : String(groupId)}
+                  onPick={v => setGroupId(v ? Number(v) : null)}
+                  options={[
+                    { value: '', label: ar ? 'بدون مجموعة' : 'No group' },
+                    ...groups.map(g => ({ value: String(g.id), label: `${g.group_name} (${g.group_code})` }))
+                  ]}
+                />
+              </div>
+              </div>
+              <div className="space-y-2"><div className="font-extrabold text-[11px] text-slate-500">{ar ? 'حساب شركة وملاحظات' : 'Corporate & notes'}</div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                 <div>
                   <label className="label">{ar ? 'حساب شركة' : 'Corporate Account'}</label>
-                  <select value={corpId ?? ''} onChange={e => setCorpId(e.target.value ? Number(e.target.value) : null)} className="input">
-                    <option value="">{ar ? 'فردي' : 'Individual'}</option>
-                    {corporateAccounts.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
-                  </select>
+                  <ChoiceCards
+                    value={corpId == null ? '' : String(corpId)}
+                    onPick={v => setCorpId(v ? Number(v) : null)}
+                    options={[
+                      { value: '', label: ar ? 'فردي' : 'Individual' },
+                      ...corporateAccounts.map(c => ({ value: String(c.id), label: c.name }))
+                    ]}
+                  />
                 </div>
                 <div>
                   <label className="label">{ar ? 'ملاحظات الحجز' : 'Booking Notes'}</label>
                   <input type="text" value={notes} onChange={e => setNotes(e.target.value)} className="input" placeholder={ar ? 'طلبات خاصة...' : 'Special requests...'} />
                 </div>
               </div>
-              </Collapsible>
-              <Collapsible title={ar ? 'تذكير التحصيل والدفع الآجل' : 'Collection reminder & pay later'} summary={payLater ? (ar ? 'دفع آجل — متابعة مدير' : 'Pay later — manager follow-up') : (ar ? `تذكير كل ${reminderIntervalDays} ${reminderIntervalDays === 1 ? 'يوم' : 'أيام'}` : `Remind every ${reminderIntervalDays} day(s)`)}>
+              </div>
+              <div className="space-y-2"><div className="font-extrabold text-[11px] text-slate-500">{ar ? 'تذكير التحصيل والدفع الآجل' : 'Collection reminder & pay later'}</div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end text-xs">
                 <div>
                   <label className="label">{ar ? 'تذكير التحصيل كل' : 'Remind about collection every'}</label>
@@ -2164,12 +2225,21 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                   />
                 </div>
               )}
+              </div>
               </Collapsible>
             </div>
           )}
 
-          {/* Step 3: Review & Confirm */}
-          {step === 3 && (
+          {/* Review details — folded on step 2, total in the header;
+              confirm is in the footer, no separate review screen. */}
+          {step === 2 && (
+            <div className="space-y-2">
+              <Collapsible
+                title={ar ? 'تفاصيل المراجعة قبل التأكيد' : 'Review details before confirming'}
+                summary={previewsReady
+                  ? (ar ? `الإجمالي ${fmtMoney(netTotal, currency)} — المستحق بعد الحجز ${fmtMoney(netTotal, currency)}` : `Total ${fmtMoney(netTotal, currency)} — due after booking ${fmtMoney(netTotal, currency)}`)
+                  : (ar ? 'الأسعار بتتحسب…' : 'Prices calculating…')}
+              >
             <div className="space-y-4 text-xs">
               <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-2">
                 <div className="font-bold text-sm">{ar ? 'ملخص الحجز النهائي' : 'Final Reservation Summary'}</div>
@@ -2279,6 +2349,8 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                   );
                 })}
               </div>
+            </div>
+              </Collapsible>
             </div>
           )}
         </div>)}
@@ -2482,32 +2554,12 @@ export const BookingWizardModal: React.FC<BookingWizardModalProps> = ({
                 {ar ? 'التالي' : 'Next'} {ar ? <ChevronLeft className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
               </button>
             )}
-            {step === 2 && (
-              <button
-                onClick={() => {
-                  if (!primaryGuestId) { setError(ar ? 'اختر النزيل الرئيسي' : 'Select primary guest'); return; }
-                  if (discountIssue) { setError(discountIssueText); return; }
-                  // Blacklist two-step (check-in pattern): warn first,
-                  // proceed on the second tap — never a hard block.
-                  if (selectedGuest?.is_blacklisted && armedBlacklistGuestId !== selectedGuest.id) {
-                    setArmedBlacklistGuestId(selectedGuest.id);
-                    setError(ar ? '⚠ هذا الضيف في القائمة السوداء — راجع السبب أعلاه، واضغط «التالي» مرة أخرى للمتابعة رغم التحذير.' : '⚠ This guest is blacklisted — check the reason above, then press Next again to continue.');
-                    return;
-                  }
-                  setError('');
-                  setStep(3);
-                }}
-                className="btn-primary text-xs flex items-center gap-1"
-              >
-                {ar ? 'التالي' : 'Next'} {ar ? <ChevronLeft className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
-              </button>
-            )}
-            {step === 3 && priceError && !previewsReady && (
+            {step === 2 && priceError && !previewsReady && (
               <button onClick={() => { setPriceError(''); setPriceRetry(n => n + 1); }} className="btn-primary text-xs flex items-center gap-1.5">
                 {ar ? 'إعادة حساب الأسعار' : 'Retry prices'}
               </button>
             )}
-            {step === 3 && (
+            {step === 2 && (
               <button onClick={handleConfirm} disabled={saving || !previewsReady} className="btn-primary bg-emerald-600 hover:bg-emerald-700 text-xs flex items-center gap-1.5 disabled:opacity-50">
                 <CheckCircle2 className="w-4 h-4" /> {saving ? (ar ? 'جاري الحفظ...' : 'Saving...') : bookingStatus === 'TENTATIVE' ? (ar ? 'حفظ كقيد الانتظار' : 'Save as tentative') : (ar ? 'تأكيد وحفظ الحجز' : 'Confirm Reservation')}
               </button>

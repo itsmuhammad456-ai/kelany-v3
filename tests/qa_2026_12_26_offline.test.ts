@@ -216,6 +216,8 @@ test('server: offline chaos — replay x3, conflicts, inverted order, ancient, m
     const login = async (u: string) => {
       const r = await call(null, 'POST', '/api/auth/login', { username: u, password: 'Kelany@2026' });
       assert.equal(r.status, 200, `login ${u}`);
+      // Shift gate (2026-12-28): receptionist writes need his open shift.
+      if (u === 'reception') await call(r.json.token, 'POST', '/api/shifts/open', { shiftName: 'MORNING', openingCashCounted: 0 });
       return r.json.token as string;
     };
     const reception = await login('reception');

@@ -66,10 +66,20 @@ type Api = ReturnType<typeof makeApi>;
 async function loginAs(api: Api, username: string): Promise<string> {
   const res = await api('/api/auth/login', { method: 'POST', body: { username, password: 'Kelany@2026' } });
   assert.equal(res.status, 200, `Login failed for ${username}: ${JSON.stringify(res.json)}`);
+  // Shift gate (2026-12-28): receptionist writes need his open shift.
+  if (username === 'reception') await api('/api/shifts/open', { method: 'POST', token: String((res.json as { token: string }).token), body: { shiftName: 'MORNING', openingCashCounted: 0 } });
   return String(res.json.token);
 }
 
 const CONFIRM = { cashCounted: true, arrivalsReviewed: true, duesReviewed: true };
+
+async function closeOwnShift(api: Api, token: string) {
+  // Shift gate: receptionist opened his shift at login; night audit
+  // rightly refuses to close the day over an open shift.
+  const cur = await api('/api/shifts/current', { token });
+  const id = cur.json.shift?.id;
+  if (id) await api(`/api/shifts/${id}/close`, { method: 'POST', token, body: { countedCash: 0 } });
+}
 
 async function review(api: Api, token: string, date?: string) {
   const res = await api(`/api/night-audit/review${date ? `?date=${date}` : ''}`, { token });
@@ -193,6 +203,7 @@ test('closed day is locked: backdated expense, new payment, approving old pendin
     const rec = await loginAs(api, 'reception');
     const treasurer = await loginAs(api, 'treasurer');
     const r = await review(api, mgr);
+    await closeOwnShift(api, rec);
     const closed = await api('/api/night-audit/close', {
       method: 'POST', token: mgr,
       body: { date: r.date, confirmations: CONFIRM, overrideReason: 'دفعة بانتظار إثبات التحويل من النزيل' }
@@ -208,7 +219,7 @@ test('closed day is locked: backdated expense, new payment, approving old pendin
     assert.equal(expYesterday.json.error, 'DAY_CLOSED');
 
     const pay = await api('/api/payments', {
-      method: 'POST', token: rec, headers: { 'Idempotency-Key': 'na-pay-1' },
+      method: 'POST', token: mgr, headers: { 'Idempotency-Key': 'na-pay-1' }, // manager: no shift, so DAY_CLOSED is the refusal tested
       body: { bookingId: 1, guestId: 1, cashBoxId: 2, paymentMethod: 'CASH', amount: 100, notes: 'after close' }
     });
     assert.equal(pay.status, 409, JSON.stringify(pay.json));
@@ -250,6 +261,7 @@ test('correction by reversal still works on a closed day', async () => {
     assert.equal(dec.status, 200, JSON.stringify(dec.json));
 
     const r = await review(api, mgr);
+    await closeOwnShift(api, rec);
     const closed = await api('/api/night-audit/close', {
       method: 'POST', token: mgr,
       body: { date: r.date, confirmations: CONFIRM, overrideReason: 'معلّقات أخرى بانتظار الإثبات غدًا' }

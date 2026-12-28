@@ -167,6 +167,8 @@ async function loginAs(api: ReturnType<typeof makeApi>, username: string): Promi
     body: { username, password: 'Kelany@2026' }
   });
   assert.equal(res.status, 200, `Login failed for ${username}: ${JSON.stringify(res.json)}`);
+  // Shift gate (2026-12-28): receptionist writes need his open shift.
+  if (username === 'reception') await api('/api/shifts/open', { method: 'POST', token: String((res.json as { token: string }).token), body: { shiftName: 'MORNING', openingCashCounted: 0 } });
   return String(res.json.token);
 }
 

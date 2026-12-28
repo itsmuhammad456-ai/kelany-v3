@@ -22,6 +22,18 @@ import {
   savePortalGuideSettings,
   updatePortalRequestStatus
 } from '../services/guestPortalService.ts';
+import {
+  answerGuestCall,
+  guestCallSignal,
+  guestCallState,
+  guestEndCall,
+  listRingingCalls,
+  rejectGuestCall,
+  staffCallSignal,
+  staffCallState,
+  staffEndCall,
+  startGuestCall
+} from '../services/guestCallService.ts';
 
 /**
  * Guest service portal (بوابة خدمات النزيل بالـQR, migration 088).
@@ -32,6 +44,15 @@ import {
  *   POST /api/public/guest-portal/requests
  *   POST /api/public/guest-portal/requests/:id/cancel
  * Rate-limited per IP and per token; SOS has its own tighter bucket.
+ *
+ * Voice call (migration 090, WebRTC signalling through this server):
+ *   POST /api/public/guest-portal/call                 start (ring)
+ *   GET  /api/public/guest-portal/call/:id?token=&after=  state+signals
+ *   POST /api/public/guest-portal/call/:id/signal      SDP/ICE
+ *   POST /api/public/guest-portal/call/:id/end         cancel/end
+ *   GET  /api/guest-portal/calls/ringing               staff alert poll
+ *   POST /api/guest-portal/calls/:id/answer|reject|end|signal
+ *   GET  /api/guest-portal/calls/:id?after=            state+signals
  *
  * Staff:
  *   GET  /api/guest-portal/requests        guest_portal.view (dept-scoped)
@@ -276,6 +297,116 @@ guestPortalRouter.delete(
   async (req: AuthedRequest, res: Response) => {
     const result = await withTransaction(async () =>
       deletePortalService(getDb(), req.user!, Number(req.params.id)));
+    res.json({ ok: true, ...result });
+  }
+);
+
+// ---------- voice call: guest side ----------
+
+guestPortalRouter.post('/public/guest-portal/call', async (req: Request, res: Response) => {
+  const b = (req.body || {}) as Record<string, unknown>;
+  const token = typeof b.token === 'string' ? b.token : '';
+  const rlIp = checkRateLimit('portal-call-start-ip', clientIp(req), 20, 10 * 60 * 1000);
+  if (!rlIp.allowed) return rateLimited(res, rlIp.retryAfterSec);
+  const rlToken = checkRateLimit('portal-call-start-token', hashReviewToken(token), 8, 10 * 60 * 1000);
+  if (!rlToken.allowed) return rateLimited(res, rlToken.retryAfterSec);
+  const result = await withTransaction(async () => startGuestCall(getDb(), token));
+  res.status(201).json({ ok: true, ...result });
+});
+
+guestPortalRouter.get('/public/guest-portal/call/:id', async (req: Request, res: Response) => {
+  const rl = checkRateLimit('portal-call-poll-ip', clientIp(req), 600, 5 * 60 * 1000);
+  if (!rl.allowed) return rateLimited(res, rl.retryAfterSec);
+  const token = typeof req.query.token === 'string' ? req.query.token : '';
+  const after = Number(req.query.after || 0);
+  const result = await withTransaction(async () =>
+    guestCallState(getDb(), token, Number(req.params.id), after));
+  res.json({ ok: true, ...result });
+});
+
+guestPortalRouter.post('/public/guest-portal/call/:id/signal', async (req: Request, res: Response) => {
+  const rl = checkRateLimit('portal-call-signal-ip', clientIp(req), 600, 5 * 60 * 1000);
+  if (!rl.allowed) return rateLimited(res, rl.retryAfterSec);
+  const b = (req.body || {}) as Record<string, unknown>;
+  const token = typeof b.token === 'string' ? b.token : '';
+  const result = await withTransaction(async () =>
+    guestCallSignal(getDb(), token, Number(req.params.id), b.kind, b.payload));
+  res.json({ ok: true, ...result });
+});
+
+guestPortalRouter.post('/public/guest-portal/call/:id/end', async (req: Request, res: Response) => {
+  const b = (req.body || {}) as Record<string, unknown>;
+  const token = typeof b.token === 'string' ? b.token : '';
+  const result = await withTransaction(async () =>
+    guestEndCall(getDb(), token, Number(req.params.id)));
+  res.json({ ok: true, ...result });
+});
+
+// ---------- voice call: staff side ----------
+
+guestPortalRouter.get(
+  '/guest-portal/calls/ringing',
+  requireAuth,
+  requirePermission('guest_portal.view'),
+  async (req: AuthedRequest, res: Response) => {
+    const result = await withTransaction(async () => listRingingCalls(getDb(), req.user!));
+    res.json({ ok: true, ...result });
+  }
+);
+
+guestPortalRouter.get(
+  '/guest-portal/calls/:id',
+  requireAuth,
+  requirePermission('guest_portal.view'),
+  async (req: AuthedRequest, res: Response) => {
+    const after = Number(req.query.after || 0);
+    const result = await withTransaction(async () =>
+      staffCallState(getDb(), req.user!, Number(req.params.id), after));
+    res.json({ ok: true, ...result });
+  }
+);
+
+guestPortalRouter.post(
+  '/guest-portal/calls/:id/answer',
+  requireAuth,
+  requirePermission('guest_portal.manage'),
+  async (req: AuthedRequest, res: Response) => {
+    const result = await withTransaction(async () =>
+      answerGuestCall(getDb(), req.user!, Number(req.params.id)));
+    res.json({ ok: true, ...result });
+  }
+);
+
+guestPortalRouter.post(
+  '/guest-portal/calls/:id/reject',
+  requireAuth,
+  requirePermission('guest_portal.manage'),
+  async (req: AuthedRequest, res: Response) => {
+    const result = await withTransaction(async () =>
+      rejectGuestCall(getDb(), req.user!, Number(req.params.id)));
+    res.json({ ok: true, ...result });
+  }
+);
+
+guestPortalRouter.post(
+  '/guest-portal/calls/:id/end',
+  requireAuth,
+  requirePermission('guest_portal.manage'),
+  async (req: AuthedRequest, res: Response) => {
+    const result = await withTransaction(async () =>
+      staffEndCall(getDb(), req.user!, Number(req.params.id)));
+    res.json({ ok: true, ...result });
+  }
+);
+
+guestPortalRouter.post(
+  '/guest-portal/calls/:id/signal',
+  requireAuth,
+  requirePermission('guest_portal.manage'),
+  async (req: AuthedRequest, res: Response) => {
+    const b = (req.body || {}) as Record<string, unknown>;
+    const result = await withTransaction(async () =>
+      staffCallSignal(getDb(), req.user!, Number(req.params.id), b.kind, b.payload));
     res.json({ ok: true, ...result });
   }
 );

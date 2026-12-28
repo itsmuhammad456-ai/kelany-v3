@@ -292,6 +292,20 @@ const FILES: PgMigrationFile[] = [
     name: 'schema-al.sql',
     ids: ['089'],
   },
+  {
+    // Migration 090: guest voice call to reception (WebRTC
+    // signalling tables guest_portal_calls + _signals, schema-am.sql).
+    file: 'schema-am.sql',
+    name: 'schema-am.sql',
+    ids: ['090'],
+  },
+  {
+    // Migration 091: receptionist shift gate (one OPEN shift per
+    // property unique index + fb.operate for RECEPTIONIST, schema-an.sql).
+    file: 'schema-an.sql',
+    name: 'schema-an.sql',
+    ids: ['091'],
+  },
 ];
 
 export async function runPgMigrations(): Promise<string[]> {

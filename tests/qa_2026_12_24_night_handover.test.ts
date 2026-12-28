@@ -61,9 +61,12 @@ function makeApi(baseUrl: string) {
 }
 type Api = ReturnType<typeof makeApi>;
 
-async function loginAs(api: Api, username: string): Promise<string> {
+async function loginAs(api: Api, username: string, withShift = true): Promise<string> {
   const res = await api('/api/auth/login', { method: 'POST', body: { username, password: SEED_PW } });
   assert.equal(res.status, 200, `Login failed for ${username}: ${JSON.stringify(res.json)}`);
+  // Shift gate (2026-12-28): receptionist writes need his open
+  // shift; withShift=false for tests that open/race shifts themselves.
+  if (username === 'reception' && withShift) await api('/api/shifts/open', { method: 'POST', token: String(res.json.token), body: { shiftName: 'MORNING', openingCashCounted: 0 } });
   return String(res.json.token);
 }
 
@@ -92,6 +95,14 @@ async function review(api: Api, token: string, date?: string) {
   const res = await api(`/api/night-audit/review${date ? `?date=${date}` : ''}`, { token });
   assert.equal(res.status, 200, JSON.stringify(res.json));
   return res.json.review;
+}
+
+async function closeOwnShift(api: Api, token: string) {
+  // Shift gate: receptionist opened his shift at login; night audit
+  // rightly refuses to close a day over an open shift.
+  const cur = await api('/api/shifts/current', { token });
+  const id = cur.json.shift?.id;
+  if (id) await api(`/api/shifts/${id}/close`, { method: 'POST', token, body: { countedCash: 0 } });
 }
 
 async function closeDay(api: Api, mgr: string, date: string) {
@@ -218,6 +229,7 @@ test('T2 reopen abuse: non-manager, garbage/giant reason, reopening a day covere
     const today = r.today as string;
     const yesterday = addDays(today, -1);
 
+    await closeOwnShift(api, rec);
     await closeDay(api, mgr, yesterday);
     await closeDay(api, mgr, today);
 
@@ -314,6 +326,7 @@ test('T3 closed-day money barrage: payment/expense/buffet/cash/journal/credit/ex
       'INSERT INTO expense_templates (property_id, name_ar, category_id, amount, day_of_month, container_id, active) VALUES (1, ?, ?, 100, ?, ?, 1)'
     ).run('قالب اختبار الإقفال', expCat.id, Number(today.slice(8, 10)), containerId);
 
+    await closeOwnShift(api, rec);
     await closeDay(api, mgr, today);
 
     const attempts: Array<[string, () => Promise<{ status: number; json: any }>]> = [
@@ -430,8 +443,8 @@ test('T3 closed-day money barrage: payment/expense/buffet/cash/journal/credit/ex
       const res = await fn();
       results.push(`${name}=${res.status}${res.json?.error ? `(${res.json.error})` : ''}`);
       assert.ok(
-        res.status === 409 || res.status === 400,
-        `${name} on closed day must be refused 409/400, got ${res.status} ${JSON.stringify(res.json).slice(0, 200)}`
+        res.status === 409 || res.status === 400 || (res.status === 403 && res.json?.error === 'SHIFT_REQUIRED'),
+        `${name} on closed day must be refused (409/400, or shift-gate 403 for the receptionist whose shift closed with the day), got ${res.status} ${JSON.stringify(res.json).slice(0, 200)}`
       );
     }
     console.log('T3 barrage:', results.join(' | '));
@@ -463,7 +476,7 @@ test('T4 close with pending + unreceived variance shift: override freezes eviden
   try {
     const api = makeApi(baseUrl);
     const mgr = await loginAs(api, 'manager');
-    const rec = await loginAs(api, 'reception');
+    const rec = await loginAs(api, 'reception', false);
     const db = getDb();
     const r = await review(api, mgr);
     const today = r.today as string;
@@ -516,7 +529,7 @@ test('T5 handover attacks: count type-confusion, duplicates, sign-off forgery, o
   try {
     const api = makeApi(baseUrl);
     const mgr = await loginAs(api, 'manager');
-    const rec = await loginAs(api, 'reception');
+    const rec = await loginAs(api, 'reception', false);
     const fdMgr = await loginAs(api, 'fd_manager');
     const acct = await loginAs(api, 'accountant');
     const db = getDb();
@@ -651,7 +664,7 @@ test('T6 shift open/close/receive + custody attacks: count type-confusion/giant,
   try {
     const api = makeApi(baseUrl);
     const mgr = await loginAs(api, 'manager');
-    const rec = await loginAs(api, 'reception');
+    const rec = await loginAs(api, 'reception', false);
     const fdMgr = await loginAs(api, 'fd_manager');
     const db = getDb();
     cloneReceptionist('reception2');
@@ -777,7 +790,9 @@ test('T7 ancient close locks only its past; closing yesterday does not block tod
     const yesterday = addDays(today, -1);
 
     // Ancient close: allowed as catch-up, locks only <= that date.
+    await closeOwnShift(api, rec);
     await closeDay(api, mgr, '2020-01-01');
+    await api('/api/shifts/open', { method: 'POST', token: rec, body: { shiftName: 'MORNING', openingCashCounted: 0 } }); // back on shift for today money
     const payAfterAncient = await api('/api/payments', {
       method: 'POST', token: rec, headers: { 'Idempotency-Key': 'qa24-t7-pay' },
       body: { bookingId: 1, guestId: 1, cashBoxId: 2, paymentMethod: 'CASH', amount: 10 }
@@ -785,6 +800,7 @@ test('T7 ancient close locks only its past; closing yesterday does not block tod
     assert.equal(payAfterAncient.status, 201, 'ancient close must not block today');
 
     // Close yesterday: today money still flows, yesterday expense refused.
+    await closeOwnShift(api, rec);
     await closeDay(api, mgr, yesterday);
     const cat = db.prepare("SELECT id FROM expense_categories WHERE section = 'OPERATIONS' LIMIT 1").get() as { id: number };
     const expYesterday = await api('/api/expenses', {

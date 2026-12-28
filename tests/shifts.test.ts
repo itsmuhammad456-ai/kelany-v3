@@ -501,6 +501,7 @@ test('S4 — reference-mandatory + photo-mandatory refusals', async () => {
   const { baseUrl, close } = await bootFresh();
   try {
     const ctx = await setupCtx(baseUrl);
+    await openShift(ctx, ctx.rec, 18000); // shift gate: writes need his open shift
     const bk = await makeBooking(ctx);
     const countPayments = async () => {
       const res = await ctx.api('/api/payments', { token: ctx.mgr });
@@ -791,6 +792,7 @@ test('S8 — daily per-method reconciliation + mismatch flag + checked-out-with-
     assert.equal((rec.json.mismatches as unknown[]).length, 0);
 
     // Plant a mismatch: InstaPay recorded as WALLET on the BANK container.
+    await openShift(ctx, ctx.rec, 18000); // next shift after handover
     const bkX = await makeBooking(ctx);
     const wrong = await pay(ctx, ctx.rec, { bookingId: bkX.bookingId, containerCode: 'CNT-CB-BANK', method: 'WALLET', amount: 1500, reference: 'INST-777', proofPhotoPath: proof });
     assert.equal(wrong.status, 201, JSON.stringify(wrong.json));
@@ -841,6 +843,7 @@ test('S9 — regression guards: handover intact, buffet shifts untouched, pendin
   try {
     const ctx = await setupCtx(baseUrl);
     const db = getDb();
+    await openShift(ctx, ctx.rec, 18000); // shift gate: writes need his open shift
 
     // Pending-visibility: receptionist records cash, booking shows it
     // pending, and the receptionist cannot approve his own request.
@@ -877,15 +880,15 @@ test('S9 — regression guards: handover intact, buffet shifts untouched, pendin
     assert.equal(hoList.status, 200);
     assert.ok((hoList.json.handovers as unknown[]).length >= 1);
 
-    // Buffet fb_shifts untouched: open/close one, fd_shifts stays empty.
+    // Buffet fb_shifts untouched: open/close one, fd_shifts unchanged.
     const fbToken = await loginAs(ctx.api, 'buffet');
     const fbOpen = await ctx.api('/api/fb/shift/open', { method: 'POST', token: fbToken, body: { openingCash: 5000 } });
     assert.equal(fbOpen.status, 201, JSON.stringify(fbOpen.json));
     const fdCount = (db.prepare(`SELECT COUNT(*) AS c FROM fd_shifts`).get() as { c: number }).c;
-    assert.equal(fdCount, 0);
+    assert.equal(fdCount, 1, 'only the receptionist fd shift exists');
     const fbClose = await ctx.api('/api/fb/shift/close', { method: 'POST', token: fbToken, body: { countedCash: 5000 } });
     assert.equal(fbClose.status, 200, JSON.stringify(fbClose.json));
-    assert.equal((db.prepare(`SELECT COUNT(*) AS c FROM fd_shifts`).get() as { c: number }).c, 0);
+    assert.equal((db.prepare(`SELECT COUNT(*) AS c FROM fd_shifts`).get() as { c: number }).c, 1);
     assert.equal(await trialBalanced(ctx), true);
   } finally {
     await close();
@@ -896,6 +899,7 @@ test('S1b — proof photo serving: gated GET, 401 without login, 404 on traversa
   const { baseUrl, close } = await bootFresh();
   try {
     const ctx = await setupCtx(baseUrl);
+    await openShift(ctx, ctx.rec, 18000); // shift gate: writes need his open shift
     const pathRel = await uploadProof(ctx);
     const name = pathRel.split('/').pop() as string;
     const ok = await ctx.api(`/api/files/payment-proofs/${name}`, { token: ctx.mgr });

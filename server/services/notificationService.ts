@@ -70,6 +70,7 @@ export type NotificationType =
   | 'GUEST_REVIEW_LOW'
   | 'GUEST_SERVICE_REQUEST'
   | 'GUEST_SOS'
+  | 'GUEST_CALL'
   | 'SYSTEM'
   // Legacy codes still present in old rows / old call sites.
   | 'APPROVAL'

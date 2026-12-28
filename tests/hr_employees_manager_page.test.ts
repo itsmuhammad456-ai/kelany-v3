@@ -32,6 +32,8 @@ test('manager summary: counts, advance cap math, salary redaction', async () => 
     const login = async (u: string) => {
       const r = await api('/api/auth/login', { method: 'POST', body: { username: u, password: 'Kelany@2026' } });
       assert.equal(r.status, 200, JSON.stringify(r.json));
+      // Shift gate (2026-12-28): receptionist writes need his open shift.
+      if (u === 'reception') await api('/api/shifts/open', { method: 'POST', token: String((r.json as { token: string }).token), body: { shiftName: 'MORNING', openingCashCounted: 0 } });
       return String(r.json.token);
     };
     const mgr = await login('manager');

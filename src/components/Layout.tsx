@@ -52,6 +52,8 @@ import { apiFetch } from '../lib/api';
 import { syncCurrentSubscription } from '../lib/pushClient';
 import { OfflineQueueBanner } from './OfflineQueueBanner';
 import { GuestRequestAlerts } from './GuestRequestAlerts';
+import { GuestCallAlerts } from './GuestCallAlerts';
+import { ShiftGateBanner } from './ShiftGateBanner';
 import { useGuestAlerts } from '../lib/guestAlerts';
 import {
   markAllNotificationsRead,
@@ -334,6 +336,10 @@ export const Layout: React.FC<LayoutProps> = ({
       <OfflineQueueBanner online={online} lang={lang} />
       {/* Guest-request alert window + sound, above every page */}
       <GuestRequestAlerts lang={lang} user={user} onNavigate={onNavigate} />
+      {/* Incoming guest voice-call window + ringtone (reception) */}
+      <GuestCallAlerts lang={lang} user={user} />
+      {/* Receptionist read-only until his shift is open */}
+      <ShiftGateBanner lang={lang} user={user} onNavigate={onNavigate} />
 
       {/* ===== Top bar (no sidebar anywhere in the system) ===== */}
       <header className="no-print shrink-0 h-14 bg-[#0d2a45] dark:bg-[#0a1e32] text-white border-b border-[#0d2a45] dark:border-[#0a1e32] px-3 sm:px-4 flex items-center gap-3">

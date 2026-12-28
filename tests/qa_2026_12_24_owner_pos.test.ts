@@ -42,6 +42,8 @@ async function api(p: string, o: { method?: string; token?: string; body?: unkno
 async function login(username: string): Promise<string> {
   const r = await api('/api/auth/login', { method: 'POST', body: { username, password: 'Kelany@2026' } });
   assert.equal(r.status, 200, `login ${username}: ${JSON.stringify(r.json)}`);
+  // Shift gate (2026-12-28): receptionist writes need his open shift.
+  if (username === 'reception') await api('/api/shifts/open', { method: 'POST', token: String((r.json as { token: string }).token), body: { shiftName: 'MORNING', openingCashCounted: 0 } });
   return String(r.json.token);
 }
 const db = () => getDb();

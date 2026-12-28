@@ -33,6 +33,8 @@ async function boot() {
   const login = async (u: string) => {
     const r = await api('/api/auth/login', { method: 'POST', body: { username: u, password: 'Kelany@2026' } });
     assert.equal(r.status, 200, `${u} ${JSON.stringify(r.json)}`);
+    // Shift gate (2026-12-28): receptionist writes need his open shift.
+    if (u === 'reception') await api('/api/shifts/open', { method: 'POST', token: String(r.json.token), body: { shiftName: 'MORNING', openingCashCounted: 0 } });
     return String(r.json.token);
   };
   const close = async () => {
@@ -254,8 +256,8 @@ test('shift close colleague, reconciliation/expenses/reports read leaks', async 
   const { api, login, close } = await boot();
   try {
     const tok = await allTokens(login);
-    const sh = await api('/api/shifts/open', { method: 'POST', token: tok.reception, body: { shiftName: 'MORNING', openingCashCounted: 0 } });
-    assert.equal(sh.status, 201, JSON.stringify(sh.json));
+    const sh = await api('/api/shifts/current', { token: tok.reception }); // opened at login (shift gate)
+    assert.equal(sh.status, 200, JSON.stringify(sh.json));
     const shId = sh.json.shift.id;
     // QA28-FIX: colleague receptionist closing with fake count (was 200)
     const fake = await api(`/api/shifts/${shId}/close`, { method: 'POST', token: tok.qa28_rec2, body: { countedCash: 0 } });
@@ -280,6 +282,7 @@ test('shift close colleague, reconciliation/expenses/reports read leaks', async 
       method: 'POST', token,
       body: { amount: 111, categoryId: cat.id, section: cat.section, containerId: cont.id, description: 'QA28', expenseDate: '2026-12-28', payee: 'QA28', noReceiptReason: 'سبب واضح للاختبار بدون إيصال' }
     });
+    await api('/api/shifts/open', { method: 'POST', token: tok.reception, body: { shiftName: 'EVENING', openingCashCounted: 0 } }); // next shift after close
     const mine = await mkExp(tok.reception);
     const theirs = await mkExp(tok.fd_manager);
     const list = await api('/api/expenses?pageSize=50', { token: tok.reception });

@@ -64,9 +64,12 @@ function makeApi(baseUrl: string) {
 type Api = ReturnType<typeof makeApi>;
 type Res = { status: number; json: Record<string, any> };
 
-async function loginAs(api: Api, username: string): Promise<string> {
+async function loginAs(api: Api, username: string, withShift = true): Promise<string> {
   const res = await api('/api/auth/login', { method: 'POST', body: { username, password: 'Kelany@2026' } });
   assert.equal(res.status, 200, `Login failed for ${username}`);
+  // Shift gate (2026-12-28): receptionist writes need his open
+  // shift; withShift=false for tests that open/race shifts themselves.
+  if (username === 'reception' && withShift) await api('/api/shifts/open', { method: 'POST', token: String(res.json.token), body: { shiftName: 'MORNING', openingCashCounted: 0 } });
   return String(res.json.token);
 }
 
@@ -327,10 +330,10 @@ test('T5. Shift open x50, close x50, receive x50 concurrently: one winner each, 
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
-    const rec = await loginAs(api, 'reception');
+    const rec = await loginAs(api, 'reception', false);
     const mgr = await loginAs(api, 'manager');
     const { containerId, fdBoxId } = await cashIds(api, mgr);
-    const { bookingId } = await checkedIn102(api, rec);
+    const { bookingId } = await checkedIn102(api, mgr) /* reception races shift-open below */;
 
     const opens = await blast('T5a 50x shift open',
       Array.from({ length: 50 }, () => () =>

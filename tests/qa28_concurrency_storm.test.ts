@@ -59,9 +59,12 @@ type Api = ReturnType<typeof makeApi>;
 type Res = { status: number; json: Record<string, any> };
 const ARABIC = /[\u0600-\u06FF]/;
 
-async function loginAs(api: Api, username: string): Promise<string> {
+async function loginAs(api: Api, username: string, withShift = true): Promise<string> {
   const res = await api('/api/auth/login', { method: 'POST', body: { username, password: 'Kelany@2026' } });
   assert.equal(res.status, 200, `login ${username}: ${JSON.stringify(res.json)}`);
+  // Shift gate (2026-12-28): receptionist writes need his open
+  // shift; withShift=false for tests that open/race shifts themselves.
+  if (username === 'reception' && withShift) await api('/api/shifts/open', { method: 'POST', token: String(res.json.token), body: { shiftName: 'MORNING', openingCashCounted: 0 } });
   return String(res.json.token);
 }
 const today = () => new Date().toISOString().slice(0, 10);
@@ -464,10 +467,10 @@ test('S7. Shift handover x8 vs collect x8, then night close x8 vs collect x8', a
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
-    const rec = await loginAs(api, 'reception');
+    const rec = await loginAs(api, 'reception', false);
     const mgr = await loginAs(api, 'manager');
     const { containerId, fdBoxId } = await cashIds(api, mgr);
-    const { bookingId } = await checkedIn(api, rec);
+    const { bookingId } = await checkedIn(api, mgr) /* reception opens his shift below */;
     const fdBefore = portion('CNT-CB-FB', 'CB-FD');
     const open = await api('/api/shifts/open', { method: 'POST', token: rec, body: { shiftName: 'MORNING', openingCashCounted: fdBefore } });
     assert.equal(open.status, 201, JSON.stringify(open.json));
@@ -523,7 +526,7 @@ test('S7. Shift handover x8 vs collect x8, then night close x8 vs collect x8', a
       "SELECT COUNT(*) AS n FROM night_audits WHERE audit_date = ? AND status = 'CLOSED'").get(date) as { n: number };
     assert.equal(Number(auditRows.n), 1);
     const afterClose = await api('/api/payments', {
-      method: 'POST', token: rec, headers: { 'Idempotency-Key': 'qa28-s7-after-close' },
+      method: 'POST', token: mgr, headers: { 'Idempotency-Key': 'qa28-s7-after-close' }, // manager: DAY_CLOSED, not the shift gate
       body: { bookingId, guestId: 1, containerId, cashBoxId: fdBoxId, paymentMethod: 'CASH', amount: 10, notes: 'QA28 after close' }
     });
     assert.equal(afterClose.status, 409, 'payment into a closed day refuses');

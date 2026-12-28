@@ -80,9 +80,12 @@ function makeApi(baseUrl: string) {
 }
 type Api = ReturnType<typeof makeApi>;
 
-async function loginAs(api: Api, username: string): Promise<string> {
+async function loginAs(api: Api, username: string, withShift = true): Promise<string> {
   const res = await api('/api/auth/login', { method: 'POST', body: { username, password: 'Kelany@2026' } });
   assert.equal(res.status, 200, `Login failed for ${username}: ${JSON.stringify(res.json)}`);
+  // Shift gate (2026-12-28): receptionist writes need his open
+  // shift; withShift=false for tests that open/race shifts themselves.
+  if (username === 'reception' && withShift) await api('/api/shifts/open', { method: 'POST', token: String(res.json.token), body: { shiftName: 'MORNING', openingCashCounted: 0 } });
   return String(res.json.token);
 }
 
@@ -142,7 +145,7 @@ test('A1. Full sequential day: morning booking/check-in/buffet/pending->approved
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
-    const rec = await timed('login reception', () => loginAs(api, 'reception'));
+    const rec = await timed('login reception', () => loginAs(api, 'reception', false));
     const fdMgr = await loginAs(api, 'fd_manager');
     const mgr = await loginAs(api, 'manager');
     const buffet = await loginAs(api, 'buffet');

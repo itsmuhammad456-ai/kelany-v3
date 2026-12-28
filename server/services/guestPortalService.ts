@@ -636,7 +636,7 @@ interface TokenContext {
   issuedBy: number | null;
 }
 
-async function resolvePortalToken(db: Db, token: unknown): Promise<TokenContext> {
+export async function resolvePortalToken(db: Db, token: unknown): Promise<TokenContext> {
   if (typeof token !== 'string' || !TOKEN_RE.test(token.trim())) {
     throw portalError('PORTAL_LINK_INVALID', 'رابط البوابة غير صالح — امسح رمز QR من جديد أو اطلب رابطًا من الاستقبال', 404);
   }
@@ -708,6 +708,70 @@ async function listStayRequests(db: Db, stayId: number): Promise<RequestRow[]> {
     .all(stayId)) as RequestRow[];
 }
 
+
+interface MenuRow {
+  id: number; name_ar: string; name_en: string; price: number; category: string;
+  item_type: string; inventory_item_id: number | null;
+  stock_qty_per_sale: number; warehouse_id: number | null;
+}
+
+/**
+ * How many of each menu item can actually be sold right now, from
+ * the same stock createFbOrder deducts (FB warehouses, fridge first
+ * there — here summed, plus the item's preferred warehouse):
+ * - NON_STOCK: unlimited (availableQty null).
+ * - STOCK: linked raw-material balance / qty-per-sale, floored.
+ * - RECIPE: the scarcest ingredient decides; a recipe with no
+ *   ingredients cannot sell at all (same guard as the till).
+ */
+async function withMenuAvailability(db: Db, propertyId: number, rows: MenuRow[]) {
+  const fbWarehouses = (await db
+    .prepare("SELECT id FROM warehouses WHERE property_id = ? AND department = 'FB'")
+    .all(propertyId)) as Array<{ id: number }>;
+  const fbIds = new Set(fbWarehouses.map((w) => Number(w.id)));
+  const balances = (await db
+    .prepare(
+      `SELECT sb.warehouse_id, sb.item_id, sb.quantity
+       FROM stock_balances sb JOIN warehouses w ON w.id = sb.warehouse_id
+       WHERE w.property_id = ?`
+    )
+    .all(propertyId)) as Array<{ warehouse_id: number; item_id: number; quantity: number }>;
+  const balanceFor = (itemId: number, preferredWarehouseId: number | null): number =>
+    balances
+      .filter((b) => Number(b.item_id) === itemId &&
+        (fbIds.has(Number(b.warehouse_id)) || Number(b.warehouse_id) === Number(preferredWarehouseId)))
+      .reduce((sum, b) => sum + Number(b.quantity || 0), 0);
+
+  const out = [];
+  for (const m of rows) {
+    let availableQty: number | null = null;
+    if (m.item_type === 'STOCK') {
+      const per = Number(m.stock_qty_per_sale || 1) > 0 ? Number(m.stock_qty_per_sale) : 1;
+      availableQty = m.inventory_item_id
+        ? Math.max(0, Math.floor(balanceFor(Number(m.inventory_item_id), m.warehouse_id) / per))
+        : 0;
+    } else if (m.item_type === 'RECIPE') {
+      const ingredients = (await db
+        .prepare('SELECT inventory_item_id, quantity FROM recipe_ingredients WHERE menu_item_id = ?')
+        .all(m.id)) as Array<{ inventory_item_id: number; quantity: number }>;
+      availableQty = ingredients.length === 0
+        ? 0
+        : Math.max(0, Math.min(...ingredients.map((ing) =>
+            Math.floor(balanceFor(Number(ing.inventory_item_id), m.warehouse_id) / Math.max(Number(ing.quantity) || 0, 0.0001)))));
+    }
+    out.push({
+      id: m.id,
+      nameAr: m.name_ar,
+      nameEn: m.name_en,
+      price: Number(m.price || 0),
+      category: m.category,
+      available: availableQty === null || availableQty > 0,
+      availableQty
+    });
+  }
+  return out;
+}
+
 export async function getPublicPortal(db: Db, token: unknown) {
   const ctx = await resolvePortalToken(db, token);
   const prop = (await db
@@ -716,16 +780,29 @@ export async function getPublicPortal(db: Db, token: unknown) {
   const guide = await getPortalGuideSettings(db, ctx.propertyId);
   const services = await listPortalCatalog(db, ctx.propertyId, { activeOnly: true });
   const baseCurrency = await getBaseCurrency(db, ctx.propertyId);
-  const menu = (await db
+  // The guest buffet menu IS the real buffet menu (menu_items) — no
+  // duplicate list: a price change, a deactivation or a new item in
+  // the buffet shows here on the next load, and availability is the
+  // same stock the till deducts from (FB warehouses + the item's own
+  // warehouse), so a sold-out item is shown «نفد» and cannot be
+  // ordered instead of failing after the guest taps send.
+  const menuRows = (await db
     .prepare(
       `SELECT mi.id, mi.name_ar, mi.name_en, mi.sale_price AS price,
+              mi.item_type, mi.inventory_item_id, mi.stock_qty_per_sale,
+              mi.warehouse_id,
               COALESCE(mc.name_ar, '') AS category
        FROM menu_items mi
        LEFT JOIN menu_categories mc ON mc.id = mi.category_id
        WHERE mi.property_id = ? AND mi.is_active = true AND mi.sale_price > 0
        ORDER BY mc.sort_order, mi.name_ar LIMIT 100`
     )
-    .all(ctx.propertyId)) as Array<{ id: number; name_ar: string; name_en: string; price: number; category: string }>;
+    .all(ctx.propertyId)) as Array<{
+    id: number; name_ar: string; name_en: string; price: number; category: string;
+    item_type: string; inventory_item_id: number | null;
+    stock_qty_per_sale: number; warehouse_id: number | null;
+  }>;
+  const menu = await withMenuAvailability(db, ctx.propertyId, menuRows);
   const requests = await listStayRequests(db, ctx.stay.id);
   const dndActive = requests.some(
     (r) => r.type === 'DND_ON' && OPEN_STATUSES.includes(r.status)
@@ -741,13 +818,7 @@ export async function getPublicPortal(db: Db, token: unknown) {
     baseCurrency,
     services,
     guide,
-    menu: services.some((x) => x.kind === 'BUFFET_MENU') ? menu.map((m) => ({
-      id: m.id,
-      nameAr: m.name_ar,
-      nameEn: m.name_en,
-      price: Number(m.price || 0),
-      category: m.category
-    })) : [],
+    menu: services.some((x) => x.kind === 'BUFFET_MENU') ? menu : [],
     requests: requests.map(publicRequest)
   };
 }
@@ -876,7 +947,12 @@ export async function createPortalRequest(
       429
     );
   }
-  if (def.kind !== 'SOS' && openRows.some((r) => r.type === def.code)) {
+  // Buffet orders are exempt from the duplicate guard: each one is
+  // a paid, frozen-price order on the room account, and a guest who
+  // ordered coffee may legitimately order food ten minutes later
+  // while the first is still being prepared. The open cap and the
+  // route rate limits still bound flooding.
+  if (def.kind !== 'SOS' && def.kind !== 'BUFFET_MENU' && openRows.some((r) => r.type === def.code)) {
     throw portalError(
       'PORTAL_DUPLICATE_OPEN',
       `طلب «${def.nameAr}» مسجل بالفعل ولسه بيتنفذ — تقدر تتابع حالته في «طلباتي»`,
@@ -890,12 +966,18 @@ export async function createPortalRequest(
 
   if (def.kind === 'BUFFET_MENU') {
     const items = Array.isArray(input.items) ? input.items : [];
-    const lines = items
-      .map((it) => {
-        const o = (it || {}) as Record<string, unknown>;
-        return { menuItemId: Number(o.menuItemId), quantity: Number(o.quantity) };
-      })
-      .filter((l) => Number.isInteger(l.menuItemId) && l.menuItemId > 0 && Number.isFinite(l.quantity) && l.quantity > 0 && l.quantity <= 20);
+    const merged = new Map<number, number>();
+    for (const it of items) {
+      const o = (it || {}) as Record<string, unknown>;
+      const menuItemId = Number(o.menuItemId);
+      const quantity = Number(o.quantity);
+      if (!Number.isInteger(menuItemId) || menuItemId <= 0) continue;
+      if (!Number.isInteger(quantity) || quantity < 1 || quantity > 20) {
+        throw portalError('PORTAL_QUANTITY_INVALID', 'كمية كل صنف لازم تكون رقمًا صحيحًا من 1 إلى 20', 400);
+      }
+      merged.set(menuItemId, Math.min(20, (merged.get(menuItemId) || 0) + quantity));
+    }
+    const lines = [...merged.entries()].map(([menuItemId, quantity]) => ({ menuItemId, quantity }));
     if (lines.length === 0) {
       throw portalError('PORTAL_ITEMS_REQUIRED', 'اختر صنفًا واحدًا على الأقل من قائمة البوفيه', 400);
     }
@@ -911,13 +993,29 @@ export async function createPortalRequest(
     if (!actor) {
       throw portalError('PORTAL_ORDER_UNAVAILABLE', 'طلب البوفيه غير متاح دلوقتي — كلم الاستقبال', 503);
     }
-    const order = await createFbOrder(db, ctx.propertyId, actor, {
-      orderType: 'ROOM_CHARGE',
-      bookingId: ctx.stay.booking_id,
-      stayId: ctx.stay.id,
-      items: lines,
-      customerName: ctx.stay.guest_name_ar || ctx.stay.guest_name
-    });
+    let order;
+    try {
+      order = await createFbOrder(db, ctx.propertyId, actor, {
+        orderType: 'ROOM_CHARGE',
+        bookingId: ctx.stay.booking_id,
+        stayId: ctx.stay.id,
+        items: lines,
+        customerName: ctx.stay.guest_name_ar || ctx.stay.guest_name
+      });
+    } catch (e) {
+      // The till's messages talk to staff («فعّله المدير», recipe
+      // links, warehouse balances) — the guest gets one clear line
+      // and the menu on his phone refreshes to the truth.
+      const code = (e as { code?: string })?.code || '';
+      if (['NEGATIVE_STOCK_BLOCKED', 'RECIPE_MISSING', 'STOCK_LINK_MISSING', 'MENU_ITEM_INACTIVE'].includes(code)) {
+        throw portalError(
+          'PORTAL_ITEM_UNAVAILABLE',
+          'صنف من اللي اخترته خلص أو اتوقف دلوقتي — حدّث الصفحة واختر من المتاح، أو كلم الاستقبال',
+          409
+        );
+      }
+      throw e;
+    }
     amount = order.body.totalAmount;
     fbOrderId = order.body.orderId;
     payload = { orderNumber: order.body.orderNumber, items: lines };

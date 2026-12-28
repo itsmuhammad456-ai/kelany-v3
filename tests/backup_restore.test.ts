@@ -69,7 +69,10 @@ async function login(baseUrl: string, username: string): Promise<string> {
     body: JSON.stringify({ username, password: 'Kelany@2026' })
   });
   assert.equal(res.status, 200, `login ${username}`);
-  return ((await res.json()) as { token: string }).token;
+  const tok = ((await res.json()) as { token: string }).token;
+  // Shift gate (2026-12-28): receptionist writes need his open shift.
+  if (username === 'reception') await fetch(`${baseUrl}/api/shifts/open`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` }, body: JSON.stringify({ shiftName: 'MORNING', openingCashCounted: 0 }) });
+  return tok;
 }
 
 async function call(

@@ -102,6 +102,8 @@ function makeApi(baseUrl: string) {
 async function loginAs(api: ReturnType<typeof makeApi>, username: string): Promise<string> {
   const res = await api('/api/auth/login', { method: 'POST', body: { username, password: 'Kelany@2026' } });
   assert.equal(res.status, 200, `Login failed for ${username}: ${JSON.stringify(res.json)}`);
+  // No auto shift-open here: reception only asks the assistant
+  // (allowed read-only) and shift scenarios are planted directly.
   return String(res.json.token);
 }
 
