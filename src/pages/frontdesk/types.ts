@@ -66,12 +66,12 @@ export interface BoardKpis {
   roomsReady: number;
   roomsDirty: number;
   roomsOutOfService: number;
-  revenueToday: number; // POSTED revenue JE lines today, base currency
+  revenueToday: number | null; // POSTED revenue today; null = manager money withheld
   collectedToday: number; // APPROVED payments created today, base currency
   pendingAmount: number; // PENDING_APPROVAL payments total (any date), base
   pendingCount: number;
   receivablesBase: number; // guests still owe, base currency
-  expensesToday: number; // POSTED expense JE lines today, base currency
+  expensesToday: number | null; // POSTED expenses today; null = withheld
 }
 
 export interface CollectedByMethod {

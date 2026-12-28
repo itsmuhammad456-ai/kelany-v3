@@ -624,7 +624,7 @@ test('collection — channel level: remaining across open stays', async () => {
   }
 });
 
-test('scoping — reception sees only her own bookings; manager sees all', async () => {
+test('scoping — reception refused channel money (QA28); manager sees all', async () => {
   const { baseUrl, close } = await bootFresh();
   try {
     const db = getDb();
@@ -642,11 +642,7 @@ test('scoping — reception sees only her own bookings; manager sees all', async
     });
     const rRec = await ask(api, rec, 'بوكينج عليه كام الشهر ده؟');
     assert.equal(rRec.intent, 'channel_monthly');
-    assert.equal(rRec.refused, false);
-    assert.equal(rRec.rich.ownOnly, true);
-    assert.equal(rRec.rich.summary.gross, 4000);
-    assert.equal(rRec.rich.summary.net, 3400);
-    assert.equal(rRec.rich.summary.staysCount, 1);
+    assert.equal(rRec.refused, true, 'channel money is finance — reception refused');
     const rMgr = await ask(api, mgr, 'بوكينج عليه كام الشهر ده؟');
     assert.equal(rMgr.rich.ownOnly, false);
     assert.equal(rMgr.rich.summary.gross, 10000);
@@ -654,8 +650,7 @@ test('scoping — reception sees only her own bookings; manager sees all', async
     // Reception asking about the manager's booking by number is refused-scoped.
     const rScope = await ask(api, rec, 'حجز BK-2026-0025 اتحصل ولا لسه؟');
     assert.equal(rScope.intent, 'channel_collection');
-    assert.equal(rScope.refused, false);
-    assert.ok(rScope.answer.includes('مش من حجوزاتك'), rScope.answer);
+    assert.equal(rScope.refused, true);
   } finally {
     await close();
   }

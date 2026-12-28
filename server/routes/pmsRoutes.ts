@@ -6383,12 +6383,16 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
       roomsReady: roomStats.available || 0,
       roomsDirty: (roomStats.dirty || 0) + (roomStats.cleaning || 0),
       roomsOutOfService: roomStats.maintenance || 0,
-      revenueToday: roundMoney(revenueToday),
+      // QA28 roles: whole-hotel revenue/expenses are manager money —
+      // reception board keeps collected/pending/receivables (its own
+      // operational strip) but revenue/expenses are null without
+      // accounting/owner-reports, same as the assistant and dashboard.
+      revenueToday: (req.user!.permissions.includes('accounting.view') || req.user!.permissions.includes('owner_reports.view')) ? roundMoney(revenueToday) : null,
       collectedToday,
       pendingAmount,
       pendingCount,
       receivablesBase,
-      expensesToday: roundMoney(expensesToday)
+      expensesToday: (req.user!.permissions.includes('accounting.view') || req.user!.permissions.includes('owner_reports.view')) ? roundMoney(expensesToday) : null
     },
     collectedByMethod,
     pendingApprovalsCount,

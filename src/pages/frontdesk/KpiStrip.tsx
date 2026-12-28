@@ -138,7 +138,8 @@ export default function KpiStrip({ kpis, baseCurrency, lang, hk, handovers, onHa
         )}
       </div>
 
-      {/* 6 — إيراد اليوم */}
+      {/* 6 — إيراد اليوم (manager money: hidden when server withholds) */}
+      {kpis.revenueToday != null && (
       <div className={block}>
         <div className="flex items-center gap-1">
           <Wallet className="w-3.5 h-3.5 shrink-0 text-[#0d2a45] dark:text-slate-300" />
@@ -146,6 +147,7 @@ export default function KpiStrip({ kpis, baseCurrency, lang, hk, handovers, onHa
         </div>
         <div className={value}>{fmtMoney(kpis.revenueToday, baseCurrency)}</div>
       </div>
+      )}
 
       {/* 7 — محصّل اليوم (معتمد فقط) */}
       <div className={block}>

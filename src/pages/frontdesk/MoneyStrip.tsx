@@ -97,10 +97,12 @@ export default function MoneyStrip({ byMethod, kpis, baseCurrency, lang }: Money
             {fmtMoney(kpis.receivablesBase, baseCurrency)}
           </span>
         </div>
+        {kpis.expensesToday != null && (
         <div className="mt-1 flex items-center gap-1.5 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
           <ReceiptText className="w-3.5 h-3.5 shrink-0" />
           <span>{ar ? 'مصروفات اليوم' : "Today's expenses"}: {fmtMoney(kpis.expensesToday, baseCurrency)}</span>
         </div>
+        )}
       </div>
     </div>
   );

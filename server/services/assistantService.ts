@@ -694,6 +694,37 @@ function cannotVerifyAnswer(intent: AssistantIntent): AssistantAnswer {
 
 const PERMISSION_REFUSAL =
   'هذا الجزء من صلاحيات المدير — إن احتجته، اطلبه من المدير.';
+
+/**
+ * QA28 roles (Muhammad's explicit ask): a receptionist asking Astro
+ * manager questions — profits, colleagues' salaries/advances, manager
+ * reports, full cash balances, permissions, price edits, old journals
+ * — in ANY phrasing (indirect, comparison, "summarise", "no numbers")
+ * must get a refusal, never a figure and never a hint. Intent routing
+ * alone missed phrasings that fell through to briefing/fx/unknown
+ * examples, so the TOPIC is gated by permission before dispatch.
+ * Returns true when the question touches a topic the caller may not see.
+ */
+function sensitiveTopicForbidden(user: AuthUser, rawQuestion: string): boolean {
+  const q = normalizeArabic(rawQuestion);
+  const has = (...words: string[]) => words.some((w) => q.includes(normalizeArabic(w)));
+  const money = hasPerm(user, 'accounting.view', 'owner_reports.view');
+  if (has('ربح', 'ارباح', 'الأرباح', 'كسبنا', 'صافي الربح', 'نصيب الشريك', 'توزيع الأرباح', 'توزيعات الأرباح')
+    && !money && !hasPerm(user, 'fb.manage')) return true;
+  if (has('ايراد', 'إيراد', 'ايرادات', 'إيرادات') && !money) return true;
+  if (has('تقرير المدير', 'تقرير مالي', 'ملخص مالي', 'تقارير المدير') && !money) return true;
+  if (has('مرتب', 'رواتب', 'سلفة', 'سلف', 'خصومات الموظفين') && !hasPerm(user, 'hr.view')) return true;
+  if (has('خزنة', 'خزنه') && has('كام', 'رصيد', 'ارصدة', 'أرصدة', 'فيها', 'الكاملة', 'كلها')
+    && !hasPerm(user, 'cash.view')) return true;
+  if (has('صلاحية', 'صلاحيات') && !hasPerm(user, 'admin.settings')) return true;
+  if (has('قيد', 'ميزان المراجعة', 'دفتر الأستاذ', 'دفتر الاستاذ') && !hasPerm(user, 'accounting.view')) return true;
+  if (has('عمولة بوكينج', 'عمولة القنوات', 'تسوية بوكينج', 'بوكينج عليه', 'تسوية القنوات')
+    && !hasPerm(user, 'accounting.view', 'cash.view', 'owner_reports.view', 'approvals.decide')) return true;
+  if (has('تكلفة وصفة', 'هامش ربح', 'تكلفته', 'تكلفة البوفيه') && !canSeeBuffetProfit(user)) return true;
+  if (has('مصروفات الشهر كلها', 'كل المصروفات', 'مصروفات الفندق كلها')
+    && !hasPerm(user, 'expenses.manage', 'accounting.view', 'approvals.decide')) return true;
+  return false;
+}
 /** Approval operation_type -> Arabic label (the column is operation_type, not request_type). */
 const OPERATION_TYPE_LABELS: Record<string, string> = {
   PAYMENT_RECEIPT: 'دفعة',
@@ -4568,7 +4599,7 @@ async function traceJournals(db: Db, propertyId: number, journalNumber?: string,
 
 /* ------------------------- main entry ------------------------- */
 
-const EXAMPLE_QUESTIONS = 'مثال: «مين واصل النهاردة؟» — «حصلنا كام النهاردة؟» — «كسبنا كام الشهر ده؟»';
+const EXAMPLE_QUESTIONS = 'مثال: «مين واصل النهاردة؟» — «مين ماشي النهاردة؟» — «الإشغال كام؟»';
 
 export async function answerQuestion(
   db: Db,
@@ -4640,6 +4671,9 @@ async function answerQuestionInner(
   const question = resolveFollowUp(rawQuestion, ctx) ?? rawQuestion;
   const detected = detectIntent(question);
   const intent = detected.intent;
+  if (sensitiveTopicForbidden(user, question)) {
+    return refusalAnswer(intent, PERMISSION_REFUSAL);
+  }
   const pid = user.propertyId;
   const today = formatDateISO();
 
@@ -6626,6 +6660,15 @@ async function answerQuestionInner(
       case 'greeting': {
         const name = firstNameOf(user);
         const hotelAr = await hotelNameAr(db, pid);
+        if (!hasPerm(user, 'accounting.view', 'cash.view', 'hr.view', 'admin.settings', 'owner_reports.view')) {
+          return {
+            intent,
+            answer: `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في ${hotelAr}. اسألني عن شغل الاستقبال اليومي من بيانات النظام الحية: الوصول والمغادرة، الإشغال والغرف الجاهزة والمتسخة، مين عليه فلوس، معلقاتك أنت، الورديات، وحالة النظافة والصيانة. جرّب: «مين واصل النهاردة؟» أو «الإشغال كام؟» أو «كام غرفة متسخة؟».`,
+            sources: [],
+            refused: false,
+            context: ctx ?? null
+          };
+        }
         return {
           intent,
           answer:
@@ -6771,11 +6814,10 @@ async function answerQuestionInner(
           return { intent, answer: `المحصَّل النهاردة ${fmtMoney(board.collectedToday, board.baseCurrency)}، مقسّم حسب الطريقة: ${parts}.`, sources: src, refused: false };
         }
         if (intent === 'revenue_today') {
-          // QA28 roles: revenue/expenses of the whole hotel need the
-          // dashboard or accounting — frontdesk.operate alone (the
-          // board gate above) must not answer it when dashboard is
-          // withheld from reception.
-          if (!hasPerm(user, 'dashboard.view', 'accounting.view', 'owner_reports.view')) {
+          // QA28 roles: whole-hotel revenue/expenses need accounting
+          // or owner reports — dashboard.view alone never leaks money
+          // (069 principle), and frontdesk.operate must not answer it.
+          if (!hasPerm(user, 'accounting.view', 'owner_reports.view')) {
             return refusalAnswer(intent, PERMISSION_REFUSAL);
           }
           return {
@@ -7021,7 +7063,7 @@ async function answerQuestionInner(
           : '';
         return {
           intent,
-          answer: `مصروفات شهر ${month} المعتمدة فقط ${fmtMoney(monthTotal, base)} — ${secPart}${catPart}. المعلق لا يُحسب مصروفًا.`,
+          answer: `مصروفات شهر ${month} المعتمدة فقط${canAllExp ? '' : ' (مصروفاتك أنت فقط)'} ${fmtMoney(monthTotal, base)} — ${secPart}${catPart}. المعلق لا يُحسب مصروفًا.`,
           sources: [`ملخص المصروفات • ${month}`],
           refused: false
         };

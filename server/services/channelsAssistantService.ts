@@ -182,7 +182,11 @@ const MAX_ITEMS = 10;
 
 /** The Channels page gate + the accountant (settles payouts). */
 export function canSeeChannels(user: AuthUser): boolean {
-  return user.permissions.includes('reservations.view') || user.permissions.includes('accounting.view');
+  // QA28 roles: channel money (settlements/commission/receivable) is
+  // finance, same gate as GET /channels/summary — reservations.view
+  // (reception) must not reach it through the assistant either.
+  return ['accounting.view', 'cash.view', 'owner_reports.view', 'approvals.decide']
+    .some((p) => user.permissions.includes(p));
 }
 
 /** Manager / accountant sees all; a receptionist sees only bookings she created. */
