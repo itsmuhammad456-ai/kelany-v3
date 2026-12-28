@@ -449,7 +449,8 @@ export async function getEffectiveSettings(db: Db, propertyId: number) {
   };
 }
 
-const PROPERTY_FIELDS = [
+// Exported for QA allowlist tests (2026-12-28): only these keys may ever be written.
+export const PROPERTY_FIELDS = [
   'name_ar', 'name_en', 'currency', 'tax_rate', 'service_charge_rate', 'city_tax_rate',
   'timezone', 'date_format', 'check_in_time', 'check_out_time', 'address', 'phone', 'email', 'tax_number',
   'taxpayer_activity_code', 'branch_id', 'governate', 'region_city', 'street', 'building_number', 'postal_code',
@@ -460,7 +461,7 @@ const PROPERTY_FIELDS = [
   'fx_source_primary', 'fx_source_fallback'
 ] as const;
 
-const KV_FIELDS = ['tax_default_on', 'half_day_percent', 'extra_bed_price', 'tentative_hold_hours', 'tentative_warning_hours_before', 'fx_stale_hours', 'active_currencies', 'payment_methods_enabled', 'fx_auto_refresh_hours', 'onboarding_completed', 'expense_receipt_threshold', 'expense_receptionist_cap', 'collection_reminder_frequency',
+export const KV_FIELDS = ['tax_default_on', 'half_day_percent', 'extra_bed_price', 'tentative_hold_hours', 'tentative_warning_hours_before', 'fx_stale_hours', 'active_currencies', 'payment_methods_enabled', 'fx_auto_refresh_hours', 'onboarding_completed', 'expense_receipt_threshold', 'expense_receptionist_cap', 'collection_reminder_frequency',
   // Pending-aging escalation (program item 17, GAP §17) — without
   // these, PUT /api/settings silently drops the keys and the Settings
   // page controls are no-ops.

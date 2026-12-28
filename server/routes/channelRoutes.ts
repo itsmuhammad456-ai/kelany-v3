@@ -23,18 +23,63 @@ function pageParams(req: Request): { limit: number; offset: number } {
 }
 
 // ─── Public iCal export (the token IS the credential — no login) ───────────
-// Rate-limited in memory: 60 requests/hour per token.
+// Rate-limited in memory: 60 requests/hour per token. QA 2026-12-28:
+// the map itself is capped — it is keyed by an attacker-supplied URL
+// segment on a public route, so unbounded distinct tokens (each up to
+// the URL length limit) grew process memory forever. Overlong tokens
+// are refused without being stored; at the cap, expired entries are
+// pruned first, then the least-recently-used token is evicted.
+export const EXPORT_HITS_MAX_TOKENS = 2000;
+export const EXPORT_TOKEN_MAX_LENGTH = 128;
 const exportHits = new Map<string, number[]>();
-channelRouter.get('/channels/ical/:token.ics', async (req: Request, res: Response) => {
-  const token = String(req.params.token || '');
-  const now = Date.now();
+
+export function checkChannelExportRateLimit(
+  token: string,
+  now: number = Date.now(),
+  maxTokens: number = EXPORT_HITS_MAX_TOKENS
+): 'ok' | 'limited' | 'invalid' {
+  if (!token || token.length > EXPORT_TOKEN_MAX_LENGTH) return 'invalid';
   const hits = (exportHits.get(token) || []).filter((t) => now - t < 3600_000);
   if (hits.length >= 60) {
-    res.status(429).json({ error: 'RATE_LIMITED', message: 'Too many feed requests for this token' });
-    return;
+    exportHits.delete(token);
+    exportHits.set(token, hits);
+    return 'limited';
   }
   hits.push(now);
+  exportHits.delete(token); // refresh LRU position
   exportHits.set(token, hits);
+  if (exportHits.size > maxTokens) {
+    for (const [key, stamps] of exportHits) {
+      if (exportHits.size <= maxTokens) break;
+      if (key !== token && stamps.every((t) => now - t >= 3600_000)) exportHits.delete(key);
+    }
+    for (const key of exportHits.keys()) {
+      if (exportHits.size <= maxTokens) break;
+      if (key !== token) exportHits.delete(key); // oldest first (insertion order)
+    }
+  }
+  return 'ok';
+}
+
+export function channelExportHitsSize(): number {
+  return exportHits.size;
+}
+
+export function resetChannelExportHits(): void {
+  exportHits.clear();
+}
+
+channelRouter.get('/channels/ical/:token.ics', async (req: Request, res: Response) => {
+  const token = String(req.params.token || '');
+  const verdict = checkChannelExportRateLimit(token);
+  if (verdict === 'invalid') {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'رابط التقويم غير معروف' });
+    return;
+  }
+  if (verdict === 'limited') {
+    res.status(429).json({ error: 'RATE_LIMITED', message: 'طلبات كتير على رابط التقويم ده — حاول بعد شوية' });
+    return;
+  }
   const db = getDb();
   const listing = await db.prepare('SELECT id, property_id FROM channel_listings WHERE export_token = ? AND is_active = true').get(token) as
     | { id: number; property_id: number }

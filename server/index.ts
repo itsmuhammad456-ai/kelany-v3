@@ -234,6 +234,26 @@ export function buildApp() {
       res.status(409).json({ error: 'REFERENCED', message: 'لا يمكن تنفيذ العملية — السجل مرتبط ببيانات أخرى' });
       return;
     }
+    // QA28 concurrency storm: Postgres constraint/lock races are a
+    // visible Arabic 409, never a 500. 23P01 = stays_no_overlap
+    // exclusion (last room sold concurrently — the room-row lock
+    // normally turns this into OVERLAPPING_BOOKING first, this is
+    // the backstop); 23505 = a unique guard won by a concurrent
+    // twin (handover-per-shift, night-audit-per-day, …; idempotency
+    // replays are handled before reaching here); 40P01/40001 =
+    // deadlock/serialization abort — safe to retry, nothing saved.
+    if (pgClientCode === '23P01') {
+      res.status(409).json({ error: 'OVERLAPPING_BOOKING', message: 'الغرفة محجوزة بالفعل في نفس التواريخ (حجز متزامن سبقك إليها) — اختر غرفة أو تواريخ تانية' });
+      return;
+    }
+    if (pgClientCode === '23505') {
+      res.status(409).json({ error: 'CONCURRENT_DUPLICATE', message: 'نفس العملية تمت من جهاز آخر في نفس اللحظة — لم تُكرَّر. حدّث الصفحة وتأكد من النتيجة' });
+      return;
+    }
+    if (pgClientCode === '40P01' || pgClientCode === '40001') {
+      res.status(409).json({ error: 'CONCURRENT_CONFLICT', message: 'تعارضت العملية مع عملية متزامنة أخرى ولم تُحفظ — حاول تاني بعد ثواني' });
+      return;
+    }
     const status = (err as { statusCode?: number }).statusCode || 500;
     // Diagnostic log WITHOUT personal data: error code / constraint /
     // column only — never err.message or err.detail, which can carry

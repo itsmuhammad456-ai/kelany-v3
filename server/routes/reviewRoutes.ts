@@ -49,20 +49,44 @@ function rateLimited(res: Response, retryAfterSec: number): void {
   });
 }
 
-/** The origin the guest link must point at. The frontend sends its own
- *  origin; anything that is not a plain http(s) origin is ignored and
- *  the request Host is used instead — never an attacker-supplied path. */
-function resolveOrigin(req: Request, raw: unknown): string {
-  if (typeof raw === 'string') {
+/** The origin the guest link must point at (QA 2026-12-28). The
+ *  frontend sends its own origin, but it is honoured ONLY when it is
+ *  this request's own Host or an origin the operator allowlisted in
+ *  KELANY_ALLOWED_ORIGINS (same list as CORS) — otherwise any staff
+ *  session (or a forged request) could mint a genuine guest-review
+ *  token link pointing at a look-alike site. x-forwarded-proto is
+ *  accepted only as plain http/https, and a malformed Host never
+ *  reaches the link. */
+export function resolveOrigin(req: Request, raw: unknown): string {
+  const rawHost = typeof req.headers.host === 'string' ? req.headers.host.trim() : '';
+  const host = /^[a-zA-Z0-9.\-]+(:\d{1,5})?$/.test(rawHost) || /^\[[0-9a-fA-F:]+\](:\d{1,5})?$/.test(rawHost)
+    ? rawHost
+    : 'localhost';
+  const fwdProto = (req.headers['x-forwarded-proto'] as string | undefined)?.split(',')[0]?.trim().toLowerCase();
+  const proto = fwdProto === 'http' || fwdProto === 'https'
+    ? fwdProto
+    : req.protocol === 'https'
+      ? 'https'
+      : 'http';
+  if (typeof raw === 'string' && raw.length <= 300) {
     try {
       const u = new URL(raw);
-      if (u.protocol === 'http:' || u.protocol === 'https:') return u.origin;
+      if ((u.protocol === 'http:' || u.protocol === 'https:') && !u.username && !u.password) {
+        if (u.host.toLowerCase() === host.toLowerCase()) return u.origin;
+        const allowed = (process.env.KELANY_ALLOWED_ORIGINS ?? '')
+          .split(',')
+          .map((o) => o.trim())
+          .filter(Boolean)
+          .map((o) => {
+            try { return new URL(o).origin; } catch { return o; }
+          });
+        if (allowed.includes(u.origin)) return u.origin;
+      }
     } catch {
       // fall through to Host
     }
   }
-  const proto = (req.headers['x-forwarded-proto'] as string | undefined)?.split(',')[0]?.trim() || req.protocol;
-  return `${proto}://${req.headers.host || 'localhost'}`;
+  return `${proto}://${host}`;
 }
 
 // ---------- public guest page ----------

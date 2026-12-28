@@ -1,8 +1,8 @@
 import { Router } from 'express';
 import type { Response } from 'express';
-import { getDb, withTransaction } from '../db/database.ts';
+import { getDb, isPostgres, withTransaction } from '../db/database.ts';
 import type { Db } from '../db/database.ts';
-import { addDaysISO, formatDateISO, parseStrictMoney, parseStrictRate, roundMoney } from '../utils/crypto.ts';
+import { addDaysISO, currencyDecimals, formatDateISO, parseStrictMoney, parseStrictRate, roundMoney, roundMoneyDecimals } from '../utils/crypto.ts';
 import { uploadKeyBelongsToOtherProperty } from '../utils/uploadMagic.ts';
 import { clampPaginationInt, pageParams } from '../utils/pagination.ts';
 import { escapeLike } from '../../src/lib/guestSearch.ts';
@@ -62,7 +62,7 @@ import {
   type ContainerPortion,
   type ContainerRow
 } from '../services/cashContainerService.ts';
-import { getEnabledPaymentMethods } from '../services/settingsService.ts';
+import { ALL_CURRENCIES, getEnabledPaymentMethods } from '../services/settingsService.ts';
 import { amountInWordsArabic, buildEtaDocument, computeInvoiceTotals, ETA_DISCLAIMER_AR, etaReadinessWarnings, roundPiastre } from '../services/eInvoiceService.ts';
 import { randomUUID } from 'node:crypto';
 import { getOwnerOverview } from '../services/ownerTasksService.ts';
@@ -105,6 +105,38 @@ export function strictPaymentId(value: unknown, labelAr: string): number | null 
   if (typeof value === 'number' && Number.isInteger(value) && value > 0) return value;
   if (typeof value === 'string' && /^\d+$/.test(value.trim()) && Number(value) > 0) return Number(value);
   throw new AccountingError('VALIDATION_ERROR', `${labelAr} غير صحيح — حدّث الصفحة واختر من جديد قبل تسجيل الدفعة`, 400);
+}
+
+
+/**
+ * Base-currency value of a container movement (QA 2026-12-28).
+ * Owner deposit / withdraw / profit-withdrawal / opening balance on a
+ * FOREIGN container used to post the raw amount to the GL — 100 USD
+ * became 100 EGP of capital while the cash was worth 5,000. The GL
+ * is base-currency: convert at the latest STORED rate (same rule as
+ * container transfers), store rate + converted amount on the
+ * container transaction, and refuse in Arabic when no rate exists —
+ * never 1:1, never a live-fetch surprise inside a cash movement.
+ */
+async function containerMovementBase(
+  db: Db, pid: number, currency: string, amt: number
+): Promise<{ baseAmount: number; fxRate: number | null; fxSource: string }> {
+  const base = await getBaseCurrency(db, pid);
+  const cur = String(currency || base).toUpperCase();
+  if (cur === base.toUpperCase()) return { baseAmount: roundMoney(amt), fxRate: null, fxSource: '' };
+  const stored = await getStoredRate(db, pid, cur, base);
+  if (!stored || !(stored.rate > 0)) {
+    throw new AccountingError(
+      'FX_RATE_UNKNOWN',
+      `لا يوجد سعر صرف مخزّن من ${cur} إلى ${base} لترحيل الحركة في الدفتر — حدّث أسعار الصرف أولًا ثم أعد المحاولة`,
+      400
+    );
+  }
+  const baseAmount = roundMoney(amt * stored.rate);
+  if (!Number.isFinite(baseAmount) || baseAmount <= 0) {
+    throw new AccountingError('INVALID_AMOUNT', `قيمة الحركة بعد التحويل (${baseAmount} ${base}) غير منطقية — راجع المبلغ وسعر الصرف`, 400);
+  }
+  return { baseAmount, fxRate: stored.rate, fxSource: stored.source || 'STORED' };
 }
 
 export type ResolvedFx = {
@@ -161,10 +193,16 @@ export async function resolvePaymentFx(
   if (parsedAmount > 10_000_000) {
     throw new AccountingError('INVALID_AMOUNT', 'مبلغ الدفعة أكبر من الحد المنطقي (10,000,000) — راجع الأصفار، ولو المبلغ صحيح فعلًا قسّمه أو راجع الإدارة');
   }
-  if (Math.abs(parsedAmount * 100 - Math.round(parsedAmount * 100)) > 1e-6) {
-    throw new AccountingError('INVALID_AMOUNT', 'المبلغ لا يقبل كسورًا أصغر من قرش — اكتبه بمنزلتين عشريتين كحد أقصى (مثال: 100.50)');
+  // Minor unit by currency (QA 2026-12-28): KWD/BHD/OMR/JOD carry
+  // fils (3 decimals) — 10.125 KWD is exact money, not noise.
+  const payDecimals = currencyDecimals(currency);
+  const payFactor = 10 ** payDecimals;
+  if (Math.abs(parsedAmount * payFactor - Math.round(parsedAmount * payFactor)) > 1e-6) {
+    throw new AccountingError('INVALID_AMOUNT', payDecimals === 3
+      ? `المبلغ لا يقبل كسورًا أصغر من فلس في ${currency} — اكتبه بثلاث خانات عشرية كحد أقصى (مثال: 10.125)`
+      : 'المبلغ لا يقبل كسورًا أصغر من قرش — اكتبه بمنزلتين عشريتين كحد أقصى (مثال: 100.50)');
   }
-  const originalAmount = roundMoney(parsedAmount);
+  const originalAmount = roundMoneyDecimals(parsedAmount, payDecimals);
 
   // The booking's currency decides what the payment is worth against the
   // due: a payment is NEVER subtracted 1:1 from a due in another currency.
@@ -414,6 +452,14 @@ export async function createPaymentRecord(db: Db, input: CreatePaymentInput) {
     }
   }
 
+  // QA28 concurrency storm: lock the booking row (Postgres) before
+  // the cancelled/channel status checks below, so a collection
+  // racing a cancellation serializes with it (cancelStay locks the
+  // same row) instead of both reading pre-cancel state and the
+  // payment landing on a cancelled booking above its fee.
+  if (bookingId && isPostgres()) {
+    await db.prepare('SELECT id FROM bookings WHERE id = ? AND property_id = ? FOR UPDATE').get(bookingId, pid);
+  }
   const bookingRow = bookingId
     ? (await db.prepare('SELECT booking_number, channel_id, collection_mode, status FROM bookings WHERE id = ? AND property_id = ?').get(bookingId, pid) as
         | { booking_number: string; channel_id: number | null; collection_mode: string; status: string }
@@ -996,12 +1042,12 @@ financeRouter.post('/payments/:id/gateway-settle', requireAuth, requirePermissio
         }
       | undefined;
 
-    if (!p) throw new AccountingError('NOT_FOUND', 'Payment not found', 404);
+    if (!p) throw new AccountingError('NOT_FOUND', 'الدفعة غير موجودة', 404);
     if (p.status !== 'APPROVED') {
-      throw new AccountingError('NOT_APPROVED', 'Manager must approve the payment before gateway settlement', 409);
+      throw new AccountingError('NOT_APPROVED', 'يجب اعتماد المدير للدفعة قبل تسوية بوابة الدفع', 409);
     }
     if (p.gateway_status !== 'PENDING_GATEWAY') {
-      throw new AccountingError('ALREADY_SETTLED', `Payment gateway status is ${p.gateway_status}`, 409);
+      throw new AccountingError('ALREADY_SETTLED', `الدفعة ليست بانتظار تسوية البوابة — حالتها ${p.gateway_status}`, 409);
     }
 
     // The settlement target is a CONTAINER (the payment's own container
@@ -1011,7 +1057,7 @@ financeRouter.post('/payments/:id/gateway-settle', requireAuth, requirePermissio
       containerId: targetContainerId ?? p.container_id ?? undefined,
       cashBoxId: targetBankCashBoxId ?? p.cash_box_id
     });
-    if (!target) throw new AccountingError('CASH_BOX_NOT_FOUND', 'Target bank cash box not found', 404);
+    if (!target) throw new AccountingError('CASH_BOX_NOT_FOUND', 'وعاء/خزينة البنك المستهدفة غير موجودة', 404);
     const bankBox = target.box;
     const bankContainer = target.container;
     // The settlement amount is base currency (p.amount) — the target
@@ -2254,6 +2300,13 @@ financeRouter.get('/accounting/transactions', requireAuth, requirePermission('ac
 financeRouter.post('/accounting/journals', requireAuth, requirePermission('accounting.post_manual'), async (req: AuthedRequest, res) => {
   await runIdempotent(req, res, async (db) => {
     const { entryDate, description, referenceNumber, lines } = req.body || {};
+    // QA 2026-12-28: a manual journal dated 2099 was accepted as a
+    // draft (and even created the 2099 fiscal year). A journal
+    // records what already happened — future dates are refused.
+    const entryDateStr = String(entryDate || '').slice(0, 10);
+    if (entryDateStr && entryDateStr > (await businessToday(db, req.user!.propertyId))) {
+      throw new AccountingError('INVALID_DATE', `تاريخ القيد ${entryDateStr} في المستقبل — القيد اليدوي يُسجَّل بتاريخ اليوم أو تاريخ فات`, 400);
+    }
     // Night-audit lock (QA 2026-12-24): a manual journal may not be
     // dated into a closed day — neither created as draft nor approved
     // later (approval re-checks the entry date).
@@ -2820,7 +2873,17 @@ financeRouter.post('/cash/boxes', requireAuth, requirePermission('cash.operate')
       throw new AccountingError('INVALID_PROVIDER', 'رمز مزود المحفظة غير صحيح');
     }
     const currency = String(b.currency || await getBaseCurrency(db, pid)).trim().toUpperCase();
-    const opening = parseStrictMoney(b.openingBalance ?? b.opening_balance ?? 0, { allowZero: true }) ?? (() => { throw new AccountingError('INVALID_AMOUNT', 'الرصيد الافتتاحي يجب أن يكون رقمًا عاديًا صفرًا أو أكبر وبالقرش بالضبط', 400); })();
+    // QA 2026-12-28: any string used to become a container currency
+    // (XXX/JPY/BTC) with its opening balance posted 1:1 to the GL.
+    if (!(ALL_CURRENCIES as readonly string[]).includes(currency)) {
+      throw new AccountingError('INVALID_CURRENCY', `عملة الحاوية ${currency} غير مدعومة — اختر من العملات المتاحة (${ALL_CURRENCIES.join('، ')})`, 400);
+    }
+    const opening = parseStrictMoney(b.openingBalance ?? b.opening_balance ?? 0, { allowZero: true, decimals: currencyDecimals(currency) }) ?? (() => { throw new AccountingError('INVALID_AMOUNT', 'الرصيد الافتتاحي يجب أن يكون رقمًا عاديًا صفرًا أو أكبر وبأصغر وحدة في العملة بالضبط', 400); })();
+    // Value the opening in base currency BEFORE writing anything: a
+    // foreign opening with no stored rate is refused, never 1:1.
+    const openingBase = opening > 0
+      ? await containerMovementBase(db, pid, currency, opening)
+      : { baseAmount: 0, fxRate: null, fxSource: '' };
     if (opening < 0) throw new AccountingError('VALIDATION_ERROR', 'الرصيد الافتتاحي لا يمكن أن يكون سالبًا');
 
     const dup = await db.prepare('SELECT id FROM cash_boxes WHERE property_id = ? AND code = ?').get(pid, code);
@@ -2870,8 +2933,8 @@ financeRouter.post('/cash/boxes', requireAuth, requirePermission('cash.operate')
         description: `رصيد افتتاحي لخزينة ${nameAr} (${code})`,
         createdBy: req.user!.id,
         lines: [
-          { accountId, debit: opening, credit: 0, description: `رصيد افتتاحي ${code}` },
-          { accountId: capitalId, debit: 0, credit: opening, description: 'رأس المال الافتتاحي' }
+          { accountId, debit: openingBase.baseAmount, credit: 0, description: `رصيد افتتاحي ${code} (${opening} ${currency}${openingBase.fxRate ? ` بسعر ${openingBase.fxRate}` : ''})` },
+          { accountId: capitalId, debit: 0, credit: openingBase.baseAmount, description: 'رأس المال الافتتاحي' }
         ]
       });
       journalEntryId = je.id;
@@ -3068,7 +3131,7 @@ financeRouter.post('/cash/transfer', requireAuth, requirePermission('cash.operat
       | { id: number; current_balance: number; account_id: number; name_ar: string; currency: string }
       | undefined;
 
-    if (!fromBox || !toBox) throw new AccountingError('NOT_FOUND', 'Cash box not found', 404);
+    if (!fromBox || !toBox) throw new AccountingError('NOT_FOUND', 'إحدى الخزنتين غير موجودة — حدّث الصفحة وحاول تاني', 404);
     // Transfers move money 1:1 between GL accounts — different
     // currencies would silently misstate both balances, so they are
     // refused. A cross-currency move is a payment + FX conversion,
@@ -3078,7 +3141,7 @@ financeRouter.post('/cash/transfer', requireAuth, requirePermission('cash.operat
       throw new AccountingError('CURRENCY_MISMATCH', `لا يمكن التحويل بين عملتين مختلفتين: ${fromBox.name_ar} (${fromBox.currency}) و ${toBox.name_ar} (${toBox.currency}) — التحويل يكون بنفس العملة فقط`, 409);
     }
     if (fromBox.current_balance < amt) {
-      throw new AccountingError('INSUFFICIENT_CASH', `Insufficient balance in ${fromBox.name_ar}`, 409);
+      throw new AccountingError('INSUFFICIENT_CASH', `رصيد ${fromBox.name_ar} غير كافٍ (${fromBox.current_balance} ${fromBox.currency})`, 409);
     }
     // Portion-allocated transfer (migration 023): the money leaves the
     // from-box's DEFAULT container's portion in that box and lands in
@@ -3093,16 +3156,19 @@ financeRouter.post('/cash/transfer', requireAuth, requirePermission('cash.operat
     if (!fromContainer || !toContainer) throw new AccountingError('CASH_CONTAINER_MISSING', 'إحدى الخزنتين بلا حاوية افتراضية للتحويل', 409);
     const fromPortion = await getPortionBalance(db, pid, fromContainer.id, fromBox.id);
     if (fromPortion < amt) throw new AccountingError('INSUFFICIENT_CASH', `الرصيد في ${fromContainer.name_ar} بخزنة ${fromBox.name_ar} غير كافٍ (${fromPortion})`, 409);
+    // GL is base currency even when both boxes are foreign (QA28):
+    // a USD->USD box transfer posts the converted value, never 1:1.
+    const mv = await containerMovementBase(db, pid, fromBox.currency, amt);
 
     const je = await postJournalEntry(db, {
       propertyId: pid,
       entryDate: formatDateISO(),
       sourceModule: 'CASH_TRANSFER',
-      description: `تحويل نقدي من ${fromBox.name_ar} إلى ${toBox.name_ar}: ${notes || ''}`,
+      description: `تحويل نقدي من ${fromBox.name_ar} إلى ${toBox.name_ar} (${amt} ${fromBox.currency}${mv.fxRate ? ` بسعر ${mv.fxRate}` : ''}): ${notes || ''}`,
       createdBy: req.user!.id,
       lines: [
-        { accountId: toBox.account_id, debit: amt, credit: 0 },
-        { accountId: fromBox.account_id, debit: 0, credit: amt }
+        { accountId: toBox.account_id, debit: mv.baseAmount, credit: 0 },
+        { accountId: fromBox.account_id, debit: 0, credit: mv.baseAmount }
       ]
     });
 
@@ -3815,7 +3881,17 @@ financeRouter.post('/cash/containers', requireAuth, requirePermission('cash.oper
       throw new AccountingError('INVALID_PROVIDER', 'رمز مزود المحفظة غير صحيح');
     }
     const currency = String(b.currency || await getBaseCurrency(db, pid)).trim().toUpperCase();
-    const opening = parseStrictMoney(b.openingBalance ?? b.opening_balance ?? 0, { allowZero: true }) ?? (() => { throw new AccountingError('INVALID_AMOUNT', 'الرصيد الافتتاحي يجب أن يكون رقمًا عاديًا صفرًا أو أكبر وبالقرش بالضبط', 400); })();
+    // QA 2026-12-28: any string used to become a container currency
+    // (XXX/JPY/BTC) with its opening balance posted 1:1 to the GL.
+    if (!(ALL_CURRENCIES as readonly string[]).includes(currency)) {
+      throw new AccountingError('INVALID_CURRENCY', `عملة الحاوية ${currency} غير مدعومة — اختر من العملات المتاحة (${ALL_CURRENCIES.join('، ')})`, 400);
+    }
+    const opening = parseStrictMoney(b.openingBalance ?? b.opening_balance ?? 0, { allowZero: true, decimals: currencyDecimals(currency) }) ?? (() => { throw new AccountingError('INVALID_AMOUNT', 'الرصيد الافتتاحي يجب أن يكون رقمًا عاديًا صفرًا أو أكبر وبأصغر وحدة في العملة بالضبط', 400); })();
+    // Value the opening in base currency BEFORE writing anything: a
+    // foreign opening with no stored rate is refused, never 1:1.
+    const openingBase = opening > 0
+      ? await containerMovementBase(db, pid, currency, opening)
+      : { baseAmount: 0, fxRate: null, fxSource: '' };
     if (opening < 0) throw new AccountingError('VALIDATION_ERROR', 'الرصيد الافتتاحي لا يمكن أن يكون سالبًا');
     const rawBoxIds: unknown[] = Array.isArray(b.boxIds) ? b.boxIds : Array.isArray(b.box_ids) ? (b.box_ids as unknown[]) : [];
     const boxIds = [...new Set(rawBoxIds.map((x) => Number(x)).filter((x) => Number.isFinite(x) && x > 0))];
@@ -3866,24 +3942,26 @@ financeRouter.post('/cash/containers', requireAuth, requirePermission('cash.oper
         description: `رصيد افتتاحي لحاوية ${nameAr} (${code})`,
         createdBy: req.user!.id,
         lines: [
-          { accountId, debit: opening, credit: 0, description: `رصيد افتتاحي ${code}` },
-          { accountId: capitalId, debit: 0, credit: opening, description: 'رأس المال الافتتاحي' }
+          { accountId, debit: openingBase.baseAmount, credit: 0, description: `رصيد افتتاحي ${code} (${opening} ${currency}${openingBase.fxRate ? ` بسعر ${openingBase.fxRate}` : ''})` },
+          { accountId: capitalId, debit: 0, credit: openingBase.baseAmount, description: 'رأس المال الافتتاحي' }
         ]
       });
       journalEntryId = je.id;
       await db.prepare(
-        `INSERT INTO cash_container_transactions (property_id, container_id, cash_box_id, tx_type, amount, signed_amount, balance_after, currency, description, journal_entry_id, created_by)
-         VALUES (?, ?, ?, 'OPENING', ?, ?, ?, ?, ?, ?, ?)`
-      ).run(pid, containerId, boxes[0].id, opening, opening, opening, currency, `رصيد افتتاحي ${nameAr}`, je.id, req.user!.id);
+        `INSERT INTO cash_container_transactions (property_id, container_id, cash_box_id, tx_type, amount, signed_amount, balance_after, currency, fx_rate, fx_source, amount_converted, description, journal_entry_id, created_by)
+         VALUES (?, ?, ?, 'OPENING', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(pid, containerId, boxes[0].id, opening, opening, opening, currency, openingBase.fxRate, openingBase.fxSource, openingBase.baseAmount, `رصيد افتتاحي ${nameAr}`, je.id, req.user!.id);
       // The money physically sits in the first linked box: keep the
       // legacy box total in sync with the container total.
-      const firstBox = await db.prepare('SELECT current_balance FROM cash_boxes WHERE id = ?').get(boxes[0].id) as { current_balance: number };
-      const newBoxBal = roundMoney(firstBox.current_balance + opening);
-      await db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBoxBal, boxes[0].id);
-      await db.prepare(
-        `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, description, journal_entry_id, created_by)
-         VALUES (?, ?, 'DEPOSIT', ?, ?, ?, ?, ?, ?)`
-      ).run(pid, boxes[0].id, opening, opening, newBoxBal, `رصيد افتتاحي حاوية ${nameAr}`, je.id, req.user!.id);
+      if (String(boxes[0].currency || '').toUpperCase() === currency) {
+        const firstBox = await db.prepare('SELECT current_balance FROM cash_boxes WHERE id = ?').get(boxes[0].id) as { current_balance: number };
+        const newBoxBal = roundMoneyDecimals(firstBox.current_balance + opening, currencyDecimals(currency));
+        await db.prepare('UPDATE cash_boxes SET current_balance = ? WHERE id = ?').run(newBoxBal, boxes[0].id);
+        await db.prepare(
+          `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, description, journal_entry_id, created_by)
+           VALUES (?, ?, 'DEPOSIT', ?, ?, ?, ?, ?, ?)`
+        ).run(pid, boxes[0].id, opening, opening, newBoxBal, `رصيد افتتاحي حاوية ${nameAr}`, je.id, req.user!.id);
+      }
     }
 
     await writeArabicAuditLog(db, {
@@ -4045,8 +4123,9 @@ financeRouter.post('/cash/containers/:id/deposit', requireAuth, requirePermissio
     const c = await getContainerOrThrow(db, pid, Number(req.params.id));
     const { amount, notes } = (req.body || {}) as { amount?: unknown; notes?: string };
     const boxId = cashBoxIdFromBody(req.body || {});
-    const amt = parseStrictMoney(amount);
-    if (amt === null) throw new AccountingError('INVALID_AMOUNT', 'مبلغ الإيداع يجب أن يكون رقمًا أكبر من صفر وبالقرش بالضبط — راجع المبلغ والأصفار');
+    const amt = parseStrictMoney(amount, { decimals: currencyDecimals(c.currency) });
+    if (amt === null) throw new AccountingError('INVALID_AMOUNT', 'مبلغ الإيداع يجب أن يكون رقمًا أكبر من صفر وبأصغر وحدة في العملة بالضبط — راجع المبلغ والأصفار');
+    const mv = await containerMovementBase(db, pid, c.currency, amt);
     const capitalId = await getAccountIdByRole(db, pid, 'CAPITAL');
     const je = await postJournalEntry(db, {
       propertyId: pid,
@@ -4056,8 +4135,8 @@ financeRouter.post('/cash/containers/:id/deposit', requireAuth, requirePermissio
       description: `إيداع في حاوية ${c.name_ar}: ${notes || ''}`,
       createdBy: req.user!.id,
       lines: [
-        { accountId: c.account_id, debit: amt, credit: 0, description: `إيداع ${c.code}` },
-        { accountId: capitalId, debit: 0, credit: amt, description: 'إيداع من المالك — رأس المال' }
+        { accountId: c.account_id, debit: mv.baseAmount, credit: 0, description: `إيداع ${c.code} (${amt} ${c.currency}${mv.fxRate ? ` بسعر ${mv.fxRate}` : ''})` },
+        { accountId: capitalId, debit: 0, credit: mv.baseAmount, description: 'إيداع من المالك — رأس المال' }
       ]
     });
     const after = await applyContainerDelta(db, pid, c, amt, {
@@ -4066,6 +4145,9 @@ financeRouter.post('/cash/containers/:id/deposit', requireAuth, requirePermissio
       description: `إيداع من المالك${notes ? ` — ${notes}` : ''}`,
       journalEntryId: je.id,
       boxId,
+      fxRate: mv.fxRate,
+      fxSource: mv.fxSource,
+      amountConverted: mv.baseAmount,
       userId: req.user!.id
     });
     await writeArabicAuditLog(db, {
@@ -4090,8 +4172,8 @@ financeRouter.post('/cash/containers/:id/withdraw', requireAuth, requirePermissi
     const c = await getContainerOrThrow(db, pid, Number(req.params.id));
     const { amount, counterAccountId, notes } = (req.body || {}) as { amount?: unknown; counterAccountId?: number; notes?: string };
     const boxId = cashBoxIdFromBody(req.body || {});
-    const amt = parseStrictMoney(amount);
-    if (amt === null) throw new AccountingError('INVALID_AMOUNT', 'مبلغ السحب يجب أن يكون رقمًا أكبر من صفر وبالقرش بالضبط — راجع المبلغ والأصفار');
+    const amt = parseStrictMoney(amount, { decimals: currencyDecimals(c.currency) });
+    if (amt === null) throw new AccountingError('INVALID_AMOUNT', 'مبلغ السحب يجب أن يكون رقمًا أكبر من صفر وبأصغر وحدة في العملة بالضبط — راجع المبلغ والأصفار');
     if (!counterAccountId) throw new AccountingError('VALIDATION_ERROR', 'اختر الحساب المقابل للسحب (مصروف / التزام / حقوق ملكية)');
     const counter = await db.prepare('SELECT id, code, name_ar, is_postable, is_active FROM chart_of_accounts WHERE id = ? AND property_id = ?').get(Number(counterAccountId), pid) as
       | { id: number; code: string; name_ar: string; is_postable: number; is_active: number }
@@ -4100,6 +4182,7 @@ financeRouter.post('/cash/containers/:id/withdraw', requireAuth, requirePermissi
       throw new AccountingError('INVALID_ACCOUNT', 'الحساب المقابل غير موجود أو غير قابل للترحيل', 404);
     }
     if (counter.id === c.account_id) throw new AccountingError('INVALID_ACCOUNT', 'الحساب المقابل لا يمكن أن يكون حساب الحاوية نفسه');
+    const mv = await containerMovementBase(db, pid, c.currency, amt);
     const je = await postJournalEntry(db, {
       propertyId: pid,
       entryDate: formatDateISO(),
@@ -4108,8 +4191,8 @@ financeRouter.post('/cash/containers/:id/withdraw', requireAuth, requirePermissi
       description: `سحب من حاوية ${c.name_ar} إلى ${counter.name_ar}: ${notes || ''}`,
       createdBy: req.user!.id,
       lines: [
-        { accountId: counter.id, debit: amt, credit: 0, description: `سحب من ${c.code} — ${notes || ''}` },
-        { accountId: c.account_id, debit: 0, credit: amt, description: `سحب من حاوية ${c.name_ar}` }
+        { accountId: counter.id, debit: mv.baseAmount, credit: 0, description: `سحب من ${c.code} (${amt} ${c.currency}${mv.fxRate ? ` بسعر ${mv.fxRate}` : ''}) — ${notes || ''}` },
+        { accountId: c.account_id, debit: 0, credit: mv.baseAmount, description: `سحب من حاوية ${c.name_ar}` }
       ]
     });
     const after = await applyContainerDelta(db, pid, c, -amt, {
@@ -4118,6 +4201,9 @@ financeRouter.post('/cash/containers/:id/withdraw', requireAuth, requirePermissi
       description: `سحب إلى ${counter.name_ar}${notes ? ` — ${notes}` : ''}`,
       journalEntryId: je.id,
       boxId,
+      fxRate: mv.fxRate,
+      fxSource: mv.fxSource,
+      amountConverted: mv.baseAmount,
       userId: req.user!.id
     });
     await writeArabicAuditLog(db, {
@@ -4143,8 +4229,8 @@ financeRouter.post('/cash/containers/:id/profit-withdrawal', requireAuth, requir
     const c = await getContainerOrThrow(db, pid, Number(req.params.id));
     const { amount, recipient, reason } = (req.body || {}) as { amount?: unknown; recipient?: string; reason?: string };
     const boxId = cashBoxIdFromBody(req.body || {});
-    const amt = parseStrictMoney(amount);
-    if (amt === null) throw new AccountingError('INVALID_AMOUNT', 'مبلغ سحب الأرباح يجب أن يكون رقمًا أكبر من صفر وبالقرش بالضبط — راجع المبلغ والأصفار');
+    const amt = parseStrictMoney(amount, { decimals: currencyDecimals(c.currency) });
+    if (amt === null) throw new AccountingError('INVALID_AMOUNT', 'مبلغ سحب الأرباح يجب أن يكون رقمًا أكبر من صفر وبأصغر وحدة في العملة بالضبط — راجع المبلغ والأصفار');
     const who = String(recipient || '').trim();
     const why = String(reason || '').trim();
     if (!who) throw new AccountingError('VALIDATION_ERROR', 'اسم المستلم (المالك) مطلوب لسحب الأرباح');
@@ -4167,6 +4253,7 @@ financeRouter.post('/cash/containers/:id/profit-withdrawal', requireAuth, requir
         409
       );
     }
+    const mv = await containerMovementBase(db, pid, c.currency, amt);
     const drawingsId = await getAccountIdByRole(db, pid, 'OWNER_DRAWINGS');
     const je = await postJournalEntry(db, {
       propertyId: pid,
@@ -4176,8 +4263,8 @@ financeRouter.post('/cash/containers/:id/profit-withdrawal', requireAuth, requir
       description: `سحب أرباح للمالك ${who} من حاوية ${c.name_ar}: ${why}`,
       createdBy: req.user!.id,
       lines: [
-        { accountId: drawingsId, debit: amt, credit: 0, description: `سحب أرباح — ${who} — ${why}` },
-        { accountId: c.account_id, debit: 0, credit: amt, description: `سحب أرباح من حاوية ${c.name_ar}` }
+        { accountId: drawingsId, debit: mv.baseAmount, credit: 0, description: `سحب أرباح — ${who} — ${why} (${amt} ${c.currency}${mv.fxRate ? ` بسعر ${mv.fxRate}` : ''})` },
+        { accountId: c.account_id, debit: 0, credit: mv.baseAmount, description: `سحب أرباح من حاوية ${c.name_ar}` }
       ]
     });
     const after = await applyContainerDelta(db, pid, c, -amt, {
@@ -4186,6 +4273,9 @@ financeRouter.post('/cash/containers/:id/profit-withdrawal', requireAuth, requir
       description: `سحب أرباح للمالك ${who} — ${why}`,
       journalEntryId: je.id,
       boxId,
+      fxRate: mv.fxRate,
+      fxSource: mv.fxSource,
+      amountConverted: mv.baseAmount,
       userId: req.user!.id
     });
     await writeArabicAuditLog(db, {
@@ -4407,14 +4497,13 @@ financeRouter.post('/cash/containers/transfer/preview', requireAuth, requirePerm
   const body = (req.body || {}) as Record<string, unknown>;
   const issues: TransferPreviewIssue[] = [];
 
-  const amtParsed = parseStrictMoney(body.amount);
-  const amt = amtParsed ?? 0;
-  if (amtParsed === null) {
-    issues.push({ code: 'AMOUNT_INVALID', message: 'مبلغ التحويل يجب أن يكون رقمًا أكبر من صفر وبالقرش بالضبط' });
-  }
-
   const from = await getContainerOrThrow(db, pid, Number(body.fromContainerId));
   const to = await getContainerOrThrow(db, pid, Number(body.toContainerId));
+  const amtParsed = parseStrictMoney(body.amount, { decimals: currencyDecimals(from.currency) });
+  const amt = amtParsed ?? 0;
+  if (amtParsed === null) {
+    issues.push({ code: 'AMOUNT_INVALID', message: 'مبلغ التحويل يجب أن يكون رقمًا أكبر من صفر وبأصغر وحدة في عملة الحاوية المصدر بالضبط' });
+  }
   const optBox = (v: unknown): number | null => {
     const n = Number(v);
     return v !== undefined && v !== null && v !== '' && Number.isFinite(n) && n > 0 ? n : null;
@@ -4444,7 +4533,7 @@ financeRouter.post('/cash/containers/transfer/preview', requireAuth, requirePerm
   const canOverrideFx = req.user!.permissions.includes('payments.fx_override');
   const fx = await resolvePreviewFx(db, pid, from.currency, to.currency, manualRate, canOverrideFx);
   issues.push(...fx.issues);
-  const converted = fx.rate !== null && amt > 0 ? roundMoney(amt * fx.rate) : null;
+  const converted = fx.rate !== null && amt > 0 ? roundMoneyDecimals(amt * fx.rate, currencyDecimals(to.currency)) : null;
 
   const autoCover = body.autoCover === true;
   let cover: TransferCover | null = null;
@@ -4490,8 +4579,8 @@ financeRouter.post('/cash/containers/transfer/preview', requireAuth, requirePerm
   const canExecute = issues.length === 0;
   const willMove = canExecute && baseAmount !== null;
 
-  const fromBalanceAfter = roundMoney(fromPortion - (willMove ? sourceTaken : 0));
-  const toBalanceAfter = roundMoney(toPortion + (willMove && converted !== null ? converted : 0));
+  const fromBalanceAfter = roundMoneyDecimals(fromPortion - (willMove ? sourceTaken : 0), currencyDecimals(from.currency));
+  const toBalanceAfter = roundMoneyDecimals(toPortion + (willMove && converted !== null ? converted : 0), currencyDecimals(to.currency));
 
   const boxTotalsBefore = await computeBoxTotalsBase(db, pid);
   let boxTotalsAfter: Array<{ boxCode: string; total: number }> = boxTotalsBefore.map((t) => ({
@@ -4598,12 +4687,12 @@ financeRouter.post('/cash/containers/transfer', requireAuth, requirePermission('
     const autoCover = rb.autoCover === true;
     const fromBoxIdExplicit = optBox(rb.fromCashBoxId ?? rb.from_cash_box_id);
     const toBoxIdExplicit = optBox(rb.toCashBoxId ?? rb.to_cash_box_id);
-    const amt = parseStrictMoney(amount);
-    if (amt === null) {
-      throw new AccountingError('INVALID_TRANSFER', 'مبلغ التحويل يجب أن يكون رقمًا أكبر من صفر وبالقرش بالضبط — راجع المبلغ والأصفار');
-    }
     const from = await getContainerOrThrow(db, pid, Number(fromContainerId));
     const to = await getContainerOrThrow(db, pid, Number(toContainerId));
+    const amt = parseStrictMoney(amount, { decimals: currencyDecimals(from.currency) });
+    if (amt === null) {
+      throw new AccountingError('INVALID_TRANSFER', 'مبلغ التحويل يجب أن يكون رقمًا أكبر من صفر وبأصغر وحدة في عملة الحاوية المصدر بالضبط — راجع المبلغ والأصفار');
+    }
     // The portion boxes resolve like any other container movement:
     // explicit box wins, else the container's primary box, else its
     // first linked box.
@@ -4660,7 +4749,7 @@ financeRouter.post('/cash/containers/transfer', requireAuth, requirePermission('
         throw new AccountingError('FX_OVERRIDE_FORBIDDEN', 'ليس لديك صلاحية تعديل سعر الصرف يدويًا', 403);
       }
       fx = await resolveContainerFxRate(db, pid, from.currency, to.currency, fxRate ?? null);
-      converted = roundMoney(amt * fx.rate);
+      converted = roundMoneyDecimals(amt * fx.rate, currencyDecimals(to.currency));
       // A converted amount that rounds to 0.00 destroys the source
       // money (deducted, never arrives); a non-finite one corrupts it.
       if (!Number.isFinite(converted) || converted <= 0) {

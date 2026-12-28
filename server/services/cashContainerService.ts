@@ -1,4 +1,4 @@
-import { roundMoney } from '../utils/crypto.ts';
+import { currencyDecimals, roundMoneyDecimals } from '../utils/crypto.ts';
 import type { Db } from '../db/database.ts';
 import { AccountingError, getAccountIdByRole } from './accountingService.ts';
 import { getBaseCurrency } from './fxService.ts';
@@ -81,7 +81,7 @@ export async function getContainerOrThrow(db: Db, propertyId: number, containerI
 
 async function loadBoxOrThrow(db: Db, propertyId: number, boxId: number): Promise<CashBoxLite> {
   const box = await db.prepare('SELECT * FROM cash_boxes WHERE id = ? AND property_id = ?').get(boxId, propertyId) as CashBoxLite | undefined;
-  if (!box) throw new AccountingError('CASH_BOX_NOT_FOUND', 'Cash box not found', 404);
+  if (!box) throw new AccountingError('CASH_BOX_NOT_FOUND', 'الخزينة غير موجودة — حدّث الصفحة وحاول تاني', 404);
   return box;
 }
 
@@ -145,7 +145,7 @@ export async function getContainerPortions(db: Db, propertyId: number, container
        ORDER BY cb.id ASC`
     )
     .all(propertyId, containerId) as Array<{ box_id: number; box_code: string; box_name_ar: string; balance: number }>;
-  return rows.map((r) => ({ box_id: r.box_id, box_code: r.box_code, box_name_ar: r.box_name_ar, balance: roundMoney(r.balance) }));
+  return rows.map((r) => ({ box_id: r.box_id, box_code: r.box_code, box_name_ar: r.box_name_ar, balance: roundMoneyDecimals(r.balance, 3) }));
 }
 
 /**
@@ -196,7 +196,7 @@ export async function getPortionBalance(db: Db, propertyId: number, containerId:
   const row = await db
     .prepare('SELECT COALESCE(balance, 0) AS balance FROM cash_box_containers WHERE property_id = ? AND container_id = ? AND cash_box_id = ?')
     .get(propertyId, containerId, boxId) as { balance: number } | undefined;
-  return roundMoney(row?.balance ?? 0);
+  return roundMoneyDecimals(row?.balance ?? 0, 3);
 }
 
 /**
@@ -208,11 +208,11 @@ export async function getContainerTotal(db: Db, propertyId: number, containerId:
   const row = await db
     .prepare('SELECT COALESCE(SUM(balance), 0) AS total, COUNT(*) AS cnt FROM cash_box_containers WHERE property_id = ? AND container_id = ?')
     .get(propertyId, containerId) as { total: number; cnt: number };
-  if (row.cnt > 0) return roundMoney(row.total);
+  if (row.cnt > 0) return roundMoneyDecimals(row.total, 3);
   const c = await db.prepare('SELECT current_balance FROM cash_containers WHERE id = ? AND property_id = ?').get(containerId, propertyId) as
     | { current_balance: number }
     | undefined;
-  return roundMoney(c?.current_balance ?? 0);
+  return roundMoneyDecimals(c?.current_balance ?? 0, 3);
 }
 
 /**
@@ -306,9 +306,9 @@ export async function containerAmountForPayment(
 ): Promise<number> {
   const base = await getBaseCurrency(db, propertyId);
   const cur = String(container.currency || base).toUpperCase();
-  if (cur === base.toUpperCase()) return roundMoney(payment.amount);
+  if (cur === base.toUpperCase()) return roundMoneyDecimals(payment.amount, currencyDecimals(cur));
   if (payment.currency && cur === String(payment.currency).toUpperCase()) {
-    return roundMoney(Number(payment.original_amount ?? payment.amount));
+    return roundMoneyDecimals(Number(payment.original_amount ?? payment.amount), currencyDecimals(cur));
   }
   throw new AccountingError(
     'CURRENCY_MISMATCH',
@@ -394,7 +394,7 @@ export async function applyContainerDelta(
     | { id: number; name_ar: string; currency: string; current_balance: number }
     | undefined;
   if (!portionBox) {
-    throw new AccountingError('CASH_BOX_NOT_FOUND', 'Cash box not found', 404);
+    throw new AccountingError('CASH_BOX_NOT_FOUND', 'الخزينة غير موجودة — حدّث الصفحة وحاول تاني', 404);
   }
 
   // (b) Auto-create the link with portion 0 when the container was
@@ -412,11 +412,12 @@ export async function applyContainerDelta(
   // update / negative portion). The UPDATE itself now carries the
   // floor: it only lands while the portion still covers the delta,
   // and the row lock serializes contenders on the same portion.
+  const dec = currencyDecimals(c.currency);
   const moved = await db.prepare(
     `UPDATE cash_box_containers
-     SET balance = ROUND(balance + ?, 2)
+     SET balance = ROUND(balance + ?, ${dec})
      WHERE property_id = ? AND container_id = ? AND cash_box_id = ?
-       AND ROUND(balance + ?, 2) >= 0`
+       AND ROUND(balance + ?, ${dec}) >= 0`
   ).run(delta, propertyId, c.id, portionBoxId, delta);
   if (moved.changes !== 1) {
     const now = await getPortionBalance(db, propertyId, c.id, portionBoxId);
@@ -440,10 +441,10 @@ export async function applyContainerDelta(
   if (String(portionBox.currency || '').toUpperCase() === String(c.currency || '').toUpperCase()) {
     // Atomic increment (same race as the portion above): never
     // read-modify-write a box balance under concurrency.
-    await db.prepare('UPDATE cash_boxes SET current_balance = ROUND(current_balance + ?, 2) WHERE id = ?').run(delta, portionBoxId);
-    boxBalanceAfter = roundMoney(Number(
+    await db.prepare(`UPDATE cash_boxes SET current_balance = ROUND(current_balance + ?, ${dec}) WHERE id = ?`).run(delta, portionBoxId);
+    boxBalanceAfter = roundMoneyDecimals(Number(
       (await db.prepare('SELECT current_balance FROM cash_boxes WHERE id = ?').get(portionBoxId) as { current_balance: number }).current_balance
-    ));
+    ), dec);
     if (opts.boxTxType) {
       await db.prepare(
         `INSERT INTO cash_box_transactions (property_id, cash_box_id, tx_type, amount, signed_amount, balance_after, reference_type, reference_id, description, journal_entry_id, created_by)

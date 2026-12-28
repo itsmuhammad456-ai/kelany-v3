@@ -239,11 +239,13 @@ test('qa25 hr: punches, advances, roles, payroll', async () => {
     r = await api('/api/hr/leaves', { method: 'POST', token: fd, body: { employeeId: fdEmp, leaveType: 'ANNUAL', startDate: '2020-01-01', endDate: '9999-12-31', reason: 'x' } });
     assert.equal(r.status, 400, 'absurd leave span refused');
     // Correction with mismatched date / foreign correctsEventId refused.
+    // QA28: fdEmp is the fd manager's OWN file — self-correction is now
+    // refused 403 before the mismatch check (stronger refusal).
     r = await api('/api/hr/attendance/correct', { method: 'POST', token: fd, body: { employeeId: fdEmp, eventDate: `${prevMonth}-10`, eventType: 'IN', eventAt: `${prevMonth}-20T08:00`, reason: 'تلاعب' } });
-    assert.equal(r.status, 400, 'correction date/time mismatch refused');
+    assert.equal(r.status, 403, 'self-correction refused (QA28)');
     const foreignEvent = db.prepare('SELECT id FROM attendance_events WHERE employee_id=? LIMIT 1').get(sahar);
     r = await api('/api/hr/attendance/correct', { method: 'POST', token: fd, body: { employeeId: fdEmp, eventDate: `${prevMonth}-20`, eventType: 'IN', eventAt: `${prevMonth}-20T08:00`, reason: 'x', correctsEventId: foreignEvent.id } });
-    assert.equal(r.status, 400, 'correctsEventId of another employee refused');
+    assert.equal(r.status, 403, 'self-correction refused before foreign-event check (QA28)');
     // Owner view-only + housekeeping supervisor + buffet HR walls.
     const mkUser = async (username: string, roleCode: string) => {
       const role = db.prepare('SELECT id FROM roles WHERE code=?').get(roleCode);

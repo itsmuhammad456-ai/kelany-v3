@@ -607,59 +607,123 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), async (req
     )
     .all(pid, pid, pid) as Array<{ id: number; booking_number: string; booking_status: string; guest_name_ar: string }>;
 
-  const cards = await Promise.all(bookings.map(async (bk) => {
-    const rooms = await db
+  // QA 2026-12-28 (perf): this handler used to run ~7+ queries PER
+  // card (rooms, orders, one lines query per order, and a full
+  // getBookingFinancialSummary) — and the card list includes every
+  // historical archived card, so it grows forever: 64,381 statements
+  // / 7.5s / 16.6MB at 9k bookings. Same rows, same shape, same
+  // order — fetched in 4,000-id chunks instead (bind params stay
+  // below SQLite/Postgres limits), financials via the documented
+  // batched twin getBookingFinancialSummaries.
+  const chunks = <T,>(ids: T[], size = 4000): T[][] => {
+    const out: T[][] = [];
+    for (let i = 0; i < ids.length; i += size) out.push(ids.slice(i, i + size));
+    return out;
+  };
+  const ph = (ids: unknown[]) => ids.map(() => '?').join(',');
+  const bookingIds = bookings.map((b) => b.id);
+
+  const roomsByBooking = new Map<number, Array<{ room_number: string; stay_status: string }>>();
+  for (const ids of chunks(bookingIds)) {
+    const rows = await db
       .prepare(
-        `SELECT r.room_number, s.status AS stay_status FROM stays s JOIN rooms r ON r.id = s.room_id
-         WHERE s.booking_id = ? ORDER BY s.id`
+        `SELECT s.booking_id, r.room_number, s.status AS stay_status FROM stays s JOIN rooms r ON r.id = s.room_id
+         WHERE s.booking_id IN (${ph(ids)}) ORDER BY s.id`
       )
-      .all(bk.id) as Array<{ room_number: string; stay_status: string }>;
-    // Per-order payments (migration 017): paid_amount = APPROVED
-    // inbound payments linked to this order; pending_amount = payments
-    // recorded but still awaiting manager approval. Both are derived —
-    // never stored — so approve/reject stays correct automatically.
-    // Guest credit (migration 041): approved/pending credit spends on
-    // the order count the same way — a spend settles the order just
-    // like a payment (its journal is Dr 2304 / Cr GUEST_AR), and a
-    // pending spend reserves the remaining at once.
-    // NOTE: the customer change is never derived or returned here
-    // either — it is a momentary hint inside the payment window only
-    // (migration 020 dropped the change_amount column 019 added).
-    const orders = await db
+      .all(...ids) as Array<{ booking_id: number; room_number: string; stay_status: string }>;
+    for (const r of rows) {
+      const list = roomsByBooking.get(Number(r.booking_id)) ?? [];
+      list.push({ room_number: r.room_number, stay_status: r.stay_status });
+      roomsByBooking.set(Number(r.booking_id), list);
+    }
+  }
+
+  type CardOrder = {
+    id: number; booking_id: number; order_number: string; order_type: string;
+    subtotal: number; discount_amount: number; tax_amount: number; total_amount: number;
+    payment_status: string; is_archived: number; archived_at: string | null; created_at: string;
+    paid_amount: number; pending_amount: number;
+    [key: string]: unknown;
+  };
+  const ordersByBooking = new Map<number, CardOrder[]>();
+  const allOrders: CardOrder[] = [];
+  for (const ids of chunks(bookingIds)) {
+    const rows = await db
       .prepare(
-        `SELECT po.*,
-           COALESCE((SELECT SUM(CASE WHEN p.direction = 'REFUND' THEN -p.amount ELSE p.amount END) FROM payments p WHERE p.pos_order_id = po.id AND p.property_id = ?
-             AND p.status = 'APPROVED' AND p.direction IN ('INBOUND', 'REFUND') AND p.gateway_status != 'PENDING_GATEWAY'), 0)
-           + COALESCE((SELECT SUM(amount) FROM guest_credit_transactions WHERE service_type = 'FB' AND service_order_id = po.id AND property_id = ? AND type = 'SPEND' AND status = 'APPROVED'), 0) AS paid_amount,
-           COALESCE((SELECT SUM(amount) FROM payments p WHERE p.pos_order_id = po.id AND p.property_id = ?
-             AND p.status = 'PENDING_APPROVAL' AND p.direction = 'INBOUND'), 0)
-           + COALESCE((SELECT SUM(amount) FROM guest_credit_transactions WHERE service_type = 'FB' AND service_order_id = po.id AND property_id = ? AND type = 'SPEND' AND status = 'PENDING_APPROVAL'), 0) AS pending_amount
-         FROM pos_orders po WHERE booking_id = ? AND property_id = ? AND payment_status != 'VOIDED' ORDER BY id ASC`
+        `SELECT po.* FROM pos_orders po
+         WHERE po.booking_id IN (${ph(ids)}) AND po.property_id = ? AND po.payment_status != 'VOIDED'
+         ORDER BY po.id ASC`
       )
-      .all(pid, pid, pid, pid, bk.id, pid) as Array<{
-        id: number;
-        order_number: string;
-        order_type: string;
-        subtotal: number;
-        discount_amount: number;
-        tax_amount: number;
-        total_amount: number;
-        payment_status: string;
-        is_archived: number;
-        archived_at: string | null;
-        created_at: string;
-        paid_amount: number;
-        pending_amount: number;
-      }>;
-    const withLines = await Promise.all(orders.map(async (o) => ({
+      .all(...ids, pid) as CardOrder[];
+    for (const o of rows) {
+      o.paid_amount = 0;
+      o.pending_amount = 0;
+      allOrders.push(o);
+      const list = ordersByBooking.get(Number(o.booking_id)) ?? [];
+      list.push(o);
+      ordersByBooking.set(Number(o.booking_id), list);
+    }
+  }
+  // Per-order payments (migration 017) + guest-credit spends
+  // (migration 041), aggregated per order in two grouped passes —
+  // the exact sums the old correlated subqueries computed:
+  // paid = APPROVED inbound − refunds (gateway-pending excluded) +
+  // APPROVED credit spends; pending = PENDING_APPROVAL inbound +
+  // pending credit spends. Change is never derived or returned.
+  const orderById = new Map(allOrders.map((o) => [Number(o.id), o]));
+  for (const ids of chunks(allOrders.map((o) => Number(o.id)))) {
+    const payRows = await db
+      .prepare(
+        `SELECT pos_order_id,
+           COALESCE(SUM(CASE WHEN status = 'APPROVED' AND gateway_status != 'PENDING_GATEWAY' AND direction = 'REFUND' THEN -amount
+                             WHEN status = 'APPROVED' AND gateway_status != 'PENDING_GATEWAY' AND direction = 'INBOUND' THEN amount
+                             ELSE 0 END), 0) AS paid,
+           COALESCE(SUM(CASE WHEN status = 'PENDING_APPROVAL' AND direction = 'INBOUND' THEN amount ELSE 0 END), 0) AS pending
+         FROM payments WHERE property_id = ? AND pos_order_id IN (${ph(ids)}) GROUP BY pos_order_id`
+      )
+      .all(pid, ...ids) as Array<{ pos_order_id: number; paid: number; pending: number }>;
+    for (const r of payRows) {
+      const o = orderById.get(Number(r.pos_order_id));
+      if (o) { o.paid_amount = Number(o.paid_amount || 0) + Number(r.paid || 0); o.pending_amount = Number(o.pending_amount || 0) + Number(r.pending || 0); }
+    }
+    const credRows = await db
+      .prepare(
+        `SELECT service_order_id,
+           COALESCE(SUM(CASE WHEN status = 'APPROVED' THEN amount ELSE 0 END), 0) AS paid,
+           COALESCE(SUM(CASE WHEN status = 'PENDING_APPROVAL' THEN amount ELSE 0 END), 0) AS pending
+         FROM guest_credit_transactions
+         WHERE service_type = 'FB' AND property_id = ? AND type = 'SPEND' AND service_order_id IN (${ph(ids)})
+         GROUP BY service_order_id`
+      )
+      .all(pid, ...ids) as Array<{ service_order_id: number; paid: number; pending: number }>;
+    for (const r of credRows) {
+      const o = orderById.get(Number(r.service_order_id));
+      if (o) { o.paid_amount = Number(o.paid_amount || 0) + Number(r.paid || 0); o.pending_amount = Number(o.pending_amount || 0) + Number(r.pending || 0); }
+    }
+  }
+  const linesByOrder = new Map<number, unknown[]>();
+  for (const ids of chunks(allOrders.map((o) => Number(o.id)))) {
+    const rows = await db
+      .prepare(
+        `SELECT pol.*, mi.name_ar, mi.name_en FROM pos_order_lines pol
+         JOIN menu_items mi ON mi.id = pol.menu_item_id WHERE pol.pos_order_id IN (${ph(ids)})
+         ORDER BY pol.id`
+      )
+      .all(...ids) as Array<{ pos_order_id: number }>;
+    for (const l of rows) {
+      const list = linesByOrder.get(Number(l.pos_order_id)) ?? [];
+      list.push(l);
+      linesByOrder.set(Number(l.pos_order_id), list);
+    }
+  }
+  const fins = await getBookingFinancialSummaries(db, bookingIds);
+
+  const cards = bookings.map((bk) => {
+    const rooms = roomsByBooking.get(bk.id) ?? [];
+    const withLines = (ordersByBooking.get(bk.id) ?? []).map((o) => ({
       ...o,
-      lines: await db
-        .prepare(
-          `SELECT pol.*, mi.name_ar, mi.name_en FROM pos_order_lines pol
-           JOIN menu_items mi ON mi.id = pol.menu_item_id WHERE pol.pos_order_id = ?`
-        )
-        .all(o.id)
-    })));
+      lines: linesByOrder.get(Number(o.id)) ?? []
+    }));
     // Repeat-last-order (program item 7, GAP §7): the latest confirmed
     // order is what the card's «تكرار آخر طلب» button copies. Orders
     // are id-ascending, so the last element is the latest.
@@ -681,7 +745,7 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), async (req
     const archived = withLines.filter((o) => o.is_archived);
     const sum = (rows: typeof withLines, f: 'subtotal' | 'discount_amount' | 'tax_amount' | 'total_amount') =>
       roundMoney(rows.reduce((s, o) => s + Number(o[f] || 0), 0));
-    const fin = await getBookingFinancialSummary(db, bk.id);
+    const fin = fins.get(bk.id) ?? { netCollected: 0, guestDue: 0, balanceDue: 0, pendingApprovalAmount: 0, servicesTotal: 0 };
     // Buffet lines for the card details popup (migration 012): every
     // buffet item on this booking, flat, with its order — so the card
     // shows WHAT the guest ordered, not just a total. Buffet paid is
@@ -737,7 +801,7 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), async (req
       pendingApprovalAmount: fin.pendingApprovalAmount,
       folioServicesTotal: fin.servicesTotal
     };
-  }));
+  });
 
   const walkInOrders = await db
     .prepare(
@@ -745,20 +809,29 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), async (req
        ORDER BY id DESC LIMIT 50`
     )
     .all(pid) as Array<{ id: number }>;
-  const walkInWithLines = await Promise.all(walkInOrders.map(async (o) => ({
-    ...o,
-    lines: await db
+  const walkInLines = new Map<number, unknown[]>();
+  if (walkInOrders.length > 0) {
+    const rows = await db
       .prepare(
         `SELECT pol.*, mi.name_ar, mi.name_en FROM pos_order_lines pol
-         JOIN menu_items mi ON mi.id = pol.menu_item_id WHERE pol.pos_order_id = ?`
+         JOIN menu_items mi ON mi.id = pol.menu_item_id WHERE pol.pos_order_id IN (${ph(walkInOrders)})
+         ORDER BY pol.id`
       )
-      .all(o.id)
-  })));
+      .all(...walkInOrders.map((o) => o.id)) as Array<{ pos_order_id: number }>;
+    for (const l of rows) {
+      const list = walkInLines.get(Number(l.pos_order_id)) ?? [];
+      list.push(l);
+      walkInLines.set(Number(l.pos_order_id), list);
+    }
+  }
+  const walkInWithLines = walkInOrders.map((o) => ({ ...o, lines: walkInLines.get(Number(o.id)) ?? [] }));
 
   // Credit-customer cards (migration 013): a walk-in sitting in
   // reception with his own card — orders accumulate on it and he pays
   // when he leaves. Listed here alongside the guest cards, clearly
   // labelled; closed cards move to the Archive, never deleted.
+  // QA 2026-12-28 (perf): batched like the room cards above —
+  // balances are the same creditBalance sums, grouped.
   const creditRows = await db
     .prepare(
       `SELECT * FROM fb_credit_customers WHERE property_id = ? ORDER BY id DESC`
@@ -772,36 +845,71 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), async (req
     closed_at: string | null;
     notes: string;
   }>;
-  const creditCards = await Promise.all(creditRows.map(async (cc) => {
-    const bal = await creditBalance(db, pid, cc.id);
-    const orders = await db
+  const creditIds = creditRows.map((c) => c.id);
+  const creditOrdersByCustomer = new Map<number, Array<Record<string, unknown> & { id: number }>>();
+  const creditOrderIds: number[] = [];
+  const creditTotals = new Map<number, number>();
+  const creditPaid = new Map<number, number>();
+  const creditPaymentsByCustomer = new Map<number, unknown[]>();
+  for (const ids of chunks(creditIds)) {
+    const rows = await db
       .prepare(
-        `SELECT * FROM pos_orders WHERE credit_customer_id = ? AND property_id = ? AND payment_status != 'VOIDED' ORDER BY id ASC`
+        `SELECT * FROM pos_orders WHERE credit_customer_id IN (${ph(ids)}) AND property_id = ? AND payment_status != 'VOIDED' ORDER BY id ASC`
       )
-      .all(cc.id, pid) as Array<{
-      id: number;
-      order_number: string;
-      subtotal: number;
-      discount_amount: number;
-      tax_amount: number;
-      total_amount: number;
-      payment_status: string;
-      is_archived: number;
-      created_at: string;
-    }>;
-    const withLines = await Promise.all(orders.map(async (o) => ({
+      .all(...ids, pid) as Array<Record<string, unknown> & { id: number; credit_customer_id: number }>;
+    for (const o of rows) {
+      creditOrderIds.push(Number(o.id));
+      const list = creditOrdersByCustomer.get(Number(o.credit_customer_id)) ?? [];
+      list.push(o);
+      creditOrdersByCustomer.set(Number(o.credit_customer_id), list);
+    }
+    const totRows = await db
+      .prepare(
+        `SELECT credit_customer_id, COALESCE(SUM(total_amount), 0) AS t FROM pos_orders
+         WHERE property_id = ? AND credit_customer_id IN (${ph(ids)}) AND payment_status != 'VOIDED'
+         GROUP BY credit_customer_id`
+      )
+      .all(pid, ...ids) as Array<{ credit_customer_id: number; t: number }>;
+    for (const r of totRows) creditTotals.set(Number(r.credit_customer_id), Number(r.t || 0));
+    const paidRows = await db
+      .prepare(
+        `SELECT customer_id, COALESCE(SUM(amount), 0) AS p FROM fb_credit_payments
+         WHERE property_id = ? AND customer_id IN (${ph(ids)}) GROUP BY customer_id`
+      )
+      .all(pid, ...ids) as Array<{ customer_id: number; p: number }>;
+    for (const r of paidRows) creditPaid.set(Number(r.customer_id), Number(r.p || 0));
+    const payRows = await db
+      .prepare(`SELECT * FROM fb_credit_payments WHERE property_id = ? AND customer_id IN (${ph(ids)}) ORDER BY id DESC`)
+      .all(pid, ...ids) as Array<{ customer_id: number }>;
+    for (const p of payRows) {
+      const list = creditPaymentsByCustomer.get(Number(p.customer_id)) ?? [];
+      list.push(p);
+      creditPaymentsByCustomer.set(Number(p.customer_id), list);
+    }
+  }
+  const creditLinesByOrder = new Map<number, unknown[]>();
+  for (const ids of chunks(creditOrderIds)) {
+    const rows = await db
+      .prepare(
+        `SELECT pol.*, mi.name_ar, mi.name_en FROM pos_order_lines pol
+         JOIN menu_items mi ON mi.id = pol.menu_item_id WHERE pol.pos_order_id IN (${ph(ids)})
+         ORDER BY pol.id`
+      )
+      .all(...ids) as Array<{ pos_order_id: number }>;
+    for (const l of rows) {
+      const list = creditLinesByOrder.get(Number(l.pos_order_id)) ?? [];
+      list.push(l);
+      creditLinesByOrder.set(Number(l.pos_order_id), list);
+    }
+  }
+  const creditCards = creditRows.map((cc) => {
+    const total = roundMoney(creditTotals.get(cc.id) ?? 0);
+    const paidAmt = roundMoney(creditPaid.get(cc.id) ?? 0);
+    const withLines = (creditOrdersByCustomer.get(cc.id) ?? []).map((o) => ({
       ...o,
       order_type: 'WALK_IN',
-      lines: await db
-        .prepare(
-          `SELECT pol.*, mi.name_ar, mi.name_en FROM pos_order_lines pol
-           JOIN menu_items mi ON mi.id = pol.menu_item_id WHERE pol.pos_order_id = ?`
-        )
-        .all(o.id)
-    })));
-    const payments = await db
-      .prepare(`SELECT * FROM fb_credit_payments WHERE property_id = ? AND customer_id = ? ORDER BY id DESC`)
-      .all(pid, cc.id);
+      lines: creditLinesByOrder.get(Number(o.id)) ?? []
+    }));
     return {
       id: cc.id,
       nameAr: cc.name_ar,
@@ -810,11 +918,13 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), async (req
       openedAt: cc.opened_at,
       closedAt: cc.closed_at,
       notes: cc.notes,
-      ...bal,
+      total,
+      paid: paidAmt,
+      remaining: roundMoney(total - paidAmt),
       orders: withLines,
-      payments
+      payments: creditPaymentsByCustomer.get(cc.id) ?? []
     };
-  }));
+  });
 
   res.json({ cards, walkInOrders: walkInWithLines, creditCards });
 });
@@ -2474,40 +2584,102 @@ opsRouter.get('/fb/staff', requireAuth, requirePermission('fb.view'), async (req
   const employees = await db
     .prepare('SELECT id, employee_code, full_name, department, job_title, is_active FROM employees WHERE property_id = ? ORDER BY full_name')
     .all(pid) as Array<{ id: number; employee_code: string; full_name: string; department: string; job_title: string; is_active: number }>;
-  const accounts = await Promise.all(employees.map(async (e) => {
-    const bal = await staffBalance(db, pid, e.id);
-    const orders = await db
+  // QA 2026-12-28 (perf): was staffBalance (2 queries) + orders +
+  // lines + payments PER employee (304 statements / 271ms at 91
+  // employees). Same values: balances are the staffBalance sums
+  // grouped by employee; latest-20 orders/payments per employee via
+  // ROW_NUMBER windows; item summaries built in JS as before
+  // (GROUP_CONCAT is SQLite-only, NULL when an order has no lines).
+  const empIds = employees.map((e) => e.id);
+  const ph = empIds.map(() => '?').join(',');
+  const totals = new Map<number, number>();
+  const paidByEmp = new Map<number, number>();
+  const ordersByEmp = new Map<number, Array<Record<string, unknown> & { id: number }>>();
+  const paymentsByEmp = new Map<number, unknown[]>();
+  if (empIds.length > 0) {
+    const totRows = await db
       .prepare(
-        `SELECT po.* FROM pos_orders po
-         WHERE po.property_id = ? AND po.buyer_type = 'STAFF' AND po.staff_employee_id = ? AND po.payment_status != 'VOIDED'
-         ORDER BY po.id DESC LIMIT 20`
+        `SELECT staff_employee_id, COALESCE(SUM(total_amount), 0) AS t FROM pos_orders
+         WHERE property_id = ? AND buyer_type = 'STAFF' AND staff_employee_id IN (${ph})
+           AND payment_status = 'CHARGED_TO_ROOM' GROUP BY staff_employee_id`
       )
-      .all(pid, e.id) as Array<Record<string, unknown> & { id: number }>;
-    // GROUP_CONCAT is SQLite-only: build each order's item summary in JS
-    // (NULL when the order has no lines, as GROUP_CONCAT would return).
-    const orderIds = orders.map((o) => o.id);
-    const orderLines = orderIds.length > 0 ? await db
+      .all(pid, ...empIds) as Array<{ staff_employee_id: number; t: number }>;
+    for (const r of totRows) totals.set(Number(r.staff_employee_id), Number(r.t || 0));
+    const paidRows = await db
       .prepare(
-        `SELECT pol.pos_order_id, mi.name_ar, pol.quantity FROM pos_order_lines pol
-         JOIN menu_items mi ON mi.id = pol.menu_item_id
-         WHERE pol.pos_order_id IN (${orderIds.map(() => '?').join(',')})
-         ORDER BY pol.pos_order_id DESC, pol.id`
+        `SELECT employee_id, COALESCE(SUM(amount), 0) AS p FROM staff_buffet_payments
+         WHERE property_id = ? AND employee_id IN (${ph}) GROUP BY employee_id`
       )
-      .all(...orderIds) as Array<{ pos_order_id: number; name_ar: string; quantity: number }>
-      : [];
-    const linesByOrder = new Map<number, string>();
-    for (const l of orderLines) {
-      const piece = `${l.name_ar} × ${l.quantity}`;
-      linesByOrder.set(l.pos_order_id, linesByOrder.has(l.pos_order_id) ? `${linesByOrder.get(l.pos_order_id)}، ${piece}` : piece);
+      .all(pid, ...empIds) as Array<{ employee_id: number; p: number }>;
+    for (const r of paidRows) paidByEmp.set(Number(r.employee_id), Number(r.p || 0));
+    const orderRows = await db
+      .prepare(
+        `SELECT * FROM (
+           SELECT po.*, ROW_NUMBER() OVER (PARTITION BY po.staff_employee_id ORDER BY po.id DESC) AS qa_rn
+           FROM pos_orders po
+           WHERE po.property_id = ? AND po.buyer_type = 'STAFF' AND po.staff_employee_id IN (${ph})
+             AND po.payment_status != 'VOIDED'
+         ) ranked WHERE qa_rn <= 20 ORDER BY staff_employee_id, id DESC`
+      )
+      .all(pid, ...empIds) as Array<Record<string, unknown> & { id: number; staff_employee_id: number; qa_rn: number }>;
+    const orderIds: number[] = [];
+    for (const o of orderRows) {
+      delete (o as Record<string, unknown>).qa_rn;
+      orderIds.push(Number(o.id));
+      const list = ordersByEmp.get(Number(o.staff_employee_id)) ?? [];
+      list.push(o);
+      ordersByEmp.set(Number(o.staff_employee_id), list);
     }
-    for (const o of orders) o.items_summary = linesByOrder.get(o.id) ?? null;
-    const payments = await db
+    if (orderIds.length > 0) {
+      const orderLines: Array<{ pos_order_id: number; name_ar: string; quantity: number }> = [];
+      for (let i = 0; i < orderIds.length; i += 4000) {
+        const slice = orderIds.slice(i, i + 4000);
+        orderLines.push(...await db
+          .prepare(
+            `SELECT pol.pos_order_id, mi.name_ar, pol.quantity FROM pos_order_lines pol
+             JOIN menu_items mi ON mi.id = pol.menu_item_id
+             WHERE pol.pos_order_id IN (${slice.map(() => '?').join(',')})
+             ORDER BY pol.pos_order_id DESC, pol.id`
+          )
+          .all(...slice) as Array<{ pos_order_id: number; name_ar: string; quantity: number }>);
+      }
+      const linesByOrder = new Map<number, string>();
+      for (const l of orderLines) {
+        const piece = `${l.name_ar} × ${l.quantity}`;
+        linesByOrder.set(l.pos_order_id, linesByOrder.has(l.pos_order_id) ? `${linesByOrder.get(l.pos_order_id)}، ${piece}` : piece);
+      }
+      for (const list of ordersByEmp.values()) {
+        for (const o of list) o.items_summary = linesByOrder.get(o.id) ?? null;
+      }
+    }
+    const payRows = await db
       .prepare(
-        `SELECT * FROM staff_buffet_payments WHERE property_id = ? AND employee_id = ? ORDER BY id DESC LIMIT 20`
+        `SELECT * FROM (
+           SELECT sbp.*, ROW_NUMBER() OVER (PARTITION BY sbp.employee_id ORDER BY sbp.id DESC) AS qa_rn
+           FROM staff_buffet_payments sbp
+           WHERE sbp.property_id = ? AND sbp.employee_id IN (${ph})
+         ) ranked WHERE qa_rn <= 20 ORDER BY employee_id, id DESC`
       )
-      .all(pid, e.id);
-    return { ...e, ...bal, orders, payments };
-  }));
+      .all(pid, ...empIds) as Array<Record<string, unknown> & { employee_id: number; qa_rn: number }>;
+    for (const p of payRows) {
+      delete (p as Record<string, unknown>).qa_rn;
+      const list = paymentsByEmp.get(Number(p.employee_id)) ?? [];
+      list.push(p);
+      paymentsByEmp.set(Number(p.employee_id), list);
+    }
+  }
+  const accounts = employees.map((e) => {
+    const total = roundMoney(totals.get(e.id) ?? 0);
+    const paid = roundMoney(paidByEmp.get(e.id) ?? 0);
+    return {
+      ...e,
+      total,
+      paid,
+      remaining: roundMoney(total - paid),
+      orders: ordersByEmp.get(e.id) ?? [],
+      payments: paymentsByEmp.get(e.id) ?? []
+    };
+  });
   res.json({ accounts });
 });
 
@@ -5976,7 +6148,11 @@ opsRouter.get('/reports/summary', requireAuth, requirePermission('reports.view')
   const canMoney = perms.includes('accounting.view') || perms.includes('owner_reports.view');
   const body: Record<string, unknown> = {
     period: data.period,
-    today: data.today,
+    // QA28: `today` carried room revenue / collected / expenses to
+    // reports.view-only roles (storekeeper, HR, restaurant) even
+    // though hotelKpis was nulled — same money rule as below.
+    today: canMoney ? data.today
+      : { ...data.today, roomRevenue: null, collectedIn: null, expensesApproved: null },
     hotelKpis: canMoney ? data.hotelKpis
       : { ...data.hotelKpis, adr: null, revPar: null, totalRoomRevenue: null },
     revenueByRoom: canMoney ? data.revenueByRoom : [],

@@ -959,6 +959,17 @@ export async function manualCheckIn(
   if (!actor) throw attError('UNAUTHENTICATED', 'التسجيل اليدوي يتطلب مستخدمًا مسجلًا دخوله', 401);
   const employeeId = Number(input.employeeId);
   if (!employeeId) throw attError('VALIDATION_ERROR', 'الموظف مطلوب', 400);
+  // QA28 role-tampering: recording your OWN attendance manually (FD
+  // manager / HR with a linked employee file) fabricates presence
+  // that feeds payroll. Own record = fingerprint, or a manager.
+  if (!['HOTEL_MANAGER', 'SYSTEM_ADMIN'].includes(actor.roleCode)) {
+    const self = await db.prepare(
+      'SELECT user_id FROM employees WHERE id = ? AND property_id = ?'
+    ).get(employeeId, propertyId) as { user_id: number | null } | undefined;
+    if (self && Number(self.user_id) === Number(actor.id)) {
+      throw attError('SELF_ATTENDANCE_FORBIDDEN', 'لا يمكنك تسجيل حضورك يدويًا لنفسك — بصمتك أو مدير الفندق', 403);
+    }
+  }
   let forcedEventType: 'IN' | 'OUT' | undefined;
   if (input.eventType !== undefined && input.eventType !== null && input.eventType !== '') {
     const t = String(input.eventType).toUpperCase();
@@ -1064,6 +1075,12 @@ export async function correctAttendance(
   verifier: AuthUser
 ): Promise<AttendanceEventRow> {
   const emp = await getEmployeeOrThrow(db, propertyId, input.employeeId);
+  // QA28: correcting your OWN attendance is the same fabrication
+  // door as manual self-punch — manager/admin only.
+  if (!['HOTEL_MANAGER', 'SYSTEM_ADMIN'].includes(verifier.roleCode)
+      && Number((emp as { user_id?: number | null }).user_id) === Number(verifier.id)) {
+    throw attError('SELF_ATTENDANCE_FORBIDDEN', 'لا يمكنك تصحيح حضورك لنفسك — مدير الفندق يصححه بسبب موثّق', 403);
+  }
   if (!input.reason || !String(input.reason).trim()) {
     throw attError('VALIDATION_ERROR', 'سبب التصحيح مطلوب', 400);
   }

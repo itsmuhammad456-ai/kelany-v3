@@ -443,6 +443,21 @@ export async function closeShift(
   if (shift.status !== 'OPEN') {
     throw new AccountingError('SHIFT_NOT_OPEN', 'هذه الوردية ليست مفتوحة', 409);
   }
+  // QA28 role-tampering: any shifts.open holder could close a
+  // colleague's shift with a fake count. Only the opener closes his
+  // own shift; closing another's needs shifts.receive (front-desk
+  // manager) or a manager/admin role.
+  if (
+    Number(shift.opened_by) !== Number(user.id) &&
+    !user.permissions.includes('shifts.receive') &&
+    !['HOTEL_MANAGER', 'SYSTEM_ADMIN'].includes(user.roleCode)
+  ) {
+    throw new AccountingError(
+      'SHIFT_NOT_OWN',
+      'لا يمكنك إغلاق وردية زميلك بعدّ من عندك — صاحب الوردية يغلقها، أو مدير الاستقبال بصلاحية الاستلام',
+      403
+    );
+  }
   const counted = assertCountedCash(input.countedCash, 'عدّ الدرج عند الإغلاق');
   const base = await getBaseCurrency(db, propertyId);
   const fdBoxId = shift.cash_box_id;

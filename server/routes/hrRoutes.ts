@@ -83,6 +83,7 @@ import {
   regenerateDeviceToken,
   startDevicePairing
 } from '../services/deviceAttendanceService.ts';
+import { checkRateLimit } from '../services/guestReviewService.ts';
 
 export const hrRouter = Router();
 
@@ -961,6 +962,24 @@ hrRouter.delete('/hr/attendance-devices/:id', requireAuth, requirePermission('hr
 // appears in the manager UI. No idempotency cache on any of these:
 // responses carry pairing secrets / ciphertext.
 hrRouter.post('/devices/pairing/start', async (req, res) => {
+  // Unauthenticated by design (the agent has no session yet), and
+  // pending codes are capped globally — so one flooder could fill
+  // the cap and lock every hotel out of pairing for 10 minutes
+  // (QA 2026-12-28). Per-IP budget: a legit setup needs 1 start,
+  // 20/10min leaves generous room for retries. XFF first entry is
+  // the client behind Vercel's proxy; spoofing it only falls back
+  // to the global pending cap, never below it.
+  const xff = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  const ip = xff || req.ip || req.socket?.remoteAddress || 'unknown';
+  const rl = checkRateLimit('device-pairing-start', ip, 20, 10 * 60 * 1000);
+  if (!rl.allowed) {
+    res.setHeader('Retry-After', String(rl.retryAfterSec));
+    res.status(429).json({
+      error: 'PAIRING_RATE_LIMITED',
+      message: 'طلبات ربط كتير من نفس الشبكة — استنى شوية وجرّب تاني'
+    });
+    return;
+  }
   const out = await withTransaction(async () => startDevicePairing(getDb(), req.body || {}));
   res.status(201).json(out);
 });

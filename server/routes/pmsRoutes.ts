@@ -147,6 +147,23 @@ function guestDateOrThrow(value: unknown, labelAr: string): string | null {
 }
 
 
+
+/**
+ * ID issue/expiry impossibilities (QA 2026-12-28): a card issued
+ * tomorrow, or expiring before it was issued, is a misread/typo —
+ * refused in Arabic naming the problem. An EXPIRED card is a policy
+ * question (Muhammad's call), not an impossibility: it still records.
+ */
+function assertIdDatesSane(issue: string | null, expiry: string | null): void {
+  const todayIso = formatDateISO();
+  if (issue && issue > todayIso) {
+    throw new ReservationError('INVALID_DATE', 'تاريخ إصدار البطاقة في المستقبل — راجع التاريخ على البطاقة', 400);
+  }
+  if (issue && expiry && expiry < issue) {
+    throw new ReservationError('INVALID_DATE', 'تاريخ انتهاء البطاقة قبل تاريخ إصدارها — راجع التاريخين على البطاقة', 400);
+  }
+}
+
 const uploadDir = kelanyUploadDir();
 ensureDir(uploadDir);
 const upload = multer({
@@ -2039,6 +2056,9 @@ pmsRouter.post('/guests', requireAuth, requirePermission('guests.manage'), async
     res.status(403).json({ error: 'FORBIDDEN', message: 'تعيين مستوى VIP صلاحية مدير فقط' });
     return;
   }
+  const idIssueDate = guestDateOrThrow(b.idIssueDate, 'تاريخ إصدار البطاقة');
+  const idExpiryDate = guestDateOrThrow(b.idExpiryDate, 'تاريخ انتهاء البطاقة');
+  assertIdDatesSane(idIssueDate, idExpiryDate);
   const r = await db
     .prepare(
       `INSERT INTO guests (
@@ -2056,8 +2076,8 @@ pmsRouter.post('/guests', requireAuth, requirePermission('guests.manage'), async
       idNumber,
       nationality,
       dob,
-      guestDateOrThrow(b.idIssueDate, 'تاريخ إصدار البطاقة'),
-      guestDateOrThrow(b.idExpiryDate, 'تاريخ انتهاء البطاقة'),
+      idIssueDate,
+      idExpiryDate,
       phone,
       email,
       address,
@@ -2857,6 +2877,13 @@ pmsRouter.post('/ocr/documents/:id/review', requireAuth, requirePermission('ocr.
     const issueDate = guestDateOrThrow(fields.issueDate, 'تاريخ إصدار البطاقة');
     const expiryDate = guestDateOrThrow(fields.expiryDate, 'تاريخ انتهاء البطاقة');
     const spouseDateOfBirth = guestDateOrThrow(fields.spouseDateOfBirth, 'تاريخ ميلاد الزوجة');
+    assertIdDatesSane(issueDate, expiryDate);
+    if (dateOfBirth && dateOfBirth > formatDateISO()) {
+      throw new ReservationError('INVALID_DATE', 'تاريخ الميلاد في المستقبل — راجع القراءة على البطاقة قبل الاعتماد', 400);
+    }
+    if (spouseDateOfBirth && spouseDateOfBirth > formatDateISO()) {
+      throw new ReservationError('INVALID_DATE', 'تاريخ ميلاد الزوجة في المستقبل — راجع القراءة على البطاقة قبل الاعتماد', 400);
+    }
     if (isBackDoc) {
       // A back scan carries no name or ID number — it supplements an
       // existing guest (the front scan created the record). Crop-first
@@ -5386,7 +5413,7 @@ pmsRouter.post('/reservations/stays/swap', requireAuth, requirePermission('reser
       )
       .get(pid, b.room_id, a.id, b.id, a.check_out_date, a.check_in_date);
     if (conflictA) {
-      throw new ReservationError('OVERLAPPING_BOOKING', 'Target room has another overlapping stay', 409);
+      throw new ReservationError('OVERLAPPING_BOOKING', 'الغرفة المستهدفة عليها إقامة أخرى متداخلة في نفس التواريخ — اختر غرفة أو تواريخ تانية', 409);
     }
     // Notice: if b also overlaps with another stay on a.room_id (other than a itself), reject
     const otherConflictB = await db
@@ -5397,7 +5424,7 @@ pmsRouter.post('/reservations/stays/swap', requireAuth, requirePermission('reser
       )
       .get(pid, a.room_id, a.id, b.id, b.check_out_date, b.check_in_date);
     if (otherConflictB) {
-      throw new ReservationError('OVERLAPPING_BOOKING', 'Target room has another overlapping stay', 409);
+      throw new ReservationError('OVERLAPPING_BOOKING', 'الغرفة المستهدفة عليها إقامة أخرى متداخلة في نفس التواريخ — اختر غرفة أو تواريخ تانية', 409);
     }
 
     const swapInfo = await db
@@ -5411,8 +5438,13 @@ pmsRouter.post('/reservations/stays/swap', requireAuth, requirePermission('reser
     const infoB = swapInfo.find((r) => r.id === b.id);
 
     // room_type_id follows the room, never left stale after a swap.
-    await db.prepare('UPDATE stays SET room_id = ?, room_type_id = (SELECT room_type_id FROM rooms WHERE id = ?) WHERE id = ?').run(b.room_id, b.room_id, a.id);
-    await db.prepare('UPDATE stays SET room_id = ?, room_type_id = (SELECT room_type_id FROM rooms WHERE id = ?) WHERE id = ?').run(a.room_id, a.room_id, b.id);
+    // CAS (QA28): both stays must still be CHECKED_IN at write time;
+    // a concurrent check-out of either aborts the whole swap.
+    const swapA = await db.prepare("UPDATE stays SET room_id = ?, room_type_id = (SELECT room_type_id FROM rooms WHERE id = ?) WHERE id = ? AND status = 'CHECKED_IN'").run(b.room_id, b.room_id, a.id);
+    const swapB = await db.prepare("UPDATE stays SET room_id = ?, room_type_id = (SELECT room_type_id FROM rooms WHERE id = ?) WHERE id = ? AND status = 'CHECKED_IN'").run(a.room_id, a.room_id, b.id);
+    if (swapA.changes !== 1 || swapB.changes !== 1) {
+      throw new ReservationError('STAY_CHANGED_CONCURRENTLY', 'تغيّرت حالة إحدى الإقامتين أثناء التبديل (ربما سُجّلت مغادرة من جهاز آخر) — حدّث الصفحة وتأكد قبل إعادة المحاولة', 409);
+    }
     await db.prepare('INSERT INTO stay_history (property_id, booking_id, stay_id, action, details, performed_by) SELECT property_id, booking_id, id, ?, ?, ? FROM stays WHERE id IN (?, ?)').run(
       'ROOM_SWAPPED',
       reason || 'Room swap between two stays',
@@ -5604,6 +5636,65 @@ pmsRouter.post('/reservations/stays/:id/cancel', requireAuth, requirePermission(
     }
   }
 
+  // QA28 role-tampering: cancelling a stay whose booking already has
+  // APPROVED collection above the fee + remaining stays silently
+  // stranded the money as overpayment (fake booking, collect, cancel,
+  // pocket). Same approval door as a fee waiver — the stay is NOT
+  // cancelled until a manager approves; SoD blocks self-approval.
+  if (!['HOTEL_MANAGER', 'SYSTEM_ADMIN'].includes(req.user!.roleCode)) {
+    const pol = await getPolicyCancellationFee(db, pid, stayId);
+    const feeEff = override !== undefined && !Number.isNaN(override) && override >= 0 ? override : pol.policyFee;
+    const coll = await db.prepare(
+      `SELECT COALESCE(SUM(CASE WHEN direction = 'INBOUND' THEN COALESCE(amount_booking_currency, amount)
+                                 WHEN direction = 'REFUND' THEN -COALESCE(amount_booking_currency, amount)
+                                 ELSE 0 END), 0) AS collected
+       FROM payments WHERE booking_id = ? AND property_id = ? AND status = 'APPROVED'`
+    ).get(pol.bookingId, pid) as { collected: number };
+    const others = await db.prepare(
+      `SELECT COALESCE(SUM(total_room_amount), 0) AS t FROM stays
+       WHERE booking_id = ? AND property_id = ? AND id <> ?
+         AND status IN ('CONFIRMED','TENTATIVE','CHECKED_IN')`
+    ).get(pol.bookingId, pid, stayId) as { t: number };
+    const excess = roundMoney(Number(coll?.collected || 0) - feeEff - Number(others?.t || 0));
+    if (excess > 0.005) {
+      const approval = await withTransaction(async () => { const db = getDb(); return await createApprovalRequest(db, {
+          propertyId: pid,
+          operationType: 'BOOKING_CANCEL_FEE',
+          entityType: 'STAY',
+          entityId: stayId,
+          bookingId: pol.bookingId,
+          amount: excess,
+          currency: pol.currency,
+          reason: (reason || 'Cancelled').trim() || 'Cancel collected booking',
+          payload: {
+            stayId,
+            bookingId: pol.bookingId,
+            policyFee: pol.policyFee,
+            requestedFee: feeEff,
+            waivedAmount: excess,
+            collectedExcess: excess,
+            reason: (reason || 'Cancelled').trim() || 'Cancelled',
+            commissionTreatment,
+            commissionAmount: commissionAmount !== undefined && commissionAmount !== null ? Number(commissionAmount) : undefined
+          },
+          requestedBy: req.user!.id
+        }); }
+      );
+      return res.status(202).json({
+        ok: false,
+        approvalRequired: true,
+        approvalRequestId: approval.id,
+        approvalRequestNumber: approval.requestNumber,
+        policyFee: pol.policyFee,
+        requestedFee: feeEff,
+        collectedExcess: excess,
+        currency: pol.currency,
+        bookingNumber: pol.bookingNumber,
+        message: `على الحجز تحصيل معتمد يزيد عن رسوم الإلغاء وباقي الإقامات بمقدار ${excess} ${pol.currency} — الإلغاء يحتاج اعتماد مدير حتى يُسترد المبلغ بمسار معتمد، أُرسل الطلب ${approval.requestNumber} ولم تُلغَ الإقامة بعد`
+      });
+    }
+  }
+
   const result = await withTransaction(async () => { const db = getDb(); return await cancelStay(
       db,
       pid,
@@ -5626,6 +5717,34 @@ pmsRouter.post('/reservations/stays/:id/no-show', requireAuth, requirePermission
   const pid = req.user!.propertyId;
   const stayId = Number(req.params.id);
   const { reason, noShowFee } = req.body || {};
+  // QA28: no-show on a booking collected above the no-show fee +
+  // remaining stays strands the excess as overpayment — manager only.
+  if (!['HOTEL_MANAGER', 'SYSTEM_ADMIN'].includes(req.user!.roleCode)) {
+    const stayRow = await db.prepare(
+      'SELECT booking_id, nightly_rate FROM stays WHERE id = ? AND property_id = ?'
+    ).get(stayId, pid) as { booking_id: number; nightly_rate: number } | undefined;
+    if (stayRow) {
+      const feeEff = noShowFee !== undefined && noShowFee !== null ? Number(noShowFee) : Number(stayRow.nightly_rate || 0);
+      const coll = await db.prepare(
+        `SELECT COALESCE(SUM(CASE WHEN direction = 'INBOUND' THEN COALESCE(amount_booking_currency, amount)
+                                   WHEN direction = 'REFUND' THEN -COALESCE(amount_booking_currency, amount)
+                                   ELSE 0 END), 0) AS collected
+         FROM payments WHERE booking_id = ? AND property_id = ? AND status = 'APPROVED'`
+      ).get(stayRow.booking_id, pid) as { collected: number };
+      const others = await db.prepare(
+        `SELECT COALESCE(SUM(total_room_amount), 0) AS t FROM stays
+         WHERE booking_id = ? AND property_id = ? AND id <> ?
+           AND status IN ('CONFIRMED','TENTATIVE','CHECKED_IN')`
+      ).get(stayRow.booking_id, pid, stayId) as { t: number };
+      const excess = roundMoney(Number(coll?.collected || 0) - feeEff - Number(others?.t || 0));
+      if (excess > 0.005) {
+        return res.status(409).json({
+          error: 'COLLECTED_EXCEEDS_NO_SHOW_FEE',
+          message: `على الحجز تحصيل معتمد يزيد عن رسوم عدم الحضور وباقي الإقامات بمقدار ${excess} — تسجيل عدم الحضور هنا يحتاج مدير الفندق حتى يُسترد الفائض بمسار معتمد`
+        });
+      }
+    }
+  }
   const result = await withTransaction(async () => { const db = getDb(); return await markStayNoShow(
       db,
       pid,

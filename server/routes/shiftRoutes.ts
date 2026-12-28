@@ -330,7 +330,17 @@ shiftRouter.get('/shifts/current', requireAuth, requirePermission('shifts.view')
 shiftRouter.get('/shifts/reconciliation', requireAuth, requirePermission('shifts.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const date = String((req.query as Record<string, string>).date || formatDateISO());
-  res.json(await dailyReconciliation(db, req.user!.propertyId, date));
+  const out = await dailyReconciliation(db, req.user!.propertyId, date);
+  // QA28: shifts.view alone (reception, accountant) received the
+  // MAIN treasury portion of every container — a cash balance the
+  // receptionist has no cash.view for. Strip it without a money view.
+  const perms = req.user!.permissions || [];
+  const canMoney = perms.some((p) => ['cash.view', 'accounting.view', 'reports.view'].includes(p))
+    || ['HOTEL_MANAGER', 'SYSTEM_ADMIN'].includes(req.user!.roleCode);
+  if (!canMoney) {
+    for (const b of out.buckets) (b as Record<string, unknown>).containerPortionMain = null;
+  }
+  res.json(out);
 });
 
 // ------------------------------------------------------- custody handover

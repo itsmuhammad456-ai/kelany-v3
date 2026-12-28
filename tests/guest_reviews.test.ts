@@ -22,6 +22,9 @@ import {
  * real check-out hook creating the invite automatically.
  * Fresh-seed app+DB, fake guests only.
  */
+// QA 2026-12-28: review-link origins are honoured only for the request
+// Host or KELANY_ALLOWED_ORIGINS — allowlist the deployed frontend here.
+process.env.KELANY_ALLOWED_ORIGINS = 'https://kelany-v3.vercel.app';
 
 let bootN = 0;
 

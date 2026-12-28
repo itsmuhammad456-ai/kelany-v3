@@ -1,4 +1,4 @@
-import { parseStrictDecimal, parseStrictMoney, roundMoney, toMinorUnits } from '../utils/crypto.ts';
+import { parseStrictDecimal, parseStrictMoney, roundMoney, roundMoneyDecimals, toMinorUnits } from '../utils/crypto.ts';
 import type { Db } from '../db/database.ts';
 import { type AuthUser, writeArabicAuditLog } from '../middleware/auth.ts';
 import {
@@ -157,6 +157,22 @@ export async function getPartnerOrThrow(db: Db, propertyId: number, partnerId: n
   return row;
 }
 
+
+/**
+ * Partner share percent, exact to 4 decimals (QA 2026-12-28). The PG
+ * column is NUMERIC(19,4): 33.333% thirds and a 0.001% partner are
+ * real shares. The old roundMoney(share) silently stored 33.33
+ * (thirds then summed to 99.99 and distribution was refused) and
+ * 0.00 for 0.001% (DB CHECK share>0 -> 500). Beyond 4 decimals is
+ * refused in Arabic, never rounded into a different share.
+ */
+function parseSharePercent(raw: unknown): number | null {
+  const n = parseStrictDecimal(raw, { max: 100 });
+  if (n === null) return null;
+  if (Math.abs(n * 10000 - Math.round(n * 10000)) > 1e-6) return null;
+  return roundMoneyDecimals(n, 4);
+}
+
 export async function listPartners(db: Db, propertyId: number): Promise<PartnerRow[]> {
   return await db.prepare('SELECT * FROM partners WHERE property_id = ? ORDER BY id ASC').all(propertyId) as unknown as PartnerRow[];
 }
@@ -167,7 +183,7 @@ export async function getActivePartners(db: Db, propertyId: number): Promise<Par
 
 export async function getActiveSharesSum(db: Db, propertyId: number): Promise<number> {
   const row = await db.prepare('SELECT COALESCE(SUM(share_percent), 0) AS s FROM partners WHERE property_id = ? AND is_active = true').get(propertyId) as { s: number };
-  return roundMoney(Number(row.s || 0));
+  return roundMoneyDecimals(Number(row.s || 0), 4);
 }
 
 export async function createPartner(
@@ -176,9 +192,8 @@ export async function createPartner(
 ): Promise<PartnerRow> {
   const nameAr = String(params.nameAr || '').trim();
   if (!nameAr) throw pdError('VALIDATION_ERROR', 'اسم الشريك مطلوب', 400);
-  const shareRaw = parseStrictDecimal(params.sharePercent, { max: 100 });
-  if (shareRaw === null) throw pdError('VALIDATION_ERROR', 'نسبة الشريك يجب أن تكون رقمًا عاديًا أكبر من صفر وألا تتجاوز 100٪', 400);
-  const share = roundMoney(shareRaw);
+  const share = parseSharePercent(params.sharePercent);
+  if (share === null) throw pdError('VALIDATION_ERROR', 'نسبة الشريك يجب أن تكون رقمًا عاديًا أكبر من صفر وألا تتجاوز 100٪ وبأربع خانات عشرية كحد أقصى (مثال: 33.333)', 400);
   if (params.linkedUserId) {
     const u = await db.prepare('SELECT id FROM users WHERE id = ? AND property_id = ?').get(params.linkedUserId, params.propertyId) as { id: number } | undefined;
     if (!u) throw pdError('USER_NOT_FOUND', 'حساب الدخول المرتبط غير موجود', 404);
@@ -239,9 +254,8 @@ export async function updatePartner(
     values.push(params.isActive ? true : false);
   }
   if (params.sharePercent !== undefined) {
-    const shareRaw = parseStrictDecimal(params.sharePercent, { max: 100 });
-    if (shareRaw === null) throw pdError('VALIDATION_ERROR', 'نسبة الشريك يجب أن تكون رقمًا عاديًا أكبر من صفر وألا تتجاوز 100٪', 400);
-    const share = roundMoney(shareRaw);
+    const share = parseSharePercent(params.sharePercent);
+    if (share === null) throw pdError('VALIDATION_ERROR', 'نسبة الشريك يجب أن تكون رقمًا عاديًا أكبر من صفر وألا تتجاوز 100٪ وبأربع خانات عشرية كحد أقصى (مثال: 33.333)', 400);
     if (Math.abs(share - partner.share_percent) > 0.0001) {
       // A share change is history + audit, never a silent edit: a
       // distribution already computed from the old share keeps its
@@ -394,8 +408,9 @@ export async function listPeriodsWithDistribution(db: Db, propertyId: number) {
 /**
  * Split `total` across partners by share: each line is
  * roundMoney(total × share%), and the leftover diff (usually 0 or
- * ±0.01) goes to the LARGEST line — ties break to the smallest
- * partner_id — so Σ(lines) == total to the piastre, deterministically.
+ * ±0.01) goes to the LARGEST line — amount ties break to the largest
+ * share, then the smallest partner_id — so Σ(lines) == total to the
+ * piastre, deterministically.
  */
 export function computeDistributionLines(
   total: number,
@@ -403,7 +418,7 @@ export function computeDistributionLines(
 ): Array<{ partnerId: number; sharePercent: number; amount: number }> {
   const lines = partners.map((p) => ({
     partnerId: p.id,
-    sharePercent: roundMoney(p.share_percent),
+    sharePercent: roundMoneyDecimals(p.share_percent, 4),
     amount: roundMoney(total * (p.share_percent / 100))
   }));
   const sumMinor = lines.reduce((s, l) => s + toMinorUnits(l.amount), 0);
@@ -411,9 +426,16 @@ export function computeDistributionLines(
   if (diffMinor !== 0 && lines.length > 0) {
     let target = 0;
     for (let i = 1; i < lines.length; i++) {
+      // Largest amount wins; on an amount tie (e.g. a single piastre
+      // total where every line rounds to 0) the LARGEST SHARE wins —
+      // the piastre must not land on a 10% partner over the 90% one
+      // just because his id is smaller (QA 2026-12-28).
       if (
         lines[i].amount > lines[target].amount ||
-        (lines[i].amount === lines[target].amount && lines[i].partnerId < lines[target].partnerId)
+        (lines[i].amount === lines[target].amount && lines[i].sharePercent > lines[target].sharePercent) ||
+        (lines[i].amount === lines[target].amount &&
+          lines[i].sharePercent === lines[target].sharePercent &&
+          lines[i].partnerId < lines[target].partnerId)
       ) {
         target = i;
       }
@@ -446,8 +468,8 @@ export async function previewDistribution(db: Db, propertyId: number, periodId: 
     throw pdError('NO_DISTRIBUTABLE_PROFIT', `لا ربح قابل للتوزيع في فترة ${period.period_name} (صافي الدخل: ${netIncome})`, 409);
   }
   const partners = await getActivePartners(db, propertyId);
-  const sharesSum = roundMoney(partners.reduce((s, p) => s + p.share_percent, 0));
-  if (Math.abs(sharesSum - 100) > 0.005) {
+  const sharesSum = roundMoneyDecimals(partners.reduce((s, p) => s + p.share_percent, 0), 4);
+  if (Math.abs(sharesSum - 100) > 0.00005) {
     throw pdError('PARTNER_SHARES_NOT_100', `مجموع نسب الشركاء النشطين ${sharesSum}٪ — يجب أن يساوي 100٪ قبل إنشاء التوزيع`, 409);
   }
   const distributed = await getPeriodDistributed(db, propertyId, periodId);
@@ -1241,7 +1263,7 @@ export async function getOverview(db: Db, propertyId: number) {
   }));
   return {
     partners,
-    sharesSum: roundMoney(partners.filter((p) => Boolean(p.is_active)).reduce((s, p) => s + p.share_percent, 0)),
+    sharesSum: roundMoneyDecimals(partners.filter((p) => Boolean(p.is_active)).reduce((s, p) => s + p.share_percent, 0), 4),
     payable2305: roundMoney(Math.abs(payable2305?.net_balance || 0)),
     retained3102Credit: roundMoney(Math.abs(retained3102?.net_balance || 0)),
     currency: await getBaseCurrency(db, propertyId)

@@ -3,7 +3,7 @@ import { addDaysISO, diffDaysISO, formatDateISO, parseStrictMoney, roundMoney } 
 import { type AuthUser, writeArabicAuditLog } from '../middleware/auth.ts';
 import { emitNotification } from './notificationService.ts';
 import { getAccountIdByRole, getCostCenterIdByCode, nextSequenceNumber, postJournalEntry, propertyToday, type JournalLineInput } from './accountingService.ts';
-import { getDb, withTransaction } from '../db/database.ts';
+import { getDb, isPostgres, withTransaction } from '../db/database.ts';
 import { computeChannelMoney, findBlockingBlock, getChannelById, getChannelNightlyRate } from './channelService.ts';
 import { getActiveCurrencies, getBaseCurrency, getHalfDayPercent, getSetting, halfDayAmount, storedRateOrNull, sumInBaseCurrency } from './fxService.ts';
 import { getBookingPolicy, getExtraBedPrice, getTaxPolicy, getTentativeHoldSettings } from './settingsService.ts';
@@ -674,6 +674,17 @@ export async function checkRoomOverlap(
   halfDayBefore = false,
   halfDayAfter = false
 ) {
+  // QA28 concurrency storm: on Postgres (read-committed) two
+  // transactions could both pass the overlap check below for the
+  // last room; only the exclusion constraint stopped the double
+  // sale, as a raw 500. Lock the room row for this transaction so
+  // create / extend / group bookings for one room serialize and the
+  // loser gets the specific Arabic OVERLAPPING_BOOKING 409 below.
+  // SQLite already serializes writers. Outside a transaction the
+  // lock releases immediately (fast-fail check only).
+  if (isPostgres()) {
+    await db.prepare('SELECT id FROM rooms WHERE id = ? AND property_id = ? FOR UPDATE').get(roomId, propertyId);
+  }
   const room = await db
     .prepare('SELECT id, room_number, status, is_active FROM rooms WHERE id = ? AND property_id = ?')
     .get(roomId, propertyId) as { id: number; room_number: string; status: string; is_active: number } | undefined;
@@ -1139,10 +1150,10 @@ export async function checkSuiteOverlap(
 ): Promise<SuiteRow> {
   const suite = await getSuiteWithChildren(db, propertyId, suiteId);
   if (!suite || !suite.is_active) {
-    throw new ReservationError('SUITE_NOT_FOUND', 'Suite not found or inactive', 404);
+    throw new ReservationError('SUITE_NOT_FOUND', 'السويت غير موجود أو غير مفعّل — حدّث الصفحة وحاول تاني', 404);
   }
   if (suite.children.length === 0) {
-    throw new ReservationError('SUITE_EMPTY', 'Suite has no rooms', 409);
+    throw new ReservationError('SUITE_EMPTY', 'السويت لا يحتوي على غرف — راجع إعدادات السويت أولًا', 409);
   }
   const avail = await getSuiteAvailability(db, propertyId, suiteId, checkInDate, checkOutDate, halfDayBefore, halfDayAfter);
   if (!avail.available) {
@@ -1318,7 +1329,7 @@ export async function calculateWholeSuitePricing(
   ctx?: PricingContext & { suite?: SuiteRow }
 ): Promise<SuitePricing> {
   const suite = ctx?.suite ?? await getSuiteWithChildren(db, propertyId, suiteId);
-  if (!suite || !suite.is_active) throw new ReservationError('SUITE_NOT_FOUND', 'Suite not found or inactive', 404);
+  if (!suite || !suite.is_active) throw new ReservationError('SUITE_NOT_FOUND', 'السويت غير موجود أو غير مفعّل — حدّث الصفحة وحاول تاني', 404);
   if (suite.children.length === 0) throw new ReservationError('SUITE_EMPTY', 'السويت لا يضم أي غرف', 400);
   const nights = validateDateRange(checkInDate, checkOutDate);
   // Tax/service apply ONLY when the hotel enabled them in Settings AND
@@ -2243,7 +2254,7 @@ export async function createBooking(
   if (depositExpected > depositCap + 0.01) {
     throw new ReservationError(
       'DEPOSIT_EXCEEDS_TOTAL',
-      `Deposit expected (${depositExpected}) cannot exceed the total planned amount after discount (${depositCap})`
+      `العربون المتوقع (${depositExpected}) لا يمكن أن يتجاوز إجمالي الحجز بعد الخصم (${depositCap}) — راجع العربون أو الخصم`
     );
   }
 
@@ -2877,6 +2888,14 @@ async function ensureVacatedRoomHousekeepingTask(
 }
 
 async function updateStayCore(db: Db, params: StayUpdateInput) {
+  // QA28: serialize against a concurrent check-out / cancel of the
+  // same stay (Postgres). Without this, an extend that read
+  // CHECKED_IN could commit after checkout and post a folio
+  // adjustment onto a departed guest. The final UPDATE also CASes
+  // on the status read here, as a backstop.
+  if (isPostgres()) {
+    await db.prepare('SELECT id FROM stays WHERE id = ? AND property_id = ? FOR UPDATE').get(params.stayId, params.propertyId);
+  }
   const stay = await db
     .prepare(
       `SELECT s.*, b.tax_exempt, b.channel_id AS booking_channel_id, r.room_number
@@ -2889,7 +2908,7 @@ async function updateStayCore(db: Db, params: StayUpdateInput) {
 
   if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'الإقامة غير موجودة — حدّث الصفحة وحاول تاني', 404);
   if (stay.status === 'CANCELLED' || stay.status === 'CHECKED_OUT') {
-    throw new ReservationError('STAY_CLOSED', `Cannot modify stay in ${stay.status} status`, 409);
+    throw new ReservationError('STAY_CLOSED', `لا يمكن تعديل إقامة منتهية (${stay.status === 'CHECKED_OUT' ? 'تم تسجيل المغادرة' : 'ملغاة'}) — أنشئ حجزًا جديدًا بدل تمديد إقامة مغلقة`, 409);
   }
 
   const targetRoomId = params.newRoomId ?? stay.room_id;
@@ -2977,7 +2996,7 @@ async function updateStayCore(db: Db, params: StayUpdateInput) {
       params.fxRate ?? 1
     );
     const per = sp.perRoom.find((p) => p.roomId === targetRoomId);
-    if (!per) throw new ReservationError('SUITE_ROOM_NOT_FOUND', 'Room is not part of the suite', 400);
+    if (!per) throw new ReservationError('SUITE_ROOM_NOT_FOUND', 'الغرفة ليست جزءًا من هذا السويت — اختر غرفة من غرف السويت', 400);
     pricing = {
       nights: sp.nights,
       mealPlan: 'RO',
@@ -3231,7 +3250,7 @@ async function updateStayCore(db: Db, params: StayUpdateInput) {
     }
   }
 
-  await db.prepare(
+  const stayUpd = await db.prepare(
     `UPDATE stays
      SET room_id = ?, room_type_id = ?, rate_plan_id = ?, check_in_date = ?, check_out_date = ?,
          adults = ?, children = ?, nightly_rate = ?, base_nightly_rate = COALESCE(?, base_nightly_rate),
@@ -3245,7 +3264,7 @@ async function updateStayCore(db: Db, params: StayUpdateInput) {
          half_day_percent_snapshot = ?, cancel_free_days_snapshot = ?,
          cancel_fee_nights_snapshot = ?, no_show_fee_nights_snapshot = ?,
          updated_at = ?
-     WHERE id = ?`
+     WHERE id = ? AND status = ?`
   ).run(
     targetRoomId,
     newRoom.room_type_id,
@@ -3275,8 +3294,15 @@ async function updateStayCore(db: Db, params: StayUpdateInput) {
     policySnap.halfDayPercent, policySnap.cancelFreeDays,
     policySnap.cancelFeeNights, policySnap.noShowFeeNights,
     nowSql(),
-    stay.id
+    stay.id,
+    stay.status
   );
+  // CAS backstop (QA28): if check-out/cancel won the race between
+  // our read and this write, match 0 rows and abort the whole
+  // transaction — never adjust the folio of a closed stay.
+  if (stayUpd.changes !== 1) {
+    throw new ReservationError('STAY_CHANGED_CONCURRENTLY', 'تغيّرت حالة الإقامة أثناء التعديل (ربما سُجّلت مغادرة أو إلغاء من جهاز آخر) — حدّث الصفحة وتأكد قبل إعادة المحاولة', 409);
+  }
 
   // Channel money (design §8): a channel-collected stay's receivable is
   // from the CHANNEL, so its gross / commission / net follow the new
@@ -3583,7 +3609,7 @@ export async function applyApprovedRateChange(
     | undefined;
   if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'الإقامة غير موجودة — حدّث الصفحة وحاول تاني', 404);
   if (stay.status === 'CANCELLED' || stay.status === 'CHECKED_OUT' || stay.status === 'NO_SHOW') {
-    throw new ReservationError('STAY_CLOSED', `Cannot change the rate of a stay in ${stay.status} status`, 409);
+    throw new ReservationError('STAY_CLOSED', 'لا يمكن تغيير سعر إقامة منتهية أو ملغاة — التصحيح يكون بعكس العملية أو بحجز جديد', 409);
   }
   if (stay.booking_suite_mode === 'WHOLE' && stay.suite_id) {
     throw new ReservationError(
@@ -4283,6 +4309,12 @@ export async function checkOutStay(
   user: AuthUser,
   opts?: { forceWithBalance?: boolean; overrideReason?: string }
 ) {
+  // QA28: serialize check-out against a concurrent extend of the
+  // same stay (updateStayCore locks the same row), so the balance
+  // check below can never pass on a pre-extension folio.
+  if (isPostgres()) {
+    await db.prepare('SELECT id FROM stays WHERE id = ? AND property_id = ? FOR UPDATE').get(stayId, propertyId);
+  }
   const stay = await db
     .prepare(
       `SELECT s.*, r.room_number, r.status AS room_status, b.booking_number, b.suite_id, b.suite_mode
@@ -4295,6 +4327,11 @@ export async function checkOutStay(
   if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'الإقامة غير موجودة — حدّث الصفحة وحاول تاني', 404);
   if (stay.status !== 'CHECKED_IN') {
     throw new ReservationError('INVALID_CHECKOUT', 'لا يمكن تسجيل المغادرة — النزيل ليس مقيمًا الآن (ربما سُجّلت مغادرته)، حدّث الصفحة وتأكد', 409);
+  }
+  // Whole-suite: lock sibling stays too (id order) so a concurrent
+  // extend of a sibling cannot slip past the balance check below.
+  if (isPostgres() && stay.suite_mode === 'WHOLE' && stay.suite_id) {
+    await db.prepare('SELECT id FROM stays WHERE booking_id = ? AND suite_id = ? ORDER BY id FOR UPDATE').all(stay.booking_id, stay.suite_id);
   }
 
   // P0 (Track 1): a guest must never leave with a REAL balance due.
@@ -4531,6 +4568,9 @@ export async function getPolicyCancellationFee(db: Db, propertyId: number, stayI
     | undefined;
 
   if (!stay) throw new ReservationError('STAY_NOT_FOUND', 'الإقامة غير موجودة — حدّث الصفحة وحاول تاني', 404);
+  if (isPostgres()) {
+    await db.prepare('SELECT id FROM bookings WHERE id = ? AND property_id = ? FOR UPDATE').get(stay.booking_id, propertyId);
+  }
   if (stay.status === 'CHECKED_IN' || stay.status === 'CHECKED_OUT') {
     throw new ReservationError('CANNOT_CANCEL', 'لا يمكن إلغاء إقامة بدأت أو انتهت — الإلغاء قبل تسجيل الدخول فقط', 409);
   }
@@ -4573,6 +4613,12 @@ export async function cancelStay(
   commissionTreatment?: 'WAIVED' | 'CHARGED' | 'CHARGED_PARTIAL',
   commissionAmount?: number
 ) {
+  // QA28: serialize cancel against a concurrent collection on the
+  // same booking (payment creation locks the booking row) and
+  // against extend/check-in of this stay (stay row lock).
+  if (isPostgres()) {
+    await db.prepare('SELECT id FROM stays WHERE id = ? AND property_id = ? FOR UPDATE').get(stayId, propertyId);
+  }
   const stay = await db
     .prepare(
       `SELECT s.*, r.room_number, b.primary_guest_id, b.booking_number, b.currency, b.suite_id, b.suite_mode,
@@ -4771,7 +4817,10 @@ export async function cancelStay(
   // Whole-suite booking: the sibling rooms are cancelled together, with
   // no additional fee (the fee above already covers the whole suite).
   for (const sib of suiteSiblings) {
-    await db.prepare("UPDATE stays SET status = 'CANCELLED', updated_at = ? WHERE id = ?").run(nowSql(), sib.id);
+    // CAS (QA28): a sibling checked in concurrently must not be
+    // overwritten to CANCELLED — abort the whole suite cancel.
+    const sibUpd = await db.prepare("UPDATE stays SET status = 'CANCELLED', updated_at = ? WHERE id = ? AND status IN ('CONFIRMED','TENTATIVE')").run(nowSql(), sib.id);
+    if (sibUpd.changes !== 1) throw new ReservationError('STAY_CHANGED_CONCURRENTLY', 'تغيّرت حالة إحدى غرف السويت أثناء الإلغاء (ربما سُجّل دخولها من جهاز آخر) — حدّث الصفحة وتأكد قبل إعادة المحاولة', 409);
     await db.prepare("UPDATE rooms SET status = 'AVAILABLE' WHERE id = ? AND status = 'RESERVED'").run(sib.room_id);
     await db.prepare(
       `INSERT INTO stay_history (property_id, booking_id, stay_id, action, details, performed_by)
@@ -6950,6 +6999,68 @@ export async function updateBooking(
     params = { ...params, discountValue: dv };
   } else if (params.discountType === 'PERCENT' && Number(booking.discount_value || 0) > 100) {
     throw new ReservationError('INVALID_DISCOUNT', 'نسبة الخصم لا يمكن أن تتجاوز 100%', 400);
+  }
+  // QA28 role-tampering: shortening / discounting / removing a stay
+  // AFTER approved collection silently created an overpayment the
+  // receptionist could pocket (collect 3 nights, shorten to 1).
+  // A reduction that drops the booking total below the approved net
+  // collected is a money correction — hotel manager / system admin
+  // only; everyone else refunds through the approved refund path.
+  if (!['HOTEL_MANAGER', 'SYSTEM_ADMIN'].includes(params.user.roleCode)) {
+    const collRow = await db.prepare(
+      `SELECT COALESCE(SUM(CASE WHEN direction = 'INBOUND' THEN COALESCE(amount_booking_currency, amount)
+                                 WHEN direction = 'REFUND' THEN -COALESCE(amount_booking_currency, amount)
+                                 ELSE 0 END), 0) AS collected
+       FROM payments WHERE booking_id = ? AND property_id = ? AND status = 'APPROVED'`
+    ).get(params.bookingId, pid) as { collected: number };
+    const collected = roundMoney(Number(collRow?.collected || 0));
+    if (collected > 0.005) {
+      const nightsOf = (ci?: string, co?: string) =>
+        ci && co ? Math.max(0, Math.round((Date.parse(co) - Date.parse(ci)) / 86400000)) : 0;
+      const effDiscountType = params.discountType ?? booking.discount_type;
+      const effDiscountValue = params.discountValue !== undefined ? Number(params.discountValue) : Number(booking.discount_value || 0);
+      let reduction = false;
+      const oldDiscAmt = booking.discount_type === 'PERCENT'
+        ? Number(booking.discount_value || 0) : booking.discount_type === 'FIXED' ? Number(booking.discount_value || 0) : 0;
+      if (discountChanged && effDiscountType !== 'NONE' && effDiscountValue > oldDiscAmt) reduction = true;
+      let approxGross = 0;
+      if (params.stays) {
+        const listed = new Set(params.stays.filter((s) => s.id).map((s) => s.id as number));
+        for (const old of existingStays) {
+          if ((old.status === 'CONFIRMED' || old.status === 'TENTATIVE') && !listed.has(old.id)) reduction = true;
+        }
+        for (const entry of params.stays) {
+          const old = entry.id ? staysById.get(entry.id) : undefined;
+          const ci = entry.checkInDate || old?.check_in_date;
+          const co = entry.checkOutDate || old?.check_out_date;
+          const rate = entry.nightlyRateOverride !== undefined && entry.nightlyRateOverride !== null
+            ? Number(entry.nightlyRateOverride) : Number(old?.nightly_rate || 0);
+          if (old && nightsOf(ci, co) < nightsOf(old.check_in_date, old.check_out_date)) reduction = true;
+          if (old && rate < Number(old.nightly_rate || 0) - 0.005) reduction = true;
+          const entryTotal = (entry as { totalRoomAmount?: unknown }).totalRoomAmount;
+          approxGross += entryTotal !== undefined && entryTotal !== null
+            ? Number(entryTotal) : nightsOf(ci, co) * rate;
+        }
+      } else {
+        approxGross = existingStays
+          .filter((s) => s.status === 'CONFIRMED' || s.status === 'TENTATIVE' || s.status === 'CHECKED_IN')
+          .reduce((sum, s) => sum + Number(s.total_room_amount || 0), 0);
+      }
+      const chargesRow = await db.prepare(
+        `SELECT COALESCE(SUM(total_amount), 0) AS t FROM folio_charges
+         WHERE booking_id = ? AND property_id = ? AND status = 'POSTED'`
+      ).get(params.bookingId, pid) as { t: number };
+      let approxTotal = approxGross + Number(chargesRow?.t || 0);
+      if (effDiscountType === 'PERCENT') approxTotal -= (approxGross * effDiscountValue) / 100;
+      else if (effDiscountType === 'FIXED') approxTotal -= effDiscountValue;
+      if (reduction && roundMoney(approxTotal) < collected - 0.005) {
+        throw new ReservationError(
+          'COLLECTED_EXCEEDS_NEW_TOTAL',
+          `تم تحصيل ${collected} ${booking.currency} معتمدًا على هذا الحجز — تقصير الإقامة أو زيادة الخصم بما ينزل الإجمالي (${roundMoney(approxTotal)}) عن المحصّل تصحيح مالي يحتاج مدير الفندق، أو استردادًا معتمدًا أولًا`,
+          409
+        );
+      }
+    }
   }
   if (params.depositExpected !== undefined) {
     params = { ...params, depositExpected: assertSaneMoney(params.depositExpected, 'العربون المتوقع') };

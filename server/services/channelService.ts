@@ -6,6 +6,8 @@ import { getBaseCurrency } from './fxService.ts';
 import { emitNotification } from './notificationService.ts';
 import { getDb, withTransaction } from '../db/database.ts';
 import { randomBytes } from 'node:crypto';
+import { lookup } from 'node:dns/promises';
+import { isIP } from 'node:net';
 
 /** SQLite 'YYYY-MM-DD HH:MM:SS' (UTC, same as datetime('now')). */
 function nowSql(): string {
@@ -314,28 +316,207 @@ export interface ImportResult {
   notes: string[];
 }
 
-export async function fetchFeedText(url: string): Promise<{ ok: boolean; httpStatus: number; text: string; error?: string }> {
-  let parsed: URL;
+// ─── Feed fetch (SSRF-hardened, QA 2026-12-28) ─────────────────────────────
+// The feed URL is manager-supplied, but a pasted/compromised URL must
+// never turn the server into a probe of its own network: HTTPS only
+// (the old localhost-http exception is gone), no credentials in the
+// URL, no loopback/private/link-local/reserved host — neither as a
+// literal nor after DNS resolution — redirects are followed manually
+// (max 3) with every hop re-validated, and the body is streamed with
+// a hard 2 MB cap instead of being read whole and measured after.
+// Residual: DNS is checked then fetch resolves again (rebinding
+// TOCTOU); pinning would need a custom dispatcher — noted, not hidden.
+
+export interface FeedFetchDeps {
+  fetchImpl?: typeof fetch;
+  lookupImpl?: (hostname: string) => Promise<Array<{ address: string }>>;
+}
+
+const FEED_MAX_BYTES = 2 * 1024 * 1024;
+const FEED_MAX_REDIRECTS = 3;
+
+function isPublicIpv4(ip: string): boolean {
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  const [a, b, c] = parts;
+  if (a === 0 || a === 10 || a === 127) return false; // this-host / private / loopback
+  if (a === 100 && b >= 64 && b <= 127) return false; // CGNAT 100.64/10
+  if (a === 169 && b === 254) return false; // link-local (cloud metadata)
+  if (a === 172 && b >= 16 && b <= 31) return false; // private 172.16/12
+  if (a === 192 && b === 168) return false; // private
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return false; // 192.0.0/24 + TEST-NET-1
+  if (a === 192 && b === 88 && c === 99) return false; // 6to4 relay anycast (deprecated)
+  if (a === 198 && (b === 18 || b === 19)) return false; // benchmarking 198.18/15
+  if (a === 198 && b === 51 && c === 100) return false; // TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return false; // TEST-NET-3
+  if (a >= 224) return false; // multicast + reserved + broadcast
+  return true;
+}
+
+function expandIpv6(ip: string): number[] | null {
+  let s = ip.toLowerCase().split('%')[0];
+  const v4 = /(\d+\.\d+\.\d+\.\d+)$/.exec(s);
+  if (v4) {
+    const p = v4[1].split('.').map(Number);
+    if (p.some((n) => n > 255)) return null;
+    s = `${s.slice(0, v4.index)}${((p[0] << 8) | p[1]).toString(16)}:${((p[2] << 8) | p[3]).toString(16)}`;
+  }
+  const halves = s.split('::');
+  if (halves.length > 2) return null;
+  const head = halves[0] ? halves[0].split(':') : [];
+  const tail = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  if (halves.length === 1 && head.length !== 8) return null;
+  if (head.length + tail.length > 8) return null;
+  const groups = [...head, ...Array(8 - head.length - tail.length).fill('0'), ...tail].map((g) => parseInt(g, 16));
+  return groups.length === 8 && groups.every((g) => Number.isInteger(g) && g >= 0 && g <= 0xffff) ? groups : null;
+}
+
+/** True only for a globally routable unicast address. */
+export function isPublicFeedIp(ip: string): boolean {
+  const kind = isIP(ip);
+  if (kind === 4) return isPublicIpv4(ip);
+  if (kind !== 6) return false;
+  const g = expandIpv6(ip);
+  if (!g) return false;
+  const embeddedV4 = () => isPublicIpv4(`${g[6] >> 8}.${g[6] & 0xff}.${g[7] >> 8}.${g[7] & 0xff}`);
+  if (g.slice(0, 5).every((x) => x === 0) && g[5] === 0xffff) return embeddedV4(); // ::ffff:a.b.c.d
+  if (g[0] === 0x0064 && g[1] === 0xff9b && g.slice(2, 6).every((x) => x === 0)) return embeddedV4(); // NAT64 64:ff9b::/96
+  if (g[0] === 0x2002) return isPublicIpv4(`${g[1] >> 8}.${g[1] & 0xff}.${g[2] >> 8}.${g[2] & 0xff}`); // 6to4
+  if (g.every((x) => x === 0)) return false; // :: unspecified
+  if (g.slice(0, 7).every((x) => x === 0) && g[7] === 1) return false; // ::1 loopback
+  if ((g[0] & 0xfe00) === 0xfc00) return false; // fc00::/7 unique-local
+  if ((g[0] & 0xffc0) === 0xfe80) return false; // fe80::/10 link-local
+  if ((g[0] & 0xffc0) === 0xfec0) return false; // fec0::/10 site-local (deprecated)
+  if ((g[0] & 0xff00) === 0xff00) return false; // multicast
+  if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return false; // 100::/64 discard
+  if (g[0] === 0x2001 && (g[1] === 0x0db8 || g[1] === 0x0000 || g[1] === 0x0002)) return false; // doc / Teredo / benchmarking
+  if (g[0] < 0x2000 || g[0] > 0x3fff) return false; // outside global unicast 2000::/3
+  return true;
+}
+
+async function assertPublicFeedHost(parsed: URL, lookupImpl: NonNullable<FeedFetchDeps['lookupImpl']>): Promise<string | null> {
+  const host = parsed.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase();
+  if (!host || host.includes('%')) return 'رابط التقويم غير صالح';
+  if (isIP(host)) {
+    return isPublicFeedIp(host) ? null : 'رابط التقويم يشير لعنوان داخلي أو محلي — مرفوض لأسباب أمان';
+  }
+  if (
+    !host.includes('.') ||
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.endsWith('.lan') ||
+    host.endsWith('.home') ||
+    host.endsWith('.corp')
+  ) {
+    return 'رابط التقويم يشير لاسم داخلي أو محلي — مرفوض لأسباب أمان';
+  }
+  let addresses: Array<{ address: string }>;
   try {
-    parsed = new URL(url);
+    addresses = await lookupImpl(host);
   } catch {
-    return { ok: false, httpStatus: 0, text: '', error: 'Invalid feed URL' };
+    return 'تعذّر التحقق من عنوان رابط التقويم — تأكد من الرابط وحاول تاني';
   }
-  const isLocal = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '::1';
-  if (parsed.protocol !== 'https:' && !isLocal) {
-    return { ok: false, httpStatus: 0, text: '', error: 'Feed URL must be https (http is allowed only for localhost test feeds)' };
+  if (!addresses.length || addresses.some((a) => !isPublicFeedIp(a.address))) {
+    return 'رابط التقويم يُحلّ لعنوان داخلي أو محلي — مرفوض لأسباب أمان';
   }
+  return null;
+}
+
+export async function fetchFeedText(
+  url: string,
+  deps: FeedFetchDeps = {}
+): Promise<{ ok: boolean; httpStatus: number; text: string; error?: string }> {
+  const fetchImpl = deps.fetchImpl ?? fetch;
+  const lookupImpl =
+    deps.lookupImpl ?? (async (hostname: string) => lookup(hostname, { all: true, verbatim: true }));
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 20000);
   try {
-    const res = await fetch(url, { signal: ctrl.signal, redirect: 'follow', headers: { Accept: 'text/calendar, text/plain, */*' } });
-    if (res.status !== 200) return { ok: false, httpStatus: res.status, text: '', error: `Feed returned HTTP ${res.status}` };
-    const text = await res.text();
-    if (text.length > 2 * 1024 * 1024) return { ok: false, httpStatus: 200, text: '', error: 'Feed too large (> 2 MB)' };
-    if (!text.trim()) return { ok: false, httpStatus: 200, text: '', error: 'Feed is empty' };
-    return { ok: true, httpStatus: 200, text };
+    let current = url;
+    for (let hop = 0; hop <= FEED_MAX_REDIRECTS; hop++) {
+      let parsed: URL;
+      try {
+        parsed = new URL(current);
+      } catch {
+        return { ok: false, httpStatus: 0, text: '', error: 'رابط التقويم غير صالح' };
+      }
+      if (parsed.protocol !== 'https:') {
+        return { ok: false, httpStatus: 0, text: '', error: 'رابط التقويم لازم يكون https' };
+      }
+      if (parsed.username || parsed.password) {
+        return { ok: false, httpStatus: 0, text: '', error: 'رابط التقويم لا يقبل اسم مستخدم أو كلمة سر داخل الرابط' };
+      }
+      const hostError = await assertPublicFeedHost(parsed, lookupImpl);
+      if (hostError) return { ok: false, httpStatus: 0, text: '', error: hostError };
+
+      const res = await fetchImpl(parsed.toString(), {
+        signal: ctrl.signal,
+        redirect: 'manual',
+        headers: { Accept: 'text/calendar, text/plain, */*' }
+      });
+      if ([301, 302, 303, 307, 308].includes(res.status)) {
+        const location = res.headers.get('location');
+        try { await res.body?.cancel(); } catch { /* already closed */ }
+        if (!location) {
+          return { ok: false, httpStatus: res.status, text: '', error: `رابط التقويم ردّ بتحويل (${res.status}) بدون وجهة` };
+        }
+        if (hop === FEED_MAX_REDIRECTS) {
+          return { ok: false, httpStatus: res.status, text: '', error: 'رابط التقويم يحوّل أكثر من 3 مرات — مرفوض' };
+        }
+        try {
+          current = new URL(location, parsed).toString();
+        } catch {
+          return { ok: false, httpStatus: res.status, text: '', error: 'رابط التقويم حوّل لوجهة غير صالحة' };
+        }
+        continue;
+      }
+      if (res.status !== 200) {
+        try { await res.body?.cancel(); } catch { /* already closed */ }
+        return { ok: false, httpStatus: res.status, text: '', error: `رابط التقويم ردّ بخطأ HTTP ${res.status}` };
+      }
+      const declared = Number(res.headers.get('content-length') || 0);
+      if (declared > FEED_MAX_BYTES) {
+        try { await res.body?.cancel(); } catch { /* already closed */ }
+        return { ok: false, httpStatus: 200, text: '', error: 'حجم تقويم القناة أكبر من 2 ميجابايت — مرفوض' };
+      }
+      // Streamed read with a hard cap: an endless/oversize body is cut
+      // off at 2 MB instead of being buffered whole into memory.
+      const chunks: Buffer[] = [];
+      let total = 0;
+      if (res.body) {
+        const reader = res.body.getReader();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+          if (total > FEED_MAX_BYTES) {
+            try { await reader.cancel(); } catch { /* already closed */ }
+            return { ok: false, httpStatus: 200, text: '', error: 'حجم تقويم القناة أكبر من 2 ميجابايت — مرفوض' };
+          }
+          chunks.push(Buffer.from(value));
+        }
+      } else {
+        const buf = Buffer.from(await res.arrayBuffer());
+        if (buf.length > FEED_MAX_BYTES) {
+          return { ok: false, httpStatus: 200, text: '', error: 'حجم تقويم القناة أكبر من 2 ميجابايت — مرفوض' };
+        }
+        chunks.push(buf);
+      }
+      const text = Buffer.concat(chunks).toString('utf8');
+      if (!text.trim()) return { ok: false, httpStatus: 200, text: '', error: 'تقويم القناة فارغ' };
+      return { ok: true, httpStatus: 200, text };
+    }
+    return { ok: false, httpStatus: 0, text: '', error: 'رابط التقويم يحوّل أكثر من 3 مرات — مرفوض' };
   } catch (e) {
-    return { ok: false, httpStatus: 0, text: '', error: e instanceof Error ? e.message : 'Fetch failed' };
+    const aborted = e instanceof Error && e.name === 'AbortError';
+    return {
+      ok: false,
+      httpStatus: 0,
+      text: '',
+      error: aborted ? 'انتهت مهلة جلب تقويم القناة (20 ثانية)' : 'تعذّر جلب تقويم القناة — تأكد من الرابط وحاول تاني'
+    };
   } finally {
     clearTimeout(timer);
   }

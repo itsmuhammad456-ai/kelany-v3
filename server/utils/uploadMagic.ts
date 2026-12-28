@@ -103,8 +103,15 @@ export function isSafePdf(buffer: Buffer): boolean {
   const eof = tail.lastIndexOf('%%EOF');
   if (eof < 0) return false;
   if (tail.slice(eof + 5).trim().length > 0) return false;
-  const text = buffer.toString('latin1');
-  return !/\/(JavaScript|JS|OpenAction|AA|Launch|EmbeddedFile|RichMedia|SubmitForm|ImportData)\b/.test(text);
+  // QA 2026-12-28: PDF names accept #xx hex escapes (/Java#53cript is
+  // /JavaScript to every reader), so normalise escapes before the
+  // marker scan — a plain text search was trivially evaded. /URI,
+  // /AcroForm and /XFA join the list: a receipt never needs clickable
+  // links or form actions either.
+  const text = buffer
+    .toString('latin1')
+    .replace(/#([0-9A-Fa-f]{2})/g, (_m, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+  return !/\/(JavaScript|JS|OpenAction|AA|Launch|EmbeddedFile|RichMedia|SubmitForm|ImportData|URI|AcroForm|XFA)\b/.test(text);
 }
 
 /**

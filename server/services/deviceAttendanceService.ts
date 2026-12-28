@@ -127,6 +127,20 @@ export async function regenerateDeviceToken(
   if (!row) throw devError('NOT_FOUND', 'الجهاز غير موجود', 404);
   const token = newDeviceToken();
   await db.prepare('UPDATE attendance_devices SET token_hash = ? WHERE id = ?').run(hashDeviceToken(token), deviceId);
+  // QA 2026-12-28: an approved-but-undelivered pairing holds the
+  // PREVIOUS token encrypted — regenerating rotates it away, so
+  // delivering it would hand the agent a dead token it saves as if
+  // pairing succeeded (sync 401 forever, no honest error). Expire
+  // it so the poll answers «انتهى» and the agent re-pairs.
+  try {
+    await db
+      .prepare(
+        `UPDATE device_pairing_codes
+         SET status = 'expired', code_hash = '', encrypted_token = '', server_public_key = ''
+         WHERE device_id = ? AND status = 'approved'`
+      )
+      .run(deviceId);
+  } catch { /* table absent on a pre-087 database */ }
   await writeAuditLog(db, {
     propertyId, userId: actor.id, username: actor.username,
     action: 'ATTENDANCE_DEVICE_TOKEN_REGENERATED', entityType: 'ATTENDANCE_DEVICE', entityId: deviceId,
@@ -381,16 +395,30 @@ export async function ingestDevicePunches(
       continue;
     }
     const punchIso = p.at.toISOString();
-    const dedupKey = `${device.id}|${p.personId}|${punchIso}`;
+    // QA 2026-12-28: the result class is part of the dedup key — a
+    // failed face attempt and the successful retry inside the SAME
+    // second are two different punches; keying on time alone
+    // swallowed the success as a "duplicate" of the failure and
+    // the employee lost the attendance. Variants of success
+    // (success/granted/ok) still dedup together.
+    const dedupKey = `${device.id}|${p.personId}|${punchIso}|${isSuccessResult(p.result) ? 'ok' : 'fail'}`;
     const existing = await db
-      .prepare('SELECT id FROM device_punch_inbox WHERE dedup_key = ?')
-      .get(dedupKey) as { id: number } | undefined;
-    if (existing) {
+      .prepare('SELECT id, status FROM device_punch_inbox WHERE dedup_key = ?')
+      .get(dedupKey) as { id: number; status: string } | undefined;
+    // An UNMAPPED row is not a final answer: it was quarantined
+    // (future clock / before hire / inactive employee / unlinked
+    // person). If the cause has since been fixed, the agent's
+    // resend must map it instead of dedup burying it forever.
+    if (existing && existing.status !== 'UNMAPPED') {
       counts.duplicates += 1;
       continue;
     }
 
     if (!isSuccessResult(p.result)) {
+      if (existing) {
+        counts.duplicates += 1;
+        continue;
+      }
       await db
         .prepare(
           `INSERT INTO device_punch_inbox
@@ -420,6 +448,11 @@ export async function ingestDevicePunches(
     const beforeHire = !!emp && (!isValidDateString(String(emp.hire_date || '').slice(0, 10))
       || punchDate < String(emp.hire_date).slice(0, 10));
     if (!emp || emp.employment_status !== 'ACTIVE' || !emp.is_active || isFuture || beforeHire) {
+      if (existing) {
+        // Still quarantined and already stored — a true duplicate.
+        counts.duplicates += 1;
+        continue;
+      }
       // Unmapped (or mapped to an inactive employee): kept, visible
       // in «بصمات غير مرتبطة», backfilled on mapping. Never dropped.
       await db
@@ -436,13 +469,22 @@ export async function ingestDevicePunches(
     const out = await insertDevicePunch(
       db, device.property_id, emp.id, device, p.at, p.authType, settings.duplicateWindowMinutes, settings.deviceOpenSessionMaxHours, settings.timezone, syncCollector
     );
-    await db
-      .prepare(
-        `INSERT INTO device_punch_inbox
-           (property_id, device_id, person_id, event_at, auth_type, result, dedup_key, employee_id, attendance_event_id, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'MAPPED')`
-      )
-      .run(device.property_id, device.id, p.personId, punchIso, p.authType, p.result, dedupKey, emp.id, out.eventId);
+    if (existing) {
+      // Revived quarantine row: same inbox row becomes MAPPED.
+      await db
+        .prepare(
+          `UPDATE device_punch_inbox SET status = 'MAPPED', employee_id = ?, attendance_event_id = ? WHERE id = ?`
+        )
+        .run(emp.id, out.eventId, existing.id);
+    } else {
+      await db
+        .prepare(
+          `INSERT INTO device_punch_inbox
+             (property_id, device_id, person_id, event_at, auth_type, result, dedup_key, employee_id, attendance_event_id, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'MAPPED')`
+        )
+        .run(device.property_id, device.id, p.personId, punchIso, p.authType, p.result, dedupKey, emp.id, out.eventId);
+    }
     if (out.isDuplicate) counts.duplicates += 1;
     else counts.inserted += 1;
   }
@@ -490,7 +532,14 @@ export async function mapDevicePerson(
   const personId = String(personIdRaw ?? '').trim();
   const employeeId = Number(employeeIdRaw);
   if (!personId) throw devError('VALIDATION_ERROR', 'رقم الشخص على الجهاز مطلوب');
-  if (!employeeId) throw devError('VALIDATION_ERROR', 'اختر الموظف المراد الربط به');
+  // Same 64-char ceiling the ingest path enforces (QA 2026-12-28:
+  // a 5000-char person id was stored verbatim on the employee).
+  if (personId.length > 64) {
+    throw devError('VALIDATION_ERROR', 'رقم الشخص على الجهاز طويل جدًا — بحد أقصى 64 حرفًا');
+  }
+  if (!Number.isInteger(employeeId) || employeeId <= 0) {
+    throw devError('VALIDATION_ERROR', 'اختر الموظف المراد الربط به');
+  }
   const emp = await getEmployeeOrThrow(db, propertyId, employeeId);
   if (emp.employment_status !== 'ACTIVE' || !emp.is_active) {
     throw devError('EMPLOYEE_INACTIVE', `الموظف ${emp.full_name} غير نشط (منتهية خدمته) — لا يمكن ربط بصمات به`, 409);
@@ -585,7 +634,6 @@ export async function mapDevicePerson(
 
 export const PAIRING_TTL_MINUTES = 10;
 const PAIRING_MAX_PENDING = 30;
-const PAIRING_MAX_POLL_ATTEMPTS = 20;
 // Failed manager approvals per actor+property (in-memory; the
 // endpoint already needs a manager session, this just slows a
 // hijacked session guessing 6-digit codes).
@@ -623,14 +671,29 @@ export async function startDevicePairing(
   db: Db,
   input: { publicKey?: unknown }
 ): Promise<{ pairingId: number; code: string; pollSecret: string; expiresAt: string; expiresInSeconds: number }> {
-  const publicKeyB64 = String(input.publicKey || '').trim();
-  let publicKey: Buffer;
-  try {
-    publicKey = Buffer.from(publicKeyB64, 'base64url');
-  } catch {
-    publicKey = Buffer.alloc(0);
+  const publicKeyB64 = typeof input.publicKey === 'string' ? input.publicKey.trim() : '';
+  // Cap before decoding (65 raw bytes ≈ 87 base64url chars) so a
+  // multi-MB "key" is refused without allocating its decode.
+  let publicKey: Buffer = Buffer.alloc(0);
+  if (publicKeyB64.length <= 200) {
+    try {
+      publicKey = Buffer.from(publicKeyB64, 'base64url');
+    } catch {
+      publicKey = Buffer.alloc(0);
+    }
   }
   if (publicKey.length !== 65 || publicKey[0] !== 0x04) {
+    throw devError('VALIDATION_ERROR', 'طلب الربط غير صالح — حدّث برنامج المزامنة وجرّب تاني');
+  }
+  // QA 2026-12-28: length+prefix alone accepted points that are not
+  // on the P-256 curve (e.g. all zeros); the pairing then exploded
+  // with a 500 at manager-approval time, code unconsumed, manager
+  // stuck. Prove the point is usable NOW via a throwaway ECDH.
+  try {
+    const probe = crypto.createECDH('prime256v1');
+    probe.generateKeys();
+    probe.computeSecret(publicKey);
+  } catch {
     throw devError('VALIDATION_ERROR', 'طلب الربط غير صالح — حدّث برنامج المزامنة وجرّب تاني');
   }
   await expireStalePairings(db);
@@ -674,7 +737,10 @@ export async function approveDevicePairing(
   input: { code?: unknown },
   actor: AuthUser
 ): Promise<{ paired: true; device: Record<string, unknown> }> {
-  const code = String(input.code || '').trim();
+  // Managers may type the code on an Arabic keyboard — accept
+  // Arabic-Indic digits (٠١٢٣٤٥٦٧٨٩) as the same code.
+  const code = String(input.code || '').trim()
+    .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
   if (!/^\d{6}$/.test(code)) {
     throw devError('VALIDATION_ERROR', 'كود الربط لازم يكون 6 أرقام زي ما ظهر على كمبيوتر الاستقبال');
   }
@@ -706,7 +772,14 @@ export async function approveDevicePairing(
   const token = newDeviceToken();
   const serverEcdh = crypto.createECDH('prime256v1');
   const serverPublicKey = serverEcdh.generateKeys();
-  const shared = serverEcdh.computeSecret(Buffer.from(pairing.agent_public_key, 'base64url'));
+  let shared: Buffer;
+  try {
+    shared = serverEcdh.computeSecret(Buffer.from(pairing.agent_public_key, 'base64url'));
+  } catch {
+    // Start validates the point now; this guards rows written
+    // before that check — Arabic refusal, never a bare 500.
+    throw devError('PAIRING_CODE_INVALID', 'طلب الربط ده غير صالح — شغّل الإعداد على كمبيوتر الاستقبال عشان يطلع كود جديد', 400);
+  }
   const key = crypto.createHash('sha256').update(shared).digest();
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
@@ -728,6 +801,17 @@ export async function approveDevicePairing(
   if (!Number(updated.changes || 0)) {
     throw devError('PAIRING_CODE_INVALID', 'كود الربط اتستخدم أو انتهى — شغّل الإعداد عشان يطلع كود جديد', 409);
   }
+  // This approval rotated the device token, so any OTHER approved
+  // pairing for the same device now holds a dead token — expire it
+  // instead of delivering it as a successful pairing (QA 2026-12-28,
+  // same class as regenerate-after-approve).
+  await db
+    .prepare(
+      `UPDATE device_pairing_codes
+       SET status = 'expired', code_hash = '', encrypted_token = '', server_public_key = ''
+       WHERE device_id = ? AND status = 'approved' AND id != ?`
+    )
+    .run(deviceId, pairing.id);
   pairingApproveFailures.delete(failKey);
   await writeAuditLog(db, {
     propertyId, userId: actor.id, username: actor.username,
@@ -754,14 +838,11 @@ export async function pollDevicePairing(
   const presented = Buffer.from(sha256Hex(pollSecret), 'utf8');
   const stored = Buffer.from(String(pairing.poll_secret_hash || ''), 'utf8');
   if (presented.length !== stored.length || !crypto.timingSafeEqual(presented, stored)) {
-    const attempts = Number(pairing.attempts || 0) + 1;
-    if (attempts >= PAIRING_MAX_POLL_ATTEMPTS && pairing.status === 'pending') {
-      await db
-        .prepare(`UPDATE device_pairing_codes SET status = 'expired', code_hash = '', encrypted_token = '', attempts = ? WHERE id = ?`)
-        .run(attempts, pairingId);
-    } else {
-      await db.prepare('UPDATE device_pairing_codes SET attempts = ? WHERE id = ?').run(attempts, pairingId);
-    }
+    // QA 2026-12-28: wrong-secret polls used to EXPIRE a pending
+    // pairing after 20 tries — but pairing ids are sequential, so
+    // anyone could kill a legit agent's pairing before the manager
+    // approved it. The poll secret is 256-bit; guessing it is not
+    // the threat, killing the pairing is. Refuse read-only.
     throw devError('PAIRING_UNAUTHORIZED', 'طلب الربط غير صالح — شغّل الإعداد من الأول', 401);
   }
   if (pairing.status === 'pending') {

@@ -347,6 +347,16 @@ expenseRouter.get('/expenses', requireAuth, requirePermission('expenses.view'), 
 
   const where = ['e.property_id = ?'];
   const params: Array<string | number> = [pid];
+  // QA28: expenses.view alone (reception, restaurant manager) listed
+  // EVERY hotel expense with payees. Without a money/oversight view
+  // a recorder sees only his own vouchers.
+  const perms = req.user!.permissions || [];
+  const canAllExpenses = perms.some((p) => ['expenses.manage', 'accounting.view', 'cash.view', 'approvals.decide'].includes(p))
+    || ['HOTEL_MANAGER', 'SYSTEM_ADMIN'].includes(req.user!.roleCode);
+  if (!canAllExpenses) {
+    where.push('e.recorded_by = ?');
+    params.push(req.user!.id);
+  }
   if (section) {
     where.push('e.section = ?');
     params.push(section);
@@ -400,22 +410,28 @@ expenseRouter.get('/expenses/summary', requireAuth, requirePermission('expenses.
   const monthStart = `${month}-01`;
   const [mYear, mNum] = month.split('-').map(Number);
   const nextMonthStart = mNum === 12 ? `${mYear + 1}-01-01` : `${mYear}-${String(mNum + 1).padStart(2, '0')}-01`;
+  // QA28: same own-only scoping as the list (see GET /expenses).
+  const perms = req.user!.permissions || [];
+  const canAllExpenses = perms.some((p) => ['expenses.manage', 'accounting.view', 'cash.view', 'approvals.decide'].includes(p))
+    || ['HOTEL_MANAGER', 'SYSTEM_ADMIN'].includes(req.user!.roleCode);
+  const ownSql = canAllExpenses ? '' : ' AND recorded_by = ?';
+  const ownParams = canAllExpenses ? [] : [req.user!.id];
   const bySection = await db
     .prepare(
       `SELECT section, COALESCE(SUM(amount), 0) AS total, COUNT(*) AS count
-       FROM expenses WHERE property_id = ? AND status = 'APPROVED' AND expense_date >= ? AND expense_date < ?
+       FROM expenses WHERE property_id = ? AND status = 'APPROVED' AND expense_date >= ? AND expense_date < ?${ownSql}
        GROUP BY section ORDER BY section ASC`
     )
-    .all(pid, monthStart, nextMonthStart) as Array<{ section: string; total: number; count: number }>;
+    .all(pid, monthStart, nextMonthStart, ...ownParams) as Array<{ section: string; total: number; count: number }>;
   const byCategory = await db
     .prepare(
       `SELECT e.category_id AS categoryId, ec.name_ar AS name_ar,
               COALESCE(SUM(e.amount), 0) AS total, COUNT(*) AS count
        FROM expenses e JOIN expense_categories ec ON ec.id = e.category_id
-       WHERE e.property_id = ? AND e.status = 'APPROVED' AND e.expense_date >= ? AND e.expense_date < ?
+       WHERE e.property_id = ? AND e.status = 'APPROVED' AND e.expense_date >= ? AND e.expense_date < ?${ownSql.replace('recorded_by', 'e.recorded_by')}
        GROUP BY e.category_id, ec.name_ar ORDER BY total DESC`
     )
-    .all(pid, monthStart, nextMonthStart) as Array<{ categoryId: number; name_ar: string; total: number; count: number }>;
+    .all(pid, monthStart, nextMonthStart, ...ownParams) as Array<{ categoryId: number; name_ar: string; total: number; count: number }>;
   const monthTotal = roundMoney(bySection.reduce((s, r) => s + Number(r.total || 0), 0));
   res.json({
     bySection: bySection.map((r) => ({ section: r.section, total: roundMoney(r.total), count: r.count })),
@@ -738,5 +754,14 @@ expenseRouter.post('/expenses/generate-month', requireAuth, requirePermission('e
 // ===== DETAIL (after the specific /expenses/* routes) =====
 expenseRouter.get('/expenses/:id', requireAuth, requirePermission('expenses.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
-  res.json({ expense: await shapeExpense(db, req.user!.propertyId, Number(req.params.id)) });
+  const expense = await shapeExpense(db, req.user!.propertyId, Number(req.params.id));
+  // QA28: detail by id bypassed the list scoping — own-only recorders
+  // cannot open a colleague's voucher by guessing its id.
+  const perms = req.user!.permissions || [];
+  const canAllExpenses = perms.some((p) => ['expenses.manage', 'accounting.view', 'cash.view', 'approvals.decide'].includes(p))
+    || ['HOTEL_MANAGER', 'SYSTEM_ADMIN'].includes(req.user!.roleCode);
+  if (!canAllExpenses && Number((expense as { recorded_by?: number }).recorded_by) !== Number(req.user!.id)) {
+    return res.status(403).json({ error: 'FORBIDDEN', message: 'هذا المصروف مسجل بواسطة زميل — لا يمكنك فتحه بصلاحيتك الحالية' });
+  }
+  res.json({ expense });
 });

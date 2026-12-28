@@ -27,6 +27,26 @@ export function roundMoney(val: number): number {
 }
 
 /**
+ * Minor-unit decimals per currency (QA 2026-12-28). KWD/BHD/OMR/JOD
+ * are 3-decimal currencies (fils) and are in the supported list —
+ * treating 10.125 KWD as sub-piastre noise refused real money and
+ * ROUND(...,2) on portions silently ate the fils. Every other
+ * supported currency is 2-decimal. (0-decimal currencies like JPY
+ * are not in the supported list at all.)
+ */
+const THREE_DECIMAL_CURRENCIES = new Set(['KWD', 'BHD', 'OMR', 'JOD']);
+export function currencyDecimals(currency: string | null | undefined): number {
+  return THREE_DECIMAL_CURRENCIES.has(String(currency || '').toUpperCase()) ? 3 : 2;
+}
+
+/** Sign-symmetric half-up rounding to a currency's minor unit. */
+export function roundMoneyDecimals(val: number, decimals: number): number {
+  const factor = 10 ** decimals;
+  const sign = val < 0 ? -1 : 1;
+  return (sign * Math.round((Math.abs(val) + Number.EPSILON) * factor)) / factor;
+}
+
+/**
  * Impossibility bound for any single money amount: beyond this the
  * piastre minor units exceed Number.MAX_SAFE_INTEGER and amounts stop
  * being exactly representable — money would silently change value.
@@ -56,7 +76,7 @@ function normalizeNumericText(raw: string): string {
  */
 export function parseStrictMoney(
   raw: unknown,
-  options: { allowZero?: boolean; max?: number } = {}
+  options: { allowZero?: boolean; max?: number; decimals?: number } = {}
 ): number | null {
   let n: number;
   if (typeof raw === 'number') {
@@ -71,10 +91,13 @@ export function parseStrictMoney(
   if (!Number.isFinite(n)) return null;
   if (options.allowZero ? n < 0 : n <= 0) return null;
   if (n > (options.max ?? MAX_MONEY_AMOUNT)) return null;
-  // Piastre-exact: refuse fractions smaller than a piastre instead of
-  // silently rounding them into money that was never entered.
-  if (Math.abs(n * 100 - Math.round(n * 100)) > 1e-6) return null;
-  return roundMoney(n);
+  // Minor-unit-exact: refuse fractions smaller than the currency's
+  // smallest unit (piastre, or fils for 3-decimal currencies) instead
+  // of silently rounding them into money that was never entered.
+  const decimals = options.decimals ?? 2;
+  const factor = 10 ** decimals;
+  if (Math.abs(n * factor - Math.round(n * factor)) > 1e-6) return null;
+  return roundMoneyDecimals(n, decimals);
 }
 
 /**

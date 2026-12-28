@@ -593,6 +593,11 @@ async function assertDevicePersonFree(
   db: Db, propertyId: number, devicePersonId: string, excludeEmployeeId?: number
 ): Promise<void> {
   if (!devicePersonId) return;
+  // Same 64-char ceiling ingest enforces — a longer number can
+  // never match a punch and only bloats the row (QA 2026-12-28).
+  if (devicePersonId.length > 64) {
+    throw hrError('VALIDATION_ERROR', 'رقم الشخص على جهاز البصمة طويل جدًا — بحد أقصى 64 حرفًا');
+  }
   const other = await db
     .prepare('SELECT id, full_name, employee_code FROM employees WHERE property_id = ? AND device_person_id = ? AND id != ?')
     .get(propertyId, devicePersonId, excludeEmployeeId ?? -1) as
