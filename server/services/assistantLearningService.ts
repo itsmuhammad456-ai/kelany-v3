@@ -65,9 +65,19 @@
  * - Dates are day + month labels only («9 ديسمبر») — no years, no
  *   timestamps, no dates of birth.
  *
+ * Learning v2 (migration 096, Muhammad 2026-12-28): ONLY a manager /
+ * system admin teaches the hotel directly. An employee's teaching is
+ * a PENDING proposal — never applied until a manager approves it in
+ * «ما تعلمه أسترو» (Settings) — and a guest never teaches at all
+ * (the guest portal has no path here). New kinds: PREFERENCE (reply
+ * style, personal scope) and OPERATING_RULE (a manager-decided rule
+ * Astro may remind about, never execute; a financial/price/
+ * permission rule is refused outright — learning never changes
+ * money, prices or permissions). Teaching that carries a national
+ * ID, a salary, a password or a permission-bypass instruction is
+ * refused and nothing is stored. Every change is audit-logged.
+ *
  * What is NOT built here:
- * - A manager approve/reject step for learned mappings (the list is
- *   the review surface; approval is a follow-up).
  * - Applying an alias inside a rich card's buttons (the substitution
  *   happens on the question text before detection; rich payloads are
  *   built from the substituted question, so they already carry the
@@ -78,8 +88,12 @@
  */
 
 import type { Db } from '../db/database.ts';
-import type { AuthUser } from '../middleware/auth.ts';
+import { writeAuditLog, type AuthUser } from '../middleware/auth.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
+import { isAssistantManager } from './assistantRoleCatalog.ts';
+import { scrubSensitiveText, stripInvisibleControls } from '../utils/sensitiveText.ts';
+
+export { isAssistantManager };
 
 // ---------------------------------------------------------------- helpers
 
@@ -157,7 +171,7 @@ function fmtNum(n: number): string {
 
 // ---------------------------------------------------------------- types
 
-export type LearnKind = 'ALIAS' | 'INTERPRETATION' | 'MONEY_DISPUTE' | 'OTHER';
+export type LearnKind = 'ALIAS' | 'INTERPRETATION' | 'MONEY_DISPUTE' | 'OTHER' | 'PREFERENCE' | 'OPERATING_RULE';
 
 export interface LearnDetected {
   intent: 'learn_correction' | 'learn_list';
@@ -166,7 +180,7 @@ export interface LearnDetected {
       metric word (MONEY_DISPUTE) / room reference (OTHER). */
   subject?: string;
   /** Which thing the alias teaches (room alias only). */
-  aliasTarget?: 'room' | 'dish' | 'item';
+  aliasTarget?: 'room' | 'dish' | 'item' | 'service';
   /** The user's label / ambiguous term (normalised). */
   fromText?: string;
   /** The canonical reference / clarified phrase (normalised). */
@@ -192,12 +206,95 @@ interface CorrectionRow {
   user_id: number | null;
   user_name: string;
   created_at: string;
+  status?: string;
 }
 
-/** The corrections list is manager-facing (same gate as the weekly
-    digest / month comparison / cash-flow forecast). */
+/** The full learning memory is manager / system-admin only — an
+    accountant with accounting.view does NOT see it, and no other
+    employee sees anything but his own proposals. */
 export function canSeeAllCorrections(user: AuthUser): boolean {
-  return user.permissions.includes('accounting.view');
+  return isAssistantManager(user);
+}
+
+export function categoryOf(kind: string): string {
+  switch (kind) {
+    case 'ALIAS': return 'TERMINOLOGY';
+    case 'INTERPRETATION': return 'UNDERSTANDING';
+    case 'PREFERENCE': return 'PREFERENCE';
+    case 'OPERATING_RULE': return 'OPERATING_RULE';
+    case 'MONEY_DISPUTE': return 'MONEY_DISPUTE';
+    default: return 'NOTE';
+  }
+}
+
+export const CATEGORY_LABEL_AR: Record<string, string> = {
+  TERMINOLOGY: 'مصطلحات وأسماء',
+  UNDERSTANDING: 'أخطاء فهم متكررة',
+  PREFERENCE: 'تفضيلات الرد',
+  OPERATING_RULE: 'قواعد تشغيل',
+  MONEY_DISPUTE: 'تصحيحات مالية متنازع عليها',
+  NOTE: 'ملاحظات'
+};
+
+/** Audit every learning change: the learning audit table (manager
+    page) + the system audit log. Detail is structured fields only —
+    never the raw teaching text. */
+export async function auditLearning(
+  db: Db,
+  propertyId: number,
+  actor: AuthUser,
+  action: string,
+  correctionId: number | null,
+  detail: string
+): Promise<void> {
+  const clean = scrubSensitiveText(stripInvisibleControls(detail)).slice(0, 300);
+  await db.prepare(
+    `INSERT INTO assistant_learning_audit (property_id, correction_id, actor_user_id, action, detail, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)`
+  ).run(propertyId, correctionId, actor.id, action, clean, new Date().toISOString());
+  await writeAuditLog(db, {
+    propertyId,
+    userId: actor.id,
+    username: actor.username,
+    action: `ASSISTANT_LEARNING_${action}`,
+    entityType: 'assistant_corrections',
+    entityId: correctionId ?? '',
+    reason: clean
+  });
+}
+
+/**
+ * Safety gate for anything Astro is asked to learn. Returns an
+ * Arabic refusal reason, or null when the teaching is safe.
+ * Learning must never carry a national ID, a salary, a password, a
+ * permission-bypass / leak instruction, or a money/price change.
+ */
+export function teachingRejection(rawText: string, kind?: string): string | null {
+  const text = westernDigits(String(rawText || ''));
+  const q = normAr(text);
+  const toks = new Set(tokenize(q));
+  // National ID / card shaped digit run (13+ digits, grouped or not).
+  const digitRuns = text.match(/[0-9]+(?:[ .-][0-9]+)*/g) || [];
+  if (digitRuns.some((r) => r.replace(/[^0-9]/g, '').length >= 13)) {
+    return 'مش هتعلم رقم قومي أو رقم بطاقة — دي بيانات حساسة ما بتتخزنش في ذاكرة التعلم.';
+  }
+  if (hasWord(toks, ...SALARY_WORDS)) {
+    return 'المرتبات ما بتتعلّمش ولا بتتخزن في ذاكرة أسترو.';
+  }
+  if (
+    q.includes('كلمه السر') || q.includes('باسورد') || q.includes('password') ||
+    hasWord(toks, 'تجاهل', 'اكشف', 'سرّب', 'سرب') ||
+    q.includes('تجاوز الصلاحيات') || q.includes('من غير صلاحيه') || q.includes('بدون صلاحيه')
+  ) {
+    return 'مش هتعلم حاجة تتجاوز الصلاحيات أو تسرّب معلومة — كل موظف بيجاوب في حدود صلاحياته بس.';
+  }
+  if (kind === 'OPERATING_RULE') {
+    const moneyRule = ['خصم', 'سعر', 'اسعار', 'ادفع', 'دفع', 'مجاني', 'مجانا', 'صلاحيات', 'صلاحيه', 'اعتماد', 'نسبه', 'عموله', 'تحويل', 'حول'];
+    if (hasWord(toks, ...moneyRule)) {
+      return 'القاعدة المالية أو اللي بتغيّر سعر/خصم/صلاحية ما بتتعلّمش من الكلام — دي بتتظبط من الإعدادات واعتماد المدير في مكانها، وأسترو ما بيغيّرش مال ولا أسعار ولا صلاحيات.';
+    }
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------- detection
@@ -286,6 +383,59 @@ export function detectLearningIntent(rawQuestion: string): LearnDetected | null 
     has('علمتك ايه', 'ايه اللي علمتك', 'اللي علمتهولك', 'سجل التصحيحات', 'قايمه التصحيحات')
   ) {
     return { intent: 'learn_list' };
+  }
+
+  // --- reply preference: «رد عليا باختصار» / «اختصر ردودك» /
+  // «رد بالتفصيل» / «ناديني يا باشا». Personal scope.
+  if (/اختصر|باختصار|ردودك قصيره|رد قصير|كلامك كتير/.test(q) && has('رد', 'جاوب', 'كلمني', 'كلامك')) {
+    return { intent: 'learn_correction', kind: 'PREFERENCE', subject: 'style', fromText: 'style', toText: 'brief' };
+  }
+  if (/بالتفصيل|رد مفصل|اشرح اكتر/.test(q) && has('رد', 'جاوب', 'كلمني', 'اشرح')) {
+    return { intent: 'learn_correction', kind: 'PREFERENCE', subject: 'style', fromText: 'style', toText: 'detailed' };
+  }
+  const address = q.match(/(?:ناديني|خاطبني|كلمني)\s+(?:يا\s+)?(\S+(?:\s+\S+)?)$/);
+  if (address && has('ناديني', 'خاطبني')) {
+    const label = cleanLabel(address[1], 2);
+    if (label && !teachesBlocked(label)) {
+      return { intent: 'learn_correction', kind: 'PREFERENCE', subject: 'address', fromText: 'address', toText: label };
+    }
+  }
+
+  // --- operating rule: «قاعدة تشغيل: ...» / «خليك فاكر إن ...» /
+  // «اتعلم إن ...». Explicit marker required — a rule is never
+  // learned from casual talk. Financial rules are refused at
+  // capture (teachingRejection), even from a manager.
+  const rule = q.match(/^(?:قاعده تشغيل|قاعده|خليك فاكر ان|اتعلم ان|علم نفسك ان)\s*[:：]?\s*(.+)/);
+  if (rule) {
+    const ruleText = rule[1].trim().slice(0, 300);
+    if (ruleText.length >= 8) {
+      const stop = new Set(['علي', 'في', 'من', 'الي', 'ان', 'ما', 'لا', 'كل', 'اي', 'هو', 'هي', 'ده', 'دي', 'عند', 'بعد', 'قبل', 'لازم', 'يكون', 'تبقي', 'يبقي']);
+      const keywords = tokenize(ruleText).filter((t) => t.length > 2 && !stop.has(t)).slice(0, 6);
+      return {
+        intent: 'learn_correction',
+        kind: 'OPERATING_RULE',
+        subject: keywords.join(' '),
+        fromText: '',
+        toText: ruleText
+      };
+    }
+  }
+
+  // --- teach a guest-service alias: «خدمة تنظيف الغرفة اسمها الترويق».
+  const serviceAlias = q.match(/خدمه\s+(.+?)\s+اسمها\s+(.+)/);
+  if (serviceAlias) {
+    const svcName = cleanLabel(serviceAlias[1], 4);
+    const label = cleanLabel(serviceAlias[2], 5);
+    if (svcName && label && !teachesBlocked(label)) {
+      return {
+        intent: 'learn_correction',
+        kind: 'ALIAS',
+        aliasTarget: 'service',
+        subject: svcName,
+        fromText: label,
+        toText: svcName
+      };
+    }
   }
 
   // --- teach an interpretation: «لما أقول X قصدي Y» (the «لما» is
@@ -512,30 +662,65 @@ async function supersedeSameLabel(db: Db, propertyId: number, kind: string, from
   ).run(propertyId, kind, fromText);
 }
 
-async function insertCorrection(
+export async function insertCorrection(
   db: Db,
   propertyId: number,
   user: AuthUser,
   det: LearnDetected,
   correctionText: string,
-  originalAnswer: string
-): Promise<void> {
-  await db.prepare(
+  originalAnswer: string,
+  opts: { status?: string; source?: string } = {}
+): Promise<number> {
+  const kind = det.kind || 'OTHER';
+  const status = opts.status || 'ACTIVE';
+  const scope = kind === 'PREFERENCE' ? 'PERSONAL' : 'PROPERTY';
+  const res = await db.prepare(
     `INSERT INTO assistant_corrections
-       (property_id, user_id, kind, subject, from_text, to_text, correction_text, original_answer, claimed_value, status, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?)`
+       (property_id, user_id, kind, subject, from_text, to_text, correction_text, original_answer, claimed_value, status, category, scope, source, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     propertyId,
     user.id,
-    det.kind || 'OTHER',
-    det.subject || '',
-    det.fromText || '',
-    det.toText || '',
-    correctionText.slice(0, 500),
-    (originalAnswer || '').slice(0, 1000),
+    kind,
+    scrubSensitiveText(det.subject || '').slice(0, 200),
+    scrubSensitiveText(det.fromText || '').slice(0, 200),
+    scrubSensitiveText(det.toText || '').slice(0, 300),
+    scrubSensitiveText(stripInvisibleControls(correctionText)).slice(0, 500),
+    scrubSensitiveText(stripInvisibleControls(originalAnswer || '')).slice(0, 1000),
     det.claimedValue ?? null,
+    status,
+    categoryOf(kind),
+    scope,
+    opts.source || 'CHAT',
+    new Date().toISOString(),
     new Date().toISOString()
   );
+  const id = Number(res.lastInsertRowid || 0);
+  await auditLearning(
+    db, propertyId, user,
+    status === 'PENDING' ? 'PROPOSE' : 'TEACH',
+    id || null,
+    `${kind}/${categoryOf(kind)} status=${status} subject=${det.subject || ''} from=${det.fromText || ''} to=${det.toText || ''}`
+  );
+  return id;
+}
+
+async function findService(db: Db, propertyId: number, name: string): Promise<string | null> {
+  const q = normAr(name);
+  const looseQ = looseWords(q);
+  const rows = await db
+    .prepare('SELECT name_ar, name_en FROM guest_portal_services WHERE property_id = ? AND is_active')
+    .all(propertyId) as { name_ar: string; name_en: string }[];
+  for (const r of rows) {
+    if (normAr(r.name_ar) === q || looseWords(normAr(r.name_ar)) === looseQ) return normAr(r.name_ar);
+    if (r.name_en && normAr(r.name_en) === q) return normAr(r.name_ar);
+  }
+  const matches = rows.filter((r) => {
+    const ar = looseWords(normAr(r.name_ar));
+    return ar.includes(looseQ) || looseQ.includes(ar);
+  });
+  if (matches.length === 1) return normAr(matches[0].name_ar);
+  return null;
 }
 
 // ---------------------------------------------------------------- answers
@@ -561,7 +746,20 @@ export async function getCorrectionCapturedAnswer(
   lastAnswer?: string
 ): Promise<CorrectionCaptureResult> {
   const today = await todayInPropertyTimezone(db, propertyId);
-  const src = [`التصحيحات • ${dayMonthLabel(today)}`];
+  const src = [`ما تعلمه أسترو • ${dayMonthLabel(today)}`];
+  const manager = isAssistantManager(user);
+  const status = manager ? 'ACTIVE' : 'PENDING';
+  const pendingNote = manager
+    ? ''
+    : ' سجلتها اقتراحًا للمدير — مش هطبّقها على الفندق غير لما يعتمدها من «ما تعلمه أسترو» في الإعدادات.';
+
+  // Safety first: national IDs, salaries, passwords, bypass/leak
+  // instructions and financial operating rules are refused outright
+  // and NOTHING is stored — whoever asks.
+  const rejection = teachingRejection(rawQuestion, det.kind) || teachingRejection(`${det.fromText || ''} ${det.toText || ''}`, det.kind);
+  if (rejection) {
+    return { stored: false, sources: src, answer: rejection };
+  }
 
   if (det.kind === 'ALIAS' && det.aliasTarget === 'room') {
     const roomNumber = det.subject || '';
@@ -572,19 +770,23 @@ export async function getCorrectionCapturedAnswer(
         answer: `مش لاقي غرفة برقم ${roomNumber} — اتأكد من الرقم وقولي تاني، وما سجلتش حاجة.`
       };
     }
-    await supersedeSameLabel(db, propertyId, 'ALIAS', det.fromText || '');
-    await insertCorrection(db, propertyId, user, det, rawQuestion, lastAnswer || '');
+    if (manager) await supersedeSameLabel(db, propertyId, 'ALIAS', det.fromText || '');
+    await insertCorrection(db, propertyId, user, det, rawQuestion, lastAnswer || '', { status });
     return {
       stored: true,
       sources: src,
-      answer: `تمام، سجلت إن «${det.fromText}» = غرفة ${roomNumber} — ومن دلوقتي لما تقول «${det.fromText}» هفهم إنك قصدك غرفة ${roomNumber}. (حسب ما قلتلي قبل كده)`
+      answer: manager
+        ? `تمام، تعلمت إن «${det.fromText}» = غرفة ${roomNumber} — ومن دلوقتي لما تقول «${det.fromText}» هفهم إنك قصدك غرفة ${roomNumber}، حسب ما علمتني قبل كده.`
+        : `تمام، اقترحت إن «${det.fromText}» = غرفة ${roomNumber}.${pendingNote}`
     };
   }
 
-  if (det.kind === 'ALIAS' && (det.aliasTarget === 'dish' || det.aliasTarget === 'item')) {
-    const canonical = await findDishOrItem(db, propertyId, det.subject || '', det.aliasTarget);
+  if (det.kind === 'ALIAS' && (det.aliasTarget === 'dish' || det.aliasTarget === 'item' || det.aliasTarget === 'service')) {
+    const canonical = det.aliasTarget === 'service'
+      ? await findService(db, propertyId, det.subject || '')
+      : await findDishOrItem(db, propertyId, det.subject || '', det.aliasTarget);
+    const what = det.aliasTarget === 'dish' ? 'طبق' : det.aliasTarget === 'service' ? 'خدمة' : 'صنف';
     if (!canonical) {
-      const what = det.aliasTarget === 'dish' ? 'طبق' : 'صنف';
       return {
         stored: false,
         sources: src,
@@ -592,43 +794,78 @@ export async function getCorrectionCapturedAnswer(
       };
     }
     const fixed: LearnDetected = { ...det, subject: canonical, toText: canonical };
-    await supersedeSameLabel(db, propertyId, 'ALIAS', det.fromText || '');
-    await insertCorrection(db, propertyId, user, fixed, rawQuestion, lastAnswer || '');
-    const what = det.aliasTarget === 'dish' ? 'طبق' : 'صنف';
+    if (manager) await supersedeSameLabel(db, propertyId, 'ALIAS', det.fromText || '');
+    await insertCorrection(db, propertyId, user, fixed, rawQuestion, lastAnswer || '', { status });
     return {
       stored: true,
       sources: src,
-      answer: `تمام، سجلت إن «${det.fromText}» = ${what} «${canonical}» — ومن دلوقتي لما تقول «${det.fromText}» هفهم إنك قصدك ${what} «${canonical}». (حسب ما قلتلي قبل كده)`
+      answer: manager
+        ? `تمام، تعلمت إن «${det.fromText}» = ${what} «${canonical}» — ومن دلوقتي هفهمها كده، حسب ما علمتني قبل كده.`
+        : `تمام، اقترحت إن «${det.fromText}» = ${what} «${canonical}».${pendingNote}`
     };
   }
 
   if (det.kind === 'INTERPRETATION') {
-    await supersedeSameLabel(db, propertyId, 'INTERPRETATION', det.fromText || '');
-    await insertCorrection(db, propertyId, user, det, rawQuestion, lastAnswer || '');
+    if (manager) await supersedeSameLabel(db, propertyId, 'INTERPRETATION', det.fromText || '');
+    await insertCorrection(db, propertyId, user, det, rawQuestion, lastAnswer || '', { status });
     return {
       stored: true,
       sources: src,
-      answer: `تمام، سجلت إن لما تقول «${det.fromText}» قصدك «${det.toText}» — ومن دلوقتي هفهمها كده. (حسب ما قلتلي قبل كده)`
+      answer: manager
+        ? `تمام، تعلمت إن لما تقول «${det.fromText}» قصدك «${det.toText}» — ومن دلوقتي هفهمها كده، حسب ما علمتني قبل كده.`
+        : `تمام، اقترحت إن «${det.fromText}» معناها «${det.toText}».${pendingNote}`
+    };
+  }
+
+  if (det.kind === 'PREFERENCE') {
+    if (manager) {
+      // A new style preference supersedes the manager's own old one.
+      await db.prepare(
+        `UPDATE assistant_corrections SET status = 'SUPERSEDED', updated_at = ?
+         WHERE property_id = ? AND kind = 'PREFERENCE' AND subject = ? AND user_id = ? AND status = 'ACTIVE'`
+      ).run(new Date().toISOString(), propertyId, det.subject || '', user.id);
+    }
+    await insertCorrection(db, propertyId, user, det, rawQuestion, lastAnswer || '', { status });
+    const what = det.subject === 'address'
+      ? `هناديك «${det.toText}»`
+      : det.toText === 'brief' ? 'هرد عليك باختصار' : 'هرد عليك بالتفصيل';
+    return {
+      stored: true,
+      sources: src,
+      answer: manager
+        ? `تمام، تعلمت تفضيلك — ${what} من دلوقتي، حسب ما علمتني قبل كده.`
+        : `تمام، سجلت تفضيلك (${what}).${pendingNote}`
+    };
+  }
+
+  if (det.kind === 'OPERATING_RULE') {
+    await insertCorrection(db, propertyId, user, det, rawQuestion, lastAnswer || '', { status });
+    return {
+      stored: true,
+      sources: src,
+      answer: manager
+        ? `تمام، تعلمت قاعدة التشغيل دي وهفكّرك بيها لما الموضوع ييجي، حسب ما علمتني قبل كده — أنا بفكّر بس، ما بنفّذش ولا بغيّر حاجة بنفسي.`
+        : `تمام، اقترحت قاعدة التشغيل دي.${pendingNote}`
     };
   }
 
   if (det.kind === 'MONEY_DISPUTE') {
-    await insertCorrection(db, propertyId, user, det, rawQuestion, lastAnswer || '');
+    await insertCorrection(db, propertyId, user, det, rawQuestion, lastAnswer || '', { status });
     return {
       stored: true,
       sources: src,
-      answer: `سجلت التصحيح — الرقم اللي قلت عليه (${fmtNum(det.claimedValue || 0)}) متسجل كملاحظة متنازع عليها للمدير، والأرقام اللي بجاوب بيها لسه من البيانات الحية زي ما هي، ما اتغيرتش. اسألني «إيه التصحيحات اللي قلتها؟» في أي وقت عشان تشوفها.`
+      answer: `سجلت التصحيح — الرقم اللي قلت عليه (${fmtNum(det.claimedValue || 0)}) متسجل كملاحظة متنازع عليها للمدير، والأرقام اللي بجاوب بيها لسه من البيانات الحية زي ما هي، ما اتغيرتش.${pendingNote}`
     };
   }
 
   // OTHER — a fact correction about system data (room type, a name, …):
   // recorded for the manager; the data itself is only changed from its
   // own page, never from chat.
-  await insertCorrection(db, propertyId, user, det, rawQuestion, lastAnswer || '');
+  await insertCorrection(db, propertyId, user, det, rawQuestion, lastAnswer || '', { status });
   return {
     stored: true,
     sources: src,
-    answer: `تمام، سجلت ملاحظتك في قايمة التصحيحات — والمدير يقدر يراجعها. ولو تخص بيانات النظام (زي نوع غرفة)، التعديل نفسه لازم يتعمل من صفحته — أنا بسجل الملاحظة، ما بغيرش بيانات.`
+    answer: `تمام، سجلت ملاحظتك — ولو تخص بيانات النظام (زي نوع غرفة)، التعديل نفسه لازم يتعمل من صفحته — أنا بسجل الملاحظة، ما بغيرش بيانات.${pendingNote}`
   };
 }
 
@@ -636,54 +873,72 @@ const KIND_LABEL: Record<string, string> = {
   ALIAS: 'اسم/تسمية',
   INTERPRETATION: 'تفسير',
   MONEY_DISPUTE: 'تصحيح متنازع عليه',
-  OTHER: 'ملاحظة'
+  OTHER: 'ملاحظة',
+  PREFERENCE: 'تفضيل رد',
+  OPERATING_RULE: 'قاعدة تشغيل'
+};
+
+const STATUS_LABEL: Record<string, string> = {
+  ACTIVE: 'مفعّلة',
+  PENDING: 'بانتظار اعتماد المدير',
+  DISABLED: 'موقوفة',
+  REJECTED: 'مرفوضة',
+  SUPERSEDED: 'مستبدلة',
+  RESOLVED: 'محسومة'
 };
 
 /** The corrections list — structured fields only, never raw text. */
 export async function getCorrectionsListAnswer(db: Db, propertyId: number, user: AuthUser): Promise<{ answer: string; sources: string[] }> {
   const today = await todayInPropertyTimezone(db, propertyId);
-  const src = [`التصحيحات • ${dayMonthLabel(today)}`];
+  const src = [`ما تعلمه أسترو • ${dayMonthLabel(today)}`];
   const seeAll = canSeeAllCorrections(user);
   const rows = (
     seeAll
       ? await db.prepare(
-          `SELECT c.id, c.kind, c.subject, c.from_text, c.to_text, c.claimed_value, c.user_id, c.created_at,
+          `SELECT c.id, c.kind, c.subject, c.from_text, c.to_text, c.claimed_value, c.user_id, c.created_at, c.status,
                   COALESCE(u.full_name, u.username, '') AS user_name
            FROM assistant_corrections c LEFT JOIN users u ON u.id = c.user_id
-           WHERE c.property_id = ? AND c.status = 'ACTIVE'
+           WHERE c.property_id = ? AND c.status IN ('ACTIVE','PENDING')
            ORDER BY c.created_at DESC, c.id DESC LIMIT 10`
         ).all(propertyId)
       : await db.prepare(
-          `SELECT c.id, c.kind, c.subject, c.from_text, c.to_text, c.claimed_value, c.user_id, c.created_at,
+          `SELECT c.id, c.kind, c.subject, c.from_text, c.to_text, c.claimed_value, c.user_id, c.created_at, c.status,
                   COALESCE(u.full_name, u.username, '') AS user_name
            FROM assistant_corrections c LEFT JOIN users u ON u.id = c.user_id
-           WHERE c.property_id = ? AND c.status = 'ACTIVE' AND c.user_id = ?
+           WHERE c.property_id = ? AND c.status IN ('ACTIVE','PENDING','REJECTED') AND c.user_id = ?
            ORDER BY c.created_at DESC, c.id DESC LIMIT 10`
         ).all(propertyId, user.id)
   ) as unknown as CorrectionRow[];
   if (rows.length === 0) {
     return {
       sources: src,
-      answer: seeAll ? 'مفيش تصحيحات مسجلة لسه.' : 'مفيش تصحيحات مسجلة باسمك لسه.'
+      answer: seeAll ? 'مفيش حاجة متعلمة لسه — علّمني اسم غرفة أو قاعدة تشغيل وهفتكرها.' : 'مفيش اقتراحات تعليم مسجلة باسمك لسه.'
     };
   }
   const lines = rows.map((r, i) => {
     const when = dayMonthLabel(String(r.created_at).slice(0, 10));
     const who = r.user_name ? ` — ${r.user_name}` : '';
     const label = KIND_LABEL[r.kind] || 'ملاحظة';
+    const st = r.status && r.status !== 'ACTIVE' ? ` (${STATUS_LABEL[r.status] || r.status})` : '';
     if (r.kind === 'ALIAS' || r.kind === 'INTERPRETATION') {
-      return `${i + 1}. [${label}] «${r.from_text}» = «${r.to_text}»${who}، ${when}`;
+      return `${i + 1}. [${label}] «${r.from_text}» = «${r.to_text}»${st}${who}، ${when}`;
+    }
+    if (r.kind === 'PREFERENCE') {
+      return `${i + 1}. [${label}] ${r.subject === 'address' ? `النداء: «${r.to_text}»` : r.to_text === 'brief' ? 'رد مختصر' : 'رد مفصّل'}${st}${who}، ${when}`;
+    }
+    if (r.kind === 'OPERATING_RULE') {
+      return `${i + 1}. [${label}] «${r.to_text}»${st}${who}، ${when}`;
     }
     if (r.kind === 'MONEY_DISPUTE') {
       const claimed = r.claimed_value !== null && r.claimed_value !== undefined ? ` — الرقم المدّعى: ${fmtNum(Number(r.claimed_value))}` : '';
-      return `${i + 1}. [${label}] «${r.subject}»${claimed}${who}، ${when}`;
+      return `${i + 1}. [${label}] «${r.subject}»${claimed}${st}${who}، ${when}`;
     }
-    return `${i + 1}. [${label}]${r.subject ? ` «${r.subject}»` : ''}${who}، ${when}`;
+    return `${i + 1}. [${label}]${r.subject ? ` «${r.subject}»` : ''}${st}${who}، ${when}`;
   });
-  const head = seeAll ? 'التصحيحات المسجلة (آخر 10):' : 'تصحيحاتك المسجلة (آخر 10):';
+  const head = seeAll ? 'اللي تعلمته (آخر 10) — والمراجعة الكاملة من الإعدادات ← ما تعلمه أسترو:' : 'اقتراحات التعليم بتاعتك (آخر 10):';
   const tail = seeAll
     ? ''
-    : '\nدي تصحيحاتك انت بس — القايمة الكاملة للمدير.';
+    : '\nدي اقتراحاتك انت بس — ذاكرة التعلم الكاملة للمدير، والاقتراح ما بيطبقش غير باعتماده.';
   return { sources: src, answer: `${head}\n${lines.join('\n')}${tail}` };
 }
 
@@ -720,8 +975,11 @@ const MONEY_INTENTS = new Set([
  * the intent is not a money intent or no dispute matches the
  * question's metric words.
  */
-export async function disputeNoteFor(db: Db, propertyId: number, question: string, intent: string): Promise<string | null> {
+export async function disputeNoteFor(db: Db, propertyId: number, question: string, intent: string, user?: AuthUser): Promise<string | null> {
   if (!MONEY_INTENTS.has(intent)) return null;
+  // A dispute note is manager/accounting information — never shown
+  // to staff outside the money permissions.
+  if (user && !isAssistantManager(user) && !user.permissions.includes('accounting.view')) return null;
   const q = normAr(question);
   const rows = await db
     .prepare(
@@ -738,4 +996,75 @@ export async function disputeNoteFor(db: Db, propertyId: number, question: strin
     return `«${r.subject}»${claimed}`;
   });
   return `\n\n⚠ ملحوظة: فيه تصحيح مسجل على ${parts.join('، ')} — الرقم اللي فوق من البيانات الحية زي ما هو، والتصحيح متسجل للمدير يراجعه.`;
+}
+
+
+// ---------------------------------------------------------------- preferences & rules
+
+export interface ActivePreference { subject: string; toText: string }
+
+/** The caller's own ACTIVE reply preferences (personal scope). */
+export async function loadActivePreferences(db: Db, propertyId: number, userId: number): Promise<ActivePreference[]> {
+  const rows = await db.prepare(
+    `SELECT subject, to_text FROM assistant_corrections
+     WHERE property_id = ? AND user_id = ? AND kind = 'PREFERENCE' AND status = 'ACTIVE'
+     ORDER BY created_at DESC, id DESC`
+  ).all(propertyId, userId) as { subject: string; to_text: string }[];
+  const seen = new Set<string>();
+  const out: ActivePreference[] = [];
+  for (const r of rows) {
+    if (seen.has(r.subject)) continue;
+    seen.add(r.subject);
+    out.push({ subject: r.subject, toText: r.to_text });
+  }
+  return out;
+}
+
+/** Apply reply preferences: address-me-as prefix + brief style
+    (first paragraph, sentence-capped). Numbers in the first
+    paragraph are never cut mid-figure. */
+export function applyPreferences(answer: string, prefs: ActivePreference[]): string {
+  let out = answer;
+  const style = prefs.find((p) => p.subject === 'style');
+  if (style?.toText === 'brief' && out.length > 420) {
+    const firstPara = out.split(/\n\n/)[0];
+    if (firstPara.length >= 80 && firstPara.length <= 700) {
+      out = firstPara;
+    } else {
+      const cut = out.slice(0, 420);
+      const lastStop = Math.max(cut.lastIndexOf('。'), cut.lastIndexOf('. '), cut.lastIndexOf(' — '));
+      out = (lastStop > 200 ? cut.slice(0, lastStop + 1) : cut).trim();
+    }
+  }
+  const address = prefs.find((p) => p.subject === 'address');
+  if (address?.toText && !out.startsWith('يا ')) {
+    out = `يا ${address.toText}، ${out.charAt(0).toLowerCase()}${out.slice(1)}`;
+  }
+  return out;
+}
+
+export interface OperatingRule { subject: string; ruleText: string }
+
+export async function loadOperatingRules(db: Db, propertyId: number): Promise<OperatingRule[]> {
+  const rows = await db.prepare(
+    `SELECT subject, to_text FROM assistant_corrections
+     WHERE property_id = ? AND kind = 'OPERATING_RULE' AND status = 'ACTIVE'
+     ORDER BY created_at DESC, id DESC LIMIT 50`
+  ).all(propertyId) as { subject: string; to_text: string }[];
+  return rows.map((r) => ({ subject: r.subject, ruleText: r.to_text }));
+}
+
+/** Reminder note when the question touches an operating rule's
+    keywords. A reminder only — Astro never executes a rule. */
+export function operatingRuleNote(question: string, rules: OperatingRule[]): string | null {
+  if (rules.length === 0) return null;
+  const qToks = new Set(tokenize(normAr(question)));
+  for (const rule of rules) {
+    const keywords = tokenize(normAr(rule.subject)).filter((t) => t.length > 2);
+    const hits = keywords.filter((k) => [...qToks].some((t) => tokenMatches(t, k)));
+    if (hits.length >= 2 || (hits.length === 1 && hits[0].length >= 5)) {
+      return `\n\n📌 حسب قاعدة التشغيل اللي علمتني قبل كده: «${rule.ruleText}» — دي تذكرة بس، التنفيذ من صفحته.`;
+    }
+  }
+  return null;
 }

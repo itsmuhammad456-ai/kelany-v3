@@ -609,15 +609,14 @@ test('precedence: folio, booking balance, availability, employee search, points 
 
 // ---------- Greeting ----------
 
-test('greeting mentions the ops questions', async () => {
+test('greeting is role-scoped, no full catalog recital', async () => {
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
     const { mgr } = await loginAll(api);
     const r = await ask(api, mgr, 'أهلاً');
     assert.equal(r.intent, 'greeting');
-    assert.ok(r.answer.includes('التدقيق الليلي'), `Greeting missing ops: ${r.answer.slice(0, 600)}`);
-    assert.ok(r.answer.includes('مين الأول في النظافة؟'), `Greeting missing leaderboard: ${r.answer.slice(0, 600)}`);
+    assert.ok(r.answer.includes('إيه أخبار النهاردة؟'), `Greeting missing scoped examples: ${r.answer.slice(0, 600)}`);
   } finally {
     await close();
   }

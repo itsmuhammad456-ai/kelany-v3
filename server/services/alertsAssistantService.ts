@@ -150,7 +150,6 @@ export function canSeeAlerts(user: AuthUser): boolean {
   return (
     user.permissions.includes('frontdesk.operate') ||
     user.permissions.includes('reservations.view') ||
-    user.permissions.includes('dashboard.view') ||
     user.permissions.includes('housekeeping.view') ||
     user.permissions.includes('approvals.view')
   );
@@ -620,7 +619,7 @@ export async function getAlertsAnswer(db: Db, user: AuthUser): Promise<AlertsRic
   const canBoard =
     user.permissions.includes('frontdesk.operate') ||
     user.permissions.includes('reservations.view') ||
-    user.permissions.includes('dashboard.view');
+    seeAll;
   const canHk = user.permissions.includes('housekeeping.view') || seeAll;
 
   const sections: string[] = [];

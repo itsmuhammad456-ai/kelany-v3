@@ -10,6 +10,17 @@ import {
   type AssistantIntent
 } from '../services/assistantService.ts';
 import { findSystemPage } from '../services/systemKnowledgeService.ts';
+import { suggestedQuestionsFor } from '../services/assistantRoleCatalog.ts';
+import {
+  clearLearning,
+  LearningError,
+  learningAuditTrail,
+  learningPatterns,
+  listLearning,
+  mutateLearning,
+  recordFeedback,
+  teachFromPage
+} from '../services/assistantLearningAdminService.ts';
 
 export const assistantRouter = Router();
 
@@ -103,3 +114,100 @@ assistantRouter.get(
     res.json({ flags: await getAnomalyFlags(getDb(), req.user!.propertyId) });
   }
 );
+
+
+function learningError(res: Response, e: unknown): void {
+  if (e instanceof LearningError) {
+    res.status(e.status).json({ error: 'LEARNING_ERROR', message: e.message });
+    return;
+  }
+  throw e;
+}
+
+// GET /api/assistant/suggested-questions — role-scoped server-side:
+// manager/admin every question; every other employee only what his
+// permissions answer (no hint of anything outside his role).
+assistantRouter.get('/assistant/suggested-questions', requireAuth, async (req: AuthedRequest, res) => {
+  res.json(suggestedQuestionsFor(req.user!));
+});
+
+// POST /api/assistant/feedback — صح/غلط + optional correction +
+// suggestion rating. A correction teaches only through governance
+// (manager direct / employee PENDING proposal).
+assistantRouter.post('/assistant/feedback', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    const result = await recordFeedback(getDb(), req.user!, {
+      intent: typeof req.body?.intent === 'string' ? req.body.intent : '',
+      verdict: req.body?.verdict,
+      rating: typeof req.body?.rating === 'number' ? req.body.rating : undefined,
+      correctionText: typeof req.body?.correctionText === 'string' ? req.body.correctionText : '',
+      question: typeof req.body?.question === 'string' ? req.body.question.slice(0, 500) : '',
+      answer: typeof req.body?.answer === 'string' ? req.body.answer.slice(0, 2000) : ''
+    });
+    res.json(result);
+  } catch (e) {
+    learningError(res, e);
+  }
+});
+
+// «ما تعلمه أسترو» — manager / system admin only (re-checked in the
+// service). Non-managers never see the memory.
+assistantRouter.get('/assistant/learning', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    res.json(await listLearning(getDb(), req.user!, {
+      q: typeof req.query.q === 'string' ? req.query.q : undefined,
+      category: typeof req.query.category === 'string' ? req.query.category : undefined,
+      status: typeof req.query.status === 'string' ? req.query.status : undefined
+    }));
+  } catch (e) { learningError(res, e); }
+});
+
+assistantRouter.post('/assistant/learning', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    res.json(await teachFromPage(getDb(), req.user!, {
+      kind: String(req.body?.kind || ''),
+      subject: req.body?.subject,
+      fromText: req.body?.fromText,
+      toText: req.body?.toText
+    }));
+  } catch (e) { learningError(res, e); }
+});
+
+assistantRouter.post('/assistant/learning/clear', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    res.json(await clearLearning(getDb(), req.user!, String(req.body?.confirm || '')));
+  } catch (e) { learningError(res, e); }
+});
+
+assistantRouter.get('/assistant/learning/patterns', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    res.json(await learningPatterns(getDb(), req.user!));
+  } catch (e) { learningError(res, e); }
+});
+
+assistantRouter.get('/assistant/learning/audit', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    res.json({ items: await learningAuditTrail(getDb(), req.user!) });
+  } catch (e) { learningError(res, e); }
+});
+
+assistantRouter.patch('/assistant/learning/:id', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    const action = String(req.body?.action || '');
+    if (!['approve', 'reject', 'disable', 'enable', 'edit'].includes(action)) {
+      res.status(400).json({ error: 'VALIDATION_ERROR', message: 'إجراء غير معروف' });
+      return;
+    }
+    res.json(await mutateLearning(getDb(), req.user!, Number(req.params.id), action as never, {
+      fromText: req.body?.fromText,
+      toText: req.body?.toText,
+      subject: req.body?.subject
+    }));
+  } catch (e) { learningError(res, e); }
+});
+
+assistantRouter.delete('/assistant/learning/:id', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    res.json(await mutateLearning(getDb(), req.user!, Number(req.params.id), 'delete'));
+  } catch (e) { learningError(res, e); }
+});

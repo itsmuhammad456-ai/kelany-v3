@@ -186,10 +186,19 @@ export async function getDailyBriefing(db: Db, user: AuthUser, date: string): Pr
   const todayCairo = await todayInPropertyTimezone(db, pid);
   const dateKind: BriefingDateKind =
     date === todayCairo ? 'today' : date === addDaysISO(todayCairo, 1) ? 'tomorrow' : date === addDaysISO(todayCairo, -1) ? 'yesterday' : 'date';
-  const canBoard =
+  // Split gates: guest names (arrivals/departures) are front-desk;
+  // occupancy is aggregate; collections are front-desk or money-side.
+  // dashboard.view alone (every role) opens none of the named/money
+  // sections.
+  const canStays =
     user.permissions.includes('frontdesk.operate') ||
-    user.permissions.includes('reservations.view') ||
-    user.permissions.includes('dashboard.view');
+    user.permissions.includes('reservations.view');
+  const canOccupancy = canStays || user.permissions.includes('rooms.view');
+  const canCollections =
+    canStays ||
+    user.permissions.includes('accounting.view') ||
+    user.permissions.includes('payments.view');
+  const canBoard = canStays || canOccupancy || canCollections;
   const canSeeAllApprovals = user.permissions.includes('approvals.view');
 
   // ---- Arrivals / departures: the board's stays query, by date. ----
@@ -199,112 +208,118 @@ export async function getDailyBriefing(db: Db, user: AuthUser, date: string): Pr
   let collections: DailyBriefing['collections'] = null;
 
   if (canBoard) {
-    const baseQuery = `
-      SELECT s.*, r.room_number, r.status AS room_status, r.hk_status AS room_hk_status, rt.name_ar AS room_type_name_ar,
-             bk.booking_number, bk.currency AS booking_currency, g.id AS guest_id, g.full_name, g.full_name_ar, g.phone, g.vip_level
-      FROM stays s
-      JOIN rooms r ON r.id = s.room_id
-      JOIN room_types rt ON rt.id = s.room_type_id
-      JOIN bookings bk ON bk.id = s.booking_id
-      JOIN guests g ON g.id = bk.primary_guest_id
-      WHERE s.property_id = ?
-    `;
-    const finCache = new Map<number, { balanceDue: number; guestDue: number; pendingCoveredDue: number }>();
-    const finFor = async (bookingId: number) => {
-      const hit = finCache.get(bookingId);
-      if (hit) return hit;
-      const fin = await getBookingFinancialSummary(db, bookingId);
-      const v = {
-        balanceDue: Math.max(0, roundMoney(fin.balanceDue)),
-        guestDue: Math.max(0, roundMoney(fin.guestDue)),
-        pendingCoveredDue: roundMoney(fin.pendingCoveredDue)
+    if (canStays) {
+      const baseQuery = `
+        SELECT s.*, r.room_number, r.status AS room_status, r.hk_status AS room_hk_status, rt.name_ar AS room_type_name_ar,
+               bk.booking_number, bk.currency AS booking_currency, g.id AS guest_id, g.full_name, g.full_name_ar, g.phone, g.vip_level
+        FROM stays s
+        JOIN rooms r ON r.id = s.room_id
+        JOIN room_types rt ON rt.id = s.room_type_id
+        JOIN bookings bk ON bk.id = s.booking_id
+        JOIN guests g ON g.id = bk.primary_guest_id
+        WHERE s.property_id = ?
+      `;
+      const finCache = new Map<number, { balanceDue: number; guestDue: number; pendingCoveredDue: number }>();
+      const finFor = async (bookingId: number) => {
+        const hit = finCache.get(bookingId);
+        if (hit) return hit;
+        const fin = await getBookingFinancialSummary(db, bookingId);
+        const v = {
+          balanceDue: Math.max(0, roundMoney(fin.balanceDue)),
+          guestDue: Math.max(0, roundMoney(fin.guestDue)),
+          pendingCoveredDue: roundMoney(fin.pendingCoveredDue)
+        };
+        finCache.set(bookingId, v);
+        return v;
       };
-      finCache.set(bookingId, v);
-      return v;
-    };
-    const toItem = async (row: Record<string, unknown>): Promise<BriefingStayItem> => {
-      const fin = await finFor(Number(row.booking_id));
-      return {
-        bookingNumber: String(row.booking_number),
-        roomNumber: String(row.room_number),
-        guestName: String(row.full_name_ar || row.full_name),
-        roomTypeNameAr: String(row.room_type_name_ar || ''),
-        balanceDue: fin.balanceDue,
-        guestDue: fin.guestDue,
-        pendingCoveredDue: fin.pendingCoveredDue,
-        currency: String(row.booking_currency || baseCurrency),
-        vipLevel: String(row.vip_level || '')
+      const toItem = async (row: Record<string, unknown>): Promise<BriefingStayItem> => {
+        const fin = await finFor(Number(row.booking_id));
+        return {
+          bookingNumber: String(row.booking_number),
+          roomNumber: String(row.room_number),
+          guestName: String(row.full_name_ar || row.full_name),
+          roomTypeNameAr: String(row.room_type_name_ar || ''),
+          balanceDue: fin.balanceDue,
+          guestDue: fin.guestDue,
+          pendingCoveredDue: fin.pendingCoveredDue,
+          currency: String(row.booking_currency || baseCurrency),
+          vipLevel: String(row.vip_level || '')
+        };
       };
-    };
-    const arrivalRows = await db
-      .prepare(`${baseQuery} AND s.check_in_date = ? AND s.status = 'CONFIRMED' ORDER BY r.room_number`)
-      .all(pid, date) as Array<Record<string, unknown>>;
-    const arrivalsDone = Number(
-      (await db.prepare("SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND check_in_date = ? AND status = 'CHECKED_IN'").get(pid, date) as { cnt: number }).cnt
-    );
-    arrivals = {
-      count: arrivalRows.length,
-      done: arrivalsDone,
-      items: await Promise.all(arrivalRows.slice(0, MAX_ITEMS).map(toItem))
-    };
-    const departureRows = await db
-      .prepare(`${baseQuery} AND s.check_out_date = ? AND s.status = 'CHECKED_IN' ORDER BY r.room_number`)
-      .all(pid, date) as Array<Record<string, unknown>>;
-    const departuresDone = Number(
-      (await db.prepare("SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND check_out_date = ? AND status = 'CHECKED_OUT'").get(pid, date) as { cnt: number }).cnt
-    );
-    departures = {
-      count: departureRows.length,
-      done: departuresDone,
-      items: await Promise.all(departureRows.slice(0, MAX_ITEMS).map(toItem))
-    };
+      const arrivalRows = await db
+        .prepare(`${baseQuery} AND s.check_in_date = ? AND s.status = 'CONFIRMED' ORDER BY r.room_number`)
+        .all(pid, date) as Array<Record<string, unknown>>;
+      const arrivalsDone = Number(
+        (await db.prepare("SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND check_in_date = ? AND status = 'CHECKED_IN'").get(pid, date) as { cnt: number }).cnt
+      );
+      arrivals = {
+        count: arrivalRows.length,
+        done: arrivalsDone,
+        items: await Promise.all(arrivalRows.slice(0, MAX_ITEMS).map(toItem))
+      };
+      const departureRows = await db
+        .prepare(`${baseQuery} AND s.check_out_date = ? AND s.status = 'CHECKED_IN' ORDER BY r.room_number`)
+        .all(pid, date) as Array<Record<string, unknown>>;
+      const departuresDone = Number(
+        (await db.prepare("SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND check_out_date = ? AND status = 'CHECKED_OUT'").get(pid, date) as { cnt: number }).cnt
+      );
+      departures = {
+        count: departureRows.length,
+        done: departuresDone,
+        items: await Promise.all(departureRows.slice(0, MAX_ITEMS).map(toItem))
+      };
 
-    // ---- Occupancy for the night [date, date+1): availability logic. ----
-    const day = await getDayAvailability(db, pid, date, addDaysISO(date, 1));
-    const maintenance = Number(
-      (await db.prepare(
-        `SELECT COUNT(*) AS cnt FROM rooms WHERE property_id = ? AND is_active AND status IN ('MAINTENANCE','OUT_OF_SERVICE')`
-      ).get(pid) as { cnt: number }).cnt
-    );
-    const occupiedRooms = Math.max(0, day.totalRooms - day.freeCount - maintenance);
-    occupancy = {
-      totalRooms: day.totalRooms,
-      occupiedRooms,
-      freeRooms: day.freeCount,
-      maintenanceRooms: maintenance,
-      occupancyPct: day.totalRooms > 0 ? roundMoney((occupiedRooms / day.totalRooms) * 100) : 0,
-      freeByType: day.freeByType
-    };
+    }
+    if (canOccupancy) {
+      // ---- Occupancy for the night [date, date+1): availability logic. ----
+      const day = await getDayAvailability(db, pid, date, addDaysISO(date, 1));
+      const maintenance = Number(
+        (await db.prepare(
+          `SELECT COUNT(*) AS cnt FROM rooms WHERE property_id = ? AND is_active AND status IN ('MAINTENANCE','OUT_OF_SERVICE')`
+        ).get(pid) as { cnt: number }).cnt
+      );
+      const occupiedRooms = Math.max(0, day.totalRooms - day.freeCount - maintenance);
+      occupancy = {
+        totalRooms: day.totalRooms,
+        occupiedRooms,
+        freeRooms: day.freeCount,
+        maintenanceRooms: maintenance,
+        occupancyPct: day.totalRooms > 0 ? roundMoney((occupiedRooms / day.totalRooms) * 100) : 0,
+        freeByType: day.freeByType
+      };
 
-    // ---- Expected collections: the daily reminders, for this date. ----
-    const coll = await computeCollections(db, pid, date);
-    const dueRows = coll.allRows.filter((r) => r.dueToday > 0.005 || r.overdue > 0.005);
-    collections = {
-      expectedToday: coll.monitor.expectedToday,
-      collectedToday: coll.monitor.collectedToday,
-      remaining: coll.monitor.remaining,
-      overdueTotal: coll.monitor.overdueTotal,
-      overdueCount: coll.monitor.overdueCount,
-      dueTodayCount: coll.monitor.dueTodayCount,
-      followUpCount: coll.monitor.followUpCount,
-      pendingAwaitingConfirmation: coll.monitor.pendingAwaitingConfirmation,
-      unconvertedCurrencies: coll.monitor.unconvertedCurrencies,
-      rows: dueRows
-        .slice(0, MAX_ITEMS)
-        .map((r) => ({
-          bookingNumber: r.bookingNumber,
-          roomNumber: r.roomNumber,
-          guestName: String(r.guestNameAr || r.guestName),
-          currency: r.currency,
-          schedule: r.schedule,
-          dueToday: roundMoney(r.dueToday),
-          overdue: roundMoney(r.overdue),
-          totalDue: roundMoney(r.totalDue),
-          pendingAmount: roundMoney(r.pendingAmount),
-          daysLate: r.daysLate
-        })),
-      rowsTotal: dueRows.length
-    };
+    }
+    if (canCollections) {
+      // ---- Expected collections: the daily reminders, for this date. ----
+      const coll = await computeCollections(db, pid, date);
+      const dueRows = coll.allRows.filter((r) => r.dueToday > 0.005 || r.overdue > 0.005);
+      collections = {
+        expectedToday: coll.monitor.expectedToday,
+        collectedToday: coll.monitor.collectedToday,
+        remaining: coll.monitor.remaining,
+        overdueTotal: coll.monitor.overdueTotal,
+        overdueCount: coll.monitor.overdueCount,
+        dueTodayCount: coll.monitor.dueTodayCount,
+        followUpCount: coll.monitor.followUpCount,
+        pendingAwaitingConfirmation: coll.monitor.pendingAwaitingConfirmation,
+        unconvertedCurrencies: coll.monitor.unconvertedCurrencies,
+        rows: dueRows
+          .slice(0, MAX_ITEMS)
+          .map((r) => ({
+            bookingNumber: r.bookingNumber,
+            roomNumber: r.roomNumber,
+            guestName: String(r.guestNameAr || r.guestName),
+            currency: r.currency,
+            schedule: r.schedule,
+            dueToday: roundMoney(r.dueToday),
+            overdue: roundMoney(r.overdue),
+            totalDue: roundMoney(r.totalDue),
+            pendingAmount: roundMoney(r.pendingAmount),
+            daysLate: r.daysLate
+          })),
+        rowsTotal: dueRows.length
+      };
+    }
   }
 
   // ---- Pending approvals: the centre's own query, oldest first. ----

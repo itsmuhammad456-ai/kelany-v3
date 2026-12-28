@@ -656,7 +656,7 @@ test('permissions: reception and housekeeping are refused with no numbers; accou
     for (const q of questions) {
       const r = await ask(api, rec, q);
       assert.equal(r.refused, true, `reception must be refused for "${q}"`);
-      assert.equal(r.answer, 'هذا الجزء من صلاحيات المدير — إن احتجته، اطلبه من المدير.');
+      assert.equal(r.answer, 'مش قادر أساعدك في النقطة دي — اسألني عن حاجة من شغلك اليومي وأنا أجاوبك من البيانات الحية.');
       assert.equal(r.answer.includes('16,000'), false);
       assert.equal(r.answer.includes('17,500'), false);
     }

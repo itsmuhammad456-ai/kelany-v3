@@ -625,7 +625,7 @@ test('live: reception and housekeeping are refused with no figures; manager, acc
       const res = await ask(api, token, 'أرخص مورد للسكر؟');
       assert.equal(res.intent, 'purch_cheapest');
       assert.equal(res.refused, true, `${username} must be refused`);
-      assert.ok(res.answer.includes('صلاحيات المدير'), `${username} refusal text: ${res.answer}`);
+      assert.ok(res.answer.includes('مش قادر أساعدك في النقطة دي'), `${username} refusal text: ${res.answer}`);
       assert.doesNotMatch(res.answer, /0\.05|0\.06|حورس|الدلتا/, `${username} refusal must show no figures: ${res.answer}`);
       assert.ok(!res.rich, `${username} refusal must carry no rich payload`);
     }

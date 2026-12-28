@@ -511,7 +511,7 @@ test('live: fx_rate as housekeeping — permission refusal, no numbers', async (
     const res = await ask(api, token, 'سعر الدولار كام؟');
     assert.equal(res.intent, 'fx_rate');
     assert.equal(res.refused, true);
-    assert.match(res.answer, /صلاحيات المدير/);
+    assert.match(res.answer, /مش قادر أساعدك في النقطة دي/);
     assert.doesNotMatch(res.answer, /54\.00/);
   } finally {
     await close();

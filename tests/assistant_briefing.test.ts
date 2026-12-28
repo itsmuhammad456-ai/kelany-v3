@@ -434,8 +434,11 @@ test('briefing as accountant: housekeeping hidden, approvals visible', async () 
     assert.equal(rich.approvals.ownOnly, false, 'accountant has approvals.view');
     assert.equal(rich.approvals.count, (await pendingApprovalRows()).length);
     assert.equal(rich.approvals.count, 3, 'seed APR-2026-0001 + the two seeded here');
-    // Board sections are visible (dashboard.view is in the board gate).
-    assert.ok(rich.arrivals && rich.departures && rich.occupancy && rich.collections);
+    // Role-scoped board: guest-name sections are front-desk only;
+    // the accountant sees collections (money-side) + approvals.
+    assert.equal(rich.arrivals, null);
+    assert.equal(rich.departures, null);
+    assert.ok(rich.collections);
     assert.ok(!String(res.answer).includes('الغرف المتسخة'), 'no dirty-rooms section for the accountant');
   } finally {
     await close();

@@ -258,7 +258,7 @@ test('scenario A: room alias is taught, then applied with provenance', async () 
     const applied = await ask(api, token, 'الغرفة الذهبية فاضية يوم 20؟');
     assert.equal(applied.intent, 'availability');
     assert.match(String(applied.answer), /غرفة 103 متاحة/);
-    assert.match(String(applied.answer), /حسب ما قلتلي/);
+    assert.match(String(applied.answer), /حسب ما علمتني قبل كده/);
     assertNoPiiOrSalary(String(applied.answer));
   } finally {
     await close();
@@ -285,7 +285,7 @@ test('scenario B: dish alias is taught, then the dish cost uses it', async () =>
     const cost = await ask(api, token, 'تكلفة الشاي الملكي كام؟');
     assert.equal(cost.intent, 'dish_cost');
     assert.match(String(cost.answer), /16\.00/);
-    assert.match(String(cost.answer), /حسب ما قلتلي/);
+    assert.match(String(cost.answer), /حسب ما علمتني قبل كده/);
     assertNoPiiOrSalary(String(cost.answer));
   } finally {
     await close();
@@ -318,7 +318,7 @@ test('scenario C: interpretation changes routing only after it is taught', async
     const after = await ask(api, token, 'الإيراد كام؟');
     assert.equal(after.intent, 'fb_sales_today');
     assert.match(String(after.answer), /450\.00/);
-    assert.match(String(after.answer), /حسب ما قلتلي/);
+    assert.match(String(after.answer), /حسب ما علمتني قبل كده/);
     assertNoPiiOrSalary(String(after.answer));
   } finally {
     await close();
@@ -379,13 +379,16 @@ test('scenario E: list shows manager everything, reception only their own; empty
 
     const emptyMgr = await ask(api, mgrTok, 'إيه التصحيحات اللي قلتها؟');
     assert.equal(emptyMgr.intent, 'learn_list');
-    assert.match(String(emptyMgr.answer), /مفيش تصحيحات مسجلة لسه/);
+    assert.match(String(emptyMgr.answer), /مفيش حاجة متعلمة لسه/);
     const emptyRec = await ask(api, recTok, 'إيه التصحيحات اللي قلتها؟');
-    assert.match(String(emptyRec.answer), /مفيش تصحيحات مسجلة باسمك لسه/);
+    assert.match(String(emptyRec.answer), /مفيش اقتراحات تعليم مسجلة باسمك لسه/);
 
     await ask(api, mgrTok, 'غرفة 103 اسمها الغرفة الذهبية');
     await ask(api, mgrTok, 'لا، الإيراد مش 5000، الصح 7000');
-    await ask(api, recTok, 'غرفة 204 اسمها غرفة الاستقبال');
+    const recTeach = await ask(api, recTok, 'غرفة 204 اسمها غرفة الاستقبال');
+    // Governed learning (093): an employee teaches as a PENDING
+    // proposal only — never applied until a manager approves.
+    assert.match(String(recTeach.answer), /اقتراحًا للمدير/);
 
     const mgrList = await ask(api, mgrTok, 'إيه التصحيحات اللي قلتها؟');
     assert.equal(mgrList.intent, 'learn_list');
@@ -397,7 +400,8 @@ test('scenario E: list shows manager everything, reception only their own; empty
 
     const recList = await ask(api, recTok, 'إيه التصحيحات اللي قلتها؟');
     assert.equal(recList.intent, 'learn_list');
-    assert.match(String(recList.answer), /تصحيحاتك المسجلة/);
+    assert.match(String(recList.answer), /اقتراحات التعليم بتاعتك/);
+    assert.match(String(recList.answer), /بانتظار اعتماد المدير/);
     assert.match(String(recList.answer), /غرفه الاستقبال/);
     assert.doesNotMatch(String(recList.answer), /الغرفه الذهبيه/);
     assert.doesNotMatch(String(recList.answer), /7,000\.00/);
@@ -430,7 +434,7 @@ test('scenario F: re-teaching a label supersedes the old mapping', async () => {
     const applied = await ask(api, token, 'الغرفة الذهبية فاضية يوم 20؟');
     assert.equal(applied.intent, 'availability');
     assert.match(String(applied.answer), /غرفة 104 متاحة/);
-    assert.match(String(applied.answer), /حسب ما قلتلي/);
+    assert.match(String(applied.answer), /حسب ما علمتني قبل كده/);
   } finally {
     await close();
   }
@@ -451,7 +455,7 @@ test('scenario G: teaching an alias for a room that does not exist stores nothin
     assert.equal(correctionRows(ids).length, 0);
 
     const list = await ask(api, token, 'إيه التصحيحات اللي قلتها؟');
-    assert.match(String(list.answer), /مفيش تصحيحات مسجلة لسه/);
+    assert.match(String(list.answer), /مفيش حاجة متعلمة لسه/);
   } finally {
     await close();
   }

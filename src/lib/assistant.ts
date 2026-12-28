@@ -2564,3 +2564,26 @@ export function openAssistantWithQuestion(question: string): void {
     new CustomEvent(ASSISTANT_OPEN_EVENT, { detail: { question, nonce: Date.now() } })
   );
 }
+
+/** Role-scoped suggested questions from the server (manager: all;
+    employee: only what his permissions answer). */
+export async function getSuggestedQuestions(): Promise<{ roleCode: string; isManager: boolean; questions: string[] }> {
+  return apiFetch('/api/assistant/suggested-questions');
+}
+
+/** صح/غلط feedback on an answer (+ optional correction / suggestion
+    rating). A correction teaches only through governance: manager
+    direct, employee proposal pending manager approval. */
+export async function sendAssistantFeedback(input: {
+  intent?: string;
+  verdict: 'CORRECT' | 'WRONG' | 'SUGGESTION';
+  rating?: number;
+  correctionText?: string;
+  question?: string;
+  answer?: string;
+}): Promise<{ ok: boolean; message: string; learnedStatus: string | null }> {
+  return apiFetch('/api/assistant/feedback', {
+    method: 'POST',
+    body: JSON.stringify(input)
+  });
+}

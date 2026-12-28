@@ -378,7 +378,7 @@ test('WhatsApp drafts: gate is guests.view; manager and reception pass, housekee
     const hkRes = await ask(api, hk, 'ابعت رسالة ترحيب لخالد منصور السيد');
     assert.equal(hkRes.refused, true);
     assert.equal(hkRes.rich, null);
-    assert.match(hkRes.answer, /صلاحيات المدير/);
+    assert.match(hkRes.answer, /مش قادر أساعدك في النقطة دي/);
 
     const acc = await loginAs(api, 'accountant');
     const accRes = await ask(api, acc, 'ابعت رسالة ترحيب لخالد منصور السيد');

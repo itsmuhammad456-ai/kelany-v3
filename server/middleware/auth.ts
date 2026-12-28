@@ -171,6 +171,7 @@ export async function requireAuth(req: AuthedRequest, res: Response, next: NextF
       path === '/api/notifications/push/subscribe' ||
       /^\/api\/notifications\/push\/devices\/\d+(\/test)?$/.test(path) ||
       path === '/api/assistant/ask' ||
+      path === '/api/assistant/feedback' ||
       path === '/api/reservations/calculate' ||
       /^\/api\/reservations\/bookings\/\d+\/preview$/.test(path) ||
       path === '/api/cash/containers/transfer/preview' ||
@@ -207,6 +208,7 @@ export async function requireAuth(req: AuthedRequest, res: Response, next: NextF
       path === '/api/notifications/push/subscribe' ||
       /^\/api\/notifications\/push\/devices\/\d+(\/test)?$/.test(path) ||
       path === '/api/assistant/ask' ||
+      path === '/api/assistant/feedback' ||
       path === '/api/reservations/calculate' ||
       /^\/api\/reservations\/bookings\/\d+\/preview$/.test(path) ||
       path === '/api/cash/containers/transfer/preview' ||

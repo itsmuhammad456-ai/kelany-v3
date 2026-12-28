@@ -516,12 +516,11 @@ test('live: permissions — reception sees, accountant and housekeeping are refu
   }
 });
 
-test('source: panel renders the prep view with reservations nav, and both chip lists carry the prep chip', () => {
+test('source: panel renders the prep view with reservations nav, and the role catalog carries the prep chip', () => {
   const panelSrc = fs.readFileSync(new URL('../src/components/AssistantPanel.tsx', import.meta.url), 'utf8');
   for (const needle of [
     'PrepRichView',
     "m.rich.kind === 'prep'",
-    'مين جاي بكره؟',
     "onNavigate('reservations')",
     'فتح صفحة الحجوزات',
     'قائمة التجهيز:',
@@ -529,10 +528,11 @@ test('source: panel renders the prep view with reservations nav, and both chip l
   ]) {
     assert.ok(panelSrc.includes(needle), `AssistantPanel missing: ${needle}`);
   }
-  // The chip must be in BOTH lists (manager + reception) — the
-  // receptionist prepares the arrivals, so she needs it too.
-  const chipCount = panelSrc.split('مين جاي بكره؟').length - 1;
-  assert.ok(chipCount >= 2, `prep chip must appear in both chip lists, found ${chipCount}`);
+  // Suggested questions come from the server role catalog; the prep
+  // chip is gated by reservations.view (reception + manager).
+  const catalogSrc = fs.readFileSync(new URL('../server/services/assistantRoleCatalog.ts', import.meta.url), 'utf8');
+  assert.ok(catalogSrc.includes('مين جاي بكره؟'), 'catalog missing prep chip');
+  assert.ok(panelSrc.includes('getSuggestedQuestions'), 'panel must fetch server-scoped chips');
   const libSrc = fs.readFileSync(new URL('../src/lib/assistant.ts', import.meta.url), 'utf8');
   for (const needle of ['export interface PrepRich', 'export interface PrepArrivalRow', 'export interface PrepCheck', "kind: 'prep'"]) {
     assert.ok(libSrc.includes(needle), `assistant.ts missing: ${needle}`);

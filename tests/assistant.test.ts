@@ -152,7 +152,7 @@ test('1. Contract: greeting, unknown, empty question, no auth, over-long questio
     // the old «لا أعرف الإجابة من بيانات النظام» line — same contract
     // (honest + example questions), new wording.
     assert.match(unknown.answer, /مش فاهم قصدك بالظبط/);
-    assert.match(unknown.answer, /مين واصل النهاردة/);
+    assert.match(unknown.answer, /إيه أخبار النهاردة/); // role-scoped examples (manager)
 
     const empty = await api('/api/assistant/ask', { method: 'POST', token: mgr, body: { question: '   ' } });
     assert.equal(empty.status, 400);
@@ -276,7 +276,7 @@ test('4. Pending: manager sees hotel totals, receptionist sees only their own', 
   }
 });
 
-test('5. Cash: manager gets cash (cash.view), receptionist refused (no cash.view since 069), totals match /api/cash/boxes', async () => {
+test('5. Cash: manager gets cash, receptionist refused with no hint (migration 069 + role-scoped questions)', async () => {
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
@@ -293,6 +293,7 @@ test('5. Cash: manager gets cash (cash.view), receptionist refused (no cash.view
     const aRec = await ask(api, rec, 'كم في الخزنة؟');
     assert.equal(aRec.intent, 'cash_boxes', 'reception: intent');
     assert.equal(aRec.refused, true, 'reception: no cash.view — refused (QA28 roles)');
+    assert.doesNotMatch(aRec.answer, /503,000|خزنة|مدير/);
 
     // Snapshot yesterday: grand total must match the snapshot endpoint.
     const yesterday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);

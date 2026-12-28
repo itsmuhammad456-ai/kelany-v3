@@ -451,7 +451,7 @@ test('live: housekeeping (no approvals.view) — refused, no numbers at all', as
     assert.equal(res.intent, 'appr_list');
     assert.equal(res.refused, true);
     assert.equal(res.rich, null);
-    assert.match(String(res.answer), /صلاحيات المدير/);
+    assert.match(String(res.answer), /مش قادر أساعدك في النقطة دي/);
     assert.doesNotMatch(String(res.answer), /2,000/);
     assert.doesNotMatch(String(res.answer), /APR-2026-0001/);
   } finally {
@@ -468,7 +468,7 @@ test('live: reception (no approvals.view) — refused, no numbers at all', async
     assert.equal(res.intent, 'appr_list');
     assert.equal(res.refused, true);
     assert.equal(res.rich, null);
-    assert.match(String(res.answer), /صلاحيات المدير/);
+    assert.match(String(res.answer), /مش قادر أساعدك في النقطة دي/);
     assert.doesNotMatch(String(res.answer), /2,000/);
     assert.doesNotMatch(String(res.answer), /APR-2026-0001/);
     const detail = await ask(api, token, 'الموافقة APR-2026-0001 دي بتاعت إيه؟');
@@ -659,15 +659,15 @@ test('live: payroll detail is salary-safe — count + total only, no employee li
   }
 });
 
-test('live: greeting names the triage questions', async () => {
+test('live: greeting is role-scoped (manager examples only)', async () => {
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
     const token = await loginAs(api, 'manager');
     const res = await ask(api, token, 'أهلًا');
     assert.equal(res.intent, 'greeting');
-    assert.match(String(res.answer), /إيه الموافقات المعلقة؟/);
-    assert.match(String(res.answer), /إيه أهم موافقة معلقة؟/);
+    assert.match(String(res.answer), /إيه أخبار النهاردة؟/);
+    assert.match(String(res.answer), /حسب ما علمتني|علّمتني|تعليم المدير/);
   } finally {
     await close();
   }

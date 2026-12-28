@@ -1035,7 +1035,7 @@ export async function getDishWhatIfAnswer(
   rich.ingredientNewPrice = newPrice;
   if (!canSeeProfit) {
     return {
-      answer: `تأثير تغيير أسعار الخامات على التكلفة بيظهر لمدير الفندق / مدير المطعم بس — اسأل المدير عن «${item.name_ar}» لو محتاج الرقم.`,
+      answer: 'مش قادر أساعدك في النقطة دي — اسألني عن حاجة من شغلك اليومي وأنا أجاوبك من البيانات الحية.',
       rich,
       sources: sourcesFor(),
     };

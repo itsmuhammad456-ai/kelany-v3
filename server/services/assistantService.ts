@@ -380,15 +380,21 @@ import {
 } from './roomPhotosAssistantService.ts';
 import {
   applyLearnedMappings,
+  applyPreferences,
   detectLearningIntent,
   disputeNoteFor,
   getCorrectionCapturedAnswer,
   getCorrectionsListAnswer,
+  loadActivePreferences,
   loadLearnedMappings,
+  loadOperatingRules,
+  operatingRuleNote,
   type LearnDetected,
   type LearnKind,
   type LearnedMapping
 } from './assistantLearningService.ts';
+import { exampleQuestionsFor } from './assistantRoleCatalog.ts';
+import { recordUsageTick } from './assistantLearningAdminService.ts';
 import { todayInPropertyTimezone } from './collectionService.ts';
 import { formatDateISO, addDaysISO, roundMoney } from '../utils/crypto.ts';
 import { enrichCashBoxes, computeCashTotals } from '../routes/financeRoutes.ts';
@@ -693,7 +699,7 @@ function cannotVerifyAnswer(intent: AssistantIntent): AssistantAnswer {
 }
 
 const PERMISSION_REFUSAL =
-  'هذا الجزء من صلاحيات المدير — إن احتجته، اطلبه من المدير.';
+  'مش قادر أساعدك في النقطة دي — اسألني عن حاجة من شغلك اليومي وأنا أجاوبك من البيانات الحية.';
 
 /**
  * QA28 roles (Muhammad's explicit ask): a receptionist asking Astro
@@ -985,7 +991,7 @@ export interface DetectedIntent {
       (dish/item alias), or the metric word (money dispute). */
   learnSubject?: string;
   /** learn_correction only: which thing a room/dish/item alias teaches. */
-  learnAliasTarget?: 'room' | 'dish' | 'item';
+  learnAliasTarget?: 'room' | 'dish' | 'item' | 'service';
   /** learn_correction only: the user's label / ambiguous term. */
   learnFrom?: string;
   /** learn_correction only: the canonical reference / clarified phrase. */
@@ -4599,7 +4605,7 @@ async function traceJournals(db: Db, propertyId: number, journalNumber?: string,
 
 /* ------------------------- main entry ------------------------- */
 
-const EXAMPLE_QUESTIONS = 'مثال: «مين واصل النهاردة؟» — «مين ماشي النهاردة؟» — «الإشغال كام؟»';
+const exampleQuestions = (user: AuthUser): string => `مثال: ${exampleQuestionsFor(user)}`;
 
 export async function answerQuestion(
   db: Db,
@@ -4633,10 +4639,10 @@ export async function answerQuestion(
     result.intent !== 'learn_list'
   ) {
     const notes = applied.map((m) => `«${m.fromText}» = ${m.toText}`).join('؛ ');
-    result.answer += `\n\n💡 استخدمت الاسم اللي علمتني إياه: ${notes} — حسب ما قلتلي قبل كده.`;
+    result.answer += `\n\n💡 استخدمت الاسم اللي علمتني إياه: ${notes} — حسب ما علمتني قبل كده.`;
   }
   if (!result.refused) {
-    const disputeNote = await disputeNoteFor(db, user.propertyId, aliased, result.intent);
+    const disputeNote = await disputeNoteFor(db, user.propertyId, aliased, result.intent, user);
     if (disputeNote) result.answer += disputeNote;
   }
   // Guest-controlled text (names, notes, review comments, audit
@@ -4648,6 +4654,12 @@ export async function answerQuestion(
   // an answer may contain, and it never reads guest text as a
   // command. Length is capped so a planted giant field cannot
   // flood the panel.
+  if (!result.refused && result.intent !== 'learn_correction' && result.intent !== 'learn_list') {
+    const ruleNote = operatingRuleNote(aliased, await loadOperatingRules(db, user.propertyId));
+    if (ruleNote) result.answer += ruleNote;
+    result.answer = applyPreferences(result.answer, await loadActivePreferences(db, user.propertyId, user.id));
+  }
+  await recordUsageTick(db, user, result.intent);
   result.answer = scrubPayloadStrings(result.answer);
   if (result.answer.length > 20000) {
     result.answer = `${result.answer.slice(0, 20000)}\n… (الإجابة طويلة واتقصّت — اسأل عن جزء محدد)`;
@@ -6292,7 +6304,7 @@ async function answerQuestionInner(
         };
       }
       case 'briefing': {
-        const canBoard = hasPerm(user, 'frontdesk.operate', 'reservations.view', 'dashboard.view');
+        const canBoard = hasPerm(user, 'frontdesk.operate', 'reservations.view');
         const canHk = hasPerm(user, 'housekeeping.view');
         const canApprovals = hasPerm(user, 'approvals.view');
         if (!canBoard && !canHk && !canApprovals) {
@@ -6660,19 +6672,13 @@ async function answerQuestionInner(
       case 'greeting': {
         const name = firstNameOf(user);
         const hotelAr = await hotelNameAr(db, pid);
-        if (!hasPerm(user, 'accounting.view', 'cash.view', 'hr.view', 'admin.settings', 'owner_reports.view')) {
-          return {
-            intent,
-            answer: `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في ${hotelAr}. اسألني عن شغل الاستقبال اليومي من بيانات النظام الحية: الوصول والمغادرة، الإشغال والغرف الجاهزة والمتسخة، مين عليه فلوس، معلقاتك أنت، الورديات، وحالة النظافة والصيانة. جرّب: «مين واصل النهاردة؟» أو «الإشغال كام؟» أو «كام غرفة متسخة؟».`,
-            sources: [],
-            refused: false,
-            context: ctx ?? null
-          };
-        }
+        // Role-scoped greeting (Muhammad 2026-12-28): Astro only
+        // ever names questions THIS user's permissions answer — the
+        // manager's catalog is never recited to staff.
         return {
           intent,
           answer:
-            `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في ${hotelAr}، مش مجرد أداة. اسألني عن شغل اليوم وأجيبك من بيانات النظام الحية فقط: التقرير اليومي («إيه أخبار النهاردة؟» — وصول ومغادرة وإشغال وتحصيلات وموافقات وغرف متسخة)، الوصول والمغادرة، التحصيل («مين عليه فلوس؟» — من عليه وكم ومنذ متى ومين تكلم النهاردة)، المعلق، الخزنة، البوفيه، النظافة وتجهيز الغرف («مين ينظف إيه النهاردة؟» أو «مين غايب ومين بيغطيه؟» أو «إيه الغرف المتأخرة؟» أو «مين الأول في النقاط؟»)، الورديات («مين في الوردية دلوقتي؟» أو «مين جاي الوردية اللي جاية؟» أو «فيه نقص في الورديات؟» أو «مين استلم من مين؟» أو «مين غايب النهاردة؟»)، المصروفات، وحتى أسئلة الدفتر المحاسبي — وكمان النقود الأعمق من نفس الدفتر: «تفصيل إيرادات ومصروفات الشهر ده؟» أو «الفلوس الداخلة والخارجة النهاردة؟» أو «أكبر مصروف الشهر ده إيه؟» أو «علينا كام للموردين؟» أو «توزيعات الأرباح وصلت لفين؟» أو «الشهر ده مقابل الشهر اللي فات؟» أو «أحسن شهر في الإيرادات؟» — وكمان الإتاحة: «هل متاح يوم 20؟» أو «جروب 50 فرد يوم 20 متاح؟» (أقولك الغرف الفاضية الأول وبعدين أوزعهم وأقترح بديلًا إن لم يناسب)، والتنبيهات: «فيه حاجة غلط؟» (أسعار غريبة، دفع مكرر، غرف متسخة، معلق قديم، حجز بلا دفعة، مصروف غير عادي)، وملفات الضيوف: «الضيف ده جه كام مرة؟» أو «أحمد ده VIP؟» (وأحذّرك إن كان في القائمة السوداء)، وشرح فاتورة الضيف: «اشرح فاتورة ضيف غرفة 101؟» أو «ليه الضيف ده عليه كذا؟» أو «اقترح ترقية مجانية لضيف غرفة 101؟» أو «إيه تفضيلات الضيف ده؟»، والقنوات: «بوكينج عليه كام الشهر ده؟» أو «عمولة بوكينج كام؟» أو «تسوية اير بي ان بي إيه؟» أو «القناة دي متحصلة ولا لسه؟»، والبوفيه والمخزون: «إيه اللي ناقص في البوفيه؟» أو «مبيعات البوفيه النهاردة كام؟» أو «إيه أكتر حاجة بتتباع؟» أو «تكلفة وصفة الشاي كام؟» أو «حسابات الموظفين في البوفيه إيه؟»، ومسودات واتساب: «ابعت رسالة ترحيب لضيف غرفة 215؟» أو «فكّر الضيف اللي عليه فلوس؟» أو «ابعت رسالة قبل الوصول؟» أو «ابعت شكر بعد المغادرة؟» أو «ابعت تهنئة عيد ميلاد؟» أو «جهّز رسالة بالإنجليزي للضيفة الأجنبية؟»، واقتراحات الأسعار (اقتراح بس — ما بغيرش سعر): «إيه السعر المناسب لغرفة 101 الليلة؟» أو «نرفع الأسعار في عطلة نهاية الأسبوع؟» أو «أسعارنا أرخص من بوكينج؟» أو «فيه غرف سعرها غلط؟» أو «اقترح سعر للجناح في رأس السنة»، والتنبؤات والعروض (تقدير واقتراح بس — ما بطبّقش حاجة): «إيه الإشغال المتوقع الأسبوع الجاي؟» أو «فيه ليالي فاضية الأسبوع الجاي؟» أو «اقترح عرض لليالي الفاضية» أو «إمتى الطلب هيكون عالي؟»، والبحث باللغة الطبيعية: «دوّر على أحمد» أو «إيه حجوزات الغرفة 101؟» أو «فين فاتورة رقم BK-2026-0001؟» أو «دوّر على كلمة عسل في ملاحظات الضيوف» أو «مين الموظف اللي اسمه مصطفى؟»، والعمليات الذكية (تقرير بس — ما بقفلش ولا بنشئ حاجة): «التدقيق الليلي جاهز يتقفل؟» أو «إيه الصيانة المتكررة المستحقة؟» أو «مين الأول في النظافة؟» أو «فيه مفقودات؟»، ومسودات الرد على الضيوف الأجانب ومراجعاتهم (مسودة بس — ما بنشرش حاجة): «جهّز رد بالإنجليزي على رسالة إيلينا؟» أو «جهّز رسالة وداع بالإنجليزي لضيف غرفة 202؟» أو «رد على تقييم سلبي؟» أو «رد على تقييم إيجابي؟»، وأسعار الصرف وصرافة الضيوف (قراءة بس — ما ببدّلش عملة ولا بثبّت سعر): «سعر الدولار كام النهاردة؟» أو «حوّل 100 دولار لكام جنيه؟» أو «إيه عملات الفندق؟» أو «الضيف عايز يبدّل 200 دولار؟»، وفرز الموافقات المعلقة (قراءة بس — القرار من مركز الموافقات): «إيه الموافقات المعلقة؟» أو «إيه أهم موافقة معلقة؟» أو «الموافقات المعلقة من مين؟» أو «الموافقة APR-2026-0001 دي بتاعت إيه؟»، وأسئلة سجل التدقيق (قراءة بس — ما بمسحش ولا بغيّر سجل): «مين عمل إيه النهاردة؟» أو «إيه اللي اتغير في الحجز BK-2026-0001؟» أو «مين غيّر سعر غرفة 101؟» أو «مين دخل على النظام امبارح؟» أو «فيه حد رفض موافقة النهاردة؟»، وأرصدة الشركات (قراءة بس — ما بغيرش رصيد ولا بحرّك فلوس): «شركة النيل عليها كام؟» أو «إيه أرصدة الشركات؟» أو «شركة النيل دفعت كام الشهر ده؟»، وحصص الشركاء في الأرباح (قراءة بس — ما بوزّعش ولا بسحب ولا بعتمد): «نصيب الشريك كام؟» أو «توزيع الأرباح الشهر ده عامل إزاي؟» أو «الشريك سحب كام الشهر ده؟»، ومستندات الضيوف (قراءة بس — ما بطلبش مستند ولا بغير حالة أي مستند): «مين من الضيوف ناقصه مستندات؟» أو «الضيف في غرفة 101 ناقصه إيه؟» أو «فيه مستندات معلّقة للمراجعة؟»، وتجهيز الوصول (قراءة بس — ما بغيرش حجز ولا ببعت رسالة): «مين جاي بكره؟» أو «الضيف ده محتاج إيه قبل ما ييجي؟» أو «غرفة 202 جاهزة لبكره؟»، وأعياد ميلاد الضيوف (قراءة بس — اليوم والشهر بس، وما ببعتش تهنئة): «مين عيد ميلاده النهاردة؟» أو «مين عيد ميلاده الأسبوع ده؟» أو «الضيف في غرفة 101 عيد ميلاده امتى؟»، والشكاوى المفتوحة (قراءة بس — ما بفتحش ولا بقفل ولا بعدّل شكوى): «فيه شكاوى مفتوحة؟» أو «مين اشتكى النهاردة؟» أو «شكوى الغرفة 101 دي إيه؟»، وسجل الشرطة للضيوف الأجانب (قراءة بس — جاهزية التسجيل فقط، والنظام لا يسجّل هل تم التقديم فعلًا): «مين من الأجانب لسه متسجلش في الشرطة؟» أو «الضيف الأجنبي في غرفة 101 متسجل؟» أو «إيه اللي ناقص للتسجيل؟»، وحالة الغسيل (قراءة بس — ما بغيرش حالة أي طلب): «إيه الغسيل اللي لسه مخلصش؟» أو «غسيل الغرفة 305 فين؟» أو «طلب الغسيل LND-2026-0001 فين؟» أو «أسعار الغسيل إيه؟»، وقوائم الجولات (قراءة بس — ما بحجزش ولا بلغي ولا بغير حجز): «جولة بكرة فيها كام فرد؟» أو «مين رايح جولة بكرة؟» أو «جولة الأهرامات فيها كام؟» أو «أسعار الرحلات إيه؟»، وأوامر الشغل المفتوحة (قراءة بس — ما بفتحش ولا بقفل ولا بعدّل أمر شغل): «إيه أوامر الشغل المفتوحة؟» أو «أقدم أمر شغل إيه؟» أو «أمر الشغل في الغرفة 101 إيه؟» أو «تذكرة MNT-2026-0001 دي إيه؟»، والمشتريات والموردين (قراءة بس — ما بطلبش ولا بغير سعر): «أرخص مورد للسكر؟» أو «آخر سعر اشترينا بيه الرز؟» أو «اشترينا إيه الشهر ده؟» أو «إيه أوامر الشراء المفتوحة؟» أو «المورد الدلتا ورد لنا إيه؟». ولو صححتلي حاجة بفتكرها وبطبقها بعد كده: «غرفة 101 اسمها الغرفة الذهبية» أو «لما أقول الإيراد قصدي إيراد البوفيه» — واسألني «إيه التصحيحات اللي قلتها؟» عشان تشوفها؛ وتصحيح رقم مالي بيتسجل كملاحظة متنازع عليها للمدير من غير ما يغيّر الرقم الحي. ولو سألتني «فين أعمل كذا؟» أقولك الصفحة وأفتحهالك. جرّب: «مين عليه فلوس؟» أو «مين واصل النهاردة؟» أو «كام غرفة متسخة؟» أو «فيه حاجة غلط؟» أو «بوكينج عليه كام الشهر ده؟» أو «إيه اللي ناقص في البوفيه؟» أو «إيه السعر المناسب الليلة؟» أو «إيه الإشغال المتوقع الأسبوع الجاي؟».`,
+            `${name ? `أهلًا يا ${name}، ` : 'أهلًا بيك، '}أنا Astro — صديقك وشريكك في ${hotelAr}. اسألني عن شغل يومك وأجاوبك من بيانات النظام الحية فقط، واللي مش عارفه مش هألف فيه. جرّب: ${exampleQuestionsFor(user, 4)}. ولو علّمتني اسم أو مصطلح بفتكره — تعليم المدير بيطبق على طول، وتعليم الموظف بيبقى اقتراح لحد ما المدير يعتمده.`,
           sources: [],
           refused: false,
           context: ctx ?? null
@@ -6681,16 +6687,12 @@ async function answerQuestionInner(
       case 'system_help': {
         const route = detected.systemRoute;
         const name = firstNameOf(user);
+        // Role-scoped: a page outside the caller's permissions is
+        // never named, described or hinted at — neutral refusal.
         if (route === '__current__') {
           const page = currentPage ? findSystemPage(currentPage) : undefined;
-          if (!page) {
-            return {
-              intent,
-              answer: `${name ? `يا ${name}، ` : ''}أنت واقف دلوقتي على صفحة مش متسجلة عندي — قولي اسم الصفحة اللي بتسأل عنها وأنا أقولك مكانها.`,
-              sources: [],
-              refused: false,
-              context: ctx ?? null
-            };
+          if (!page || !pageAllowed(page, user.permissions)) {
+            return refusalAnswer(intent, PERMISSION_REFUSAL);
           }
           const rich: SystemHelpRich = {
             kind: 'system_help',
@@ -6699,7 +6701,7 @@ async function answerQuestionInner(
             what: page.what,
             tabs: page.tabs,
             isCurrentPage: true,
-            canOpen: pageAllowed(page, user.permissions)
+            canOpen: true
           };
           return {
             intent,
@@ -6714,13 +6716,15 @@ async function answerQuestionInner(
         if (!page) {
           return {
             intent,
-            answer: `${name ? `يا ${name}، ` : ''}مش لاقي الصفحة دي في السيستم — قولي اسمها تاني أو اسألني «إيه الصفحات اللي عندنا؟» وأنا أعددها لك.`,
+            answer: `${name ? `يا ${name}، ` : ''}مش لاقي الصفحة دي — قولي اسمها تاني.`,
             sources: [],
             refused: false,
             context: ctx ?? null
           };
         }
-        const canOpen = pageAllowed(page, user.permissions);
+        if (!pageAllowed(page, user.permissions)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
         const rich: SystemHelpRich = {
           kind: 'system_help',
           route: page.route,
@@ -6728,13 +6732,11 @@ async function answerQuestionInner(
           what: page.what,
           tabs: page.tabs,
           isCurrentPage: currentPage === page.route,
-          canOpen
+          canOpen: true
         };
         return {
           intent,
-          answer: canOpen
-            ? `صفحة «${page.titleAr}» — ${page.what}${page.tabs.length > 0 ? ` تبويباتها: ${page.tabs.join('، ')}.` : ''} اضغط على الزر بالأسفل وأنا أفتحهالك.`
-            : `${name ? `يا ${name}، ` : ''}صفحة «${page.titleAr}» موجودة في السيستم — ${page.what} بس للأسف مش من صلاحياتك تفتحها؛ لو محتاجها فعلًا، كلّم المدير يضيفها لدورك.`,
+          answer: `صفحة «${page.titleAr}» — ${page.what}${page.tabs.length > 0 ? ` تبويباتها: ${page.tabs.join('، ')}.` : ''} اضغط على الزر بالأسفل وأنا أفتحهالك.`,
           sources: [],
           refused: false,
           context: ctx ?? null,
@@ -6748,7 +6750,7 @@ async function answerQuestionInner(
           : '';
         return {
           intent,
-          answer: `${name ? `يا ${name}، ` : ''}مش فاهم قصدك بالظبط — واللي مش عارفه مش هألف فيه. جرب تصيغ السؤال من الأول، أو اسألني عن حاجة من دول: ${EXAMPLE_QUESTIONS}${hint}`,
+          answer: `${name ? `يا ${name}، ` : ''}مش فاهم قصدك بالظبط — واللي مش عارفه مش هألف فيه. جرب تصيغ السؤال من الأول، أو اسألني عن حاجة من دول: ${exampleQuestions(user)}${hint}`,
           sources: [],
           refused: false,
           context: ctx ?? null
@@ -6761,7 +6763,15 @@ async function answerQuestionInner(
       case 'collected_by_method':
       case 'revenue_today':
       case 'checked_out_with_balance': {
-        if (!hasPerm(user, 'frontdesk.operate', 'reservations.view', 'dashboard.view')) {
+        const boardGate =
+          intent === 'collected_today' || intent === 'collected_by_method'
+            ? hasPerm(user, 'payments.view')
+            : intent === 'revenue_today'
+              ? hasPerm(user, 'accounting.view')
+              : intent === 'occupancy'
+                ? hasPerm(user, 'frontdesk.operate', 'reservations.view', 'rooms.view')
+                : hasPerm(user, 'frontdesk.operate', 'reservations.view');
+        if (!boardGate) {
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
         const board = await getBoardData(db, pid);
@@ -6862,7 +6872,7 @@ async function answerQuestionInner(
         const items = mine.slice(0, 5).map((m) => `${m.request_type} ${fmtMoney(m.amount, m.currency)} (${m.request_number})`).join('، ');
         return {
           intent,
-          answer: `معلقاتك أنت فقط: ${mine.length} طلبات بإجمالي ${fmtMoney(total, board.baseCurrency)} — ${items}. تفاصيل معلقات الآخرين من صلاحيات المدير.`,
+          answer: `معلقاتك أنت فقط: ${mine.length} طلبات بإجمالي ${fmtMoney(total, board.baseCurrency)} — ${items}.`,
           sources: ['معلقاتي • اليوم'],
           refused: false
         };
@@ -6891,10 +6901,10 @@ async function answerQuestionInner(
         }
         const mine = await getMyPending(db, user);
         if (mine.length === 0) {
-          return { intent, answer: 'لا توجد طلبات معلقة باسمك حاليًا. تفاصيل موافقات الآخرين من صلاحيات المدير.', sources: ['معلقاتي • اليوم'], refused: false };
+          return { intent, answer: 'لا توجد طلبات معلقة باسمك حاليًا.', sources: ['معلقاتي • اليوم'], refused: false };
         }
         const items = mine.slice(0, 5).map((m) => `${m.request_type} ${fmtMoney(m.amount, m.currency)} (${m.request_number})`).join('، ');
-        return { intent, answer: `معلقاتك أنت فقط: ${items}. تفاصيل موافقات الآخرين من صلاحيات المدير.`, sources: ['معلقاتي • اليوم'], refused: false };
+        return { intent, answer: `معلقاتك أنت فقط: ${items}.`, sources: ['معلقاتي • اليوم'], refused: false };
       }
       case 'cash_boxes': {
         if (!hasPerm(user, 'cash.view')) {
@@ -6961,7 +6971,7 @@ async function answerQuestionInner(
         }
         const query = (detected.guestQuery || '').trim();
         if (!query) {
-          return { intent, answer: `حدد رقم الحجز (مثال BK-2026-0001) أو رقم الغرفة أو اسم الضيف. ${EXAMPLE_QUESTIONS}`, sources: [], refused: false };
+          return { intent, answer: `حدد رقم الحجز (مثال BK-2026-0001) أو رقم الغرفة أو اسم الضيف. ${exampleQuestions(user)}`, sources: [], refused: false };
         }
         const matches = await findBookingsByGuestName(db, pid, query);
         const withBooking = matches.filter((m) => m.booking);
@@ -7202,11 +7212,13 @@ async function answerQuestionInner(
       case 'morning_summary': {
         const parts: string[] = [];
         const sources = [`لوحة الاستقبال • ${today}`];
-        const canBoard = hasPerm(user, 'frontdesk.operate', 'reservations.view', 'dashboard.view');
+        const canBoard = hasPerm(user, 'frontdesk.operate', 'reservations.view');
         if (canBoard) {
           const board = await getBoardData(db, pid);
           parts.push(`وصول اليوم ${board.arrivals.length} (تم ${board.arrivalsDone})، ومغادرة ${board.departures.length} (تم ${board.departuresDone})، والمقيمون ${board.inHouseCount}، والإشغال ${fmtPct(board.occupancyPct)}.`);
-          parts.push(`المحصَّل اليوم ${fmtMoney(board.collectedToday, board.baseCurrency)} (معتمد فقط)، والمعلق ${fmtMoney(board.pendingAmount, board.baseCurrency)} على ${board.pendingCount} دفعة، والمستحقات ${fmtMoney(board.receivablesBase, board.baseCurrency)}.`);
+          if (hasPerm(user, 'payments.view')) {
+            parts.push(`المحصَّل اليوم ${fmtMoney(board.collectedToday, board.baseCurrency)} (معتمد فقط)، والمعلق ${fmtMoney(board.pendingAmount, board.baseCurrency)} على ${board.pendingCount} دفعة، والمستحقات ${fmtMoney(board.receivablesBase, board.baseCurrency)}.`);
+          }
           if (board.checkedOutWithBalance.length > 0) {
             const realDue = board.checkedOutWithBalance.filter((c) => c.guest_due > 0.01);
             if (realDue.length > 0) {
@@ -7239,7 +7251,7 @@ async function answerQuestionInner(
             sources.push(`تقرير الربح/الخسارة الشهري • ${month}`);
           }
         }
-        if (hasPerm(user, 'reports.view') || hasPerm(user, 'approvals.view')) {
+        if (hasPerm(user, 'approvals.view')) {
           const flags = await getAnomalyFlags(db, pid);
           if (flags.length > 0) {
             parts.push(`تنبيهات تستحق المراجعة (${flags.length}): ` + flags.slice(0, 3).map((f) => f.evidence.text).join(' — '));
@@ -7255,7 +7267,7 @@ async function answerQuestionInner(
         const name = firstNameOf(user);
         return {
           intent: 'unknown',
-          answer: `${name ? `يا ${name}، ` : ''}مش فاهم قصدك بالظبط — واللي مش عارفه مش هألف فيه. جرب تصيغ السؤال من الأول، أو اسألني عن حاجة من دول: ${EXAMPLE_QUESTIONS}`,
+          answer: `${name ? `يا ${name}، ` : ''}مش فاهم قصدك بالظبط — واللي مش عارفه مش هألف فيه. جرب تصيغ السؤال من الأول، أو اسألني عن حاجة من دول: ${exampleQuestions(user)}`,
           sources: [],
           refused: false,
           context: ctx ?? null

@@ -676,7 +676,7 @@ test('live: reception is refused all three questions with no figures', async () 
     for (const q of ['شركة النيل عليها كام؟', 'إيه أرصدة الشركات؟', 'شركة النيل دفعت كام الشهر ده؟']) {
       const r = await ask(api, token, q);
       assert.equal(r.refused, true, `${q} should be refused`);
-      assert.match(r.answer, /صلاحيات المدير/);
+      assert.match(r.answer, /مش قادر أساعدك في النقطة دي/);
       assert.doesNotMatch(r.answer, /5,200|النيل|CORP-NILE/);
       assert.equal(r.rich, null);
     }

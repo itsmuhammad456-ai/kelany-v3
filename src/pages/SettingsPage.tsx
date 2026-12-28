@@ -10,6 +10,8 @@ import { errMessage } from '../components/HrShared';
 import { WhatsAppTemplatesPanel } from '../components/WhatsAppPanel';
 import { MessageCircle } from 'lucide-react';
 import { SeasonalRatesPanel } from '../components/SeasonalRatesPanel';
+import { AssistantLearningPanel } from '../components/AssistantLearningPanel';
+import { GraduationCap } from 'lucide-react';
 
 /**
  * Settings Center — the page that makes Kelany fit ANY hotel.
@@ -70,7 +72,8 @@ const TABS = [
   { id: 'roles', ar: 'الأدوار والصلاحيات', en: 'Roles', icon: ShieldCheck },
   { id: 'notifications', ar: 'الإشعارات', en: 'Notifications', icon: Bell },
   { id: 'whatsapp', ar: 'واتساب النزلاء', en: 'Guest WhatsApp', icon: MessageCircle },
-  { id: 'backup', ar: 'النسخة الاحتياطية', en: 'Backup', icon: DatabaseBackup }
+  { id: 'backup', ar: 'النسخة الاحتياطية', en: 'Backup', icon: DatabaseBackup },
+  { id: 'assistant_learning', ar: 'ما تعلمه أسترو', en: 'What Astro Learned', icon: GraduationCap }
 ] as const;
 
 export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null; refreshSignal: number; user: UserSession; onNavigate?: (r: RouteKey) => void }> = ({ lang, property, refreshSignal, user, onNavigate }) => {
@@ -81,6 +84,7 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
   // 038). Both roles also hold admin.settings, so the page gate
   // above never hides the tab from its intended audience.
   const canManageNotifications = user.permissions?.includes('notifications.manage');
+  const isAssistantManager = user.roleCode === 'SYSTEM_ADMIN' || user.roleCode === 'HOTEL_MANAGER';
   // HR settings are editable only with hr.settings.manage (design §3) —
   // admin.settings is accepted too as a fallback until migration 037
   // seeds the new code; HR staff never hold either, so they still
@@ -381,7 +385,7 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
       )}
 
       <div className="flex flex-wrap gap-1.5">
-        {TABS.filter((t) => t.id !== 'notifications' || canManageNotifications).map((t) => (
+        {TABS.filter((t) => (t.id !== 'notifications' || canManageNotifications) && (t.id !== 'assistant_learning' || isAssistantManager)).map((t) => (
           <button key={t.id} onClick={() => setTab(t.id)} className={`px-3 py-1.5 rounded-full text-xs font-bold flex items-center gap-1.5 ${tab === t.id ? 'bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950' : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700'}`}>
             <t.icon className="w-3.5 h-3.5" /> {ar ? t.ar : t.en}
           </button>
@@ -595,6 +599,8 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
       )}
 
       {tab === 'backup' && <BackupPanel lang={lang} />}
+
+      {tab === 'assistant_learning' && isAssistantManager && <AssistantLearningPanel lang={lang} />}
 
       {/* ===== Edit popup modal ===== */}
       {modal && modal !== 'rule' && (

@@ -998,7 +998,7 @@ test('gates — housekeeping + accountant refused with no digits; buffet user al
 
     const greet = await ask(api, mgr, 'السلام عليكم');
     assert.equal(greet.intent, 'greeting');
-    assert.ok(greet.answer.includes('البوفيه'), greet.answer);
+    assert.ok(greet.answer.includes('إيه أخبار النهاردة؟'), greet.answer);
   } finally {
     await close();
   }

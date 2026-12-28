@@ -862,7 +862,7 @@ test('live: reception, front-desk manager and housekeeping are refused all three
       for (const q of ['نصيب الشريك الأول كام؟', 'توزيع الأرباح الشهر ده عامل إزاي؟', 'الشريك الأول سحب كام الشهر ده؟']) {
         const r = await ask(api, token, q);
         assert.equal(r.refused, true, `${username} / ${q} should be refused`);
-        assert.match(r.answer, /صلاحيات المدير/);
+        assert.match(r.answer, /مش قادر أساعدك في النقطة دي/);
         assert.doesNotMatch(r.answer, /61,200|102,000|25,000|شريك الاختبار|PD-2026/);
         assert.equal(r.rich, null);
       }

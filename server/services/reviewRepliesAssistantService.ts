@@ -546,14 +546,14 @@ export async function getReviewReplyAnswer(
   if (isReview) {
     if (!canSeeReviewReplyManager(user)) {
       return {
-        answer: 'الرد على التقييمات من صلاحيات المدير بس — دي واجهة الفندق العامة. إن احتجته، اطلبه من المدير.',
+        answer: 'مش قادر أساعدك في النقطة دي — اسألني عن حاجة من شغلك اليومي وأنا أجاوبك من البيانات الحية.',
         rich: null,
         sources: [],
       };
     }
   } else if (!canSeeReviewReplies(user)) {
     return {
-      answer: 'هذا الجزء من صلاحيات المدير — إن احتجته، اطلبه من المدير.',
+      answer: 'مش قادر أساعدك في النقطة دي — اسألني عن حاجة من شغلك اليومي وأنا أجاوبك من البيانات الحية.',
       rich: null,
       sources: [],
     };

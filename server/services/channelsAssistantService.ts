@@ -818,7 +818,7 @@ export async function getChannelCollectionAnswer(
     }
     if (!scope.seeAll && booking.created_by !== user.id) {
       return {
-        answer: 'الحجز ده مش من حجوزاتك — اسأل المدير عن تحصيله.',
+        answer: 'مش قادر أساعدك في النقطة دي — اسألني عن حاجة من شغلك اليومي وأنا أجاوبك من البيانات الحية.',
         rich: {
           ...await richBase(db, pid, 'collection', periodMonth, null, scope),
           summary: { gross: 0, commission: 0, net: 0, received: 0, remaining: 0, staysCount: 0, settledCount: 0, openCount: 0, commissionRate: null },

@@ -578,7 +578,7 @@ function rowLine(r: ApprRow): string {
 function pendingNote(scope: 'all' | 'own'): string {
   return (
     '\nالمبلغ المعلق ده مش مال مؤكد ولا محصَّل — ما يدخلش الخزنة ولا الدفتر لحد ما المدير يقرر من مركز الموافقات.' +
-    (scope === 'own' ? '\nدي معلقاتك أنت بس — تفاصيل معلقات الآخرين من صلاحيات المدير.' : '')
+    (scope === 'own' ? '\nدي معلقاتك أنت بس.' : '')
   );
 }
 
@@ -1020,7 +1020,7 @@ export async function getApprDetailAnswer(db: Db, user: AuthUser, approvalNumber
   // No numbers at all in this refusal.
   if (!seesAllApprovals(user) && Number(row.requested_by) !== user.id) {
     return {
-      answer: 'دي موافقة مسجلة باسم موظف تاني — تفاصيل موافقات الآخرين من صلاحيات المدير.',
+      answer: 'مش قادر أساعدك في النقطة دي — اسألني عن حاجة من شغلك اليومي وأنا أجاوبك من البيانات الحية.',
       sources,
       refused: true,
       rich: null
@@ -1033,7 +1033,7 @@ export async function getApprDetailAnswer(db: Db, user: AuthUser, approvalNumber
   } catch (e) {
     if (e instanceof ApprovalError) {
       return {
-        answer: 'دي موافقة مسجلة باسم موظف تاني — تفاصيل موافقات الآخرين من صلاحيات المدير.',
+        answer: 'مش قادر أساعدك في النقطة دي — اسألني عن حاجة من شغلك اليومي وأنا أجاوبك من البيانات الحية.',
         sources,
         refused: true,
         rich: null

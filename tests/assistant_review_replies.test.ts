@@ -491,15 +491,14 @@ test('live: reception is refused a review reply — manager-only, no draft', asy
   }
 });
 
-test('live: greeting mentions the review-reply questions', async () => {
+test('live: greeting is role-scoped', async () => {
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
     const mgr = await loginAs(api, 'manager');
     const r = await ask(api, mgr, 'أهلاً');
     assert.equal(r.intent, 'greeting');
-    assert.match(r.answer, /تقييم/);
-    assert.match(r.answer, /وداع/);
+    assert.match(r.answer, /إيه أخبار النهاردة؟/);
   } finally {
     await close();
   }

@@ -481,7 +481,7 @@ test('notes: «دوّر على كلمة عسل في ملاحظات الضيوف�
   }
 });
 
-test('employee: «مين الموظف اللي اسمه مصطفى؟» finds مصطفى بدر — never a salary; reception + accountant allowed, housekeeping refused', async () => {
+test('employee: «مين الموظف اللي اسمه مصطفى؟» finds مصطفى بدر — never a salary; accountant allowed, reception + housekeeping refused', async () => {
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
@@ -499,11 +499,12 @@ test('employee: «مين الموظف اللي اسمه مصطفى؟» finds م�
     assert.equal(r.rich.items[0].route, 'hr_employees');
     assert.match(r.answer, /مصطفى بدر/);
     assertNoSalaries(r);
-    // Reception (hr.view) and accountant (hr.view) can search employees too.
+    // Reception lost hr.view (migration 069): employee search is out
+    // of scope, refused with no hint. Accountant (hr.view) can search.
     const rRec = await ask(api, rec, 'مين الموظف اللي اسمه مصطفى؟');
     assert.equal(rRec.intent, 'search_employee');
-    assert.equal(rRec.refused, false);
-    assert.equal(rRec.rich.items.length, 1);
+    assert.equal(rRec.refused, true);
+    assert.ok(!rRec.answer.includes('مصطفى'));
     const rAcc = await ask(api, acc, 'مين الموظف اللي اسمه مصطفى؟');
     assert.equal(rAcc.intent, 'search_employee');
     assert.equal(rAcc.refused, false);

@@ -525,7 +525,7 @@ export async function getWhatsAppDraftAnswer(
   // Defense in depth (the dispatch gates too): no guests.view, no draft.
   if (!canSeeWhatsApp(user)) {
     return {
-      answer: 'هذا الجزء من صلاحيات المدير — إن احتجته، اطلبه من المدير.',
+      answer: 'مش قادر أساعدك في النقطة دي — اسألني عن حاجة من شغلك اليومي وأنا أجاوبك من البيانات الحية.',
       rich: null,
       sources: [],
     };

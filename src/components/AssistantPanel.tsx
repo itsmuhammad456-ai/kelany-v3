@@ -3,7 +3,7 @@ import { MessageCircle, Mic, Send, X } from 'lucide-react';
 import type { Lang, UserSession, RouteKey } from '../types';
 import { getVoiceConsent, isVoiceInputAvailable, setVoiceConsent, startVoiceInput } from '../lib/voiceInput';
 import { apiUrl, getStoredToken } from '../lib/api';
-import { askAssistant, type AlertsRich, type ApprRich, type AssistantContext, type AuditRich, type AvailabilityRich, type BirthdayRich, type BriefingRich, type BuffetRich, type CashFlowForecastItem, type CashFlowForecastRich, type ChannelsRich, type CollectionsRich, type ComplaintRich, type CorpRich, type DishCostingRich, type FolioRich, type ForecastRich, type FxRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type HrEmployeeRow, type HrRich, type LaundryRich, type MoneyRich, type MonthComparisonFigures, type MonthComparisonRich, type OpsRich, type PoliceRich, type PriceRich, type PurchInvoiceRow, type PurchPoRow, type PurchasingRich, type ReconShiftRow, type ReviewReplyRich, type RoomPhotosRich, type SearchRich, type DocGuestRow, type DocRich, type PrepArrivalRow, type PrepRich, type ShareRich, type ShiftReconRich, type ShiftsRich, type SystemHelpRich, type TourBookingRow, type TourRich, type WeeklyDigestFigures, type WeeklyDigestMetric, type WeeklyDigestRich, type WhatsAppRich, type WorkOrderRich, type WorkOrderRow } from '../lib/assistant';
+import { askAssistant, getSuggestedQuestions, sendAssistantFeedback, type AlertsRich, type ApprRich, type AssistantContext, type AuditRich, type AvailabilityRich, type BirthdayRich, type BriefingRich, type BuffetRich, type CashFlowForecastItem, type CashFlowForecastRich, type ChannelsRich, type CollectionsRich, type ComplaintRich, type CorpRich, type DishCostingRich, type FolioRich, type ForecastRich, type FxRich, type GuestCrmRich, type HousekeepingRich, type HousekeepingTaskItem, type HrEmployeeRow, type HrRich, type LaundryRich, type MoneyRich, type MonthComparisonFigures, type MonthComparisonRich, type OpsRich, type PoliceRich, type PriceRich, type PurchInvoiceRow, type PurchPoRow, type PurchasingRich, type ReconShiftRow, type ReviewReplyRich, type RoomPhotosRich, type SearchRich, type DocGuestRow, type DocRich, type PrepArrivalRow, type PrepRich, type ShareRich, type ShiftReconRich, type ShiftsRich, type SystemHelpRich, type TourBookingRow, type TourRich, type WeeklyDigestFigures, type WeeklyDigestMetric, type WeeklyDigestRich, type WhatsAppRich, type WorkOrderRich, type WorkOrderRow } from '../lib/assistant';
 
 /**
  * «مساعد كيلاني» — popup chat window (NOT a side drawer).
@@ -24,6 +24,8 @@ interface ChatMessage {
   sources?: string[];
   refused?: boolean;
   failed?: boolean;
+  intent?: string;
+  question?: string;
   rich?: AvailabilityRich | BriefingRich | CollectionsRich | AlertsRich | GuestCrmRich | HousekeepingRich | SystemHelpRich | ShiftsRich | ChannelsRich | BuffetRich | WhatsAppRich | PriceRich | MoneyRich | FolioRich | ForecastRich | SearchRich | OpsRich | ReviewReplyRich | FxRich | ApprRich | AuditRich | CorpRich | ShareRich | DocRich | PrepRich | BirthdayRich | ComplaintRich | PoliceRich | LaundryRich | TourRich | WorkOrderRich | HrRich | ShiftReconRich | PurchasingRich | DishCostingRich | MonthComparisonRich | CashFlowForecastRich | WeeklyDigestRich | RoomPhotosRich | null;
 }
 
@@ -47,25 +49,6 @@ interface AssistantPanelProps {
   /** A question to ask once when the panel opens (e.g. the morning
       briefing notification) — sent once per nonce, then consumed. */
   initialQuestion?: { text: string; nonce: number } | null;
-}
-
-const MANAGER_ROLES = new Set([
-  'SYSTEM_ADMIN',
-  'HOTEL_MANAGER',
-  'FRONT_DESK_MANAGER',
-  'ACCOUNTING_MANAGER',
-  'ACCOUNTANT',
-  'RESTAURANT_MANAGER'
-]);
-
-function quickChips(user: UserSession): string[] {
-  const isManager =
-    MANAGER_ROLES.has(user.roleCode) || (user.permissions || []).includes('approvals.view');
-  if (isManager) {
-    return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'كم المعلق اليوم؟', 'كسبنا كام الشهر ده؟', 'الفلوس الداخلة والخارجة؟', 'كام غرفة متسخة؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'اقترح عرض لليالي الفاضية', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'رد على تقييم سلبي', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين عمل إيه النهاردة؟', 'شركة النيل عليها كام؟', 'توزيع الأرباح الشهر ده عامل إزاي؟', 'مين من الضيوف ناقصه مستندات؟', 'مين جاي بكره؟', 'مين عيد ميلاده النهاردة؟', 'فيه شكاوى مفتوحة؟', 'مين من الأجانب لسه متسجلش؟', 'إيه الغسيل اللي لسه مخلصش؟', 'جولة بكرة فيها كام فرد؟', 'إيه أوامر الشغل المفتوحة؟', 'مين غاب أكتر الشهر ده؟', 'الوردية اللي فاتت اتقفلت صح؟', 'أرخص مورد للسكر؟', 'تكلفة شاي حليب كام؟', 'الشهر ده مقابل الشهر اللي فات؟', 'الفلوس هتكفي الأسبوع الجاي؟', 'ملخص الأسبوع؟', 'التصحيحات اللي قلتها؟', 'وريني صور غرفة 101'];
-  }
-  // Receptionist (and any other front-line role): day-first questions.
-  return ['إيه أخبار النهاردة؟', 'مين عليه فلوس؟', 'فيه حاجة غلط؟', 'مين واصل النهاردة؟', 'حصلنا كام النهاردة؟', 'كام غرفة متسخة؟', 'هل متاح يوم 20؟', 'غرف عليها تحصيل؟', 'الضيف ده جه كام مرة؟', 'اشرح فاتورة ضيف غرفة 101', 'ملخص الصباح', 'مين ينظف إيه النهاردة؟', 'مين في الوردية دلوقتي؟', 'بوكينج عليه كام الشهر ده؟', 'إيه اللي ناقص في البوفيه؟', 'ابعت رسالة واتساب لضيف', 'إيه السعر المناسب الليلة؟', 'إيه الإشغال المتوقع الأسبوع الجاي؟', 'إيه حجوزات الغرفة 101؟', 'التدقيق الليلي جاهز يتقفل؟', 'مين الأول في النظافة؟', 'جهّز رد بالإنجليزي على رسالة ضيف', 'سعر الدولار كام؟', 'إيه الموافقات المعلقة؟', 'مين من الضيوف ناقصه مستندات؟', 'مين جاي بكره؟', 'مين عيد ميلاده النهاردة؟', 'فيه شكاوى مفتوحة؟', 'مين من الأجانب لسه متسجلش؟', 'إيه الغسيل اللي لسه مخلصش؟', 'جولة بكرة فيها كام فرد؟', 'إيه أوامر الشغل المفتوحة؟', 'مين غاب أكتر الشهر ده؟', 'الوردية اللي فاتت اتقفلت صح؟', 'أرخص مورد للسكر؟', 'تكلفة شاي حليب كام؟', 'الشهر ده مقابل الشهر اللي فات؟', 'الفلوس هتكفي الأسبوع الجاي؟', 'ملخص الأسبوع؟', 'وريني صور غرفة 101'];
 }
 
 /**
@@ -5764,7 +5747,20 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const idRef = useRef(0);
-  const chips = quickChips(user);
+  // Suggested questions come from the SERVER, scoped to this user's
+  // role/permissions — the panel never hints at a topic outside it.
+  const [chips, setChips] = useState<string[]>([]);
+  useEffect(() => {
+    if (!open) return;
+    let alive = true;
+    getSuggestedQuestions()
+      .then((r) => { if (alive) setChips(r.questions || []); })
+      .catch(() => { if (alive) setChips([]); });
+    return () => { alive = false; };
+  }, [open, user.id]);
+  const [feedbackDone, setFeedbackDone] = useState<Record<number, string>>({});
+  const [correctionFor, setCorrectionFor] = useState<number | null>(null);
+  const [correctionText, setCorrectionText] = useState('');
   const canCreateBooking = (user.permissions || []).includes('reservations.create');
 
   // Human summary of the saved context, shown subtly under the header.
@@ -5842,6 +5838,8 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
         text: res.answer || FAILURE_LINE,
         sources: res.sources || [],
         refused: !!res.refused,
+        intent: res.intent,
+        question,
         rich: res.rich ?? null
       };
       setMessages((prev) => [...prev, assistantMsg]);
@@ -6009,8 +6007,8 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
               <MessageCircle className="w-8 h-8 mx-auto mb-2 text-amber-500/70" />
               <p className="font-bold text-slate-600 dark:text-slate-300">اسألني عن شغل اليوم</p>
               <p className="mt-1">
-                وصول ومغادرة، تحصيل، معلق، خزنة، بوفيه، غياب وأداء الموظفين — أجيب من بيانات النظام الحية،
-                وإن لم أعرف أقول «لا أعرف» بدل التخمين.
+                اسأل عن شغل يومك — أجيب من بيانات النظام الحية فقط،
+                وإن لم أعرف أقول «لا أعرف» بدل التخمين. والأسئلة السريعة تحت دي على قد دورك.
               </p>
             </div>
           )}
@@ -6082,6 +6080,68 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({ open, onClose, u
                   {!m.failed && m.sources && m.sources.length > 0 && (
                     <div className="mt-1.5 pt-1.5 border-t border-slate-100 dark:border-slate-700 text-[11px] text-slate-400 dark:text-slate-500 leading-snug">
                       المصدر: {m.sources.join(' • ')}
+                    </div>
+                  )}
+                  {!m.failed && (
+                    <div className="mt-1.5 pt-1.5 border-t border-slate-100 dark:border-slate-700">
+                      {feedbackDone[m.id] ? (
+                        <div className="text-[11px] text-emerald-700 dark:text-emerald-300 font-bold">{feedbackDone[m.id]}</div>
+                      ) : (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[11px] text-slate-400">الرد ده:</span>
+                          <button
+                            className="px-2 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200 text-[11px] font-bold"
+                            onClick={async () => {
+                              try {
+                                const r = await sendAssistantFeedback({ intent: m.intent, verdict: 'CORRECT', question: m.question, answer: m.text });
+                                setFeedbackDone((d) => ({ ...d, [m.id]: r.message }));
+                              } catch { setFeedbackDone((d) => ({ ...d, [m.id]: 'ما وصلش التقييم — جرّب تاني.' })); }
+                            }}
+                          >صح ✓</button>
+                          <button
+                            className="px-2 py-0.5 rounded-full bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200 text-[11px] font-bold"
+                            onClick={() => { setCorrectionFor(m.id); setCorrectionText(''); }}
+                          >غلط ✗</button>
+                          {m.text.includes('اقتراح') && (
+                            <span className="flex items-center gap-0.5" title="قيّم الاقتراح">
+                              {[1, 2, 3, 4, 5].map((n) => (
+                                <button
+                                  key={n}
+                                  className="text-amber-500 text-[13px] leading-none"
+                                  aria-label={`تقييم الاقتراح ${n} من 5`}
+                                  onClick={async () => {
+                                    try {
+                                      const r = await sendAssistantFeedback({ intent: m.intent, verdict: 'SUGGESTION', rating: n, question: m.question, answer: m.text });
+                                      setFeedbackDone((d) => ({ ...d, [m.id]: r.message }));
+                                    } catch { setFeedbackDone((d) => ({ ...d, [m.id]: 'ما وصلش التقييم — جرّب تاني.' })); }
+                                  }}
+                                >★</button>
+                              ))}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      {correctionFor === m.id && !feedbackDone[m.id] && (
+                        <div className="mt-1.5 flex gap-1.5">
+                          <input
+                            value={correctionText}
+                            onChange={(e) => setCorrectionText(e.target.value)}
+                            maxLength={500}
+                            placeholder="الصح إيه؟ (اختياري — مثال: لما أقول الإيراد قصدي إيراد البوفيه)"
+                            className="flex-1 min-w-0 px-2 py-1 text-[12px] rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800"
+                          />
+                          <button
+                            className="px-2.5 py-1 rounded-lg bg-[#0d2a45] text-white text-[11px] font-bold shrink-0"
+                            onClick={async () => {
+                              try {
+                                const r = await sendAssistantFeedback({ intent: m.intent, verdict: 'WRONG', correctionText, question: m.question, answer: m.text });
+                                setFeedbackDone((d) => ({ ...d, [m.id]: r.message }));
+                                setCorrectionFor(null);
+                              } catch { setFeedbackDone((d) => ({ ...d, [m.id]: 'ما وصلش التصحيح — جرّب تاني.' })); }
+                            }}
+                          >ابعت التصحيح</button>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>

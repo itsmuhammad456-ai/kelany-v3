@@ -428,12 +428,11 @@ test('live: permissions — reception sees, accountant and housekeeping are refu
   }
 });
 
-test('source: panel renders the doc view with guests + OCR nav, and both chip lists carry the docs chip', () => {
+test('source: panel renders the doc view with guests + OCR nav, and the role catalog carries the docs chip', () => {
   const panelSrc = fs.readFileSync(new URL('../src/components/AssistantPanel.tsx', import.meta.url), 'utf8');
   for (const needle of [
     'DocRichView',
     "m.rich.kind === 'doc'",
-    'مين من الضيوف ناقصه مستندات؟',
     "onNavigate('guests')",
     "onNavigate('ocr')",
     'فتح صفحة الضيوف',
@@ -443,10 +442,11 @@ test('source: panel renders the doc view with guests + OCR nav, and both chip li
   ]) {
     assert.ok(panelSrc.includes(needle), `AssistantPanel missing: ${needle}`);
   }
-  // The chip must be in BOTH lists (manager + reception) — the
-  // receptionist scans the documents, so she needs it too.
-  const chipCount = panelSrc.split('مين من الضيوف ناقصه مستندات؟').length - 1;
-  assert.ok(chipCount >= 2, `docs chip must appear in both chip lists, found ${chipCount}`);
+  // Suggested questions now come from the server role catalog — the
+  // docs chip is gated by guests.view (reception + manager both hold it).
+  const catalogSrc = fs.readFileSync(new URL('../server/services/assistantRoleCatalog.ts', import.meta.url), 'utf8');
+  assert.ok(catalogSrc.includes('مين من الضيوف ناقصه مستندات؟'), 'catalog missing docs chip');
+  assert.ok(panelSrc.includes('getSuggestedQuestions'), 'panel must fetch server-scoped chips');
   const libSrc = fs.readFileSync(new URL('../src/lib/assistant.ts', import.meta.url), 'utf8');
   for (const needle of ['export interface DocRich', 'export interface DocGuestRow', 'export interface DocPendingRow', "kind: 'doc'"]) {
     assert.ok(libSrc.includes(needle), `assistant.ts missing: ${needle}`);

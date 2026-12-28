@@ -387,7 +387,7 @@ test('learned room alias applies to photo questions (via the 0c1 wrapper)', asyn
     assert.equal(photos.intent, 'room_photos');
     assert.equal(photos.rich.roomNumber, '102');
     assert.equal(photos.rich.photos.length, 2);
-    assert.match(String(photos.answer), /حسب ما قلتلي/);
+    assert.match(String(photos.answer), /حسب ما علمتني قبل كده/);
   } finally {
     await close();
   }

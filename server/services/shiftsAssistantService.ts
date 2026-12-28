@@ -548,7 +548,7 @@ export async function getShiftNextAnswer(
   }
   if (!nextIsOwn) {
     return {
-      answer: `الوردية اللي جاية: ${shiftLabel(d.nextKey)} — المتوقع ${nextGroup.expected}، واللي جايين ${coming.length}${onLeave.length > 0 ? `، وفي إجازة (مش جايين): ${onLeave.length}` : ''}. أسماء أفرادها مش ضمن نطاق ورديتك (ورديتك: ${d.scopeAr}) — اسأل المدير عن الأسماء.`,
+      answer: `الوردية اللي جاية: ${shiftLabel(d.nextKey)} — المتوقع ${nextGroup.expected}، واللي جايين ${coming.length}${onLeave.length > 0 ? `، وفي إجازة (مش جايين): ${onLeave.length}` : ''}..`,
       rich,
       sources: shiftSources(d.date)
     };

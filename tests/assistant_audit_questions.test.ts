@@ -360,7 +360,7 @@ test('live: reception is refused audit questions with no rows', async () => {
     for (const q of ['مين عمل إيه النهاردة؟', 'إيه اللي اتغير في الحجز BK-2026-0001؟', 'مين غيّر سعر غرفة 101؟', 'مين دخل على النظام امبارح؟', 'فيه حد رفض موافقة النهاردة؟']) {
       const r = await ask(api, token, q);
       assert.equal(r.refused, true, `${q} should be refused`);
-      assert.match(r.answer, /صلاحيات المدير/);
+      assert.match(r.answer, /مش قادر أساعدك في النقطة دي/);
       assert.doesNotMatch(r.answer, /BK-2026-0001|101|1800/);
       assert.equal(r.rich, null);
     }

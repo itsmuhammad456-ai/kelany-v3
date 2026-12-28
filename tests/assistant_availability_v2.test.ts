@@ -444,13 +444,14 @@ test('(f) system knowledge: right page, right permission, current page', async (
     assert.equal(r2.intent, 'system_help');
     assert.equal(r2.rich.route, 'cash');
     assert.equal(r2.rich.canOpen, true);
-    // Settings is manager-only: reception gets the polite refusal,
-    // manager gets the page.
+    // Settings is manager-only: reception gets a neutral refusal with
+    // no page name/description hint; manager gets the page.
     const r3 = await ask(api, rec, 'إيه اللي في صفحة الإعدادات؟');
     assert.equal(r3.intent, 'system_help');
-    assert.equal(r3.rich.route, 'settings');
-    assert.equal(r3.rich.canOpen, false);
-    assert.match(String(r3.answer), /مش من صلاحياتك/);
+    assert.equal(r3.refused, true);
+    assert.equal(r3.rich, null);
+    assert.match(String(r3.answer), /مش قادر أساعدك في النقطة دي/);
+    assert.doesNotMatch(String(r3.answer), /إعدادات|المدير/);
     const r4 = await ask(api, mgr, 'إيه اللي في صفحة الإعدادات؟');
     assert.equal(r4.rich.route, 'settings');
     assert.equal(r4.rich.canOpen, true);

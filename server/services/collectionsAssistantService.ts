@@ -113,10 +113,14 @@ const MAX_ITEMS = 10;
 
 /** The board gate — same as the daily briefing's board sections. */
 export function canSeeCollections(user: AuthUser): boolean {
+  // Front desk (own bookings) or money-side roles (accounting /
+  // payments). dashboard.view alone — held by every role — never
+  // opens guest balances.
   return (
     user.permissions.includes('frontdesk.operate') ||
     user.permissions.includes('reservations.view') ||
-    user.permissions.includes('dashboard.view')
+    user.permissions.includes('accounting.view') ||
+    user.permissions.includes('payments.view')
   );
 }
 

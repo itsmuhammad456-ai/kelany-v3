@@ -540,7 +540,7 @@ test('guest CRM refusal: a user without guests.view is refused', async () => {
     const res = await ask(api, hk, 'الضيف سليم المتكرر جه كام مرة؟');
     assert.equal(res.refused, true);
     assert.equal(res.rich, null);
-    assert.match(res.answer, /صلاحيات المدير/);
+    assert.match(res.answer, /مش قادر أساعدك في النقطة دي/);
 
     // Service level: a permission-less user gets null.
     const db = getDb();

@@ -335,6 +335,14 @@ const FILES: PgMigrationFile[] = [
     name: 'schema-ar.sql',
     ids: ['095'],
   },
+  {
+    // Migration 096: assistant learning v2 (governed learning:
+    // PENDING employee proposals, preferences, operating rules,
+    // feedback, learning audit, aggregate usage stats, schema-as.sql).
+    file: 'schema-as.sql',
+    name: 'schema-as.sql',
+    ids: ['096'],
+  },
 ];
 
 export async function runPgMigrations(): Promise<string[]> {

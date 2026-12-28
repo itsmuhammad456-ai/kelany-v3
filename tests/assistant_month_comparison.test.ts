@@ -685,13 +685,13 @@ test('permissions: accountant sees figures; receptionist and housekeeping are re
     const recToken = await loginAs(api, 'reception');
     const rec = await ask(api, recToken, 'نوفمبر مقابل أكتوبر؟');
     assert.equal(rec.refused, true);
-    assert.equal(String(rec.answer), 'هذا الجزء من صلاحيات المدير — إن احتجته، اطلبه من المدير.');
+    assert.equal(String(rec.answer), 'مش قادر أساعدك في النقطة دي — اسألني عن حاجة من شغلك اليومي وأنا أجاوبك من البيانات الحية.');
     assert.doesNotMatch(String(rec.answer), /6,000|4,000|1,000/);
     assert.equal(rec.rich, null);
     const hkToken = await loginAs(api, 'housekeeping');
     const hk = await ask(api, hkToken, 'أحسن شهر في الإيرادات؟');
     assert.equal(hk.refused, true);
-    assert.equal(String(hk.answer), 'هذا الجزء من صلاحيات المدير — إن احتجته، اطلبه من المدير.');
+    assert.equal(String(hk.answer), 'مش قادر أساعدك في النقطة دي — اسألني عن حاجة من شغلك اليومي وأنا أجاوبك من البيانات الحية.');
   } finally {
     await close();
   }
