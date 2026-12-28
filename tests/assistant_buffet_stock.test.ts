@@ -865,11 +865,11 @@ test('recipe cost — named recipe/stock/non-stock + unnamed top margins + recep
     assert.ok(unnamed.answer.includes('قولي اسم الصنف'), unnamed.answer);
     assert.ok(unnamed.answer.includes('إسبريسو دبل'), unnamed.answer);
 
-    // Receptionist: sale price only, no cost/profit words.
+    // Receptionist: recipe-cost topic is forbidden outright (QA28
+    // roles) — explicit refusal, no price/cost/profit hint at all.
     const r = await ask(api, rec, 'تكلفة وصفة شاي حليب كام؟');
-    assert.equal(r.intent, 'fb_recipe_cost');
-    assert.equal(r.rich.canSeeProfit, false);
-    assert.ok(r.answer.includes(money(25)), r.answer);
+    assert.equal(r.refused, true, 'reception recipe-cost question must be refused');
+    assert.equal(r.rich, null);
     assert.ok(!r.answer.includes('التكلفة'), `Receptionist must NOT see cost: ${r.answer}`);
     assert.ok(!r.answer.includes('الربح'), `Receptionist must NOT see profit: ${r.answer}`);
     assertNoSalaries(r.answer, 'recipe reception');

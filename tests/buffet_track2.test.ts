@@ -379,12 +379,16 @@ test('P1-3 + P2-5: per-order credit/staff pay settles only that order; credit li
 test('P1-6/7: manager range + method flow and exception report', async () => {
   const fbToken = await loginAs('buffet');
   const today = new Date().toISOString().slice(0, 10);
-  const mgr = await api(`/api/fb/manager?from=${today}&to=${today}`, { token: fbToken });
+  // QA28 roles: manager/exceptions are fb.manage-gated; operator refused.
+  const denied = await api(`/api/fb/manager?from=${today}&to=${today}`, { token: fbToken });
+  assert.equal(denied.status, 403, 'buffet operator must not see manager profit view');
+  const mgrToken = await loginAs('manager');
+  const mgr = await api(`/api/fb/manager?from=${today}&to=${today}`, { token: mgrToken });
   assert.equal(mgr.status, 200, JSON.stringify(mgr.json));
   assert.ok((mgr.json as { methodFlow: unknown }).methodFlow, 'method flow must be present');
   assert.ok((mgr.json as { comparison: unknown }).comparison, 'previous-period comparison must be present');
   assert.equal((mgr.json as { from: string }).from, today);
-  const exc = await api(`/api/fb/exceptions?from=${today}&to=${today}`, { token: fbToken });
+  const exc = await api(`/api/fb/exceptions?from=${today}&to=${today}`, { token: mgrToken });
   assert.equal(exc.status, 200, JSON.stringify(exc.json));
   const voids = (exc.json as { voidsByUser: Array<{ count: number }> }).voidsByUser;
   assert.ok(voids.reduce((s, v) => s + v.count, 0) >= 1, 'the P0-1 void must appear in the exception report');
@@ -456,7 +460,8 @@ test('P2-7/8: manager response carries tomorrow\'s demand forecast; quick-picks 
   const fbToken = await loginAs('buffet');
   const today = new Date().toISOString().slice(0, 10);
   const tomorrow = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
-  const mgr = await api(`/api/fb/manager?from=${today}&to=${today}`, { token: fbToken });
+  const mgrToken = await loginAs('manager');
+  const mgr = await api(`/api/fb/manager?from=${today}&to=${today}`, { token: mgrToken });
   assert.equal(mgr.status, 200, JSON.stringify(mgr.json));
   const forecast = mgr.json.forecast as { date: string; covers: number; rooms: number; arrivals: number };
   assert.ok(forecast, 'forecast must be present');
