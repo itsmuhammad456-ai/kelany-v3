@@ -131,3 +131,22 @@ test('guest alerts: department-only, SOS to reception, receive stops alerts for 
     await close();
   }
 });
+
+test('SOS siren contract: continuous max volume, mute/snooze cannot stop it, normal unchanged', () => {
+  const src = fs.readFileSync(path.join(process.cwd(), 'src/components/GuestRequestAlerts.tsx'), 'utf8');
+  // Continuous siren at maximum gain, started whenever an SOS is open.
+  assert.match(src, /function startSiren\(\)/);
+  assert.match(src, /exponentialRampToValueAtTime\(1\.0,/);
+  assert.match(src, /if \(hasSos\) \{/);
+  // Mute must not gate the SOS branch: siren starts before the muted check.
+  assert.ok(src.indexOf('if (hasSos)') < src.indexOf('if (!current || muted)'));
+  // No repeat cap on SOS: cap only in the normal beep path.
+  assert.equal((src.match(/MAX_REPEATS/g) || []).length >= 2, true);
+  assert.ok(!/hasSos[\s\S]{0,400}MAX_REPEATS/.test(src), 'SOS not capped');
+  // Snooze button and mute button are hidden for SOS.
+  assert.match(src, /\{!sos && \(\s*<button[\s\S]{0,200}SNOOZE_MS|!sos && \([\s\S]{0,120}إخفاء مؤقت/);
+  assert.match(src, /\{!sos && \(<button\n\s+onClick=\{toggleMute\}/);
+  // Normal requests keep the gentle repeat.
+  assert.match(src, /const REPEAT_MS = 15_000;/);
+  assert.match(src, /beep\(false\)/);
+});

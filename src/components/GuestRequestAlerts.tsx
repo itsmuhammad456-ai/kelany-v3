@@ -24,8 +24,11 @@ import {
  * server-side, so the sound/window stop on every device at the next
  * poll (and immediately on this one).
  *
- * Sound: WebAudio two-tone beep (SOS: urgent triple), repeated every
- * 15 s up to 40 times (~10 min) then silent while the window stays.
+ * Sound: normal requests get a gentle two-tone beep repeated every
+ * 15 s up to 40 times. SOS is an emergency siren: maximum browser
+ * volume, continuous, never auto-stops, never snoozed and the mute
+ * toggle cannot silence it — only a staff member receiving the
+ * request stops it, on every device.
  * Browsers block audio before the first interaction, so the context
  * is unlocked on the first pointer/key press and the window shows a
  * clear Arabic «فعّل الصوت» button while audio is still blocked.
@@ -34,6 +37,41 @@ import {
 
 const POLL_MS = 10_000;
 const REPEAT_MS = 15_000;
+// SOS siren: continuous maximum-volume alarm until received.
+let sirenNodes: { osc: OscillatorNode; lfo: OscillatorNode; gain: GainNode } | null = null;
+function startSiren(): boolean {
+  const ctx = ensureAudio();
+  if (!ctx || ctx.state !== 'running') return false;
+  if (sirenNodes) return true;
+  const osc = ctx.createOscillator();
+  const lfo = ctx.createOscillator();
+  const lfoGain = ctx.createGain();
+  const gain = ctx.createGain();
+  osc.type = 'square';
+  osc.frequency.value = 1050;
+  lfo.type = 'sine';
+  lfo.frequency.value = 1.4; // wail up/down ~ every 0.7 s
+  lfoGain.gain.value = 380;
+  lfo.connect(lfoGain).connect(osc.frequency);
+  gain.gain.setValueAtTime(0.0001, ctx.currentTime);
+  gain.gain.exponentialRampToValueAtTime(1.0, ctx.currentTime + 0.05);
+  osc.connect(gain).connect(ctx.destination);
+  osc.start(); lfo.start();
+  sirenNodes = { osc, lfo, gain };
+  return true;
+}
+function stopSiren(): void {
+  if (!sirenNodes || !audioCtx) { sirenNodes = null; return; }
+  const { osc, lfo, gain } = sirenNodes;
+  sirenNodes = null;
+  try {
+    gain.gain.cancelScheduledValues(audioCtx.currentTime);
+    gain.gain.setValueAtTime(gain.gain.value, audioCtx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + 0.05);
+    osc.stop(audioCtx.currentTime + 0.08);
+    lfo.stop(audioCtx.currentTime + 0.08);
+  } catch { /* already stopped */ }
+}
 const MAX_REPEATS = 40;
 const SNOOZE_MS = 5 * 60_000;
 const MUTE_KEY = 'kelany_guest_alert_muted';
@@ -140,6 +178,14 @@ export const GuestRequestAlerts: React.FC<Props> = ({ lang, user, onNavigate }) 
   // Sound: beep when a new alert appears, then repeat gently until
   // received/snoozed/muted, capped so it never rings forever.
   useEffect(() => {
+    if (hasSos) {
+      // Emergency: continuous loud siren, mute does not apply, no cap.
+      const tryStart = () => setAudioBlocked(!startSiren());
+      tryStart();
+      const retry = window.setInterval(tryStart, 1_000);
+      return () => { window.clearInterval(retry); stopSiren(); };
+    }
+    stopSiren();
     if (!current || muted) return;
     const isNew = visible.some((a) => !seenIdsRef.current.has(a.id));
     visible.forEach((a) => seenIdsRef.current.add(a.id));
@@ -147,7 +193,7 @@ export const GuestRequestAlerts: React.FC<Props> = ({ lang, user, onNavigate }) 
     const play = () => {
       if (repeatsRef.current >= MAX_REPEATS) return;
       repeatsRef.current += 1;
-      const ok = beep(hasSos);
+      const ok = beep(false);
       setAudioBlocked(!ok);
     };
     play();
@@ -267,31 +313,36 @@ export const GuestRequestAlerts: React.FC<Props> = ({ lang, user, onNavigate }) 
                 (ar ? ` • وفيه ${visible.length - 1} طلب تاني مستني` : ` • ${visible.length - 1} more waiting`)}
             </div>
           </div>
-          <button
+          {!sos && (<button
             onClick={toggleMute}
             title={muted ? (ar ? 'تشغيل صوت التنبيه' : 'Unmute alert sound') : ar ? 'كتم صوت التنبيه على الجهاز ده' : 'Mute alert sound on this device'}
             className={`p-1.5 rounded-lg shrink-0 ${sos ? 'hover:bg-white/20' : 'hover:bg-slate-100 dark:hover:bg-slate-800'}`}
           >
             {muted ? <VolumeX className="w-5 h-5" /> : <Volume2 className="w-5 h-5" />}
-          </button>
+          </button>)}
         </div>
 
-        {audioBlocked && !muted && (
+        {(audioBlocked && (!muted || sos)) && (
           <button
             onClick={() => {
-              const ok = beep(sos);
+              const ok = sos ? startSiren() : beep(false);
               setAudioBlocked(!ok);
             }}
             className={`mt-2 w-full text-xs font-bold rounded-lg px-2 py-1.5 ${
               sos ? 'bg-white text-rose-700' : 'bg-amber-100 text-amber-900'
             }`}
           >
-            {ar ? 'المتصفح حاجب الصوت — دوس هنا لتفعيل صوت التنبيه' : 'Browser blocked sound — tap to enable alert sound'}
+            {sos ? (ar ? '⚠ إنذار طوارئ — دوس هنا فورًا لتفعيل الصوت العالي' : '⚠ Emergency — tap now to enable the loud alarm') : ar ? 'المتصفح حاجب الصوت — دوس هنا لتفعيل صوت التنبيه' : 'Browser blocked sound — tap to enable alert sound'}
           </button>
         )}
-        {muted && (
+        {muted && !sos && (
           <div className={`mt-2 text-[11px] font-bold ${sos ? 'text-rose-100' : 'text-slate-500'}`}>
             {ar ? 'صوت التنبيه مكتوم على الجهاز ده' : 'Alert sound is muted on this device'}
+          </div>
+        )}
+        {sos && !audioBlocked && (
+          <div className="mt-2 text-xs font-black bg-white/20 rounded-lg px-2 py-1.5">
+            {ar ? 'إنذار صوتي مستمر بأعلى صوت — مش هيقف غير لما موظف يستلم الطلب' : 'Continuous maximum-volume alarm — stops only when staff receive it'}
           </div>
         )}
         {error && <div className="mt-2 text-xs font-bold text-rose-200 bg-rose-900/40 rounded-lg px-2 py-1">{error}</div>}
@@ -301,7 +352,7 @@ export const GuestRequestAlerts: React.FC<Props> = ({ lang, user, onNavigate }) 
             <button
               onClick={() => void receive(current)}
               disabled={busyId === current.id}
-              className={`px-4 py-2 rounded-xl text-sm font-black disabled:opacity-60 ${
+              className={`${sos ? 'px-8 py-3.5 text-lg' : 'px-4 py-2 text-sm'} rounded-xl font-black disabled:opacity-60 ${
                 sos ? 'bg-white text-rose-700' : 'bg-[#0d2a45] text-white'
               }`}
             >
