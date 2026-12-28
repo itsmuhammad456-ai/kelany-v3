@@ -328,6 +328,13 @@ const FILES: PgMigrationFile[] = [
     name: 'schema-aq.sql',
     ids: ['094'],
   },
+  {
+    // Migration 095: monthly essentials (monthly_essential_items /
+    // _entries / _payments, schema-ar.sql).
+    file: 'schema-ar.sql',
+    name: 'schema-ar.sql',
+    ids: ['095'],
+  },
 ];
 
 export async function runPgMigrations(): Promise<string[]> {

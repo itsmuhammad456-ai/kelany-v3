@@ -24,6 +24,7 @@ import { profitDistributionRouter } from './routes/profitDistributionRoutes.ts';
 import { ownerReportRouter } from './routes/ownerReportRoutes.ts';
 import { containerAdminRouter } from './routes/containerAdminRoutes.ts';
 import { expenseRouter } from './routes/expenseRoutes.ts';
+import { monthlyEssentialsRouter } from './routes/monthlyEssentialsRoutes.ts';
 import { channelRouter } from './routes/channelRoutes.ts';
 import { opsRouter } from './routes/operationsRoutes.ts';
 import { shiftRouter } from './routes/shiftRoutes.ts';
@@ -130,6 +131,7 @@ export function buildApp() {
   app.use('/api', profitDistributionRouter);
   app.use('/api', ownerReportRouter);
   app.use('/api', expenseRouter);
+  app.use('/api', monthlyEssentialsRouter);
   app.use('/api', channelRouter);
   app.use('/api', containerAdminRouter);
   app.use('/api', guestRegisterRouter);

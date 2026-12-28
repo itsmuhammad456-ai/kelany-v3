@@ -521,7 +521,7 @@ export default function App() {
       {route === 'profit_distribution' && <ProfitDistributionPage lang={lang} user={user} property={property} refreshSignal={signal} />}
       {route === 'accounting' && <AccountingPage lang={lang} property={property} refreshSignal={signal} onNavigate={navigate} />}
       {route === 'cash' && <CashPage lang={lang} property={property} refreshSignal={signal} />}
-      {route === 'expenses' && <ExpensesPage lang={lang} property={property} refreshSignal={signal} />}
+      {route === 'expenses' && <ExpensesPage lang={lang} property={property} refreshSignal={signal} user={user} />}
       {route === 'containers' && <ContainersPage lang={lang} property={property} refreshSignal={signal} />}
       {route === 'inventory' && <InventoryPage lang={lang} property={property} refreshSignal={signal} user={user} />}
       {route === 'fb' && <FbPage lang={lang} property={property} refreshSignal={signal} focusBookingId={isActive ? focusBookingId : null} onClearFocusBooking={() => setFocusBookingId(null)} />}

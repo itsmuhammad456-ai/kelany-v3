@@ -158,8 +158,10 @@ function isValidMonth(s: string): boolean {
   return m >= 1 && m <= 12;
 }
 
-/** Shared record-time validation + insert (no money moves here). */
-async function insertExpenseRecord(
+/** Shared record-time validation + insert (no money moves here).
+ * Exported for monthly essentials payments, which must land on the
+ * exact same expense path (no second money route). */
+export async function insertExpenseRecord(
   db: Db,
   propertyId: number,
   user: NonNullable<AuthedRequest['user']>,
@@ -300,7 +302,7 @@ async function insertExpenseRecord(
 }
 
 /** Create the Approvals Center row for a pending expense. */
-async function createExpenseApproval(
+export async function createExpenseApproval(
   db: Db,
   propertyId: number,
   user: NonNullable<AuthedRequest['user']>,

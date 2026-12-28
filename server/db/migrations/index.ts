@@ -88,6 +88,7 @@ import { migration091 } from './091_shift_gate.ts';
 import { migration092 } from './092_buffet_laundry_fx.ts';
 import { migration093 } from './093_roles_round_fixes.ts';
 import { migration094 } from './094_tours_catalog_fx.ts';
+import { migration095 } from './095_monthly_essentials.ts';
 
 export const ALL_MIGRATIONS = [
   migration001,
@@ -179,5 +180,6 @@ export const ALL_MIGRATIONS = [
   migration091,
   migration092,
   migration093,
-  migration094
+  migration094,
+  migration095
 ];

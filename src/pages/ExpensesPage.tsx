@@ -4,7 +4,7 @@ import {
   CheckCircle2, Trash2, Pencil, Loader2, FileText,
   Sparkles, Info, CalendarClock, ChevronDown
 } from 'lucide-react';
-import type { HotelProperty, Lang } from '../types';
+import type { HotelProperty, Lang, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
 import { Pagination } from '../components/Pagination';
@@ -13,6 +13,7 @@ import { errMessage } from '../lib/errors';
 import { cairoToday } from '../lib/dates';
 import { ExpensePosModal } from '../components/ExpensePosModal';
 import { HelpTip } from '../components/HelpTip';
+import { MonthlyEssentialsPanel } from '../components/MonthlyEssentialsPanel';
 
 // ===== Expenses — مصروفات الفندق =====
 // Three fully separate sections (BUFFET / OPERATIONS / FIXED), each with
@@ -141,11 +142,16 @@ const todayStr = () => cairoToday();
 const monthStr = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
 const fmtDate = (d: string) => (d || '').slice(0, 10);
 
-export const ExpensesPage: React.FC<{ lang: Lang; property: HotelProperty | null; refreshSignal: number }> = ({
+export const ExpensesPage: React.FC<{ lang: Lang; property: HotelProperty | null; refreshSignal: number; user?: UserSession | null }> = ({
   lang,
   property,
-  refreshSignal
+  refreshSignal,
+  user
 }) => {
+  // Monthly essentials board (manager / senior finance only — the
+  // server enforces monthly_essentials.manage on every route too).
+  const canEssentials = Boolean(user?.permissions?.includes('monthly_essentials.manage'));
+  const [view, setView] = useState<'expenses' | 'essentials'>('expenses');
   const ar = lang === 'ar';
   const baseCur = property?.currency || 'EGP';
 
@@ -361,6 +367,28 @@ export const ExpensesPage: React.FC<{ lang: Lang; property: HotelProperty | null
 
   return (
     <div className="flex flex-col gap-2 min-h-0">
+      {canEssentials && (
+        <div className="flex items-center gap-1 rounded-xl bg-slate-100 dark:bg-slate-800 p-1">
+          <button
+            onClick={() => setView('expenses')}
+            className={`flex-1 px-2 py-1.5 rounded-lg text-xs font-extrabold cursor-pointer ${view === 'expenses' ? 'text-white shadow' : 'text-slate-600 dark:text-slate-300'}`}
+            style={view === 'expenses' ? { background: '#0d2a45' } : undefined}
+          >
+            {ar ? 'المصروفات' : 'Expenses'}
+          </button>
+          <button
+            onClick={() => setView('essentials')}
+            className={`flex-1 px-2 py-1.5 rounded-lg text-xs font-extrabold cursor-pointer ${view === 'essentials' ? 'text-white shadow' : 'text-slate-600 dark:text-slate-300'}`}
+            style={view === 'essentials' ? { background: '#0d2a45' } : undefined}
+          >
+            {ar ? 'الأساسيات الشهرية — فاضل عليك كام؟' : 'Monthly essentials'}
+          </button>
+        </div>
+      )}
+      {canEssentials && view === 'essentials' && user ? (
+        <MonthlyEssentialsPanel lang={lang} user={user} refreshSignal={refreshSignal} />
+      ) : (
+      <>
       {/* ===== Header ===== */}
       <div className="flex items-center gap-2 flex-wrap">
         <h2 className="font-extrabold text-lg text-slate-900 dark:text-white flex items-center gap-2">
@@ -675,6 +703,8 @@ export const ExpensesPage: React.FC<{ lang: Lang; property: HotelProperty | null
           onDone={() => { setTemplateForm(null); loadTemplates(); }}
           flash={flash}
         />
+      )}
+      </>
       )}
     </div>
   );

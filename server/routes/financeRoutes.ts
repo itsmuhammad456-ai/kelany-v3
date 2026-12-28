@@ -3291,7 +3291,7 @@ async function nextContainerCode(db: Db, propertyId: number): Promise<string> {
 // (boxes, transfers, per-container transactions) stays cash.view-only.
 // Scoped picker (069): payment/operate roles pick a container without
 // seeing balances, transactions or totals.
-financeRouter.get('/cash/containers/picker', requireAuth, requirePermission('cash.view', 'payments.record', 'fb.operate', 'laundry.operate', 'tours.operate', 'expenses.record', 'hr.payroll.prepare'), async (req: AuthedRequest, res) => {
+financeRouter.get('/cash/containers/picker', requireAuth, requirePermission('cash.view', 'payments.record', 'fb.operate', 'laundry.operate', 'tours.operate', 'expenses.record', 'hr.payroll.prepare', 'monthly_essentials.manage'), async (req: AuthedRequest, res) => {
   const db = getDb(); const pid = req.user!.propertyId;
   const containers = await enrichContainers(db, pid);
   res.json({ containers: containers.filter((c:any)=>c.is_active!==0).map((c:any)=>({ id:c.id, code:c.code, name_ar:c.name_ar, name_en:c.name_en, kind:c.kind, currency:c.currency, is_shared:c.is_shared, is_mirror:c.is_mirror, is_active:c.is_active, boxes:c.boxes })) });

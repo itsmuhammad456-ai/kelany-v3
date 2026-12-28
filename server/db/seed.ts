@@ -66,6 +66,7 @@ export const PERMISSIONS_SEED = [
   { code: 'expenses.view', module: 'expenses', name_ar: 'عرض المصروفات', name_en: 'View Expenses' },
   { code: 'expenses.record', module: 'expenses', name_ar: 'تسجيل مصروف', name_en: 'Record Expense' },
   { code: 'expenses.manage', module: 'expenses', name_ar: 'إدارة فئات وقوالب المصروفات', name_en: 'Manage Expense Categories & Templates' },
+  { code: 'monthly_essentials.manage', module: 'expenses', name_ar: 'المصروفات الأساسية الشهرية', name_en: 'Monthly Essentials' },
   // F&B, Laundry, Tours
   { code: 'fb.view', module: 'fb', name_ar: 'عرض البوفيه والمطعم', name_en: 'View F&B' },
   { code: 'fb.operate', module: 'fb', name_ar: 'تشغيل البوفيه ونقطة البيع', name_en: 'Operate F&B POS' },
@@ -177,7 +178,7 @@ const ROLE_PERMISSION_MAP: Record<string, string[]> = {
     'payments.fx_override', 'payments.gateway_settle', 'approvals.view', 'approvals.decide', 'invoices.view', 'invoices.manage',
     'accounting.view', 'accounting.post_manual', 'accounting.close_period', 'cash.view', 'cash.operate',
     'inventory.view', 'inventory.approve_purchase', 'hr.view', 'hr.payroll.prepare', 'reports.view', 'reports.export', 'admin.audit',
-    'expenses.view', 'expenses.record', 'expenses.manage', 'shifts.view', 'profit_distribution.manage', 'profit_distribution.view', 'tours.settle', 'tours.profit.view', 'maintenance.costs', 'laundry.manage', 'night_audit.view'
+    'expenses.view', 'expenses.record', 'expenses.manage', 'monthly_essentials.manage', 'shifts.view', 'profit_distribution.manage', 'profit_distribution.view', 'tours.settle', 'tours.profit.view', 'maintenance.costs', 'laundry.manage', 'night_audit.view'
   ],
   ACCOUNTANT: [
     'board.view', 'dashboard.view', 'payments.view', 'payments.gateway_settle', 'approvals.view',
