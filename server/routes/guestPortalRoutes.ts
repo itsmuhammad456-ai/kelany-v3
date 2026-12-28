@@ -8,6 +8,7 @@ import {
   createPortalRequest,
   createPortalService,
   deletePortalService,
+  listPortalAlerts,
   listPortalCatalog,
   reorderPortalServices,
   updatePortalService,
@@ -116,6 +117,17 @@ guestPortalRouter.get(
       department: typeof req.query.department === 'string' ? req.query.department : undefined
     });
     res.json({ ok: true, ...result });
+  }
+);
+
+// Unreceived requests for the caller's own department(s) — feeds the
+// alert window + sound + nav counter (polled ~10 s, kept tiny).
+guestPortalRouter.get(
+  '/guest-portal/alerts',
+  requireAuth,
+  requirePermission('guest_portal.view'),
+  async (req: AuthedRequest, res: Response) => {
+    res.json({ ok: true, ...(await listPortalAlerts(getDb(), req.user!)) });
   }
 );
 

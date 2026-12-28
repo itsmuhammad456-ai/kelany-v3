@@ -51,6 +51,8 @@ import { t } from '../i18n';
 import { apiFetch } from '../lib/api';
 import { syncCurrentSubscription } from '../lib/pushClient';
 import { OfflineQueueBanner } from './OfflineQueueBanner';
+import { GuestRequestAlerts } from './GuestRequestAlerts';
+import { useGuestAlerts } from '../lib/guestAlerts';
 import {
   markAllNotificationsRead,
   markNotificationRead,
@@ -209,6 +211,7 @@ export const Layout: React.FC<LayoutProps> = ({
   // The bell reads the shared notifications store (live over WS) —
   // it no longer reloads only when the user navigates.
   const { list: notifications, unreadCount } = useNotifications();
+  const { count: guestAlertCount, sosCount: guestSosCount } = useGuestAlerts();
   // FX pill is decorative; a pair with no known rate yet comes back
   // as rate: null from /api/fx/rates/all — render '—' instead of
   // crashing the whole app on r.rate.toFixed (fresh DBs have no rates
@@ -329,6 +332,8 @@ export const Layout: React.FC<LayoutProps> = ({
     <div className="h-dvh flex flex-col overflow-hidden bg-[#eef4f3] dark:bg-slate-950 text-slate-900 dark:text-slate-100">
       {/* Offline mode: banner + saved-operations queue (booking/payment) */}
       <OfflineQueueBanner online={online} lang={lang} />
+      {/* Guest-request alert window + sound, above every page */}
+      <GuestRequestAlerts lang={lang} user={user} onNavigate={onNavigate} />
 
       {/* ===== Top bar (no sidebar anywhere in the system) ===== */}
       <header className="no-print shrink-0 h-14 bg-[#0d2a45] dark:bg-[#0a1e32] text-white border-b border-[#0d2a45] dark:border-[#0a1e32] px-3 sm:px-4 flex items-center gap-3">
@@ -499,6 +504,29 @@ export const Layout: React.FC<LayoutProps> = ({
             <span className="hidden lg:inline text-xs font-bold">{lang === 'ar' ? 'لوحتي' : 'My Board'}</span>
           </button>
 
+          {(user.permissions || []).includes('guest_portal.view') && (
+            <button
+              onClick={() => onNavigate('guest_requests')}
+              className={`p-2 rounded-lg border relative text-white flex items-center gap-1.5 ${
+                guestSosCount > 0
+                  ? 'border-rose-400 bg-rose-600 animate-pulse'
+                  : guestAlertCount > 0
+                    ? 'border-amber-400 bg-amber-500/30'
+                    : 'border-white/25 hover:bg-white/10'
+              }`}
+              title={lang === 'ar' ? 'طلبات النزلاء الجديدة' : 'New guest requests'}
+              aria-label={lang === 'ar' ? 'طلبات النزلاء' : 'Guest requests'}
+            >
+              <ConciergeBell className="w-4 h-4" />
+              <span className="hidden lg:inline text-xs font-bold">{lang === 'ar' ? 'طلبات النزلاء' : 'Guest requests'}</span>
+              {guestAlertCount > 0 && (
+                <span className="absolute -top-1 -end-1 min-w-4 h-4 px-0.5 rounded-full bg-rose-600 text-white text-[10px] font-bold flex items-center justify-center">
+                  {guestAlertCount > 99 ? '99+' : guestAlertCount}
+                </span>
+              )}
+            </button>
+          )}
+
           <div className="relative">
             <button
               onClick={() => setNotifOpen(!notifOpen)}
@@ -626,6 +654,11 @@ export const Layout: React.FC<LayoutProps> = ({
                 onTouchStart={() => onPrefetchRoute?.(tabKey)} className="flex items-center gap-1 sm:gap-1.5">
                 <Icon className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
                 <span>{routeLabel(lang, tabKey)}</span>
+                {tabKey === 'guest_requests' && guestAlertCount > 0 && (
+                  <span className={`min-w-4 h-4 px-0.5 rounded-full text-white text-[10px] font-bold flex items-center justify-center ${guestSosCount > 0 ? 'bg-rose-600 animate-pulse' : 'bg-amber-500'}`}>
+                    {guestAlertCount > 99 ? '99+' : guestAlertCount}
+                  </span>
+                )}
               </button>
               {tabKey !== 'dashboard' && (
                 <button

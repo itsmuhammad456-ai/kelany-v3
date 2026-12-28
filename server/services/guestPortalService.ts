@@ -1118,6 +1118,83 @@ export function allowedDepartments(user: AuthUser): PortalDepartment[] {
   }
 }
 
+/**
+ * Departments whose NEW requests must interrupt this user with the
+ * alert window + sound. Deliberately narrower than allowedDepartments
+ * (the board): reception can *see* housekeeping/maintenance tasks on
+ * the board, but only the owning department gets woken up for them —
+ * otherwise every towel request rings the whole hotel and staff mute
+ * the sound. Managers/admins hear everything; SOS is FRONT_DESK, so
+ * reception + managers get it.
+ */
+export function alertDepartments(user: AuthUser): PortalDepartment[] {
+  switch (user.roleCode) {
+    case 'SYSTEM_ADMIN':
+    case 'HOTEL_MANAGER':
+      return ['FRONT_DESK', 'HOUSEKEEPING', 'MAINTENANCE', 'BUFFET', 'MANAGEMENT'];
+    case 'FRONT_DESK_MANAGER':
+    case 'RECEPTIONIST':
+      return ['FRONT_DESK'];
+    case 'HOUSEKEEPING_SUPERVISOR':
+    case 'HOUSEKEEPING_STAFF':
+      return ['HOUSEKEEPING'];
+    case 'MAINTENANCE_STAFF':
+      return ['MAINTENANCE'];
+    case 'BUFFET_STAFF':
+    case 'RESTAURANT_MANAGER':
+      return ['BUFFET'];
+    default:
+      return [];
+  }
+}
+
+/**
+ * Unreceived (NEW) requests for this user's alert departments — the
+ * payload behind the alert window/sound and the nav counter. Polled
+ * every ~10 s by the client, so it stays tiny: no guest name, no
+ * details beyond what the banner shows. Once any colleague marks a
+ * request RECEIVED it leaves this list for everyone, which is what
+ * stops the sound on all devices.
+ */
+export async function listPortalAlerts(db: Db, user: AuthUser) {
+  const depts = alertDepartments(user);
+  if (depts.length === 0) return { alerts: [], count: 0, sosCount: 0 };
+  const placeholders = depts.map(() => '?').join(',');
+  const rows = (await db
+    .prepare(
+      `SELECT gsr.id, gsr.type, gsr.department, gsr.title_ar, gsr.title_en,
+              gsr.details, gsr.created_at, r.room_number
+       FROM guest_service_requests gsr
+       LEFT JOIN rooms r ON r.id = gsr.room_id
+       WHERE gsr.property_id = ? AND gsr.department IN (${placeholders})
+         AND gsr.status = 'NEW'
+       ORDER BY CASE WHEN gsr.type = 'SOS' THEN 0 ELSE 1 END, gsr.id ASC
+       LIMIT 50`
+    )
+    .all(user.propertyId, ...depts)) as Array<{
+    id: number;
+    type: string;
+    department: PortalDepartment;
+    title_ar: string;
+    title_en: string;
+    details: string;
+    created_at: string;
+    room_number: string | null;
+  }>;
+  const alerts = rows.map((r) => ({
+    id: r.id,
+    type: r.type,
+    isSos: r.type === 'SOS',
+    department: r.department,
+    titleAr: r.title_ar,
+    titleEn: r.title_en,
+    details: r.details || '',
+    roomNumber: r.room_number || '',
+    createdAt: r.created_at
+  }));
+  return { alerts, count: alerts.length, sosCount: alerts.filter((a) => a.isSos).length };
+}
+
 export async function listPortalRequests(
   db: Db,
   user: AuthUser,
