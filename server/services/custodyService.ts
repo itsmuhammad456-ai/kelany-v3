@@ -384,6 +384,7 @@ export async function listShiftEmployees(db: Db, propertyId: number): Promise<Sh
       `SELECT u.id, u.username, u.full_name, r.code AS role_code, u.department
        FROM users u JOIN roles r ON r.id = u.role_id
        WHERE u.property_id = ? AND u.is_active = true
+         AND r.code IN ('RECEPTIONIST', 'FRONT_DESK_MANAGER', 'HOTEL_MANAGER', 'SYSTEM_ADMIN')
        ORDER BY u.full_name ASC`
     )
     .all(propertyId) as Array<{ id: number; username: string; full_name: string; role_code: string; department: string }>;

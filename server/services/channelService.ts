@@ -1154,6 +1154,12 @@ export async function getChannelOutstanding(db: Db, propertyId: number, bookingI
 
 /** Throws 409 CHANNEL_PAYOUT_NOT_RECEIVED while any channel-collected money is unreceived. */
 export async function assertChannelCollected(db: Db, propertyId: number, bookingId: number): Promise<{ settled: boolean; outstanding: number }> {
+  // QA28 roles: collect on a nonexistent (or non-channel) booking used
+  // to return a fake {collected:true} because outstanding summed to 0.
+  const booking = await db.prepare('SELECT id, channel_id FROM bookings WHERE id = ? AND property_id = ?').get(bookingId, propertyId) as
+    | { id: number; channel_id: number | null } | undefined;
+  if (!booking) throw new ChannelError('BOOKING_NOT_FOUND', 'الحجز غير موجود — حدّث الصفحة وحاول تاني', 404);
+  if (!booking.channel_id) throw new ChannelError('NOT_CHANNEL_BOOKING', 'الحجز ده مش حجز قناة — التحصيل من مسار المدفوعات العادي', 409);
   const { outstanding, channelName, currency } = await getChannelOutstanding(db, propertyId, bookingId);
   if (outstanding > 0.005) {
     throw new ChannelError(

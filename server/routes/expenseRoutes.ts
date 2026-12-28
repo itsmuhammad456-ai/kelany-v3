@@ -351,7 +351,7 @@ expenseRouter.get('/expenses', requireAuth, requirePermission('expenses.view'), 
   // EVERY hotel expense with payees. Without a money/oversight view
   // a recorder sees only his own vouchers.
   const perms = req.user!.permissions || [];
-  const canAllExpenses = perms.some((p) => ['expenses.manage', 'accounting.view', 'cash.view', 'approvals.decide'].includes(p))
+  const canAllExpenses = perms.some((p) => ['expenses.manage', 'accounting.view', 'approvals.decide'].includes(p))
     || ['HOTEL_MANAGER', 'SYSTEM_ADMIN'].includes(req.user!.roleCode);
   if (!canAllExpenses) {
     where.push('e.recorded_by = ?');
@@ -412,7 +412,7 @@ expenseRouter.get('/expenses/summary', requireAuth, requirePermission('expenses.
   const nextMonthStart = mNum === 12 ? `${mYear + 1}-01-01` : `${mYear}-${String(mNum + 1).padStart(2, '0')}-01`;
   // QA28: same own-only scoping as the list (see GET /expenses).
   const perms = req.user!.permissions || [];
-  const canAllExpenses = perms.some((p) => ['expenses.manage', 'accounting.view', 'cash.view', 'approvals.decide'].includes(p))
+  const canAllExpenses = perms.some((p) => ['expenses.manage', 'accounting.view', 'approvals.decide'].includes(p))
     || ['HOTEL_MANAGER', 'SYSTEM_ADMIN'].includes(req.user!.roleCode);
   const ownSql = canAllExpenses ? '' : ' AND recorded_by = ?';
   const ownParams = canAllExpenses ? [] : [req.user!.id];
@@ -758,7 +758,7 @@ expenseRouter.get('/expenses/:id', requireAuth, requirePermission('expenses.view
   // QA28: detail by id bypassed the list scoping — own-only recorders
   // cannot open a colleague's voucher by guessing its id.
   const perms = req.user!.permissions || [];
-  const canAllExpenses = perms.some((p) => ['expenses.manage', 'accounting.view', 'cash.view', 'approvals.decide'].includes(p))
+  const canAllExpenses = perms.some((p) => ['expenses.manage', 'accounting.view', 'approvals.decide'].includes(p))
     || ['HOTEL_MANAGER', 'SYSTEM_ADMIN'].includes(req.user!.roleCode);
   if (!canAllExpenses && Number((expense as { recorded_by?: number }).recorded_by) !== Number(req.user!.id)) {
     return res.status(403).json({ error: 'FORBIDDEN', message: 'هذا المصروف مسجل بواسطة زميل — لا يمكنك فتحه بصلاحيتك الحالية' });

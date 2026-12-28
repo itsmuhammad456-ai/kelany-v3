@@ -27,6 +27,7 @@ import {
   rejectWithdrawal
 } from './profitDistributionService.ts';
 import { getBaseCurrency } from './fxService.ts';
+import { containerMovementBase } from './paymentFxService.ts';
 import { assertBusinessDayOpen, assertDayOpen } from './dayLockService.ts';
 import { broadcastEvent } from '../ws.ts';
 
@@ -1547,6 +1548,77 @@ async function executeApprovedOperation(
       oldHalfDayAmount: exec.oldHalfDayAmount,
       currency: exec.currency
     };
+  }
+
+  if (reqRow.operation_type === 'OWNER_CASH_MOVEMENT') {
+    // QA28 roles P0: capital deposit / profit withdrawal / equity
+    // withdrawal by a non-manager (treasurer with cash.operate) never
+    // executes directly — it lands here only after manager approval
+    // (SoD snapshot blocks self-approval). Re-validate fresh: partner
+    // recipients still go through profit-distribution, and the
+    // container portion cap is enforced by applyContainerDelta.
+    const kind = String(payload.kind || '');
+    const containerId = Number(payload.containerId || reqRow.entity_id);
+    const amount = roundMoney(Number(payload.amount || reqRow.amount));
+    const c = await getContainerOrThrow(db, propertyId, containerId);
+    if (!(amount > 0)) throw new ApprovalError('INVALID_AMOUNT', 'مبلغ حركة المالك غير صالح — لم تُنفَّذ', 400);
+    const recipient = String(payload.recipient || '').trim();
+    if (kind === 'PROFIT_WITHDRAWAL' && recipient) {
+      const partnerMatch = await db.prepare(
+        `SELECT id, name_ar FROM partners WHERE property_id = ?
+         AND (LOWER(TRIM(name_ar)) = LOWER(TRIM(?)) OR (name_en <> '' AND LOWER(TRIM(name_en)) = LOWER(TRIM(?)))) LIMIT 1`
+      ).get(propertyId, recipient, recipient) as { id: number; name_ar: string } | undefined;
+      if (partnerMatch) {
+        throw new ApprovalError('USE_PARTNER_WITHDRAWAL', `«${partnerMatch.name_ar}» شريك مسجَّل — السحب من صفحة توزيع الأرباح فقط بسقف مستحقه المعتمد`, 409);
+      }
+    }
+    const mv = await containerMovementBase(db, propertyId, c.currency, amount);
+    const why = String(payload.reason || reqRow.reason || '');
+    let lines;
+    let delta = amount;
+    let txType = 'DEPOSIT';
+    let description = '';
+    if (kind === 'CAPITAL_DEPOSIT') {
+      const capitalId = await getAccountIdByRole(db, propertyId, 'CAPITAL');
+      description = `إيداع رأس مال معتمد في حاوية ${c.name_ar}: ${why}`;
+      lines = [
+        { accountId: c.account_id, debit: mv.baseAmount, credit: 0, description },
+        { accountId: capitalId, debit: 0, credit: mv.baseAmount, description: 'إيداع من المالك — رأس المال' }
+      ];
+    } else if (kind === 'PROFIT_WITHDRAWAL') {
+      const drawingsId = await getAccountIdByRole(db, propertyId, 'OWNER_DRAWINGS');
+      delta = -amount; txType = 'PROFIT_WITHDRAWAL';
+      description = `سحب أرباح معتمد للمالك ${recipient} من حاوية ${c.name_ar}: ${why}`;
+      lines = [
+        { accountId: drawingsId, debit: mv.baseAmount, credit: 0, description },
+        { accountId: c.account_id, debit: 0, credit: mv.baseAmount, description }
+      ];
+    } else if (kind === 'EQUITY_WITHDRAWAL') {
+      const counterId = Number(payload.counterAccountId);
+      const counter = await db.prepare('SELECT id, name_ar, account_type, is_postable, is_active FROM chart_of_accounts WHERE id = ? AND property_id = ?')
+        .get(counterId, propertyId) as { id: number; name_ar: string; account_type: string; is_postable: number; is_active: number } | undefined;
+      if (!counter || counter.account_type !== 'EQUITY' || !counter.is_postable || !counter.is_active) {
+        throw new ApprovalError('INVALID_ACCOUNT', 'الحساب المقابل لحقوق الملكية غير صالح — لم يُنفَّذ السحب', 409);
+      }
+      delta = -amount; txType = 'WITHDRAWAL';
+      description = `سحب معتمد من حاوية ${c.name_ar} إلى ${counter.name_ar}: ${why}`;
+      lines = [
+        { accountId: counter.id, debit: mv.baseAmount, credit: 0, description },
+        { accountId: c.account_id, debit: 0, credit: mv.baseAmount, description }
+      ];
+    } else {
+      throw new ApprovalError('INVALID_KIND', 'نوع حركة المالك غير معروف — لم تُنفَّذ', 400);
+    }
+    const je = await postJournalEntry(db, {
+      propertyId, entryDate: formatDateISO(), sourceModule: 'CASH_CONTAINER',
+      referenceNumber: c.code, description, createdBy: reqRow.requested_by, approvedBy: approver.id, lines
+    });
+    const after = await applyContainerDelta(db, propertyId, c, delta, {
+      txType, boxTxType: delta >= 0 ? 'DEPOSIT' : 'WITHDRAWAL', description,
+      journalEntryId: je.id, boxId: payload.boxId ? Number(payload.boxId) : null,
+      fxRate: mv.fxRate, fxSource: mv.fxSource, amountConverted: mv.baseAmount, userId: approver.id
+    });
+    return { kind, containerId: c.id, amount, currency: c.currency, balance: after, journalEntryId: je.id };
   }
 
   if (reqRow.operation_type === 'BOOKING_CANCEL_FEE') {

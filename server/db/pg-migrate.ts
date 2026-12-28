@@ -314,6 +314,13 @@ const FILES: PgMigrationFile[] = [
     name: 'schema-ao.sql',
     ids: ['092'],
   },
+  {
+    // Migration 093: QA28 roles round (reception policy-bound cancel,
+    // owner guest-file revoke, OWNER_CASH_MOVEMENT approval rule).
+    file: 'schema-ap.sql',
+    name: 'schema-ap.sql',
+    ids: ['093'],
+  },
 ];
 
 export async function runPgMigrations(): Promise<string[]> {

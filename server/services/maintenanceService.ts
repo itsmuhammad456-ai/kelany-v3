@@ -591,12 +591,17 @@ export async function maintenanceSummary(
 /** Staff picker for assignment — names/departments only, no salaries. */
 export async function maintenanceStaff(
   db: Db,
-  propertyId: number
+  propertyId: number,
+  seeAll = true
 ): Promise<Array<Record<string, unknown>>> {
+  // QA28 roles: non-assigners get the maintenance department only,
+  // not the whole hotel staff list.
+  const scope = seeAll ? '' : `AND (department LIKE '%صيان%' OR UPPER(department) LIKE '%MAINT%'
+       OR job_title LIKE '%صيان%' OR UPPER(job_title) LIKE '%MAINT%')`;
   return await db
     .prepare(
       `SELECT id, full_name, department, job_title FROM employees
-       WHERE property_id = ? AND is_active = true
+       WHERE property_id = ? AND is_active = true ${scope}
        ORDER BY CASE WHEN department LIKE '%صيانة%' OR UPPER(department) LIKE '%MAINT%' THEN 0 ELSE 1 END,
                 full_name ASC LIMIT 200`
     )

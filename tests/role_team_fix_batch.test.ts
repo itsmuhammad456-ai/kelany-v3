@@ -141,10 +141,10 @@ test('buffet/laundry/tours guards + approvals', async () => {
     const main = q("SELECT id FROM cash_boxes WHERE code='CB-MAIN'");
     const wrong = await api('/api/fb/settlement', { method: 'POST', token: buffet, body: { fromBoxId: main.id, toBoxId: fb.id, amount: 10 } });
     assert.ok(wrong.status >= 400, JSON.stringify(wrong.json)); assert.match(String(wrong.json.message), AR);
+    // QA28 round 2: fb/treasury is manager/accounting/cash only —
+    // buffet operator no longer receives wallet/due figures at all.
     const treasury = await api('/api/fb/treasury', { token: buffet });
-    assert.equal(treasury.json.hotelTreasury, null);
-    assert.equal(treasury.json.hotelDue, null);
-    assert.ok(treasury.json.buffetWallet);
+    assert.equal(treasury.status, 403);
     // staff payroll settle -> approval, no money until manager approves
     const emp = q('SELECT id FROM employees ORDER BY id LIMIT 1');
     getDb().prepare(`INSERT INTO pos_orders (property_id, order_number, order_type, buyer_type, staff_employee_id, staff_pay_status, payment_status, total_amount, subtotal, tax_amount, discount_amount, created_by)

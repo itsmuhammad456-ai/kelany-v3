@@ -175,9 +175,14 @@ test('money tampering: shorten/discount/cancel after approved collection; self-a
     // fd discount after collection is the same door
     const fdDisc = await api(`/api/reservations/bookings/${bid}`, { method: 'PATCH', token: tok.fd_manager, body: { discountType: 'PERCENT', discountValue: 50, reason: 'QA28' } });
     assert.equal(fdDisc.status, 409, JSON.stringify(fdDisc.json));
-    // cancel/no-show doors for reception
-    assert.equal((await api(`/api/reservations/stays/${stay.id}/cancel`, { method: 'POST', token: tok.reception, body: { reason: 'QA28' } })).status, 403);
-    assert.equal((await api(`/api/reservations/stays/${stay.id}/no-show`, { method: 'POST', token: tok.reception, body: { reason: 'QA28' } })).status, 403);
+    // cancel/no-show doors for reception (QA28 round 2: reception now
+    // holds policy-bound reservations.cancel — a collected booking
+    // still cannot cancel directly, it becomes a manager approval)
+    const recCancel = await api(`/api/reservations/stays/${stay.id}/cancel`, { method: 'POST', token: tok.reception, body: { reason: 'QA28' } });
+    assert.equal(recCancel.status, 202, JSON.stringify(recCancel.json));
+    assert.equal(recCancel.json.approvalRequired, true);
+    assert.equal(q('SELECT status FROM stays WHERE id=?', stay.id).status, 'CONFIRMED');
+    assert.equal((await api(`/api/reservations/stays/${stay.id}/no-show`, { method: 'POST', token: tok.reception, body: { reason: 'QA28' } })).status, 409); // collected excess: manager only
     assert.equal((await api(`/api/reservations/bookings/${bid}/status`, { method: 'POST', token: tok.reception, body: { status: 'TENTATIVE' } })).status, 409);
 
     // QA28-FIX: fd cancels approved-paid booking fee 0 (was 200 direct)

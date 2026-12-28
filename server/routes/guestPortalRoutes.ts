@@ -221,7 +221,13 @@ guestPortalRouter.get(
   requireAuth,
   requirePermission('guest_portal.view'),
   async (req: AuthedRequest, res: Response) => {
-    res.json({ ok: true, settings: await getPortalGuideSettings(getDb(), req.user!.propertyId) });
+    const settings = await getPortalGuideSettings(getDb(), req.user!.propertyId);
+    // QA28 roles: guide text is staff-wide, the Wi-Fi password is not —
+    // housekeeping/maintenance/buffet handle requests, reception
+    // answers guest Wi-Fi questions.
+    const canWifi = ['SYSTEM_ADMIN', 'HOTEL_MANAGER', 'FRONT_DESK_MANAGER', 'RECEPTIONIST'].includes(req.user!.roleCode)
+      || (req.user!.permissions || []).includes('admin.settings');
+    res.json({ ok: true, settings: canWifi ? settings : { ...settings, wifiPassword: '' } });
   }
 );
 

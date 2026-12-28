@@ -501,6 +501,14 @@ financeRouter.get('/payments', requireAuth, requirePermission('payments.view'), 
   const db = getDb();
   const pid = req.user!.propertyId;
   const status = req.query.status ? String(req.query.status) : '';
+  // QA28 roles: payments.view alone listed every colleague's payments.
+  // Own-recorded only unless accounting / cash operation / approvals /
+  // owner reports (the roles whose job is the whole ledger).
+  const perms = req.user!.permissions || [];
+  const canAllPayments = ['HOTEL_MANAGER', 'SYSTEM_ADMIN'].includes(req.user!.roleCode)
+    || perms.some((p) => ['accounting.view', 'cash.operate', 'approvals.decide', 'owner_reports.view'].includes(p));
+  const ownSql = canAllPayments ? '' : ' AND p.recorded_by = ?';
+  const ownParams = canAllPayments ? [] : [req.user!.id];
   const rows = await db
     .prepare(
       `SELECT p.*, g.full_name_ar AS guest_name_ar, g.full_name AS guest_name_en,
@@ -514,10 +522,10 @@ financeRouter.get('/payments', requireAuth, requirePermission('payments.view'), 
        LEFT JOIN cash_containers cc ON cc.id = p.container_id
        JOIN users u1 ON u1.id = p.recorded_by
        LEFT JOIN users u2 ON u2.id = p.approved_by
-       WHERE p.property_id = ? AND (? = '' OR p.status = ?)
+       WHERE p.property_id = ? AND (? = '' OR p.status = ?)${ownSql}
        ORDER BY p.created_at DESC LIMIT 150`
     )
-    .all(pid, status, status);
+    .all(pid, status, status, ...ownParams);
   res.json({ payments: rows });
 });
 
@@ -3603,7 +3611,7 @@ financeRouter.get('/finance/cash/pending-summary', requireAuth, requirePermissio
   });
 });
 
-financeRouter.get('/cash/containers/:id/transactions', requireAuth, requirePermission('cash.view'), async (req: AuthedRequest, res) => {
+financeRouter.get('/cash/containers/:id/transactions', requireAuth, requirePermission('cash.operate', 'accounting.view', 'owner_reports.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const container = await getContainerOrThrow(db, pid, Number(req.params.id));
@@ -3875,6 +3883,36 @@ function cashBoxIdFromBody(b: Record<string, unknown>): number | null {
   const n = Number(v);
   return Number.isFinite(n) && n > 0 ? n : null;
 }
+// QA28 roles P0: owner-money movements (capital deposit, profit
+// withdrawal, equity withdrawal) by anyone but hotel manager / system
+// admin become a manager approval request (SoD) instead of executing
+// on cash.operate alone — a treasurer must not move owner money solo.
+async function ownerMovementApproval(
+  db: Db, req: AuthedRequest, kind: string, containerId: number, amount: number, currency: string,
+  reason: string, extra: Record<string, unknown>
+): Promise<{ statusCode: number; body: Record<string, unknown> } | null> {
+  if (['HOTEL_MANAGER', 'SYSTEM_ADMIN'].includes(req.user!.roleCode)) return null;
+  const approval = await createApprovalRequest(db, {
+    propertyId: req.user!.propertyId,
+    operationType: 'OWNER_CASH_MOVEMENT',
+    entityType: 'CASH_CONTAINER',
+    entityId: containerId,
+    amount,
+    currency,
+    reason,
+    payload: { kind, containerId, amount, currency, reason, ...extra },
+    requestedBy: req.user!.id
+  });
+  return {
+    statusCode: 202,
+    body: {
+      ok: false, approvalRequired: true,
+      approvalRequestId: approval.id, approvalRequestNumber: approval.requestNumber,
+      message: `حركة مالك (رأس مال/أرباح) تحتاج اعتماد مدير الفندق — أُرسل الطلب ${approval.requestNumber} ولم يتحرك أي مال بعد`
+    }
+  };
+}
+
 financeRouter.post('/cash/containers/:id/deposit', requireAuth, requirePermission('cash.operate'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
   await runIdempotent(req, res, async (db) => {
     const pid = req.user!.propertyId;
@@ -3883,6 +3921,9 @@ financeRouter.post('/cash/containers/:id/deposit', requireAuth, requirePermissio
     const boxId = cashBoxIdFromBody(req.body || {});
     const amt = parseStrictMoney(amount, { decimals: currencyDecimals(c.currency) });
     if (amt === null) throw new AccountingError('INVALID_AMOUNT', 'مبلغ الإيداع يجب أن يكون رقمًا أكبر من صفر وبأصغر وحدة في العملة بالضبط — راجع المبلغ والأصفار');
+    const pendingApproval = await ownerMovementApproval(db, req, 'CAPITAL_DEPOSIT', c.id, amt, c.currency,
+      `إيداع رأس مال في حاوية ${c.name_ar}${notes ? ` — ${notes}` : ''}`, { boxId });
+    if (pendingApproval) return pendingApproval;
     const mv = await containerMovementBase(db, pid, c.currency, amt);
     const capitalId = await getAccountIdByRole(db, pid, 'CAPITAL');
     const je = await postJournalEntry(db, {
@@ -3933,13 +3974,19 @@ financeRouter.post('/cash/containers/:id/withdraw', requireAuth, requirePermissi
     const amt = parseStrictMoney(amount, { decimals: currencyDecimals(c.currency) });
     if (amt === null) throw new AccountingError('INVALID_AMOUNT', 'مبلغ السحب يجب أن يكون رقمًا أكبر من صفر وبأصغر وحدة في العملة بالضبط — راجع المبلغ والأصفار');
     if (!counterAccountId) throw new AccountingError('VALIDATION_ERROR', 'اختر الحساب المقابل للسحب (مصروف / التزام / حقوق ملكية)');
-    const counter = await db.prepare('SELECT id, code, name_ar, is_postable, is_active FROM chart_of_accounts WHERE id = ? AND property_id = ?').get(Number(counterAccountId), pid) as
-      | { id: number; code: string; name_ar: string; is_postable: number; is_active: number }
+    const counter = await db.prepare('SELECT id, code, name_ar, account_type, is_postable, is_active FROM chart_of_accounts WHERE id = ? AND property_id = ?').get(Number(counterAccountId), pid) as
+      | { id: number; code: string; name_ar: string; account_type: string; is_postable: number; is_active: number }
       | undefined;
     if (!counter || !counter.is_postable || !counter.is_active) {
       throw new AccountingError('INVALID_ACCOUNT', 'الحساب المقابل غير موجود أو غير قابل للترحيل', 404);
     }
     if (counter.id === c.account_id) throw new AccountingError('INVALID_ACCOUNT', 'الحساب المقابل لا يمكن أن يكون حساب الحاوية نفسه');
+    if (counter.account_type === 'EQUITY') {
+      const pendingApproval = await ownerMovementApproval(db, req, 'EQUITY_WITHDRAWAL', c.id, amt, c.currency,
+        `سحب من حاوية ${c.name_ar} إلى حقوق ملكية ${counter.name_ar}${notes ? ` — ${notes}` : ''}`,
+        { boxId, counterAccountId: counter.id });
+      if (pendingApproval) return pendingApproval;
+    }
     const mv = await containerMovementBase(db, pid, c.currency, amt);
     const je = await postJournalEntry(db, {
       propertyId: pid,
@@ -4011,6 +4058,9 @@ financeRouter.post('/cash/containers/:id/profit-withdrawal', requireAuth, requir
         409
       );
     }
+    const pendingApproval = await ownerMovementApproval(db, req, 'PROFIT_WITHDRAWAL', c.id, amt, c.currency,
+      `سحب أرباح للمالك ${who} من حاوية ${c.name_ar}: ${why}`, { boxId, recipient: who });
+    if (pendingApproval) return pendingApproval;
     const mv = await containerMovementBase(db, pid, c.currency, amt);
     const drawingsId = await getAccountIdByRole(db, pid, 'OWNER_DRAWINGS');
     const je = await postJournalEntry(db, {

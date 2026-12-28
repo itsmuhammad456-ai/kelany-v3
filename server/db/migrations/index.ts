@@ -86,6 +86,7 @@ import { migration089 } from './089_guest_portal_service_catalog.ts';
 import { migration090 } from './090_guest_portal_calls.ts';
 import { migration091 } from './091_shift_gate.ts';
 import { migration092 } from './092_buffet_laundry_fx.ts';
+import { migration093 } from './093_roles_round_fixes.ts';
 
 export const ALL_MIGRATIONS = [
   migration001,
@@ -175,5 +176,6 @@ export const ALL_MIGRATIONS = [
   migration089,
   migration090,
   migration091,
-  migration092
+  migration092,
+  migration093
 ];

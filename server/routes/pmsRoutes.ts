@@ -708,7 +708,14 @@ pmsRouter.get('/rooms', requireAuth, requirePermission('rooms.view'), async (req
               (SELECT COUNT(*) FROM maintenance_requests mr
                WHERE mr.room_id = r.id AND mr.property_id = r.property_id
                  AND mr.stop_sale_room = true
-                 AND mr.status IN ('OPEN','IN_PROGRESS')) AS out_of_order_count
+                 AND mr.status IN ('OPEN','IN_PROGRESS')) AS out_of_order_count,
+              (SELECT COUNT(*) FROM stays s
+               WHERE s.room_id = r.id AND s.property_id = r.property_id
+                 AND s.status = 'CHECKED_IN') AS checked_in_count,
+              (SELECT COUNT(*) FROM stays s
+               WHERE s.room_id = r.id AND s.property_id = r.property_id
+                 AND s.status IN ('CONFIRMED','TENTATIVE')
+                 AND s.check_in_date <= ? AND s.check_out_date > ?) AS covering_stay_count
        FROM rooms r
        JOIN room_types rt ON rt.id = r.room_type_id
        JOIN buildings b ON b.id = r.building_id
@@ -716,7 +723,7 @@ pmsRouter.get('/rooms', requireAuth, requirePermission('rooms.view'), async (req
        WHERE r.property_id = ? AND r.is_active = true
        ORDER BY r.room_number ASC`
     )
-    .all(pid) as Array<Record<string, unknown>>;
+    .all(formatDateISO(), formatDateISO(), pid) as Array<Record<string, unknown>>;
   const perms = new Set(req.user!.permissions);
   const canRates = perms.has('rooms.manage') || perms.has('reservations.view');
   const canGuest = perms.has('reservations.view') || perms.has('guests.view');
@@ -725,6 +732,13 @@ pmsRouter.get('/rooms', requireAuth, requirePermission('rooms.view'), async (req
       const c = { ...r };
       if (!canRates) { delete c.base_rate; delete c.effective_rate; delete c.base_rate_override; }
       if (!canGuest) c.current_guest_info = null;
+      // QA28 roles: stored status said AVAILABLE while an overlapping
+      // stay covered today (creation rightly refused, display lied).
+      // Derive the display status from live stays; stored status is
+      // kept in stored_status for housekeeping flows.
+      c.stored_status = c.status;
+      if (Number(c.checked_in_count || 0) > 0) c.status = 'OCCUPIED';
+      else if (c.status === 'AVAILABLE' && Number(c.covering_stay_count || 0) > 0) c.status = 'RESERVED';
       return c;
     })
   });
@@ -1946,6 +1960,33 @@ pmsRouter.get('/guests/:id', requireAuth, requirePermission('guests.view'), asyn
       credit
     }
   });
+});
+
+// QA28 roles P0: the ONLY path to a full national ID in the guest
+// file — explicit ocr.view_pii permission + a reason + audit log.
+// List/detail/booking/search payloads are always masked.
+pmsRouter.post('/guests/:id/reveal-national-id', requireAuth, requirePermission('ocr.view_pii'), async (req: AuthedRequest, res) => {
+  const db = getDb();
+  const pid = req.user!.propertyId;
+  const gid = Number(req.params.id);
+  const reason = String((req.body || {}).reason || '').trim();
+  if (reason.length < 3) {
+    res.status(400).json({ error: 'REASON_REQUIRED', message: 'سبب إظهار الرقم القومي كاملًا مطلوب (3 أحرف على الأقل) ويُسجَّل في التدقيق' });
+    return;
+  }
+  const guest = await db.prepare('SELECT id, guest_code, id_number, spouse_id_number FROM guests WHERE id = ? AND property_id = ?').get(gid, pid) as
+    | { id: number; guest_code: string; id_number: string | null; spouse_id_number: string | null } | undefined;
+  if (!guest) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'النزيل غير موجود' });
+    return;
+  }
+  await writeArabicAuditLog(db, {
+    propertyId: pid, userId: req.user!.id, username: req.user!.username,
+    action: 'NATIONAL_ID_REVEALED', entityType: 'GUEST', entityId: guest.id, entityLabel: guest.guest_code,
+    messageAr: `تم إظهار الرقم القومي كاملًا للنزيل ${guest.guest_code} — السبب: ${reason}`,
+    reason
+  });
+  res.json({ ok: true, guestId: guest.id, id_number: guest.id_number || '', spouse_id_number: guest.spouse_id_number || '' });
 });
 
 pmsRouter.post('/guests', requireAuth, requirePermission('guests.manage'), async (req: AuthedRequest, res) => {
@@ -4329,9 +4370,7 @@ pmsRouter.get('/reservations/bookings/:id', requireAuth, requirePermission('rese
   const guestCredit = await getGuestCreditBalance(db, pid, (booking as { primary_guest_id: number }).primary_guest_id);
   // Batch A: booking payloads carry the primary guest's national ID —
   // same masking rule as the guest file (full only for guests.manage).
-  const bookingOut = canViewFullNationalId(req.user!.permissions)
-    ? booking
-    : { ...(booking as Record<string, unknown>), id_number: maskNationalId((booking as Record<string, unknown>).id_number), national_id_masked: true };
+  const bookingOut = { ...(booking as Record<string, unknown>), id_number: maskNationalId((booking as Record<string, unknown>).id_number), national_id_masked: true };
 
   res.json({ booking: bookingOut, stays: extra.stays, charges, payments, history, financials, guestCredit, channel: extra.channel, pendingRateRequests: extra.pendingRateRequests, dailySchedule: extra.dailySchedule });
 });
@@ -6425,9 +6464,12 @@ pmsRouter.get('/collections/today', requireAuth, requirePermission('frontdesk.op
 pmsRouter.get('/collections/monitor', requireAuth, requirePermission('frontdesk.operate', 'reservations.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
-  const result = await computeCollections(db, pid);
   const roleCode = req.user!.roleCode;
   const canSeeMonitor = roleCode === 'HOTEL_MANAGER' || roleCode === 'SYSTEM_ADMIN' || roleCode === 'FRONT_DESK_MANAGER';
+  // QA28 roles: canSeeMonitor:false still shipped every row + monitor
+  // total. A receptionist now gets only bookings HE created (rows and
+  // totals scoped together in computeCollections).
+  const result = await computeCollections(db, pid, undefined, canSeeMonitor ? undefined : { createdBy: req.user!.id });
   res.json({
     date: result.date,
     baseCurrency: result.baseCurrency,

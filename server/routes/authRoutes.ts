@@ -13,7 +13,7 @@ import { getBaseCurrency } from '../services/fxService.ts';
 import { getAvailableRooms, getReceivablesBase } from '../services/reservationService.ts';
 import { computeCollections, todayInPropertyTimezone } from '../services/collectionService.ts';
 import { computeCashTotals, enrichCashBoxes } from './financeRoutes.ts';
-import { canViewFullNationalId, maskNationalId } from '../services/guestMergeService.ts';
+import { maskNationalId } from '../services/guestMergeService.ts';
 import { loginRateLimiter } from '../utils/loginRateLimit.ts';
 import { escapeLike } from '../../src/lib/guestSearch.ts';
 
@@ -576,7 +576,7 @@ authRouter.get('/search', requireAuth, async (req: AuthedRequest, res) => {
       // Batch A: global search subtitle masks the national ID unless
       // guests.manage (manager/reception) — buffet/laundry/tours see
       // only the last 4 digits, same rule as the guest file itself.
-      const shownId = canViewFullNationalId(req.user!.permissions) ? g.id_number : maskNationalId(g.id_number);
+      const shownId = maskNationalId(g.id_number); // QA28: masked by default; reveal endpoint only
       results.push({ type: 'GUEST', id: g.id, title: g.full_name_ar || g.full_name, subtitle: `${g.phone} ${shownId}`, route: '/guests' });
     }
   }

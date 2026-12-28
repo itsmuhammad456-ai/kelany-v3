@@ -432,7 +432,7 @@ channelRouter.get('/channels/sync-runs', requireAuth, requirePermission('reserva
 
 // ─── Settlements & payouts ─────────────────────────────────────────────────
 
-channelRouter.get('/channels/settlements', requireAuth, requirePermission('reservations.view', 'accounting.view', 'profit_distribution.view'), async (req: AuthedRequest, res) => {
+channelRouter.get('/channels/settlements', requireAuth, requirePermission('accounting.view', 'cash.view', 'profit_distribution.view', 'owner_reports.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const where = ['s.property_id = ?'];
@@ -448,7 +448,7 @@ channelRouter.get('/channels/settlements', requireAuth, requirePermission('reser
   res.json({ settlements });
 });
 
-channelRouter.get('/channels/settlements/:id', requireAuth, requirePermission('reservations.view', 'accounting.view', 'profit_distribution.view'), async (req: AuthedRequest, res) => {
+channelRouter.get('/channels/settlements/:id', requireAuth, requirePermission('accounting.view', 'cash.view', 'profit_distribution.view', 'owner_reports.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const id = Number(req.params.id);
@@ -583,7 +583,7 @@ channelRouter.post('/channels/bookings/:id/collect', requireAuth, requirePermiss
   }
 });
 
-channelRouter.get('/channels/summary', requireAuth, requirePermission('reservations.view'), async (req: AuthedRequest, res) => {
+channelRouter.get('/channels/summary', requireAuth, requirePermission('accounting.view', 'cash.view', 'owner_reports.view', 'approvals.decide'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const openConflicts = (await db.prepare("SELECT COUNT(*) AS cnt FROM channel_conflicts WHERE property_id = ? AND status = 'OPEN'").get(pid) as { cnt: number }).cnt;

@@ -2249,6 +2249,15 @@ export async function createBooking(
       : discountType === 'FIXED'
         ? roundMoney(Math.min(Math.max(0, discountValue), totalPlanned))
         : 0;
+  // QA28 roles: a FIXED discount larger than the booking total was
+  // stored verbatim (only the amount math capped it) — reject clearly.
+  if (discountType === 'FIXED' && roundMoney(discountValue) > totalPlanned + 0.01) {
+    throw new ReservationError(
+      'DISCOUNT_EXCEEDS_TOTAL',
+      `الخصم الثابت (${roundMoney(discountValue)}) أكبر من إجمالي الحجز (${totalPlanned}) — الخصم لا يمكن أن يتجاوز الإجمالي، راجع قيمة الخصم`,
+      400
+    );
+  }
   const depositCap = roundMoney(Math.max(totalPlanned - discountAmount, 0));
   const depositExpected = roundMoney(params.depositExpected || 0);
   if (depositExpected > depositCap + 0.01) {
@@ -2801,6 +2810,20 @@ async function postStayAdjustmentJournal(
 ): Promise<number | null> {
   const diff = roundMoney(args.totalDiff);
   if (Math.abs(diff) <= 0.01) return null;
+  // QA28 roles: RATE_OVERRIDE after check-in on a discounted booking
+  // posted an UNBALANCED journal (off by twice the discount): the AR
+  // line follows the folio diff, the revenue split followed stored
+  // pricing components, and the two disagreed. The room-revenue line
+  // absorbs any component-vs-folio difference so debits always equal
+  // credits and GL Guest AR always equals the folio movement.
+  const components = args.components.map((c) => ({ ...c, amount: roundMoney(c.amount) }));
+  const compSum = roundMoney(components.reduce((s, c) => s + c.amount, 0));
+  const plug = roundMoney(diff - compSum);
+  if (plug !== 0) {
+    const rev = components.find((c) => c.role === 'REV_ROOM');
+    if (rev) rev.amount = roundMoney(rev.amount + plug);
+    else components.push({ role: 'REV_ROOM', amount: plug });
+  }
   const lines: JournalLineInput[] = [];
   const arAccount = await getAccountIdByRole(db, args.propertyId, 'GUEST_AR');
   const roomsCc = await getCostCenterIdByCode(db, args.propertyId, 'CC-ROOMS');
@@ -2810,14 +2833,17 @@ async function postStayAdjustmentJournal(
   } else {
     lines.push({ accountId: arAccount, debit: 0, credit: -diff, description: args.description, partyType: 'GUEST', partyId: guestId });
   }
-  for (const comp of args.components) {
+  for (const comp of components) {
     const amt = roundMoney(comp.amount);
     if (amt === 0) continue;
     const accountId = await getAccountIdByRole(db, args.propertyId, comp.role);
-    // Same sign as the total -> opposite side from the AR line;
-    // opposite sign -> same side as the AR line.
-    const sameSideAsAr = (amt > 0) !== (diff > 0);
-    if (sameSideAsAr) {
+    // QA28 roles root cause: the old side choice assumed the AR line
+    // was always the debit side, so a NEGATIVE diff (rate cut after
+    // check-in) put revenue on the credit side too — debit 0 vs
+    // credit 2x the cut, UNBALANCED_JOURNAL. Signed rule instead:
+    // a revenue component is a credit when positive, a debit when
+    // negative, whatever the total's sign.
+    if (amt < 0) {
       lines.push({ accountId, debit: Math.abs(amt), credit: 0, description: args.description, costCenterId: roomsCc });
     } else {
       lines.push({ accountId, debit: 0, credit: Math.abs(amt), description: args.description, costCenterId: roomsCc });
@@ -6999,6 +7025,30 @@ export async function updateBooking(
     params = { ...params, discountValue: dv };
   } else if (params.discountType === 'PERCENT' && Number(booking.discount_value || 0) > 100) {
     throw new ReservationError('INVALID_DISCOUNT', 'نسبة الخصم لا يمكن أن تتجاوز 100%', 400);
+  }
+  // QA28 roles: FIXED discount above the booking gross was stored
+  // verbatim on edit too — reject against live stays + posted charges.
+  {
+    const effType = params.discountType ?? booking.discount_type;
+    const effValue = params.discountValue !== undefined ? Number(params.discountValue) : Number(booking.discount_value || 0);
+    if (effType === 'FIXED' && effValue > 0) {
+      const grossRow = await db.prepare(
+        `SELECT COALESCE(SUM(total_room_amount + COALESCE(half_day_amount,0) + COALESCE(extra_bed_amount,0)), 0) AS g
+         FROM stays WHERE booking_id = ? AND property_id = ? AND status NOT IN ('CANCELLED','NO_SHOW')`
+      ).get(params.bookingId, pid) as { g: number };
+      const chargesRow = await db.prepare(
+        `SELECT COALESCE(SUM(total_amount), 0) AS t FROM folio_charges
+         WHERE booking_id = ? AND property_id = ? AND status = 'POSTED' AND charge_type NOT IN ('ROOM','ADJUSTMENT','DISCOUNT')`
+      ).get(params.bookingId, pid) as { t: number };
+      const gross = roundMoney(Number(grossRow?.g || 0) + Math.max(0, Number(chargesRow?.t || 0)));
+      if (roundMoney(effValue) > gross + 0.01) {
+        throw new ReservationError(
+          'DISCOUNT_EXCEEDS_TOTAL',
+          `الخصم الثابت (${roundMoney(effValue)}) أكبر من إجمالي الحجز (${gross}) — الخصم لا يمكن أن يتجاوز الإجمالي، راجع قيمة الخصم`,
+          400
+        );
+      }
+    }
   }
   // QA28 role-tampering: shortening / discounting / removing a stay
   // AFTER approved collection silently created an overpayment the

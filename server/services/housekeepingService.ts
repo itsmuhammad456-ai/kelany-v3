@@ -556,6 +556,18 @@ export async function applyTaskTransition(
   const now = opts.now || new Date().toISOString().slice(0, 19).replace('T', ' ');
   const settings = await getHkSettings(db, propertyId);
   const err = validateTransition(task, to, actor, { ...opts, inspectionRequired: settings.inspectionRequired });
+  // QA28 roles: a room with an open out-of-order fault is never READY
+  // for sale, however clean it is — maintenance closes the fault first.
+  if (!err && to === 'READY') {
+    const openFault = await db.prepare(
+      `SELECT id FROM maintenance_requests
+       WHERE property_id = ? AND room_id = ? AND stop_sale_room = true
+         AND status IN ('OPEN','IN_PROGRESS') LIMIT 1`
+    ).get(propertyId, task.room_id);
+    if (openFault) {
+      throw new ReservationError('ROOM_OUT_OF_ORDER', 'الغرفة خارج الخدمة بعطل صيانة مفتوح — لا يمكن اعتمادها جاهزة قبل إغلاق بلاغ الصيانة', 409);
+    }
+  }
   if (err) {
     const ar: Record<string,string> = {
       INSPECTION_REQUIRED_BEFORE_READY:'يلزم فحص المهمة قبل اعتمادها جاهزة',

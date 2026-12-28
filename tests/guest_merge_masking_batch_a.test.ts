@@ -252,7 +252,7 @@ test('route: merge transfers credit + all linked records, blacklist survives, pr
   }
 });
 
-test('route: national ID masked for reception, blocked buffet/laundry/tours, full manager/FDM — list, detail, search, booking', async () => {
+test('route: national ID masked by default for everyone incl manager/FDM; reveal perm+reason — list, detail, search, booking', async () => {
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
@@ -289,13 +289,18 @@ test('route: national ID masked for reception, blocked buffet/laundry/tours, ful
     assert.equal(recBk.json.booking.id_number, '••••••••••9999', 'reception booking masked');
     assert.ok(!JSON.stringify(recBk.json).includes('28805150109999'));
 
+    // QA28 round 2: masked BY DEFAULT even for manager/FDM — the full
+    // number only via reveal (ocr.view_pii + reason + audit).
     for (const username of ['fd_manager', 'manager']) {
       const token = await loginAs(api, username);
       const detail = await api(`/api/guests/${guestId}`, { token });
-      assert.equal(detail.json.guest.id_number, '28805150109999', `${username} sees the full ID`);
-      assert.equal(detail.json.guest.national_id_masked, false);
+      assert.equal(detail.json.guest.id_number, '••••••••••9999', `${username} detail masked by default`);
+      assert.equal(detail.json.guest.national_id_masked, true);
       const bk2 = await api(`/api/reservations/bookings/${bookingId}`, { token });
-      assert.equal(bk2.json.booking.id_number, '28805150109999', `${username} booking payload full`);
+      assert.equal(bk2.json.booking.id_number, '••••••••••9999', `${username} booking payload masked`);
+      const rev = await api(`/api/guests/${guestId}/reveal-national-id`, { method: 'POST', token, body: { reason: 'مراجعة اختبار' } });
+      assert.equal(rev.status, 200, `${username} reveal`);
+      assert.equal(rev.json.id_number, '28805150109999');
     }
   } finally {
     await close();

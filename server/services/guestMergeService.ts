@@ -50,9 +50,12 @@ export function maskGuestRow<T extends Record<string, unknown>>(
   row: T,
   permissions: string[] | undefined | null
 ): T & { national_id_masked: boolean } {
-  if (canViewFullNationalId(permissions)) {
-    return { ...row, national_id_masked: false };
-  }
+  // QA28 roles P0: masked BY DEFAULT for everyone (owner/reception
+  // received the full 14 digits live). The full number is available
+  // only through POST /guests/:id/reveal-national-id — ocr.view_pii +
+  // a recorded reason + audit log. `permissions` kept for call-site
+  // compatibility; it no longer unmasks list/detail payloads.
+  void permissions;
   const out: Record<string, unknown> = { ...row, national_id_masked: true };
   if ('id_number' in out) out.id_number = maskNationalId(out.id_number);
   if ('spouse_id_number' in out) out.spouse_id_number = maskNationalId(out.spouse_id_number);

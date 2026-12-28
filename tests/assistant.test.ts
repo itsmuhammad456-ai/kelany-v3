@@ -276,7 +276,7 @@ test('4. Pending: manager sees hotel totals, receptionist sees only their own', 
   }
 });
 
-test('5. Cash: manager AND receptionist get cash (cash.view), totals match /api/cash/boxes', async () => {
+test('5. Cash: manager gets cash (cash.view), receptionist refused (no cash.view since 069), totals match /api/cash/boxes', async () => {
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
@@ -286,12 +286,13 @@ test('5. Cash: manager AND receptionist get cash (cash.view), totals match /api/
     const grand = Number((boxes.json.totals as { grand_total: number }).grand_total);
     assert.equal(grand, 503000, 'Fresh-seed cash grand total must be 503,000');
 
-    for (const [name, token] of [['manager', mgr], ['reception', rec]] as const) {
-      const a = await ask(api, token, 'كم في الخزنة؟');
-      assert.equal(a.intent, 'cash_boxes', `${name}: intent`);
-      assert.equal(a.refused, false, `${name}: cash must NOT be refused (cash.view)`);
-      assert.ok(a.answer.includes(money(503000)), `${name}: answer must show grand total 503,000: ${a.answer}`);
-    }
+    const aMgr = await ask(api, mgr, 'كم في الخزنة؟');
+    assert.equal(aMgr.intent, 'cash_boxes', 'manager: intent');
+    assert.equal(aMgr.refused, false, 'manager: cash must NOT be refused (cash.view)');
+    assert.ok(aMgr.answer.includes(money(503000)), `manager: answer must show grand total 503,000: ${aMgr.answer}`);
+    const aRec = await ask(api, rec, 'كم في الخزنة؟');
+    assert.equal(aRec.intent, 'cash_boxes', 'reception: intent');
+    assert.equal(aRec.refused, true, 'reception: no cash.view — refused (QA28 roles)');
 
     // Snapshot yesterday: grand total must match the snapshot endpoint.
     const yesterday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);

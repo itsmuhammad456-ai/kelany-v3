@@ -6771,6 +6771,13 @@ async function answerQuestionInner(
           return { intent, answer: `المحصَّل النهاردة ${fmtMoney(board.collectedToday, board.baseCurrency)}، مقسّم حسب الطريقة: ${parts}.`, sources: src, refused: false };
         }
         if (intent === 'revenue_today') {
+          // QA28 roles: revenue/expenses of the whole hotel need the
+          // dashboard or accounting — frontdesk.operate alone (the
+          // board gate above) must not answer it when dashboard is
+          // withheld from reception.
+          if (!hasPerm(user, 'dashboard.view', 'accounting.view', 'owner_reports.view')) {
+            return refusalAnswer(intent, PERMISSION_REFUSAL);
+          }
           return {
             intent,
             answer: `إيراد اليوم ${fmtMoney(board.revenueToday, board.baseCurrency)}، ومصروف اليوم ${fmtMoney(board.expensesToday, board.baseCurrency)} (قيود معتمدة POSTED فقط).`,
@@ -6979,24 +6986,30 @@ async function answerQuestionInner(
         if (!hasPerm(user, 'expenses.view')) {
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
+        // QA28 roles: same own-only scoping as GET /expenses/summary —
+        // expenses.view alone answers only the caller's own expenses.
+        const canAllExp = hasPerm(user, 'expenses.manage', 'accounting.view', 'approvals.decide')
+          || ['HOTEL_MANAGER', 'SYSTEM_ADMIN'].includes(user.roleCode);
+        const ownExpSql = canAllExp ? '' : ' AND recorded_by = ?';
+        const ownExpParams = canAllExp ? [] : [user.id];
         const month = today.slice(0, 7);
         const monthStart = `${month}-01`;
         const monthEndExcl = nextMonthStart(month);
         const bySection = await db
           .prepare(
             `SELECT section, COALESCE(SUM(amount), 0) AS total, COUNT(*) AS count
-             FROM expenses WHERE property_id = ? AND status = 'APPROVED' AND expense_date >= ? AND expense_date < ?
+             FROM expenses WHERE property_id = ? AND status = 'APPROVED' AND expense_date >= ? AND expense_date < ?${ownExpSql}
              GROUP BY section ORDER BY section ASC`
           )
-          .all(pid, monthStart, monthEndExcl) as Array<{ section: string; total: number; count: number }>;
+          .all(pid, monthStart, monthEndExcl, ...ownExpParams) as Array<{ section: string; total: number; count: number }>;
         const byCategory = await db
           .prepare(
             `SELECT e.category_id AS categoryId, ec.name_ar AS name_ar, COALESCE(SUM(e.amount), 0) AS total, COUNT(*) AS count
              FROM expenses e JOIN expense_categories ec ON ec.id = e.category_id
-             WHERE e.property_id = ? AND e.status = 'APPROVED' AND e.expense_date >= ? AND e.expense_date < ?
+             WHERE e.property_id = ? AND e.status = 'APPROVED' AND e.expense_date >= ? AND e.expense_date < ?${ownExpSql.replace('recorded_by', 'e.recorded_by')}
              GROUP BY e.category_id, ec.name_ar ORDER BY total DESC LIMIT 5`
           )
-          .all(pid, monthStart, monthEndExcl) as Array<{ categoryId: number; name_ar: string; total: number; count: number }>;
+          .all(pid, monthStart, monthEndExcl, ...ownExpParams) as Array<{ categoryId: number; name_ar: string; total: number; count: number }>;
         const monthTotal = roundMoney(bySection.reduce((s, r) => s + Number(r.total || 0), 0));
         const base = await getBaseCurrency(db, pid);
         const sectionNames: Record<string, string> = { BUFFET: 'بوفيه', OPERATIONS: 'تشغيل', FIXED: 'ثابت' };

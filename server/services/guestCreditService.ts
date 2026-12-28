@@ -141,15 +141,20 @@ export async function assertGuestCreditVisible(db: Db, propertyId: number, user:
     | undefined;
   if (!guest) throw new GuestCreditError('GUEST_NOT_FOUND', 'الضيف غير موجود', 404);
   if (MANAGER_ROLES.has(user.roleCode)) return;
+  // QA28 roles: any historical booking used to unlock any guest's
+  // credit. Relation must be current/recent: in-house, arriving, or
+  // checked out within 30 days (refund window).
+  if (user.permissions?.some((p) => ['accounting.view'].includes(p))) return;
   const rel = await db
     .prepare(
-      `SELECT 1 AS ok FROM bookings
-        WHERE property_id = ? AND primary_guest_id = ? AND status NOT IN ('CANCELLED', 'NO_SHOW')
-       UNION ALL
-       SELECT 1 FROM stay_guests sg JOIN stays s ON s.id = sg.stay_id
-        WHERE sg.guest_id = ? AND s.property_id = ? AND s.status != 'CANCELLED' LIMIT 1`
+      `SELECT 1 AS ok FROM stays s
+        WHERE s.property_id = ? AND s.status IN ('CHECKED_IN', 'CONFIRMED', 'TENTATIVE')
+          AND s.check_out_date >= ?
+          AND (EXISTS (SELECT 1 FROM bookings b WHERE b.id = s.booking_id AND b.primary_guest_id = ?)
+               OR EXISTS (SELECT 1 FROM stay_guests sg WHERE sg.stay_id = s.id AND sg.guest_id = ?))
+        LIMIT 1`
     )
-    .get(propertyId, guestId, guestId, propertyId) as { ok: number } | undefined;
+    .get(propertyId, new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10), guestId, guestId) as { ok: number } | undefined;
   if (!rel) {
     throw new GuestCreditError(
       'GUEST_CREDIT_FORBIDDEN',

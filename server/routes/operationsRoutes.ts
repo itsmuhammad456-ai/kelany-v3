@@ -84,6 +84,17 @@ async function assertDeptContainer(db: Db, pid: number, container: { id?: unknow
   }
 }
 const isManagerRole = (u: { roleCode?: string }) => u.roleCode === 'HOTEL_MANAGER' || u.roleCode === 'SYSTEM_ADMIN';
+// QA28 roles round: cost fields (total_cost/unit_cost/cost_price) are
+// manager/accounting data — an operator selling the item never needs
+// what it cost the hotel. Strip them server-side for everyone else.
+const COST_FIELDS = ['total_cost', 'unit_cost', 'cost_price', 'totalCost', 'unitCost'];
+function stripCosts<T extends Record<string, unknown>>(row: T): T {
+  const c = { ...row } as Record<string, unknown>;
+  for (const k of COST_FIELDS) delete c[k];
+  return c as T;
+}
+const canSeeCosts = (req: AuthedRequest, managePerm: string) =>
+  isManagerRole(req.user!) || (req.user!.permissions || []).some((p) => [managePerm, 'accounting.view', 'owner_reports.view'].includes(p));
 
 /**
  * Buffet/laundry collection container backstop (migration 092):
@@ -130,8 +141,8 @@ async function fbCurrencyFlow(db: Db, pid: number, from: string, toExclusive: st
               COALESCE(SUM(COALESCE(pay_original_amount, amount)), 0) AS orig,
               COALESCE(SUM(amount), 0) AS base_amt, COUNT(*) AS n
        FROM ${table} WHERE property_id = ? AND created_at >= ? AND created_at < ?
-       GROUP BY COALESCE(pay_currency, ?)`
-    ).all(base, pid, from, toExclusive, base) as Array<{ cur: string; orig: number; base_amt: number; n: number }>;
+       GROUP BY 1`
+    ).all(base, pid, from, toExclusive) as Array<{ cur: string; orig: number; base_amt: number; n: number }>;
     for (const r of rows) add(r.cur, Number(r.orig || 0), Number(r.base_amt || 0), Number(r.n || 0));
   }
   const directRows = await db.prepare(
@@ -140,8 +151,8 @@ async function fbCurrencyFlow(db: Db, pid: number, from: string, toExclusive: st
             COALESCE(SUM(total_amount), 0) AS base_amt, COUNT(*) AS n
      FROM pos_orders
      WHERE property_id = ? AND payment_status = 'PAID_DIRECT' AND created_at >= ? AND created_at < ?
-     GROUP BY COALESCE(pay_currency, ?)`
-  ).all(base, pid, from, toExclusive, base) as Array<{ cur: string; orig: number; base_amt: number; n: number }>;
+     GROUP BY 1`
+  ).all(base, pid, from, toExclusive) as Array<{ cur: string; orig: number; base_amt: number; n: number }>;
   for (const r of directRows) add(r.cur, Number(r.orig || 0), Number(r.base_amt || 0), Number(r.n || 0));
   const currencies = [...byCur.values()].sort((a, b) => a.currency.localeCompare(b.currency));
   return {
@@ -669,8 +680,8 @@ opsRouter.get('/fb/orders', requireAuth, requirePermission('fb.view'), async (re
        LEFT JOIN guests g ON g.id = po.guest_id
        WHERE po.property_id = ? ORDER BY po.id DESC LIMIT 100`
     )
-    .all(req.user!.propertyId);
-  res.json({ orders });
+    .all(req.user!.propertyId) as Array<Record<string, unknown>>;
+  res.json({ orders: canSeeCosts(req, 'fb.manage') ? orders : orders.map(stripCosts) });
 });
 
 // ===== POS ROOM CARDS =====
@@ -2834,7 +2845,11 @@ opsRouter.get('/fb/staff', requireAuth, requirePermission('fb.view'), async (req
       payments: paymentsByEmp.get(e.id) ?? []
     };
   });
-  res.json({ accounts });
+  // QA28 roles: an operator (reception/buffet) needs the picker and the
+  // balance to charge/collect — not every colleague's order/payment
+  // history. Full history is fb.manage / accounting / HR only.
+  const canStaffHistory = isManagerRole(req.user!) || (req.user!.permissions || []).some((p) => ['fb.manage', 'accounting.view', 'hr.view'].includes(p));
+  res.json({ accounts: canStaffHistory ? accounts : accounts.map((a) => ({ ...a, orders: [], payments: [] })) });
 });
 
 // Collect a payment from a staff member against their buffet balance.
@@ -3180,7 +3195,7 @@ opsRouter.post('/fb/staff/settle', requireAuth, requirePermission('fb.operate'),
 // A settlement moves money from the Buffet Wallet to the Hotel Treasury
 // (balanced journal, both boxes updated, recorded in fb_settlements and
 // in the operations log). It creates no money and destroys none.
-opsRouter.get('/fb/treasury', requireAuth, requirePermission('fb.view'), async (req: AuthedRequest, res) => {
+opsRouter.get('/fb/treasury', requireAuth, requirePermission('fb.manage', 'accounting.view', 'cash.view', 'owner_reports.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const box = async (code: string) =>
@@ -3235,7 +3250,7 @@ opsRouter.get('/fb/treasury', requireAuth, requirePermission('fb.view'), async (
   );
   const fxUnconvertedCurrencies = [...new Set([...openRoomBuffet.fxUnconvertedCurrencies, ...hotelDueFxUnconverted])].sort();
 
-  const canTreasury = req.user!.permissions.some((x:string)=>['cash.view','accounting.view','reports.view','fb.manage'].includes(x)) || isManagerRole(req.user!);
+  const canTreasury = req.user!.permissions.some((x:string)=>['cash.view','accounting.view','fb.manage','owner_reports.view'].includes(x)) || isManagerRole(req.user!);
   const settlements = canTreasury ? await db
     .prepare(
       `SELECT fs.*, cb1.name_ar AS from_name_ar, cb2.name_ar AS to_name_ar
@@ -3386,7 +3401,7 @@ opsRouter.get('/fb/log', requireAuth, requirePermission('fb.view'), async (req: 
 // Today's sales + profit, buffet due split into guests / staff /
 // credit customers, low-stock alerts, a ready purchase list built from
 // low-stock items, best/least sellers, profit per item and today's waste.
-opsRouter.get('/fb/manager', requireAuth, requirePermission('fb.view'), async (req: AuthedRequest, res) => {
+opsRouter.get('/fb/manager', requireAuth, requirePermission('fb.manage', 'accounting.view', 'owner_reports.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   // P1-6 (Track 2): date range, not today-only. ?date= for one day,
@@ -3773,7 +3788,7 @@ opsRouter.get('/fb/reports/checked-out-due', requireAuth, requirePermission('fb.
 // abuse. This groups it: voids by employee (count + amount + reasons),
 // discounts by employee (count + amount, flagging >10%), shift
 // differences by cashier. ?from=&to=, default today.
-opsRouter.get('/fb/exceptions', requireAuth, requirePermission('fb.view'), async (req: AuthedRequest, res) => {
+opsRouter.get('/fb/exceptions', requireAuth, requirePermission('fb.manage', 'accounting.view', 'owner_reports.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const today = formatDateISO();
@@ -4223,8 +4238,8 @@ opsRouter.get('/laundry/services', requireAuth, requirePermission('laundry.view'
               (SELECT COUNT(*) FROM laundry_order_items WHERE laundry_service_id = s.id) AS orders_count
        FROM laundry_services s WHERE s.property_id = ? ORDER BY s.id`
     )
-    .all(req.user!.propertyId);
-  res.json({ services });
+    .all(req.user!.propertyId) as Array<Record<string, unknown>>;
+  res.json({ services: canSeeCosts(req, 'laundry.manage') ? services : services.map(stripCosts) });
 });
 
 // Laundry price list (GAP item 3 — V1 prices tab): create / edit /
@@ -4417,9 +4432,11 @@ opsRouter.get('/laundry/orders', requireAuth, requirePermission('laundry.view'),
        WHERE lo.property_id = ? ORDER BY lo.id DESC LIMIT 100`
     )
     .all(req.user!.propertyId) as Array<{ id: number }>;
+  const seeCosts = canSeeCosts(req, 'laundry.manage');
   const enriched = await Promise.all(orders.map(async (o) => ({
-    ...o,
-    items: await db.prepare('SELECT * FROM laundry_order_items WHERE laundry_order_id = ?').all(o.id)
+    ...(seeCosts ? o : stripCosts(o as unknown as Record<string, unknown>)),
+    items: ((await db.prepare('SELECT * FROM laundry_order_items WHERE laundry_order_id = ?').all(o.id)) as Array<Record<string, unknown>>)
+      .map((it) => (seeCosts ? it : stripCosts(it)))
   })));
   // Today's direct collections split by currency (migration 092):
   // foreign originals stay in their currency, base total alongside —
@@ -4433,9 +4450,9 @@ opsRouter.get('/laundry/orders', requireAuth, requirePermission('laundry.view'),
      FROM laundry_orders
      WHERE property_id = ? AND billing_mode = 'DIRECT_PAYMENT' AND status != 'CANCELLED'
        AND received_date = ?
-     GROUP BY COALESCE(pay_currency, ?)
+     GROUP BY 1
      ORDER BY currency`
-  ).all(base, req.user!.propertyId, formatDateISO(), base);
+  ).all(base, req.user!.propertyId, formatDateISO());
   res.json({ orders: enriched, baseCurrency: base, currencyCollections });
 });
 
@@ -5468,7 +5485,11 @@ opsRouter.get('/maintenance/summary', requireAuth, requirePermission('maintenanc
 });
 
 opsRouter.get('/maintenance/staff', requireAuth, requirePermission('maintenance.view', 'maintenance.report', 'maintenance.operate'), async (req: AuthedRequest, res) => {
-  res.json({ staff: await maintenanceStaff(getDb(), req.user!.propertyId) });
+  // QA28 roles: the picker is for assigning a fault — only assigners /
+  // managers get the whole staff list; everyone else sees maintenance
+  // department only (names/departments, never salaries).
+  const seeAll = isManagerRole(req.user!) || (req.user!.permissions || []).some((p) => ['maintenance.assign', 'rooms.manage', 'hr.view'].includes(p));
+  res.json({ staff: await maintenanceStaff(getDb(), req.user!.propertyId, seeAll) });
 });
 
 opsRouter.get('/maintenance/rooms/:roomId/history', requireAuth, requirePermission('maintenance.view'), async (req: AuthedRequest, res) => {
@@ -5527,6 +5548,17 @@ opsRouter.post('/maintenance/tickets', requireAuth, requirePermission('maintenan
   // Conflict warning BEFORE uploading the photo / writing anything:
   // out-of-order on a room with current/future stays needs explicit
   // confirmation; the UI shows the bookings and re-sends confirmed.
+  // QA28 roles: anyone who can report a fault may stop the sale of a
+  // broken room (flood/AC — reception/HK discover it first), but
+  // CONFIRMING out-of-order over a live/future booking is
+  // manager/front-desk-manager only (rooms.manage).
+  if (b.stopSaleRoom && b.roomId && b.confirmOutOfOrder && !isManagerRole(req.user!) && !(req.user!.permissions || []).includes('rooms.manage')) {
+    const conflicts = await outOfOrderConflicts(db, pid, Number(b.roomId));
+    if (conflicts.length > 0) {
+      res.status(403).json({ error: 'OOO_CONFIRM_FORBIDDEN', message: 'الغرفة عليها حجز حالي/قادم — تأكيد إخراجها من الخدمة للمدير أو مدير الاستقبال فقط', conflicts });
+      return;
+    }
+  }
   if (b.stopSaleRoom && b.roomId && !b.confirmOutOfOrder) {
     const conflicts = await outOfOrderConflicts(db, pid, Number(b.roomId));
     if (conflicts.length > 0) {
@@ -5758,6 +5790,11 @@ opsRouter.post('/housekeeping/tasks', requireAuth, requirePermission('housekeepi
   const db = getDb();
   const pid = req.user!.propertyId;
   const { roomId, taskType, assignedTo, workDate, dueAt, notes, stayId } = req.body || {};
+  // QA28 roles: housekeeping.operate may create/claim own work, but
+  // assigning a colleague is housekeeping.assign (supervisor) only.
+  if (assignedTo && Number(assignedTo) !== req.user!.id && !(req.user!.permissions || []).includes('housekeeping.assign')) {
+    return res.status(403).json({ error: 'ASSIGN_PERMISSION_REQUIRED', message: 'إسناد مهمة نظافة لزميل للمشرف فقط' });
+  }
   const type = HK_TASK_TYPES.includes(taskType) ? taskType : 'CHECKOUT_CLEAN';
   const date = String(workDate || formatDateISO());
   const out = await withTransaction(async () => {
@@ -5908,6 +5945,15 @@ opsRouter.patch('/housekeeping/tasks/:id', requireAuth, requirePermission('house
   const out = await withTransaction(async () => {
     let task = await hkTaskRow(db, pid, taskId);
     if (!task) throw new ReservationError('VALIDATION_ERROR', 'مهمة النظافة غير موجودة — حدّث الصفحة', 400);
+    // QA28 roles: a worker edits only own (or unassigned) tasks —
+    // checklist/notes/status of a colleague's task is supervisor work.
+    {
+      const perms = req.user!.permissions || [];
+      const supervisor = perms.includes('housekeeping.assign') || perms.includes('housekeeping.inspect') || isManagerRole(req.user!);
+      if (!supervisor && task.assigned_to && Number(task.assigned_to) !== req.user!.id) {
+        throw new ReservationError('NOT_YOUR_TASK', 'المهمة دي مسندة لزميل — لا يمكنك تعديلها، المشرف فقط', 403);
+      }
+    }
 
     // Reassignment (manager/supervisor only) — logs history.
     if (assignedTo !== undefined && assignedTo !== null) {
@@ -6419,7 +6465,12 @@ opsRouter.get('/reports/summary', requireAuth, requirePermission('reports.view')
     hotelKpis: canMoney ? data.hotelKpis
       : { ...data.hotelKpis, adr: null, revPar: null, totalRoomRevenue: null },
     revenueByRoom: canMoney ? data.revenueByRoom : [],
-    roomPerformance: data.roomPerformance,
+    // QA28 roles: roomPerformance carried revenue/ADR/RevPAR and
+    // approvalStats/rejections carried amounts to reports.view-only
+    // roles (storekeeper/restaurant/HR/treasurer) even though the
+    // totals were nulled — same money rule, server-side.
+    roomPerformance: canMoney ? data.roomPerformance
+      : data.roomPerformance.map((r) => ({ ...r, revenue: null, adr: null, revPar: null })),
     occupancyDaily: data.occupancyDaily,
     roomStatus: data.roomStatus,
     // Payroll totals only for HR / money roles — reports.view alone
@@ -6427,8 +6478,10 @@ opsRouter.get('/reports/summary', requireAuth, requirePermission('reports.view')
     staff: (canMoney || perms.includes('hr.view')) ? data.staff
       : { attendance: data.staff.attendance, payrollRuns: [], openAdvances: { count: 0, remainingTotal: 0 } },
     bookingsBySource: data.bookingsBySource,
-    approvalStats: data.approvalStats,
-    rejections: data.rejections
+    approvalStats: canMoney ? data.approvalStats
+      : data.approvalStats.map((r) => ({ ...r, total_amount: null })),
+    rejections: canMoney ? data.rejections
+      : data.rejections.map((r) => ({ ...r, amount: null }))
   };
   if (canMoney) {
     Object.assign(body, {

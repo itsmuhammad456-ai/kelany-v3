@@ -51,7 +51,7 @@ async function guestOr404(db: Db, propertyId: number, guestId: number) {
   return g;
 }
 
-guestCreditRouter.get('/guests/:id/credit', requireAuth, requirePermission('payments.view'), async (req: AuthedRequest, res) => {
+guestCreditRouter.get('/guests/:id/credit', requireAuth, requirePermission('payments.record', 'accounting.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const guestId = Number(req.params.id);
