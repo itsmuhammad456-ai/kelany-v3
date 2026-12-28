@@ -217,6 +217,11 @@ export async function issuePortalLink(
   // stay-status check kills it the moment the guest actually leaves.
   const expiresAt = new Date(`${stay.check_out_date}T23:59:59.000Z`);
   expiresAt.setUTCDate(expiresAt.getUTCDate() + 1);
+  // An overdue guest still in-house (planned checkout already past)
+  // must get a working link — floor the expiry a week out; the
+  // stay-status check still kills it at actual checkout.
+  const floor = new Date(Date.now() + 7 * 24 * 3600 * 1000);
+  if (expiresAt < floor) expiresAt.setTime(floor.getTime());
   const existing = (await db
     .prepare('SELECT id FROM guest_portal_tokens WHERE stay_id = ?')
     .get(stayId)) as { id: number } | undefined;
