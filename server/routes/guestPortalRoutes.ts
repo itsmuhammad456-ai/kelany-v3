@@ -6,6 +6,11 @@ import { resolveOrigin } from './reviewRoutes.ts';
 import {
   cancelPortalRequest,
   createPortalRequest,
+  createPortalService,
+  deletePortalService,
+  listPortalCatalog,
+  reorderPortalServices,
+  updatePortalService,
   getPortalGuideSettings,
   getPublicPortal,
   issuePortalLink,
@@ -77,7 +82,10 @@ guestPortalRouter.post('/public/guest-portal/requests', async (req: Request, res
   const result = await withTransaction(async () => {
     return createPortalRequest(getDb(), token, {
       type: b.type,
+      serviceId: b.serviceId,
       details: b.details,
+      location: b.location,
+      quantity: b.quantity,
       scheduledAt: b.scheduledAt,
       items: b.items
     });
@@ -202,5 +210,60 @@ guestPortalRouter.put(
       });
     });
     res.json({ ok: true, settings });
+  }
+);
+
+// ---------- service catalog (manager only) ----------
+
+guestPortalRouter.get(
+  '/guest-portal/services',
+  requireAuth,
+  requirePermission('guest_portal.catalog'),
+  async (req: AuthedRequest, res: Response) => {
+    res.json({ ok: true, services: await listPortalCatalog(getDb(), req.user!.propertyId) });
+  }
+);
+
+guestPortalRouter.post(
+  '/guest-portal/services',
+  requireAuth,
+  requirePermission('guest_portal.catalog'),
+  async (req: AuthedRequest, res: Response) => {
+    const result = await withTransaction(async () =>
+      createPortalService(getDb(), req.user!, (req.body || {}) as Record<string, unknown>));
+    res.status(201).json({ ok: true, ...result });
+  }
+);
+
+guestPortalRouter.put(
+  '/guest-portal/services/order',
+  requireAuth,
+  requirePermission('guest_portal.catalog'),
+  async (req: AuthedRequest, res: Response) => {
+    const result = await withTransaction(async () =>
+      reorderPortalServices(getDb(), req.user!, (req.body || {}).ids));
+    res.json({ ok: true, ...result });
+  }
+);
+
+guestPortalRouter.put(
+  '/guest-portal/services/:id',
+  requireAuth,
+  requirePermission('guest_portal.catalog'),
+  async (req: AuthedRequest, res: Response) => {
+    const result = await withTransaction(async () =>
+      updatePortalService(getDb(), req.user!, Number(req.params.id), (req.body || {}) as Record<string, unknown>));
+    res.json({ ok: true, ...result });
+  }
+);
+
+guestPortalRouter.delete(
+  '/guest-portal/services/:id',
+  requireAuth,
+  requirePermission('guest_portal.catalog'),
+  async (req: AuthedRequest, res: Response) => {
+    const result = await withTransaction(async () =>
+      deletePortalService(getDb(), req.user!, Number(req.params.id)));
+    res.json({ ok: true, ...result });
   }
 );

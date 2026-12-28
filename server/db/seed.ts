@@ -142,7 +142,8 @@ export const PERMISSIONS_SEED = [
   { code: 'reviews.invite', module: 'reviews', name_ar: 'إرسال روابط تقييم النزلاء', name_en: 'Send Guest Review Links' },
   { code: 'guest_portal.view', module: 'guest_portal', name_ar: 'عرض طلبات بوابة النزيل', name_en: 'View Guest Portal Requests' },
   { code: 'guest_portal.issue', module: 'guest_portal', name_ar: 'إصدار رابط بوابة النزيل QR', name_en: 'Issue Guest Portal QR Link' },
-  { code: 'guest_portal.manage', module: 'guest_portal', name_ar: 'متابعة طلبات بوابة النزيل وتغيير حالتها', name_en: 'Handle Guest Portal Requests' }
+  { code: 'guest_portal.manage', module: 'guest_portal', name_ar: 'متابعة طلبات بوابة النزيل وتغيير حالتها', name_en: 'Handle Guest Portal Requests' },
+  { code: 'guest_portal.catalog', module: 'guest_portal', name_ar: 'إدارة كتالوج خدمات بوابة النزيل', name_en: 'Manage Guest Portal Service Catalog' }
 ] as const;
 
 const ROLE_PERMISSION_MAP: Record<string, string[]> = {

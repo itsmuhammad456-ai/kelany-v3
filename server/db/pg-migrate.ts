@@ -285,6 +285,13 @@ const FILES: PgMigrationFile[] = [
     name: 'schema-ak.sql',
     ids: ['088'],
   },
+  {
+    // Migration 089: editable guest-portal service catalog
+    // (guest_portal_services, schema-al.sql).
+    file: 'schema-al.sql',
+    name: 'schema-al.sql',
+    ids: ['089'],
+  },
 ];
 
 export async function runPgMigrations(): Promise<string[]> {

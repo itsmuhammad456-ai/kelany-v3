@@ -258,13 +258,14 @@ test('guest portal: anti-flood open cap and invalid token', async () => {
     const bad = await api('/api/public/guest-portal?token=not-a-token');
     assert.equal(bad.status, 404);
 
-    const types = ['TOWELS', 'WATER', 'TOILETRIES', 'CHARGER', 'PILLOW_BLANKET', 'LUGGAGE', 'EXTEND_STAY', 'CLEANING_NOW', 'DND_ON'];
+    const types = ['TOWELS', 'WATER', 'TOILETRIES', 'CHARGER', 'PILLOW_BLANKET', 'LUGGAGE', 'CLEANING_NOW', 'DND_ON'];
     for (const type of types) {
       const r = await api('/api/public/guest-portal/requests', { method: 'POST', body: { token, type } });
       assert.equal(r.status, 201, `${type}: ${JSON.stringify(r.json)}`);
     }
     const when = new Date(Date.now() + 3600000).toISOString();
     for (const [type, extra] of [
+      ['EXTEND_STAY', { details: 'عايز أمدد ليلة' }],
       ['WAKEUP', { scheduledAt: when }],
       ['TAXI', { scheduledAt: when, details: 'المطار' }],
       ['LATE_CHECKOUT', { scheduledAt: when }]

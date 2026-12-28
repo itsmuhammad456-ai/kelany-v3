@@ -82,6 +82,7 @@ import { migration085 } from './085_restore_gate.ts';
 import { migration086 } from './086_perf_report_indexes.ts';
 import { migration087 } from './087_device_pairing_codes.ts';
 import { migration088 } from './088_guest_portal.ts';
+import { migration089 } from './089_guest_portal_service_catalog.ts';
 
 export const ALL_MIGRATIONS = [
   migration001,
@@ -167,5 +168,6 @@ export const ALL_MIGRATIONS = [
   migration085,
   migration086,
   migration087,
-  migration088
+  migration088,
+  migration089
 ];

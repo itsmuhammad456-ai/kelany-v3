@@ -3,10 +3,11 @@ import QRCode from 'qrcode';
 import type { Db } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { getAuthUserById, writeArabicAuditLog } from '../middleware/auth.ts';
-import { AccountingError, nextSequenceNumber } from './accountingService.ts';
-import { getSetting, setSetting } from './fxService.ts';
+import { AccountingError, getAccountIdByRole, getCostCenterIdByCode, nextSequenceNumber, postJournalEntry, propertyToday } from './accountingService.ts';
+import { getBaseCurrency, getSetting, setSetting } from './fxService.ts';
 import { emitNotification } from './notificationService.ts';
-import { createFbOrder } from './fbOrderService.ts';
+import { createFbOrder, folioAmountInBookingCurrency } from './fbOrderService.ts';
+import { roundMoney } from '../utils/crypto.ts';
 import { normalizeWhatsAppPhone } from './whatsappQueueService.ts';
 import { neutralizeUrls, scrubSensitiveText, stripInvisibleControls } from '../utils/sensitiveText.ts';
 
@@ -34,36 +35,355 @@ import { neutralizeUrls, scrubSensitiveText, stripInvisibleControls } from '../u
 
 export type PortalDepartment = 'FRONT_DESK' | 'HOUSEKEEPING' | 'MAINTENANCE' | 'BUFFET' | 'MANAGEMENT';
 
-export interface PortalServiceDef {
-  type: string;
+export type PortalServiceKind = 'STANDARD' | 'SOS' | 'DND' | 'MANAGER_MESSAGE' | 'BUFFET_MENU';
+
+export interface PortalCatalogService {
+  id: number;
+  code: string;
+  kind: PortalServiceKind;
+  nameAr: string;
+  nameEn: string;
+  descriptionAr: string;
+  descriptionEn: string;
+  icon: string;
+  color: string;
   department: PortalDepartment;
-  titleAr: string;
-  titleEn: string;
-  needsDetails?: boolean;
-  needsSchedule?: boolean;
+  isPaid: boolean;
+  price: number;
+  needsTime: boolean;
+  needsLocation: boolean;
+  needsNote: boolean;
+  maxQuantity: number | null;
+  isActive: boolean;
+  sortOrder: number;
+  archivedAt: string | null;
+  requestCount?: number;
 }
 
-export const PORTAL_SERVICES: PortalServiceDef[] = [
-  { type: 'CLEANING_NOW', department: 'HOUSEKEEPING', titleAr: 'تنظيف الغرفة الآن', titleEn: 'Clean my room now' },
-  { type: 'CLEANING_SCHEDULED', department: 'HOUSEKEEPING', titleAr: 'تنظيف في وقت محدد', titleEn: 'Scheduled cleaning', needsSchedule: true },
-  { type: 'DND_ON', department: 'HOUSEKEEPING', titleAr: 'عدم الإزعاج', titleEn: 'Do not disturb' },
-  { type: 'TOWELS', department: 'HOUSEKEEPING', titleAr: 'فوط إضافية', titleEn: 'Extra towels' },
-  { type: 'WATER', department: 'HOUSEKEEPING', titleAr: 'مياه إضافية', titleEn: 'Extra water' },
-  { type: 'TOILETRIES', department: 'HOUSEKEEPING', titleAr: 'أدوات حمام', titleEn: 'Toiletries' },
-  { type: 'CHARGER', department: 'HOUSEKEEPING', titleAr: 'شاحن', titleEn: 'Charger' },
-  { type: 'PILLOW_BLANKET', department: 'HOUSEKEEPING', titleAr: 'مخدة / بطانية إضافية', titleEn: 'Extra pillow / blanket' },
-  { type: 'MAINTENANCE', department: 'MAINTENANCE', titleAr: 'طلب صيانة', titleEn: 'Maintenance request', needsDetails: true },
-  { type: 'LATE_CHECKOUT', department: 'FRONT_DESK', titleAr: 'مغادرة متأخرة', titleEn: 'Late check-out', needsSchedule: true },
-  { type: 'TAXI', department: 'FRONT_DESK', titleAr: 'تاكسي / توصيلة', titleEn: 'Taxi / transfer', needsSchedule: true, needsDetails: true },
-  { type: 'WAKEUP', department: 'FRONT_DESK', titleAr: 'مكالمة إيقاظ', titleEn: 'Wake-up call', needsSchedule: true },
-  { type: 'LUGGAGE', department: 'FRONT_DESK', titleAr: 'مساعدة شنط', titleEn: 'Luggage help' },
-  { type: 'EXTEND_STAY', department: 'FRONT_DESK', titleAr: 'تمديد الإقامة / سؤال عن السعر', titleEn: 'Extend stay / price question' },
-  { type: 'BUFFET_ORDER', department: 'BUFFET', titleAr: 'طلب بوفيه على حساب الغرفة', titleEn: 'Buffet order to room account' },
-  { type: 'MANAGER_MESSAGE', department: 'MANAGEMENT', titleAr: 'رسالة للإدارة', titleEn: 'Message to management', needsDetails: true },
-  { type: 'SOS', department: 'FRONT_DESK', titleAr: 'طوارئ SOS', titleEn: 'Emergency SOS' }
+export const PORTAL_ICONS = [
+  'concierge', 'sparkles', 'calendar', 'moon', 'layers', 'droplets', 'bath',
+  'plug', 'bed', 'wrench', 'clock', 'taxi', 'alarm', 'luggage', 'extend',
+  'utensils', 'message', 'siren', 'shirt', 'car', 'coffee', 'gift', 'heart', 'star'
+] as const;
+
+export const PORTAL_COLORS = [
+  'amber', 'violet', 'sky', 'teal', 'indigo', 'rose', 'emerald', 'orange', 'slate'
+] as const;
+
+interface CatalogSeed {
+  code: string;
+  kind: PortalServiceKind;
+  department: PortalDepartment;
+  nameAr: string;
+  nameEn: string;
+  icon: string;
+  color: string;
+  needsTime?: boolean;
+  needsLocation?: boolean;
+  needsNote?: boolean;
+  maxQuantity?: number;
+}
+
+/** First-run seed only — afterwards the manager owns the catalog. */
+const CATALOG_SEED: CatalogSeed[] = [
+  { code: 'CLEANING_NOW', kind: 'STANDARD', department: 'HOUSEKEEPING', nameAr: 'تنظيف الغرفة الآن', nameEn: 'Clean my room now', icon: 'sparkles', color: 'violet' },
+  { code: 'CLEANING_SCHEDULED', kind: 'STANDARD', department: 'HOUSEKEEPING', nameAr: 'تنظيف في وقت محدد', nameEn: 'Scheduled cleaning', icon: 'calendar', color: 'violet', needsTime: true },
+  { code: 'DND_ON', kind: 'DND', department: 'HOUSEKEEPING', nameAr: 'عدم الإزعاج', nameEn: 'Do not disturb', icon: 'moon', color: 'indigo' },
+  { code: 'TOWELS', kind: 'STANDARD', department: 'HOUSEKEEPING', nameAr: 'فوط إضافية', nameEn: 'Extra towels', icon: 'layers', color: 'sky', maxQuantity: 10 },
+  { code: 'WATER', kind: 'STANDARD', department: 'HOUSEKEEPING', nameAr: 'مياه إضافية', nameEn: 'Extra water', icon: 'droplets', color: 'sky', maxQuantity: 12 },
+  { code: 'TOILETRIES', kind: 'STANDARD', department: 'HOUSEKEEPING', nameAr: 'أدوات حمام', nameEn: 'Toiletries', icon: 'bath', color: 'teal' },
+  { code: 'CHARGER', kind: 'STANDARD', department: 'HOUSEKEEPING', nameAr: 'شاحن', nameEn: 'Charger', icon: 'plug', color: 'amber' },
+  { code: 'PILLOW_BLANKET', kind: 'STANDARD', department: 'HOUSEKEEPING', nameAr: 'مخدة / بطانية إضافية', nameEn: 'Extra pillow / blanket', icon: 'bed', color: 'indigo', maxQuantity: 4 },
+  { code: 'MAINTENANCE', kind: 'STANDARD', department: 'MAINTENANCE', nameAr: 'طلب صيانة', nameEn: 'Maintenance request', icon: 'wrench', color: 'rose', needsNote: true },
+  { code: 'LATE_CHECKOUT', kind: 'STANDARD', department: 'FRONT_DESK', nameAr: 'مغادرة متأخرة', nameEn: 'Late check-out', icon: 'clock', color: 'emerald', needsTime: true },
+  { code: 'TAXI', kind: 'STANDARD', department: 'FRONT_DESK', nameAr: 'تاكسي / توصيلة', nameEn: 'Taxi / transfer', icon: 'taxi', color: 'amber', needsTime: true, needsLocation: true },
+  { code: 'WAKEUP', kind: 'STANDARD', department: 'FRONT_DESK', nameAr: 'مكالمة إيقاظ', nameEn: 'Wake-up call', icon: 'alarm', color: 'rose', needsTime: true },
+  { code: 'LUGGAGE', kind: 'STANDARD', department: 'FRONT_DESK', nameAr: 'مساعدة شنط', nameEn: 'Luggage help', icon: 'luggage', color: 'sky' },
+  { code: 'EXTEND_STAY', kind: 'STANDARD', department: 'FRONT_DESK', nameAr: 'تمديد الإقامة / سؤال عن السعر', nameEn: 'Extend stay / price question', icon: 'extend', color: 'violet', needsNote: true },
+  { code: 'BUFFET_ORDER', kind: 'BUFFET_MENU', department: 'BUFFET', nameAr: 'طلب بوفيه على حساب الغرفة', nameEn: 'Buffet order to room account', icon: 'utensils', color: 'orange' },
+  { code: 'MANAGER_MESSAGE', kind: 'MANAGER_MESSAGE', department: 'MANAGEMENT', nameAr: 'رسالة للإدارة', nameEn: 'Message to management', icon: 'message', color: 'violet', needsNote: true },
+  { code: 'SOS', kind: 'SOS', department: 'FRONT_DESK', nameAr: 'طوارئ SOS', nameEn: 'Emergency SOS', icon: 'siren', color: 'rose' }
 ];
 
-const SERVICE_BY_TYPE = new Map(PORTAL_SERVICES.map((s) => [s.type, s]));
+interface CatalogRow {
+  id: number;
+  code: string;
+  kind: string;
+  name_ar: string;
+  name_en: string;
+  description_ar: string;
+  description_en: string;
+  icon: string;
+  color: string;
+  department: string;
+  is_paid: boolean | number;
+  price: number;
+  needs_time: boolean | number;
+  needs_location: boolean | number;
+  needs_note: boolean | number;
+  max_quantity: number | null;
+  is_active: boolean | number;
+  sort_order: number;
+  archived_at: string | null;
+  request_count?: number;
+}
+
+const truthy = (v: boolean | number | null | undefined): boolean => v === true || Number(v) === 1;
+
+function catalogOut(r: CatalogRow): PortalCatalogService {
+  return {
+    id: Number(r.id),
+    code: r.code,
+    kind: r.kind as PortalServiceKind,
+    nameAr: r.name_ar,
+    nameEn: r.name_en || '',
+    descriptionAr: r.description_ar || '',
+    descriptionEn: r.description_en || '',
+    icon: r.icon || 'concierge',
+    color: r.color || 'amber',
+    department: r.department as PortalDepartment,
+    isPaid: truthy(r.is_paid),
+    price: Number(r.price || 0),
+    needsTime: truthy(r.needs_time),
+    needsLocation: truthy(r.needs_location),
+    needsNote: truthy(r.needs_note),
+    maxQuantity: r.max_quantity == null ? null : Number(r.max_quantity),
+    isActive: truthy(r.is_active),
+    sortOrder: Number(r.sort_order || 0),
+    archivedAt: r.archived_at || null,
+    ...(r.request_count != null ? { requestCount: Number(r.request_count) } : {})
+  };
+}
+
+/** Seed the approved services once per property; manager edits after. */
+export async function ensurePortalCatalog(db: Db, propertyId: number): Promise<void> {
+  const row = (await db
+    .prepare('SELECT COUNT(*) AS c FROM guest_portal_services WHERE property_id = ?')
+    .get(propertyId)) as { c: number };
+  if (Number(row.c) > 0) return;
+  let order = 10;
+  for (const s of CATALOG_SEED) {
+    await db
+      .prepare(
+        `INSERT INTO guest_portal_services
+           (property_id, code, kind, name_ar, name_en, icon, color, department,
+            is_paid, price, needs_time, needs_location, needs_note, max_quantity,
+            is_active, sort_order, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (property_id, code) DO NOTHING`
+      )
+      .run(
+        propertyId, s.code, s.kind, s.nameAr, s.nameEn, s.icon, s.color, s.department,
+        false, !!s.needsTime, !!s.needsLocation, !!s.needsNote,
+        s.maxQuantity ?? null, true, order, nowIso()
+      );
+    order += 10;
+  }
+}
+
+export async function listPortalCatalog(
+  db: Db,
+  propertyId: number,
+  opts: { activeOnly?: boolean } = {}
+): Promise<PortalCatalogService[]> {
+  await ensurePortalCatalog(db, propertyId);
+  const rows = (await db
+    .prepare(
+      `SELECT s.*,
+              (SELECT COUNT(*) FROM guest_service_requests r WHERE r.service_id = s.id) AS request_count
+       FROM guest_portal_services s
+       WHERE s.property_id = ? ${opts.activeOnly ? 'AND s.is_active = true AND s.archived_at IS NULL' : ''}
+       ORDER BY s.sort_order, s.id`
+    )
+    .all(propertyId)) as CatalogRow[];
+  return rows.map(catalogOut);
+}
+
+const DEPARTMENTS: PortalDepartment[] = ['FRONT_DESK', 'HOUSEKEEPING', 'MAINTENANCE', 'BUFFET', 'MANAGEMENT'];
+
+interface CatalogInput {
+  nameAr?: unknown;
+  nameEn?: unknown;
+  descriptionAr?: unknown;
+  descriptionEn?: unknown;
+  icon?: unknown;
+  color?: unknown;
+  department?: unknown;
+  isPaid?: unknown;
+  price?: unknown;
+  needsTime?: unknown;
+  needsLocation?: unknown;
+  needsNote?: unknown;
+  maxQuantity?: unknown;
+  isActive?: unknown;
+  sortOrder?: unknown;
+}
+
+function validateCatalogInput(input: CatalogInput, existing?: PortalCatalogService) {
+  const nameAr = cleanText(input.nameAr ?? existing?.nameAr, 80);
+  if (!nameAr) throw portalError('PORTAL_SERVICE_NAME_REQUIRED', 'اكتب اسم الخدمة بالعربي الأول', 400);
+  const nameEn = cleanText(input.nameEn ?? existing?.nameEn ?? '', 80);
+  const descriptionAr = cleanText(input.descriptionAr ?? existing?.descriptionAr ?? '', 300);
+  const descriptionEn = cleanText(input.descriptionEn ?? existing?.descriptionEn ?? '', 300);
+  const icon = typeof input.icon === 'string' && (PORTAL_ICONS as readonly string[]).includes(input.icon)
+    ? input.icon : existing?.icon || 'concierge';
+  const color = typeof input.color === 'string' && (PORTAL_COLORS as readonly string[]).includes(input.color)
+    ? input.color : existing?.color || 'amber';
+  let department = (typeof input.department === 'string' ? input.department : existing?.department || 'FRONT_DESK') as PortalDepartment;
+  if (!DEPARTMENTS.includes(department)) {
+    throw portalError('PORTAL_SERVICE_DEPARTMENT_INVALID', 'اختر القسم المستلم للخدمة من الكروت', 400);
+  }
+  // Special capabilities keep their routing so they never break.
+  if (existing && existing.kind !== 'STANDARD') department = existing.department;
+  const special = existing != null && existing.kind !== 'STANDARD';
+  const isPaid = special ? false : input.isPaid === true || (input.isPaid === undefined && !!existing?.isPaid);
+  let price = 0;
+  if (isPaid) {
+    price = Number(input.price ?? existing?.price ?? 0);
+    if (!Number.isFinite(price) || price <= 0 || price > 1000000) {
+      throw portalError('PORTAL_SERVICE_PRICE_INVALID', 'الخدمة المدفوعة لازم سعرها يكون أكبر من صفر', 400);
+    }
+    price = roundMoney(price);
+  }
+  let maxQuantity: number | null = null;
+  const rawMax = input.maxQuantity === undefined ? existing?.maxQuantity : input.maxQuantity;
+  if (rawMax !== null && rawMax !== undefined && rawMax !== '') {
+    maxQuantity = Number(rawMax);
+    if (!Number.isInteger(maxQuantity) || maxQuantity < 1 || maxQuantity > 99) {
+      throw portalError('PORTAL_SERVICE_MAX_QTY_INVALID', 'الحد الأقصى للكمية لازم يكون رقمًا من 1 إلى 99 أو سيبه فاضي', 400);
+    }
+  }
+  const bool = (v: unknown, fallback: boolean) => (typeof v === 'boolean' ? v : fallback);
+  return {
+    nameAr, nameEn, descriptionAr, descriptionEn, icon, color, department,
+    isPaid, price,
+    needsTime: bool(input.needsTime, !!existing?.needsTime),
+    needsLocation: bool(input.needsLocation, !!existing?.needsLocation),
+    needsNote: bool(input.needsNote, !!existing?.needsNote),
+    maxQuantity,
+    isActive: bool(input.isActive, existing ? existing.isActive : true),
+    sortOrder: Number.isFinite(Number(input.sortOrder ?? existing?.sortOrder))
+      ? Math.max(0, Math.min(9999, Math.round(Number(input.sortOrder ?? existing?.sortOrder ?? 0))))
+      : 0
+  };
+}
+
+async function catalogAudit(
+  db: Db, user: AuthUser, action: string, serviceId: number, messageAr: string,
+  after?: Record<string, unknown>
+): Promise<void> {
+  await writeArabicAuditLog(db, {
+    propertyId: user.propertyId, userId: user.id, username: user.username,
+    action, entityType: 'GUEST_PORTAL_SERVICE', entityId: serviceId, messageAr, after
+  });
+}
+
+export async function createPortalService(db: Db, user: AuthUser, input: CatalogInput) {
+  await ensurePortalCatalog(db, user.propertyId);
+  const v = validateCatalogInput(input);
+  const code = `SVC_${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
+  const maxRow = (await db
+    .prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM guest_portal_services WHERE property_id = ?')
+    .get(user.propertyId)) as { m: number };
+  const sortOrder = input.sortOrder === undefined ? Number(maxRow.m) + 10 : v.sortOrder;
+  const ins = await db
+    .prepare(
+      `INSERT INTO guest_portal_services
+         (property_id, code, kind, name_ar, name_en, description_ar, description_en,
+          icon, color, department, is_paid, price, needs_time, needs_location,
+          needs_note, max_quantity, is_active, sort_order, created_by, updated_by, updated_at)
+       VALUES (?, ?, 'STANDARD', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      user.propertyId, code, v.nameAr, v.nameEn, v.descriptionAr, v.descriptionEn,
+      v.icon, v.color, v.department, v.isPaid, v.price, v.needsTime, v.needsLocation,
+      v.needsNote, v.maxQuantity, v.isActive, sortOrder, user.id, user.id, nowIso()
+    );
+  const id = Number((ins as { lastInsertRowid?: number | bigint }).lastInsertRowid ?? 0);
+  await catalogAudit(db, user, 'GUEST_PORTAL_SERVICE_CREATED', id,
+    `أضاف خدمة بوابة نزيل «${v.nameAr}»${v.isPaid ? ` بسعر ${v.price}` : ' مجانية'}`, { ...v });
+  const all = await listPortalCatalog(db, user.propertyId);
+  return { service: all.find((s) => s.id === id), services: all };
+}
+
+export async function updatePortalService(db: Db, user: AuthUser, serviceId: number, input: CatalogInput) {
+  const all = await listPortalCatalog(db, user.propertyId);
+  const existing = all.find((s) => s.id === serviceId);
+  if (!existing) throw portalError('PORTAL_SERVICE_NOT_FOUND', 'الخدمة غير موجودة', 404);
+  const v = validateCatalogInput(input, existing);
+  await db
+    .prepare(
+      `UPDATE guest_portal_services
+       SET name_ar = ?, name_en = ?, description_ar = ?, description_en = ?,
+           icon = ?, color = ?, department = ?, is_paid = ?, price = ?,
+           needs_time = ?, needs_location = ?, needs_note = ?, max_quantity = ?,
+           is_active = ?, sort_order = ?, archived_at = CASE WHEN ? THEN NULL ELSE archived_at END,
+           updated_by = ?, updated_at = ?
+       WHERE id = ? AND property_id = ?`
+    )
+    .run(
+      v.nameAr, v.nameEn, v.descriptionAr, v.descriptionEn, v.icon, v.color, v.department,
+      v.isPaid, v.price, v.needsTime, v.needsLocation, v.needsNote, v.maxQuantity,
+      v.isActive, v.sortOrder, v.isActive, user.id, nowIso(), serviceId, user.propertyId
+    );
+  await catalogAudit(db, user, 'GUEST_PORTAL_SERVICE_UPDATED', serviceId,
+    `عدّل خدمة بوابة النزيل «${existing.nameAr}»${v.isActive !== existing.isActive ? (v.isActive ? ' وفعّلها' : ' وأوقفها') : ''}`,
+    { before: { ...existing }, after: { ...v } });
+  const services = await listPortalCatalog(db, user.propertyId);
+  return { service: services.find((s) => s.id === serviceId), services };
+}
+
+export async function deletePortalService(db: Db, user: AuthUser, serviceId: number) {
+  const all = await listPortalCatalog(db, user.propertyId);
+  const existing = all.find((s) => s.id === serviceId);
+  if (!existing) throw portalError('PORTAL_SERVICE_NOT_FOUND', 'الخدمة غير موجودة', 404);
+  if (existing.kind !== 'STANDARD') {
+    throw portalError('PORTAL_SERVICE_SPECIAL', 'الخدمة دي أساسية ومش بتتحذف — تقدر توقفها من التعديل', 409);
+  }
+  const used = Number(existing.requestCount || 0);
+  if (used > 0) {
+    // Archive: old requests keep their snapshot name/price.
+    await db
+      .prepare(
+        `UPDATE guest_portal_services SET is_active = ?, archived_at = ?, updated_by = ?, updated_at = ?
+         WHERE id = ? AND property_id = ?`
+      )
+      .run(false, nowIso(), user.id, nowIso(), serviceId, user.propertyId);
+    await catalogAudit(db, user, 'GUEST_PORTAL_SERVICE_ARCHIVED', serviceId,
+      `أرشف خدمة بوابة النزيل «${existing.nameAr}» لأن لها ${used} طلب سابق`);
+    return { deleted: false, archived: true, services: await listPortalCatalog(db, user.propertyId) };
+  }
+  await db.prepare('DELETE FROM guest_portal_services WHERE id = ? AND property_id = ?')
+    .run(serviceId, user.propertyId);
+  await catalogAudit(db, user, 'GUEST_PORTAL_SERVICE_DELETED', serviceId,
+    `حذف خدمة بوابة النزيل «${existing.nameAr}»`);
+  return { deleted: true, archived: false, services: await listPortalCatalog(db, user.propertyId) };
+}
+
+export async function reorderPortalServices(db: Db, user: AuthUser, ids: unknown) {
+  if (!Array.isArray(ids) || ids.length === 0 || ids.length > 200) {
+    throw portalError('PORTAL_SERVICE_ORDER_INVALID', 'ترتيب الخدمات غير صالح', 400);
+  }
+  const clean = ids.map((x) => Number(x));
+  if (clean.some((x) => !Number.isInteger(x) || x <= 0) || new Set(clean).size !== clean.length) {
+    throw portalError('PORTAL_SERVICE_ORDER_INVALID', 'ترتيب الخدمات غير صالح', 400);
+  }
+  const all = await listPortalCatalog(db, user.propertyId);
+  const known = new Set(all.map((s) => s.id));
+  if (clean.some((id) => !known.has(id))) {
+    throw portalError('PORTAL_SERVICE_NOT_FOUND', 'في خدمة في الترتيب غير موجودة', 404);
+  }
+  let order = 10;
+  for (const id of clean) {
+    await db.prepare('UPDATE guest_portal_services SET sort_order = ?, updated_by = ?, updated_at = ? WHERE id = ? AND property_id = ?')
+      .run(order, user.id, nowIso(), id, user.propertyId);
+    order += 10;
+  }
+  await catalogAudit(db, user, 'GUEST_PORTAL_SERVICES_REORDERED', clean[0],
+    'غيّر ترتيب عرض خدمات بوابة النزيل', { ids: clean });
+  return { services: await listPortalCatalog(db, user.propertyId) };
+}
+
 const OPEN_STATUSES = ['NEW', 'RECEIVED', 'IN_PROGRESS'];
 const MAX_OPEN_PER_STAY = 12;
 const OVERDUE_MINUTES = 45;
@@ -164,6 +484,7 @@ interface StayRow {
   guest_name: string;
   guest_name_ar: string;
   guest_phone: string;
+  currency: string;
 }
 
 async function loadStay(db: Db, propertyId: number | null, stayId: number): Promise<StayRow | undefined> {
@@ -172,7 +493,7 @@ async function loadStay(db: Db, propertyId: number | null, stayId: number): Prom
   return (await db
     .prepare(
       `SELECT s.id, s.booking_id, s.room_id, s.status, s.check_in_date, s.check_out_date,
-              r.room_number, b.booking_number,
+              r.room_number, b.booking_number, b.currency,
               COALESCE(sg.guest_id, b.primary_guest_id) AS guest_id,
               COALESCE(g.full_name, '') AS guest_name,
               COALESCE(g.full_name_ar, '') AS guest_name_ar,
@@ -351,6 +672,9 @@ interface RequestRow {
   details: string;
   scheduled_at: string | null;
   amount: number;
+  service_id?: number | null;
+  quantity?: number;
+  unit_price?: number;
   staff_note: string;
   created_at: string;
 }
@@ -366,6 +690,9 @@ function publicRequest(r: RequestRow) {
     details: r.details,
     scheduledAt: r.scheduled_at,
     amount: Number(r.amount || 0),
+    serviceId: r.service_id == null ? null : Number(r.service_id),
+    quantity: Number(r.quantity || 1),
+    unitPrice: Number(r.unit_price || 0),
     staffNote: r.staff_note || '',
     createdAt: r.created_at
   };
@@ -375,7 +702,7 @@ async function listStayRequests(db: Db, stayId: number): Promise<RequestRow[]> {
   return (await db
     .prepare(
       `SELECT id, type, department, status, title_ar, title_en, details, scheduled_at,
-              amount, staff_note, created_at
+              amount, service_id, quantity, unit_price, staff_note, created_at
        FROM guest_service_requests WHERE stay_id = ? ORDER BY id DESC LIMIT 50`
     )
     .all(stayId)) as RequestRow[];
@@ -387,6 +714,8 @@ export async function getPublicPortal(db: Db, token: unknown) {
     .prepare('SELECT name_ar, name_en FROM properties WHERE id = ?')
     .get(ctx.propertyId)) as { name_ar: string; name_en: string } | undefined;
   const guide = await getPortalGuideSettings(db, ctx.propertyId);
+  const services = await listPortalCatalog(db, ctx.propertyId, { activeOnly: true });
+  const baseCurrency = await getBaseCurrency(db, ctx.propertyId);
   const menu = (await db
     .prepare(
       `SELECT mi.id, mi.name_ar, mi.name_en, mi.sale_price AS price,
@@ -409,14 +738,16 @@ export async function getPublicPortal(db: Db, token: unknown) {
     roomNumber: ctx.stay.room_number,
     checkOutDate: ctx.stay.check_out_date,
     dndActive,
+    baseCurrency,
+    services,
     guide,
-    menu: menu.map((m) => ({
+    menu: services.some((x) => x.kind === 'BUFFET_MENU') ? menu.map((m) => ({
       id: m.id,
       nameAr: m.name_ar,
       nameEn: m.name_en,
       price: Number(m.price || 0),
       category: m.category
-    })),
+    })) : [],
     requests: requests.map(publicRequest)
   };
 }
@@ -432,21 +763,21 @@ const DEPT_ROLES: Record<PortalDepartment, string[]> = {
 async function notifyDepartment(
   db: Db,
   propertyId: number,
-  def: PortalServiceDef,
+  def: PortalCatalogService,
   requestId: number,
   roomNumber: string,
   details: string
 ): Promise<void> {
-  const isSos = def.type === 'SOS';
+  const isSos = def.kind === 'SOS';
   await emitNotification(db, {
     propertyId,
     type: isSos ? 'GUEST_SOS' : 'GUEST_SERVICE_REQUEST',
     severity: isSos ? 'error' : 'info',
     audience: { roleCodes: DEPT_ROLES[def.department] },
-    titleAr: isSos ? `🆘 طوارئ من غرفة ${roomNumber}` : `طلب نزيل — غرفة ${roomNumber}: ${def.titleAr}`,
-    titleEn: isSos ? `SOS from room ${roomNumber}` : `Guest request — room ${roomNumber}: ${def.titleEn}`,
-    bodyAr: details || def.titleAr,
-    bodyEn: def.titleEn,
+    titleAr: isSos ? `🆘 طوارئ من غرفة ${roomNumber}` : `طلب نزيل — غرفة ${roomNumber}: ${def.nameAr}`,
+    titleEn: isSos ? `SOS from room ${roomNumber}` : `Guest request — room ${roomNumber}: ${def.nameEn}`,
+    bodyAr: details || def.nameAr,
+    bodyEn: def.nameEn,
     linkRoute: '/guest_requests',
     entityType: 'GUEST_SERVICE_REQUEST',
     entityId: requestId
@@ -458,7 +789,10 @@ export async function createPortalRequest(
   token: unknown,
   input: {
     type?: unknown;
+    serviceId?: unknown;
     details?: unknown;
+    location?: unknown;
+    quantity?: unknown;
     scheduledAt?: unknown;
     items?: unknown;
   }
@@ -483,13 +817,37 @@ export async function createPortalRequest(
     return { dndActive: false, closedRequestId: open?.id ?? null };
   }
 
-  const def = SERVICE_BY_TYPE.get(type);
+  const catalog = await listPortalCatalog(db, ctx.propertyId);
+  const wantedId = Number(input.serviceId);
+  const def = Number.isInteger(wantedId) && wantedId > 0
+    ? catalog.find((x) => x.id === wantedId)
+    : catalog.find((x) => x.code === type);
   if (!def) {
     throw portalError('PORTAL_SERVICE_UNKNOWN', 'الخدمة دي مش متاحة — اختر خدمة من الكروت الظاهرة', 400);
   }
-  const details = cleanText(input.details, 500);
-  if (def.needsDetails && !details) {
+  if (!def.isActive || def.archivedAt) {
+    throw portalError('PORTAL_SERVICE_INACTIVE', `خدمة «${def.nameAr}» موقوفة حاليًا — اختر خدمة تانية أو كلم الاستقبال`, 409);
+  }
+  let note = cleanText(input.details, 500);
+  let location = cleanText(input.location, 200);
+  // Legacy clients sent the taxi destination as details.
+  if (def.needsLocation && !location && note && !def.needsNote) {
+    location = note.slice(0, 200);
+    note = '';
+  }
+  if (def.needsNote && !note) {
     throw portalError('PORTAL_DETAILS_REQUIRED', 'اكتب تفاصيل الطلب الأول عشان نقدر ننفذه', 400);
+  }
+  if (def.needsLocation && !location) {
+    throw portalError('PORTAL_LOCATION_REQUIRED', 'اكتب المكان الأول عشان نقدر ننفذ الطلب', 400);
+  }
+  const details = [location ? `المكان: ${location}` : '', note].filter(Boolean).join('\n');
+  let quantity = 1;
+  if (def.maxQuantity != null && def.maxQuantity > 1) {
+    quantity = input.quantity === undefined ? 1 : Number(input.quantity);
+    if (!Number.isInteger(quantity) || quantity < 1 || quantity > def.maxQuantity) {
+      throw portalError('PORTAL_QUANTITY_INVALID', `الكمية لازم تكون من 1 إلى ${def.maxQuantity}`, 400);
+    }
   }
   let scheduledAt: string | null = null;
   if (typeof input.scheduledAt === 'string' && input.scheduledAt.trim()) {
@@ -499,7 +857,7 @@ export async function createPortalRequest(
     }
     scheduledAt = d.toISOString();
   }
-  if (def.needsSchedule && !scheduledAt) {
+  if (def.needsTime && !scheduledAt) {
     throw portalError('PORTAL_SCHEDULE_REQUIRED', 'اختر الوقت الأول عشان نسجل الطلب', 400);
   }
 
@@ -518,10 +876,10 @@ export async function createPortalRequest(
       429
     );
   }
-  if (def.type !== 'SOS' && openRows.some((r) => r.type === def.type)) {
+  if (def.kind !== 'SOS' && openRows.some((r) => r.type === def.code)) {
     throw portalError(
       'PORTAL_DUPLICATE_OPEN',
-      `طلب «${def.titleAr}» مسجل بالفعل ولسه بيتنفذ — تقدر تتابع حالته في «طلباتي»`,
+      `طلب «${def.nameAr}» مسجل بالفعل ولسه بيتنفذ — تقدر تتابع حالته في «طلباتي»`,
       409
     );
   }
@@ -530,7 +888,7 @@ export async function createPortalRequest(
   let fbOrderId: number | null = null;
   let payload: Record<string, unknown> = {};
 
-  if (def.type === 'BUFFET_ORDER') {
+  if (def.kind === 'BUFFET_MENU') {
     const items = Array.isArray(input.items) ? input.items : [];
     const lines = items
       .map((it) => {
@@ -565,12 +923,19 @@ export async function createPortalRequest(
     payload = { orderNumber: order.body.orderNumber, items: lines };
   }
 
+  const unitPrice = def.isPaid ? def.price : 0;
+  if (def.isPaid) {
+    amount = roundMoney(unitPrice * quantity);
+    payload = { serviceCode: def.code, quantity, unitPrice };
+  }
+
   const ins = await db
     .prepare(
       `INSERT INTO guest_service_requests
          (property_id, stay_id, booking_id, guest_id, room_id, type, department, status,
-          title_ar, title_en, details, scheduled_at, payload_json, amount, fb_order_id, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'NEW', ?, ?, ?, ?, ?, ?, ?, ?)`
+          title_ar, title_en, details, scheduled_at, payload_json, amount, fb_order_id,
+          service_id, quantity, unit_price, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'NEW', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       ctx.propertyId,
@@ -578,21 +943,69 @@ export async function createPortalRequest(
       ctx.stay.booking_id,
       ctx.stay.guest_id,
       ctx.stay.room_id,
-      def.type,
+      def.code,
       def.department,
-      def.titleAr,
-      def.titleEn,
+      def.nameAr,
+      def.nameEn,
       details,
       scheduledAt,
       JSON.stringify(payload),
       amount,
       fbOrderId,
+      def.id,
+      quantity,
+      unitPrice,
       nowIso()
     );
   const requestId = Number((ins as { lastInsertRowid?: number | bigint }).lastInsertRowid ?? 0);
 
+  if (def.isPaid && amount > 0) {
+    // Paid catalog service: frozen price on the room account —
+    // balanced journal (Dr guest AR / Cr other revenue, base
+    // currency) + folio charge in the booking currency.
+    let actor: AuthUser | undefined;
+    if (ctx.issuedBy) actor = (await getAuthUserById(db, ctx.issuedBy)) ?? undefined;
+    if (!actor) actor = await loadActorFallback(db, ctx.propertyId);
+    if (!actor) {
+      throw portalError('PORTAL_ORDER_UNAVAILABLE', 'الخدمة المدفوعة غير متاحة دلوقتي — كلم الاستقبال', 503);
+    }
+    const je = await postJournalEntry(db, {
+      propertyId: ctx.propertyId,
+      sourceModule: 'GUEST_PORTAL',
+      sourceId: requestId,
+      referenceNumber: `GP-${requestId}`,
+      description: `خدمة بوابة نزيل — غرفة ${ctx.stay.room_number}: ${def.nameAr} × ${quantity}`,
+      createdBy: actor.id,
+      lines: [
+        {
+          accountId: await getAccountIdByRole(db, ctx.propertyId, 'GUEST_AR'),
+          debit: amount, credit: 0,
+          description: def.nameAr, partyType: 'GUEST', partyId: ctx.stay.guest_id ?? undefined
+        },
+        {
+          accountId: await getAccountIdByRole(db, ctx.propertyId, 'REV_OTHER'),
+          debit: 0, credit: amount,
+          description: def.nameAr,
+          costCenterId: await getCostCenterIdByCode(db, ctx.propertyId, 'CC-ROOMS')
+        }
+      ]
+    });
+    const folioTotal = await folioAmountInBookingCurrency(db, ctx.propertyId, ctx.stay.currency, amount);
+    const folioUnit = await folioAmountInBookingCurrency(db, ctx.propertyId, ctx.stay.currency, unitPrice);
+    await db.prepare(
+      `INSERT INTO folio_charges (
+        property_id, booking_id, stay_id, guest_id, charge_type, source_module, source_id,
+        description, quantity, unit_price, tax_amount, total_amount, charge_date, journal_entry_id, created_by
+      ) VALUES (?, ?, ?, ?, 'EXTRA', 'GUEST_PORTAL', ?, ?, ?, ?, 0, ?, ?, ?, ?)`
+    ).run(
+      ctx.propertyId, ctx.stay.booking_id, ctx.stay.id, ctx.stay.guest_id,
+      String(requestId), `${def.nameAr} (بوابة النزيل)`, quantity, folioUnit,
+      folioTotal, await propertyToday(db, ctx.propertyId), je.id, actor.id
+    );
+  }
+
   // Link into the existing department boards.
-  if (def.type === 'CLEANING_NOW' || def.type === 'CLEANING_SCHEDULED') {
+  if (def.code === 'CLEANING_NOW' || def.code === 'CLEANING_SCHEDULED') {
     await db
       .prepare(
         `INSERT INTO housekeeping_tasks
@@ -614,7 +1027,7 @@ export async function createPortalRequest(
         ctx.stay.room_id
       );
   }
-  if (def.type === 'MAINTENANCE') {
+  if (def.code === 'MAINTENANCE') {
     const ticket = await nextSequenceNumber(db, 'maintenance_requests', 'ticket_number', 'MNT', ctx.propertyId);
     await db
       .prepare(
@@ -636,10 +1049,10 @@ export async function createPortalRequest(
   await writeArabicAuditLog(db, {
     propertyId: ctx.propertyId,
     username: 'guest-portal',
-    action: def.type === 'SOS' ? 'GUEST_PORTAL_SOS' : 'GUEST_PORTAL_REQUEST_CREATED',
+    action: def.kind === 'SOS' ? 'GUEST_PORTAL_SOS' : 'GUEST_PORTAL_REQUEST_CREATED',
     entityType: 'GUEST_SERVICE_REQUEST',
     entityId: requestId,
-    messageAr: `طلب نزيل من البوابة — غرفة ${ctx.stay.room_number}: ${def.titleAr}${amount > 0 ? ` — ${amount} على حساب الغرفة` : ''}`
+    messageAr: `طلب نزيل من البوابة — غرفة ${ctx.stay.room_number}: ${def.nameAr}${amount > 0 ? ` — ${amount} على حساب الغرفة` : ''}`
   });
 
   const row = (await db
@@ -666,8 +1079,8 @@ export async function cancelPortalRequest(db: Db, token: unknown, requestId: num
     .prepare('SELECT * FROM guest_service_requests WHERE id = ? AND stay_id = ?')
     .get(requestId, ctx.stay.id)) as (RequestRow & { type: string }) | undefined;
   if (!row) throw portalError('PORTAL_REQUEST_NOT_FOUND', 'الطلب غير موجود', 404);
-  if (row.type === 'BUFFET_ORDER') {
-    throw portalError('PORTAL_ORDER_NOT_CANCELLABLE', 'طلب البوفيه اتسجل على حساب الغرفة — للإلغاء كلم الاستقبال', 409);
+  if (row.type === 'BUFFET_ORDER' || Number(row.amount || 0) > 0) {
+    throw portalError('PORTAL_ORDER_NOT_CANCELLABLE', 'الطلب ده اتسجل على حساب الغرفة — للإلغاء كلم الاستقبال', 409);
   }
   if (!OPEN_STATUSES.includes(row.status)) {
     throw portalError('PORTAL_REQUEST_CLOSED', 'الطلب ده اتقفل بالفعل ومش قابل للإلغاء', 409);
