@@ -94,7 +94,8 @@ export const BACKUP_FORBIDDEN_TABLES = ['backups', 'backup_payloads', 'user_sess
 export const BACKUP_SECRET_COLUMNS: Record<string, string[]> = {
   channel_listings: ['export_token'],
   attendance_devices: ['token_hash'],
-  guest_review_invites: ['token_hash']
+  guest_review_invites: ['token_hash'],
+  guest_portal_tokens: ['token_hash']
 };
 
 /** Hard size ceiling for parsing/loading a snapshot (QA 2026-12-26):

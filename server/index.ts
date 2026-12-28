@@ -35,6 +35,7 @@ import { trainingRouter, trainingWriteGuard } from './routes/trainingRoutes.ts';
 import { whatsappRouter } from './routes/whatsappRoutes.ts';
 import { seasonalRouter } from './routes/seasonalRoutes.ts';
 import { reviewRouter } from './routes/reviewRoutes.ts';
+import { guestPortalRouter } from './routes/guestPortalRoutes.ts';
 import { guestRegisterRouter } from './routes/guestRegisterRoutes.ts';
 import { ReservationError, startTentativeDeadlineScheduler } from './services/reservationService.ts';
 import { ApprovalError } from './services/approvalService.ts';
@@ -150,6 +151,9 @@ export function buildApp() {
   app.use('/api', seasonalRouter);
   // Guest reviews (migration 076): public token page + staff views.
   app.use('/api', reviewRouter);
+  // Guest service portal QR (migration 088): public per-stay page +
+  // department request board.
+  app.use('/api', guestPortalRouter);
 
   // Serve built frontend in production if dist/ exists
   const distDir = path.resolve('./dist');

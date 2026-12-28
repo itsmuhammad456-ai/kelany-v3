@@ -66,6 +66,8 @@ export const NOTIFICATION_TYPES: NotificationType[] = [
   'TENTATIVE_DEADLINE_WARNING',
   'TENTATIVE_EXPIRED',
   'GUEST_REVIEW_LOW',
+  'GUEST_SERVICE_REQUEST',
+  'GUEST_SOS',
   'SYSTEM',
   'APPROVAL',
   'INVENTORY',
@@ -109,11 +111,14 @@ const MANAGER_BOTH: NotificationType[] = [
   'TENTATIVE_EXPIRED',
   // A low guest rating must reach the manager's phone while the guest
   // can still be called back — bell-only would bury it.
-  'GUEST_REVIEW_LOW'
+  'GUEST_REVIEW_LOW',
+  // A guest SOS from the portal QR must reach the manager's phone now.
+  'GUEST_SOS'
 ];
 
 /** Types that push to the front-desk manager's phone. */
 const FRONT_DESK_MANAGER_BOTH: NotificationType[] = [
+  'GUEST_SOS',
   'GUEST_REVIEW_LOW',
   'TENTATIVE_DEADLINE_WARNING',
   'TENTATIVE_EXPIRED',
@@ -128,6 +133,7 @@ const FRONT_DESK_MANAGER_BOTH: NotificationType[] = [
 
 /** Types that push to the receptionist's phone. */
 const RECEPTIONIST_BOTH: NotificationType[] = [
+  'GUEST_SOS',
   'TENTATIVE_DEADLINE_WARNING',
   'TENTATIVE_EXPIRED',
   'COLLECTION_DUE_TODAY',

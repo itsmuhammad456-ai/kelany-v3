@@ -4,7 +4,7 @@ import {
   BedDouble, BookOpen, Sparkles, Calculator, UtensilsCrossed, Shirt, Compass,
   BarChart3, UserCog, Shield, Settings, ScanText, DoorOpen, Wifi, WifiOff,
   Fingerprint, Download, X, ArrowLeft, CalendarDays, Users, CheckCircle2,
-  Wallet, Boxes, Receipt, Bell, Globe, LayoutGrid, Clock3, HandCoins, KeyRound, PieChart, UserPlus, Zap, GraduationCap, MoonStar, Star, ScrollText
+  Wallet, Boxes, Receipt, Bell, Globe, LayoutGrid, Clock3, HandCoins, KeyRound, PieChart, UserPlus, Zap, GraduationCap, MoonStar, Star, ScrollText, ConciergeBell
 } from 'lucide-react';
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
@@ -193,6 +193,7 @@ export const HomePage: React.FC<{
         { key: 'whatsapp', route: 'whatsapp', icon: MessageCircle, tone: 'text-emerald-600 bg-emerald-50 dark:bg-emerald-950/50', perm: 'whatsapp.view', titleAr: 'رسائل واتساب', titleEn: 'Guest WhatsApp', value: whatsappPending === null ? '—' : String(whatsappPending), subAr: 'رسالة جاهزة للإرسال بضغطة', subEn: 'Ready to send, one tap' },
         { key: 'notifications', route: 'notifications', icon: Bell, tone: 'text-rose-600 bg-rose-50 dark:bg-rose-950/50', titleAr: 'الإشعارات', titleEn: 'Notifications', value: String(unreadCount), subAr: 'غير مقروء', subEn: 'Unread' },
         { key: 'reviews', route: 'reviews', icon: Star, tone: 'text-amber-600 bg-amber-50 dark:bg-amber-950/50', perm: ['reviews.view', 'reviews.invite'], titleAr: 'تقييمات النزلاء', titleEn: 'Guest Reviews', value: '★', subAr: 'رابط تقييم بعد المغادرة وتنبيه فوري عند التقييم المنخفض', subEn: 'Post-checkout review link, instant low-rating alert' },
+        { key: 'guest_requests', route: 'guest_requests', icon: ConciergeBell, tone: 'text-rose-600 bg-rose-50 dark:bg-rose-950/50', perm: ['guest_portal.view', 'guest_portal.issue'], titleAr: 'طلبات النزلاء', titleEn: 'Guest Requests', value: 'QR', subAr: 'طلبات النزيل من QR الغرفة — تنظيف وبوفيه وSOS لحظيًا', subEn: 'Guest requests from the room QR — cleaning, buffet, SOS live' },
         { key: 'collections', route: 'frontdesk', icon: HandCoins, tone: 'text-amber-600 bg-amber-50 dark:bg-amber-950/50', perm: 'frontdesk.operate', titleAr: 'التحصيل اليومي', titleEn: 'Daily Collections', value: collections ? String(collections.rows) : '—', subAr: collections ? `غرف عليها تحصيل${collections.overdueRows > 0 ? ` • ${collections.overdueRows} متأخرة` : ''}` : 'تحصيل يومي للنزلاء', subEn: collections ? `Rooms due${collections.overdueRows > 0 ? ` • ${collections.overdueRows} overdue` : ''}` : 'Daily guest collections' }
       ].filter((c) => c.key === 'housekeeping' ? canHousekeeping : can(c.perm)) as HomeCard[]
     },

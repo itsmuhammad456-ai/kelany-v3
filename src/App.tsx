@@ -50,6 +50,7 @@ const pageLoaders: Record<string, () => Promise<unknown>> = {
   training: () => import('./pages/TrainingPage'),
   whatsapp: () => import('./pages/WhatsAppPage'),
   reviews: () => import('./pages/ReviewsPage'),
+  guest_requests: () => import('./pages/GuestRequestsPage'),
 };
 export function prefetchRoute(route: string): void {
   pageLoaders[route]?.().catch(() => { /* prefetch is best-effort */ });
@@ -94,6 +95,8 @@ const TrainingPage = lazy(() => import('./pages/TrainingPage').then((m) => ({ de
 const WhatsAppPage = lazy(() => import('./pages/WhatsAppPage').then((m) => ({ default: m.WhatsAppPage })));
 const GuestReviewPage = lazy(() => import('./pages/GuestReviewPage').then((m) => ({ default: m.GuestReviewPage })));
 const ReviewsPage = lazy(() => import('./pages/ReviewsPage').then((m) => ({ default: m.ReviewsPage })));
+const GuestPortalPage = lazy(() => import('./pages/GuestPortalPage').then((m) => ({ default: m.GuestPortalPage })));
+const GuestRequestsPage = lazy(() => import('./pages/GuestRequestsPage').then((m) => ({ default: m.GuestRequestsPage })));
 import { notificationsStore, runNotificationDigests, type NotificationItem } from './lib/notifications';
 import { LiveSyncController, type LiveState } from './lib/liveSync';
 
@@ -124,7 +127,7 @@ export default function App() {
       const parsed = JSON.parse(raw) as string[];
       // 'myboard' is deliberately in the valid list with NO entry in
       // ROUTE_PERMS below: every logged-in employee may open it.
-      const valid: RouteKey[] = ['myboard', 'calendar', 'reservations', 'frontdesk', 'shifts', 'night_audit', 'rooming', 'rooms', 'guests', 'guest_register', 'ocr', 'approvals', 'profit_distribution', 'fb', 'laundry', 'tours', 'accounting', 'cash', 'expenses', 'containers', 'inventory', 'housekeeping', 'hr', 'hr_employees', 'hr_attendance', 'hr_advances', 'hr_payroll', 'users', 'roles', 'reports', 'settings', 'admin', 'channels', 'notifications', 'my_devices', 'training', 'whatsapp', 'reviews'];
+      const valid: RouteKey[] = ['myboard', 'calendar', 'reservations', 'frontdesk', 'shifts', 'night_audit', 'rooming', 'rooms', 'guests', 'guest_register', 'ocr', 'approvals', 'profit_distribution', 'fb', 'laundry', 'tours', 'accounting', 'cash', 'expenses', 'containers', 'inventory', 'housekeeping', 'hr', 'hr_employees', 'hr_attendance', 'hr_advances', 'hr_payroll', 'users', 'roles', 'reports', 'settings', 'admin', 'channels', 'notifications', 'my_devices', 'training', 'whatsapp', 'reviews', 'guest_requests'];
       return parsed.filter((r): r is RouteKey => valid.includes(r as RouteKey));
     } catch {
       return [];
@@ -226,7 +229,8 @@ export default function App() {
     admin: ['admin.users', 'admin.settings', 'admin.audit'],
     training: ['users.manage'],
     whatsapp: ['whatsapp.view'],
-    reviews: ['reviews.view', 'reviews.invite']
+    reviews: ['reviews.view', 'reviews.invite'],
+    guest_requests: ['guest_portal.view', 'guest_portal.issue']
   };
   const routeAllowed = (r: RouteKey, perms: string[]): boolean => {
     if (r === 'dashboard' || r === 'notifications') return true;
@@ -435,6 +439,18 @@ export default function App() {
       </Suspense>
     );
   }
+  // Public guest services portal (/guest?token=…) — no login, the
+  // per-stay QR token is the credential (same pattern as /review).
+  const isGuestPortalRoute =
+    typeof window !== 'undefined' &&
+    window.location.pathname.replace(/\/$/, '') === '/guest';
+  if (isGuestPortalRoute) {
+    return (
+      <Suspense fallback={<PageLoading />}>
+        <GuestPortalPage lang={lang} setLang={setLang} />
+      </Suspense>
+    );
+  }
   if (booting) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-950 text-white text-sm font-bold">
@@ -529,6 +545,7 @@ export default function App() {
       {route === 'training' && <TrainingPage lang={lang} user={user} onTrainingActivated={() => setTrainingActive(true)} />}
       {route === 'whatsapp' && <WhatsAppPage lang={lang} user={user} refreshSignal={signal} />}
       {route === 'reviews' && <ReviewsPage lang={lang} user={user} refreshSignal={signal} />}
+      {route === 'guest_requests' && <GuestRequestsPage lang={lang} user={user} refreshSignal={signal} />}
             </Suspense>
           </div>
         );

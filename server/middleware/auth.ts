@@ -79,6 +79,56 @@ export async function getAuthUserByToken(db: Db, token: string): Promise<AuthUse
   };
 }
 
+/** Load an active user (with role + permissions) by id — used when a
+ *  server-side flow must act as a known staff member (e.g. a paid
+ *  buffet order placed by the guest through the portal QR is booked
+ *  under the receptionist who issued the link). */
+export async function getAuthUserById(db: Db, userId: number): Promise<AuthUser | null> {
+  const row = await db
+    .prepare(
+      `SELECT u.id, u.property_id, u.username, u.full_name, u.role_id, u.department, u.preferred_lang,
+              r.code AS role_code, r.name_ar AS role_name_ar, r.name_en AS role_name_en
+       FROM users u
+       JOIN roles r ON r.id = u.role_id
+       WHERE u.id = ? AND u.is_active = true`
+    )
+    .get(userId) as
+    | {
+        id: number;
+        property_id: number;
+        username: string;
+        full_name: string;
+        role_id: number;
+        department: string;
+        preferred_lang: string;
+        role_code: string;
+        role_name_ar: string;
+        role_name_en: string;
+      }
+    | undefined;
+  if (!row) return null;
+  const permRows = await db
+    .prepare(
+      `SELECT p.code FROM role_permissions rp
+       JOIN permissions p ON p.id = rp.permission_id
+       WHERE rp.role_id = ?`
+    )
+    .all(row.role_id) as { code: string }[];
+  return {
+    id: row.id,
+    propertyId: row.property_id,
+    username: row.username,
+    fullName: row.full_name,
+    roleId: row.role_id,
+    roleCode: row.role_code,
+    roleNameAr: row.role_name_ar,
+    roleNameEn: row.role_name_en,
+    department: row.department,
+    preferredLang: row.preferred_lang,
+    permissions: permRows.map((p) => p.code)
+  };
+}
+
 export async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): Promise<void> {
   // Security: tokens are accepted only via the Authorization header.
   // Query-string tokens leak into logs, browser history and referrers.

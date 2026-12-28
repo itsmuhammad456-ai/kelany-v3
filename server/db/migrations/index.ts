@@ -81,6 +81,7 @@ import { migration082 } from './082_settings_midflight_snapshots.ts';
 import { migration085 } from './085_restore_gate.ts';
 import { migration086 } from './086_perf_report_indexes.ts';
 import { migration087 } from './087_device_pairing_codes.ts';
+import { migration088 } from './088_guest_portal.ts';
 
 export const ALL_MIGRATIONS = [
   migration001,
@@ -165,5 +166,6 @@ export const ALL_MIGRATIONS = [
   migration082,
   migration085,
   migration086,
-  migration087
+  migration087,
+  migration088
 ];

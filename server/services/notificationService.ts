@@ -68,6 +68,8 @@ export type NotificationType =
   | 'TENTATIVE_DEADLINE_WARNING'
   | 'TENTATIVE_EXPIRED'
   | 'GUEST_REVIEW_LOW'
+  | 'GUEST_SERVICE_REQUEST'
+  | 'GUEST_SOS'
   | 'SYSTEM'
   // Legacy codes still present in old rows / old call sites.
   | 'APPROVAL'
@@ -120,6 +122,8 @@ const DEFAULT_SEVERITY: Record<string, NotificationSeverity> = {
   TENTATIVE_DEADLINE_WARNING: 'warning',
   TENTATIVE_EXPIRED: 'error',
   GUEST_REVIEW_LOW: 'warning',
+  GUEST_SERVICE_REQUEST: 'info',
+  GUEST_SOS: 'error',
   FX_STALE: 'warning',
   NEW_BOOKING: 'info',
   ROOM_READY_CLEANING: 'info',

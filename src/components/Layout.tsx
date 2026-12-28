@@ -43,7 +43,8 @@ import {
   PieChart,
   MoonStar,
   Star,
-  ScrollText
+  ScrollText,
+  ConciergeBell
 } from 'lucide-react';
 import type { HotelProperty, Lang, RouteKey, UserSession } from '../types';
 import { t } from '../i18n';
@@ -128,7 +129,8 @@ const ROUTE_ICONS: Record<RouteKey, React.ComponentType<{ className?: string }>>
   myboard: ClipboardList,
   training: GraduationCap,
   whatsapp: MessageCircle,
-  reviews: Star
+  reviews: Star,
+  guest_requests: ConciergeBell
 };
 
 const routeLabel = (lang: Lang, key: RouteKey) =>

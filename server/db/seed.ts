@@ -139,7 +139,10 @@ export const PERMISSIONS_SEED = [
   { code: 'whatsapp.templates.manage', module: 'whatsapp', name_ar: 'تعديل قوالب رسائل واتساب', name_en: 'Manage WhatsApp Message Templates' },
   // Guest reviews after checkout (migration 076).
   { code: 'reviews.view', module: 'reviews', name_ar: 'عرض تقييمات النزلاء', name_en: 'View Guest Reviews' },
-  { code: 'reviews.invite', module: 'reviews', name_ar: 'إرسال روابط تقييم النزلاء', name_en: 'Send Guest Review Links' }
+  { code: 'reviews.invite', module: 'reviews', name_ar: 'إرسال روابط تقييم النزلاء', name_en: 'Send Guest Review Links' },
+  { code: 'guest_portal.view', module: 'guest_portal', name_ar: 'عرض طلبات بوابة النزيل', name_en: 'View Guest Portal Requests' },
+  { code: 'guest_portal.issue', module: 'guest_portal', name_ar: 'إصدار رابط بوابة النزيل QR', name_en: 'Issue Guest Portal QR Link' },
+  { code: 'guest_portal.manage', module: 'guest_portal', name_ar: 'متابعة طلبات بوابة النزيل وتغيير حالتها', name_en: 'Handle Guest Portal Requests' }
 ] as const;
 
 const ROLE_PERMISSION_MAP: Record<string, string[]> = {
@@ -157,7 +160,7 @@ const ROLE_PERMISSION_MAP: Record<string, string[]> = {
     'housekeeping.view', 'maintenance.view', 'maintenance.report', 'maintenance.assign', 'reports.view', 'reports.export',
     'expenses.view', 'expenses.record', 'shifts.view', 'shifts.open', 'shifts.receive', 'night_audit.view',
     'hr.attendance.view', 'hr.attendance.manual', 'hr.attendance.correct', 'hr.attendance.approve',
-    'whatsapp.view', 'whatsapp.send', 'reviews.view', 'reviews.invite'
+    'whatsapp.view', 'whatsapp.send', 'reviews.view', 'reviews.invite', 'guest_portal.view', 'guest_portal.issue', 'guest_portal.manage'
   ],
   RECEPTIONIST: [
     'board.view', 'dashboard.view', 'rooms.view', 'reservations.view', 'reservations.create', 'reservations.edit',
@@ -165,7 +168,7 @@ const ROLE_PERMISSION_MAP: Record<string, string[]> = {
     'payments.view', 'payments.record', 'invoices.view', 'fb.view', 'laundry.view', 'laundry.operate',
     'tours.view', 'tours.operate', 'housekeeping.view', 'maintenance.view', 'maintenance.report',
     'expenses.view', 'expenses.record', 'shifts.view', 'shifts.open',
-    'whatsapp.view', 'whatsapp.send', 'reviews.invite'
+    'whatsapp.view', 'whatsapp.send', 'reviews.invite', 'guest_portal.view', 'guest_portal.issue', 'guest_portal.manage'
   ],
   ACCOUNTING_MANAGER: [
     'board.view', 'dashboard.view', 'reservations.view', 'guests.view', 'payments.view', 'payments.record',
@@ -192,10 +195,10 @@ const ROLE_PERMISSION_MAP: Record<string, string[]> = {
   RESTAURANT_MANAGER: [
     'board.view', 'dashboard.view', 'fb.view', 'fb.operate', 'fb.manage', 'inventory.view', 'inventory.operate',
     'approvals.view', 'approvals.decide', 'reports.view', 'reports.export',
-    'expenses.view', 'expenses.record'
+    'expenses.view', 'expenses.record', 'guest_portal.view', 'guest_portal.manage'
   ],
   BUFFET_STAFF: [
-    'board.view', 'dashboard.view', 'fb.view', 'fb.operate'
+    'board.view', 'dashboard.view', 'fb.view', 'fb.operate', 'guest_portal.view', 'guest_portal.manage'
   ],
   LAUNDRY_STAFF: [
     'board.view', 'dashboard.view', 'laundry.view', 'laundry.operate', 'rooms.view'
@@ -204,15 +207,15 @@ const ROLE_PERMISSION_MAP: Record<string, string[]> = {
     'board.view', 'dashboard.view', 'tours.view', 'tours.operate'
   ],
   MAINTENANCE_STAFF: [
-    'board.view', 'dashboard.view', 'maintenance.view', 'maintenance.operate', 'maintenance.report', 'maintenance.assign', 'rooms.view', 'inventory.view'
+    'board.view', 'dashboard.view', 'maintenance.view', 'maintenance.operate', 'maintenance.report', 'maintenance.assign', 'rooms.view', 'inventory.view', 'guest_portal.view', 'guest_portal.manage'
   ],
   HOUSEKEEPING_STAFF: [
     'board.view', 'dashboard.view', 'housekeeping.view', 'housekeeping.operate',
-    'rooms.view', 'maintenance.operate', 'maintenance.report'
+    'rooms.view', 'maintenance.operate', 'maintenance.report', 'guest_portal.view', 'guest_portal.manage'
   ],
   HOUSEKEEPING_SUPERVISOR: [
     'board.view', 'dashboard.view', 'housekeeping.view', 'housekeeping.operate', 'housekeeping.assign',
-    'housekeeping.inspect', 'housekeeping.view_team', 'rooms.view', 'maintenance.view', 'maintenance.operate'
+    'housekeeping.inspect', 'housekeeping.view_team', 'rooms.view', 'maintenance.view', 'maintenance.operate', 'guest_portal.view', 'guest_portal.manage'
   ],
   OWNER: [
     'board.view', 'dashboard.view', 'rooms.view', 'reservations.view', 'reports.view', 'reports.export',

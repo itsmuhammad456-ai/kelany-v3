@@ -278,6 +278,13 @@ const FILES: PgMigrationFile[] = [
     name: 'schema-aj.sql',
     ids: ['087'],
   },
+  {
+    // Migration 088: guest service portal QR (guest_portal_tokens +
+    // guest_service_requests, schema-ak.sql).
+    file: 'schema-ak.sql',
+    name: 'schema-ak.sql',
+    ids: ['088'],
+  },
 ];
 
 export async function runPgMigrations(): Promise<string[]> {

@@ -92,4 +92,5 @@ export type RouteKey =
   | 'myboard'
   | 'training'
   | 'whatsapp'
-  | 'reviews';
+  | 'reviews'
+  | 'guest_requests';
