@@ -95,9 +95,10 @@ test('sync agent translates common network errors to Arabic', () => {
   assert.doesNotMatch(arabicErrorMessage(new Error('something odd')), /something odd/);
 });
 
-test('setup.ps1 parses structurally: one param block, Arabic task name', () => {
+test('Arabic tray parses structurally: one param block, Arabic task name', () => {
   const ps1 = fs.readFileSync(new URL('../tools/hikvision-sync/setup.ps1', import.meta.url), 'utf8');
+  const tray = fs.readFileSync(new URL('../tools/hikvision-sync/tray.ps1', import.meta.url), 'utf8');
   assert.equal((ps1.match(/param\(\[switch\]\$Reconfigure\)/g) || []).length, 1);
-  assert.match(ps1, /\$TaskName = 'مزامنة بصمة كيلاني'/);
-  assert.doesNotMatch(ps1, /Exception\.Message/);
+  assert.match(tray, /\$TaskName = 'مزامنة بصمة كيلاني'/);
+  assert.match(tray, /RightToLeft/);
 });

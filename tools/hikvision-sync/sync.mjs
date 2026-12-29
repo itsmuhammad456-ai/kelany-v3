@@ -64,6 +64,9 @@ export function isValidDeviceToken(token) {
   return /^kdev_[A-Za-z0-9_-]{43}$/.test(String(token || '').trim());
 }
 
+export const SYNC_VERSION = '2026-12-29.3';
+export const DEFAULT_KELANY_URL = 'https://kelany-v3.vercel.app';
+
 export const DEFAULT_GRANTED_MINORS = [1, 38, 40, 43, 46, 54, 63, 66, 69, 72, 75, 77];
 export const DEFAULT_FAILED_MINORS = [39, 41, 76];
 
@@ -167,6 +170,67 @@ export function globalLockPath(here, processEnv = process.env) {
 
 export function isAuthError(err) {
   return Number(err?.status) === 401 || err?.code === 'DEVICE_UNAUTHORIZED';
+}
+
+/** Atomic status snapshot for the tray icon (no secrets, counts only). */
+export function writeSyncStatus(statusPath, patch) {
+  if (!statusPath) return;
+  const tmp = statusPath + '.tmp';
+  try {
+    let prev = {};
+    try {
+      const parsed = JSON.parse(fs.readFileSync(statusPath, 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) prev = parsed;
+    } catch { /* first status */ }
+    const cleanPatch = Object.fromEntries(
+      Object.entries(patch || {}).filter(([, value]) => value !== undefined)
+    );
+    const next = { ...prev, ...cleanPatch, version: SYNC_VERSION, updatedAt: new Date().toISOString() };
+    fs.mkdirSync(path.dirname(statusPath), { recursive: true });
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2));
+    fs.renameSync(tmp, statusPath);
+  } catch {
+    // Status is only for the tray icon; never let it kill sync or
+    // mask the real sync error.
+    try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+  }
+}
+
+/**
+ * Hard-deadline JSON request. Live 2026-12-29: setup sat silent at
+ * the pairing step with no code and no error. AbortSignal.timeout
+ * alone did not surface a failure on that PC (hung connect/body),
+ * so the whole fetch+body read races a hard timer, the abort is
+ * fired, and the caller retries a bounded number of times with an
+ * explicit Arabic step message instead of hanging forever.
+ */
+export async function requestJsonWithDeadline(fetchImpl, url, options = {}, timeoutMs = 8000, labelAr = 'طلب الشبكة') {
+  const controller = new AbortController();
+  let timer = null;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      try { controller.abort(); } catch { /* already settled */ }
+      const err = new Error(`انتهت مهلة ${labelAr} — كيلاني ما ردش خلال ${Math.round(timeoutMs / 1000)} ثواني.`);
+      err.code = 'KELANY_TIMEOUT';
+      reject(err);
+    }, timeoutMs);
+  });
+  const work = (async () => {
+    const res = await fetchImpl(url, { ...options, signal: controller.signal });
+    let body = {};
+    if (typeof res.text === 'function') {
+      const text = await res.text();
+      try { body = text ? JSON.parse(text) : {}; } catch { body = {}; }
+    } else if (typeof res.json === 'function') {
+      body = await res.json().catch(() => ({}));
+    }
+    return { res, body };
+  })();
+  try {
+    return await Promise.race([work, deadline]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 function loadEnv(envPath) {
@@ -297,7 +361,7 @@ async function pushToKelany(cfg, events) {
         signal: AbortSignal.timeout(20000)
       });
       if (res.status === 401) {
-        const err = new Error('كيلاني رفض رمز الجهاز (401) — شغّل setup.bat reconfigure وادخل كود الربط القصير الجديد');
+        const err = new Error('كيلاني رفض رمز الجهاز (401) — شغّل setup.bat مرة واحدة وادخل كود الربط القصير الجديد');
         err.status = 401;
         err.code = 'DEVICE_UNAUTHORIZED';
         throw err;
@@ -317,7 +381,7 @@ async function pushToKelany(cfg, events) {
 
 // ---------- main loop ----------
 
-async function syncOnce(cfg, statePath) {
+async function syncOnce(cfg, statePath, statusPath = '') {
   let watermark = null;
   try {
     const state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
@@ -349,6 +413,13 @@ async function syncOnce(cfg, statePath) {
       fs.writeFileSync(statePath, JSON.stringify({ lastEventTime: last }, null, 2));
     }
   }
+  writeSyncStatus(statusPath, {
+    state: 'running',
+    lastSyncAt: new Date().toISOString(),
+    lastPunchAt: events.length ? events[events.length - 1].timestamp : undefined,
+    lastCounts: counts,
+    lastErrorAr: ''
+  });
   const stamp = now.toLocaleTimeString('en-GB');
   console.log(
     `[${stamp}] جهاز: ${events.length} بصمة (${ignored} حدث غير حضور تم تجاهله` +
@@ -409,85 +480,155 @@ export function acquireSingleInstanceLock(lockPath) {
 export async function pairWithKelany(kelanyUrl, options = {}) {
   const fetchImpl = options.fetchImpl || fetch;
   const log = options.log || console.log;
+  const onEvent = typeof options.onEvent === 'function' ? options.onEvent : () => {};
   const pollMs = options.pollMs || 3000;
-  const base = String(kelanyUrl || 'https://kelany-v3.vercel.app').replace(/\/$/, '');
+  const requestTimeoutMs = options.requestTimeoutMs || 8000;
+  const startAttempts = options.startAttempts || 3;
+  const base = String(kelanyUrl || DEFAULT_KELANY_URL).replace(/\/$/, '');
+  const emit = (type, data = {}) => {
+    try { onEvent({ type, ...data }); } catch { /* status UI must never break pairing */ }
+  };
   const ecdh = crypto.createECDH('prime256v1');
   const publicKey = ecdh.generateKeys();
-  const startRes = await fetchImpl(`${base}/api/devices/pairing/start`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ publicKey: publicKey.toString('base64url') }),
-    signal: AbortSignal.timeout(20000)
-  });
-  const start = await startRes.json().catch(() => ({}));
-  if (!startRes.ok || !start.code || !start.pairingId || !start.pollSecret) {
-    throw new Error(start.message || 'تعذر بدء الربط مع كيلاني — اتأكد إن النت شغال وجرّب تاني.');
+
+  emit('step', { step: 4, messageAr: 'بنطلب كود الربط من كيلاني...' });
+  log('خطوة 4 من 6: بنطلب كود الربط من كيلاني...');
+  let start = null;
+  let lastStartErr = null;
+  for (let attempt = 1; attempt <= startAttempts && !start; attempt += 1) {
+    try {
+      const { res, body } = await requestJsonWithDeadline(fetchImpl, `${base}/api/devices/pairing/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ publicKey: publicKey.toString('base64url') })
+      }, requestTimeoutMs, 'طلب كود الربط');
+      if (!res.ok || !body.code || !body.pairingId || !body.pollSecret) {
+        const err = new Error(body.message || `كيلاني رفض بدء الربط (رمز ${res.status}) — جرّب تاني بعد شوية.`);
+        err.status = res.status;
+        throw err;
+      }
+      start = body;
+    } catch (err) {
+      lastStartErr = err;
+      const status = Number(err?.status) || 0;
+      const retryable = !status || status === 429 || status >= 500;
+      if (!retryable) break;
+      if (attempt < startAttempts) {
+        const messageAr = `محاولة ${attempt} ما وصلتش لكيلاني (${arabicErrorMessage(err)}) — بنعيد المحاولة لوحدنا...`;
+        emit('retry', { step: 4, attempt, messageAr });
+        log(messageAr);
+        await new Promise((r) => setTimeout(r, Math.min(2000 * attempt, options.retryDelayMs ?? 2000 * attempt)));
+      }
+    }
   }
+  if (!start) {
+    const serverStatus = Number(lastStartErr?.status) || 0;
+    const messageAr = serverStatus && serverStatus < 500 && serverStatus !== 429
+      ? `كيلاني رفض بدء الربط: ${arabicErrorMessage(lastStartErr)} شغّل setup.bat مرة واحدة عشان يطلع كود جديد.`
+      : `مش قادرين نوصل لكيلاني لطلب كود الربط بعد ${startAttempts} محاولات: ${arabicErrorMessage(lastStartErr)} اتأكد إن النت شغال على كمبيوتر الاستقبال، وبعدين شغّل setup.bat مرة واحدة.`;
+    emit('error', { step: 4, messageAr });
+    throw new Error(messageAr);
+  }
+  const expiresInSeconds = Number(start.expiresInSeconds) || 600;
+  emit('code', { step: 5, code: String(start.code), expiresInSeconds, messageAr: 'اكتب الكود ده في كيلاني: الحضور والانصراف، أجهزة الحضور، ربط بكود قصير.' });
   log('');
   log('==================================================');
   log(`   كود الربط:  ${start.code}`);
   log('==================================================');
-  log('افتح كيلاني ← الحضور والانصراف ← أجهزة الحضور،');
+  log('خطوة 5 من 6: افتح كيلاني، الحضور والانصراف، أجهزة الحضور،');
   log('واضغط «ربط بكود قصير» جنب جهاز البصمة واكتب الكود ده.');
-  log(`الكود صالح ${Math.round((start.expiresInSeconds || 600) / 60)} دقائق — مستني الربط...`);
-  const deadline = Date.now() + (Number(start.expiresInSeconds) || 600) * 1000;
+  log(`الكود صالح ${Math.round(expiresInSeconds / 60)} دقائق — مستني الربط...`);
+  const deadline = Date.now() + expiresInSeconds * 1000;
   let lastWaitLog = Date.now();
+  let transientPollErrors = 0;
   for (;;) {
     if (Date.now() > deadline) {
-      throw new Error('كود الربط انتهى قبل ما يتربط — شغّل الإعداد تاني عشان يطلع كود جديد.');
+      const messageAr = 'كود الربط انتهى قبل ما يتربط — شغّل setup.bat مرة واحدة عشان يطلع كود جديد.';
+      emit('error', { step: 5, messageAr });
+      throw new Error(messageAr);
     }
     await new Promise((r) => setTimeout(r, pollMs));
     let res;
+    let body;
     try {
-      res = await fetchImpl(`${base}/api/devices/pairing/poll`, {
+      ({ res, body } = await requestJsonWithDeadline(fetchImpl, `${base}/api/devices/pairing/poll`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pairingId: start.pairingId, pollSecret: start.pollSecret }),
-        signal: AbortSignal.timeout(20000)
-      });
-    } catch {
-      continue; // transient network drop: keep waiting until expiry
+        body: JSON.stringify({ pairingId: start.pairingId, pollSecret: start.pollSecret })
+      }, requestTimeoutMs, 'متابعة الربط'));
+      if (!res.ok && (res.status === 429 || res.status >= 500)) {
+        const err = new Error(body.message || `كيلاني مشغول لحظة (رمز ${res.status})`);
+        err.status = res.status;
+        throw err;
+      }
+      transientPollErrors = 0;
+    } catch (err) {
+      transientPollErrors += 1;
+      if (transientPollErrors === 1 || transientPollErrors % 5 === 0) {
+        const messageAr = `النت قطع لحظة وإحنا مستنيين الربط (${arabicErrorMessage(err)}) — لسه بنحاول لوحدنا، ما تقفلش النافذة.`;
+        emit('retry', { step: 5, attempt: transientPollErrors, messageAr });
+        log(messageAr);
+      }
+      continue;
     }
-    const body = await res.json().catch(() => ({}));
     if (res.ok && body.status === 'pending') {
-      if (Date.now() - lastWaitLog >= 30000) {
+      if (Date.now() - lastWaitLog >= 15000) {
         lastWaitLog = Date.now();
-        log('لسه مستني إدخال الكود في كيلاني...');
+        const secondsLeft = Math.max(0, Math.round((deadline - Date.now()) / 1000));
+        emit('waiting', { step: 5, code: String(start.code), secondsLeft, messageAr: 'لسه مستنيين إدخال الكود في كيلاني...' });
+        log('لسه مستنيين إدخال الكود في كيلاني...');
       }
       continue;
     }
     if (res.ok && body.status === 'approved' && body.encryptedToken && body.serverPublicKey) {
-      const shared = ecdh.computeSecret(Buffer.from(String(body.serverPublicKey), 'base64url'));
-      const key = crypto.createHash('sha256').update(shared).digest();
-      const payload = JSON.parse(String(body.encryptedToken));
-      const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(payload.iv, 'base64url'));
-      decipher.setAuthTag(Buffer.from(payload.tag, 'base64url'));
-      const token = Buffer.concat([
-        decipher.update(Buffer.from(payload.data, 'base64url')),
-        decipher.final()
-      ]).toString('utf8');
-      if (!isValidDeviceToken(token)) {
-        throw new Error('الربط وصل بس الإعدادات مش سليمة — شغّل الإعداد تاني عشان يطلع كود جديد.');
+      let token = '';
+      try {
+        const shared = ecdh.computeSecret(Buffer.from(String(body.serverPublicKey), 'base64url'));
+        const key = crypto.createHash('sha256').update(shared).digest();
+        const payload = JSON.parse(String(body.encryptedToken));
+        const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(payload.iv, 'base64url'));
+        decipher.setAuthTag(Buffer.from(payload.tag, 'base64url'));
+        token = Buffer.concat([
+          decipher.update(Buffer.from(payload.data, 'base64url')),
+          decipher.final()
+        ]).toString('utf8');
+      } catch {
+        const messageAr = 'الربط وصل بس بياناته مش سليمة — شغّل setup.bat مرة واحدة عشان يطلع كود جديد.';
+        emit('error', { step: 6, messageAr });
+        throw new Error(messageAr);
       }
-      // Prove the delivered token actually authenticates BEFORE
-      // setup saves it and declares success (live 2026-12-29:
-      // pairing said success, then sync 401 forever). An empty
-      // events batch is the authenticated heartbeat.
-      const verifyRes = await fetchImpl(`${base}/api/devices/attendance/events`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ events: [] }),
-        signal: AbortSignal.timeout(20000)
-      }).catch(() => null);
+      if (!isValidDeviceToken(token)) {
+        const messageAr = 'الربط وصل بس الإعدادات مش سليمة — شغّل setup.bat مرة واحدة عشان يطلع كود جديد.';
+        emit('error', { step: 6, messageAr });
+        throw new Error(messageAr);
+      }
+      emit('step', { step: 6, messageAr: 'وصل الربط، بنتأكد إن الرمز شغال فعلًا...' });
+      log('خطوة 6 من 6: وصل الربط، بنتأكد إن الرمز شغال فعلًا...');
+      let verifyRes = null;
+      for (let attempt = 1; attempt <= 2 && !verifyRes; attempt += 1) {
+        try {
+          const out = await requestJsonWithDeadline(fetchImpl, `${base}/api/devices/attendance/events`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+            body: JSON.stringify({ events: [] })
+          }, requestTimeoutMs, 'التأكد من الربط');
+          verifyRes = out.res;
+        } catch {
+          if (attempt === 2) verifyRes = null;
+        }
+      }
       if (!verifyRes || !verifyRes.ok) {
         const err = new Error('الربط وصل بس كيلاني رفض الرمز — هنعيد الربط بكود جديد لوحدنا.');
         err.code = 'PAIR_VERIFY_FAILED';
         throw err;
       }
+      emit('paired', { step: 6, deviceName: body.deviceName || '', messageAr: 'تم الربط بنجاح والمصادقة شغالة.' });
       log(`تم الربط بنجاح${body.deviceName ? ` مع «${body.deviceName}»` : ''} — الإعدادات وصلت واتأكدنا إنها شغالة.`);
       return token;
     }
-    throw new Error(body.message || 'الربط ما كملش — شغّل الإعداد تاني عشان يطلع كود جديد.');
+    const messageAr = body.message || `الربط ما كملش (رد كيلاني ${res.status}) — شغّل setup.bat مرة واحدة عشان يطلع كود جديد.`;
+    emit('error', { step: 5, messageAr });
+    throw new Error(messageAr);
   }
 }
 
@@ -495,7 +636,12 @@ async function runPairingMode() {
   const here = path.dirname(fileURLToPath(import.meta.url));
   const configDir = resolveConfigDir(here);
   const env = mergeConfig(loadEnv(path.join(configDir, '.env')), process.env);
-  const kelanyUrl = env.KELANY_URL || 'https://kelany-v3.vercel.app';
+  const urlArg = process.argv.indexOf('--kelany-url');
+  const kelanyUrl = (urlArg >= 0 && process.argv[urlArg + 1]) || DEFAULT_KELANY_URL;
+  const eventsMode = process.argv.includes('--events');
+  const onEvent = eventsMode
+    ? (event) => console.log('@@EVENT@@ ' + JSON.stringify(event))
+    : undefined;
   const tokenFileArg = process.argv.indexOf('--token-file');
   const tokenFile = tokenFileArg >= 0 ? process.argv[tokenFileArg + 1] : '';
   if (!tokenFile) {
@@ -505,17 +651,19 @@ async function runPairingMode() {
   try {
     let token;
     try {
-      token = await pairWithKelany(kelanyUrl);
+      token = await pairWithKelany(kelanyUrl, { onEvent });
     } catch (err) {
       if (!err || err.code !== 'PAIR_VERIFY_FAILED') throw err;
       // System-side hiccup, not the manager's steps: re-pair once
       // automatically with a fresh code instead of sending him
       // back through setup or long-token copying.
       console.log('حصلت مشكلة في الربط من ناحية النظام — هنطلع كود ربط جديد، اكتبه في كيلاني زي اللي قبله بالضبط.');
-      token = await pairWithKelany(kelanyUrl);
+      if (onEvent) onEvent({ type: 'retry', step: 4, messageAr: 'هنطلع كود ربط جديد لوحدنا...' });
+      token = await pairWithKelany(kelanyUrl, { onEvent });
     }
     fs.writeFileSync(tokenFile, token, { encoding: 'utf8', mode: 0o600 });
   } catch (err) {
+    if (onEvent) onEvent({ type: 'error', messageAr: arabicErrorMessage(err) });
     console.error(arabicErrorMessage(err));
     process.exit(1);
   }
@@ -529,7 +677,7 @@ async function main() {
     deviceIp: env.DEVICE_IP || '',
     deviceUser: env.DEVICE_USER || 'admin',
     devicePass: env.DEVICE_PASS || '',
-    kelanyUrl: env.KELANY_URL || 'https://kelany-v3.vercel.app',
+    kelanyUrl: env.KELANY_URL || DEFAULT_KELANY_URL,
     deviceToken: env.DEVICE_TOKEN || '',
     pollSeconds: Math.max(10, Number(env.POLL_SECONDS || 30)),
     grantedMinors: parseMinorList(env.GRANTED_MINORS, DEFAULT_GRANTED_MINORS),
@@ -545,7 +693,7 @@ async function main() {
     process.exit(1);
   }
   if (!isValidDeviceToken(cfg.deviceToken)) {
-    console.error(`رمز الجهاز في .env ناقص أو مش مظبوط: وصل ${String(cfg.deviceToken).trim().length} حرف والمفروض 48 حرف بالضبط ويبدأ بـ kdev_ — غالبًا اللصق اتقص. جدّد الرمز من كيلاني وانسخه وشغّل setup.bat reconfigure.`);
+    console.error(`رمز الجهاز في .env ناقص أو مش مظبوط: وصل ${String(cfg.deviceToken).trim().length} حرف والمفروض 48 حرف بالضبط ويبدأ بـ kdev_ — غالبًا اللصق اتقص. شغّل setup.bat مرة واحدة وهيطلع كود ربط قصير جديد.`);
     process.exit(1);
   }
   if (process.argv.includes('--verify-auth')) {
@@ -554,17 +702,20 @@ async function main() {
     return;
   }
   const statePath = path.join(configDir, 'state.json');
+  const statusPath = path.join(configDir, 'status.json');
   const once = process.argv.includes('--once');
   if (!once) {
     const lockPath = globalLockPath(here);
     fs.mkdirSync(path.dirname(lockPath), { recursive: true });
     acquireSingleInstanceLock(lockPath);
   }
+  writeSyncStatus(statusPath, { state: 'running', pollSeconds: cfg.pollSeconds, lastErrorAr: '' });
   console.log(`وكيل مزامنة جهاز البصمة بدأ — كل ${cfg.pollSeconds} ثانية. للإيقاف: Ctrl+C`);
   for (;;) {
     try {
-      await syncOnce(cfg, statePath);
+      await syncOnce(cfg, statePath, statusPath);
     } catch (err) {
+      writeSyncStatus(statusPath, { state: isAuthError(err) ? 'auth-error' : 'error', lastErrorAr: arabicErrorMessage(err) });
       console.error(`[${new Date().toLocaleTimeString('en-GB')}] خطأ: ${arabicErrorMessage(err)}${isAuthError(err) ? ' — المزامنة وقفت عشان ما تفضلش تحاول برمز مرفوض. شغّل setup.bat مرة واحدة.' : ` — هحاول تاني بعد ${cfg.pollSeconds} ثانية`}`);
       if (isAuthError(err)) process.exit(2);
     }
