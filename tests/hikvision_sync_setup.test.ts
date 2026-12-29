@@ -109,7 +109,7 @@ test('tray review regressions stay fixed', () => {
   assert.match(tray, /\$script:SetupCloseTimer/);
   assert.doesNotMatch(tray, /\$form\.Hide\(\)/);
   assert.match(tray, /\$complete = \$parts\.Count - 1/);
-  assert.match(tray, /ExitCode -eq 0 -and \$test\.Output -match 'كيلاني: جديد'/);
+  assert.match(tray, /if \(\$test\.Output -match 'كيلاني: جديد'\)/);
   assert.match(tray, /Test-DeviceAndFinish/);
   assert.doesNotMatch(tray, /Folder = \[Environment\]::GetFolderPath\('Startup'\); Mode = '-Tray'/);
   assert.match(tray, /if \(\$ShowStatus\) \{ \[System\.IO\.File\]::WriteAllText\(\$ShowFlagPath/);
@@ -140,4 +140,31 @@ test('no control Text is set before the control exists (live 2026-12-29 crash)',
   const createIdx = tray.indexOf('$script:SetupCountdownLabel = New-Object');
   assert.ok(createIdx > 0);
   assert.ok(!/\$script:SetupCountdownLabel\.Text\s*=/.test(tray.slice(0, createIdx)));
+});
+
+test('successful pairing is not read as failure (live 2026-12-29 step 6)', () => {
+  // Server approved code 232528, device showed connected, verify POST
+  // updated last_seen — then the window showed an empty-detail error
+  // and sync never started. Cause: ExitCode read before .NET flushed
+  // redirected output is $null, and $null -eq 0 is false.
+  assert.match(tray, /\$script:PairProcess\.WaitForExit\(\)/);
+  assert.match(tray, /\$hasToken = \$script:PairTokenPath -and \(Test-Path \$script:PairTokenPath\)/);
+  assert.match(tray, /if \(\$exitCode -eq 0 -or \$hasToken -or \$script:PairSucceeded\)/);
+  assert.match(tray, /\$script:PairSucceeded = \$true/);
+  // verify/device success decided by output proof, not exit code alone
+  assert.match(tray, /if \(\$verify\.Output -notmatch 'المصادقة ناجحة'\)/);
+  assert.match(tray, /if \(\$test\.Output -match 'كيلاني: جديد'\)/);
+  assert.doesNotMatch(tray, /\$verify\.ExitCode -ne 0/);
+  // leftover approved token is reused, no new code for the manager
+  assert.match(tray, /leftoverToken = Join-Path \$InstallDir '\.pairing-token\.tmp'/);
+  assert.match(tray, /لقينا ربط سابق معتمد/);
+});
+
+test('version label does not overwrite the version string (case-insensitive vars)', () => {
+  // PowerShell variables are case-insensitive: $version label assigned
+  // before 'إصدار ' + $Version printed the Label object itself.
+  assert.match(tray, /\$script:AppVersion = '2026-12-29\.5'/);
+  assert.doesNotMatch(tray, /\$version\s*=/);
+  assert.doesNotMatch(tray, /\+\s*\$Version\b/);
+  assert.match(tray, /\$versionLabel\.Text = 'إصدار ' \+ \$script:AppVersion/);
 });

@@ -12,7 +12,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-29.4'
+$script:AppVersion = '2026-12-29.5'
 $KelanyUrl = 'https://kelany-v3.vercel.app'
 $InstallDir = Join-Path $env:LOCALAPPDATA 'KelanyFingerprintSync'
 $EnvPath = Join-Path $InstallDir '.env'
@@ -40,6 +40,7 @@ $script:PairTokenPath = ''
 $script:PairAttempt = 0
 $script:PairLinesSeen = 0
 $script:PairCodeSeen = ''
+$script:PairSucceeded = $false
 $script:CodeExpiresAt = $null
 $script:SyncProcess = $null
 $script:NotifyIcon = $null
@@ -257,6 +258,10 @@ function Invoke-NodeMode([string]$Mode, [int]$TimeoutSeconds = 45) {
         try { Stop-Process -Id $proc.Id -Force; $proc.WaitForExit(5000) | Out-Null } catch { }
         return @{ Output = 'انتهت مهلة التجربة — الجهاز أو كيلاني ما ردش.'; ExitCode = 124 }
     }
+    # .NET: with redirected output, ExitCode can stay $null until the
+    # no-arg WaitForExit() flushes the async handlers — on 2026-12-29
+    # that made a successful pairing read as a failure with no detail.
+    try { $proc.WaitForExit() } catch { }
     $output = ''
     foreach ($logPath in @($outPath, $errPath)) {
         if (Test-Path $logPath) {
@@ -397,11 +402,11 @@ function Show-StatusForm {
     $title.Location = New-Object System.Drawing.Point(20, 15)
     $form.Controls.Add($title)
 
-    $version = New-Object System.Windows.Forms.Label
-    $version.Text = 'إصدار ' + $Version
-    $version.AutoSize = $true
-    $version.Location = New-Object System.Drawing.Point(20, 55)
-    $form.Controls.Add($version)
+    $versionLabel = New-Object System.Windows.Forms.Label
+    $versionLabel.Text = 'إصدار ' + $script:AppVersion
+    $versionLabel.AutoSize = $true
+    $versionLabel.Location = New-Object System.Drawing.Point(20, 55)
+    $form.Controls.Add($versionLabel)
 
     $script:StatusState = New-Object System.Windows.Forms.Label
     $script:StatusState.AutoSize = $true
@@ -604,14 +609,15 @@ function Complete-Pairing {
     $token = ([System.IO.File]::ReadAllText($script:PairTokenPath, [System.Text.Encoding]::UTF8)).Trim()
     Remove-Item $script:PairTokenPath -Force -ErrorAction SilentlyContinue
     if ($token -notmatch '^kdev_[A-Za-z0-9_-]{43}$') {
-        Set-SetupError 'وصل رمز مش سليم من الربط. دوس إعادة المحاولة، هيطلع كود جديد لوحده.'
+        Set-ControlText $script:SetupHintLabel ('الرمز المحفوظ مش سليم، هنطلع كود ربط جديد لوحدنا...')
+        Start-PairingProcess
         return
     }
     Write-EnvFile $token
     $token = $null
     Set-SetupStep 6 'بنتأكد إن المصادقة وجهاز البصمة شغالين...'
     $verify = Invoke-NodeMode '--verify-auth' 30
-    if ($verify.ExitCode -ne 0 -or $verify.Output -notmatch 'المصادقة ناجحة') {
+    if ($verify.Output -notmatch 'المصادقة ناجحة') {
         if ($script:PairAttempt -lt 1) {
             $script:PairAttempt += 1
             Set-ControlText $script:SetupHintLabel ('الرمز ما اتأكدش، هنعيد الربط مرة واحدة بكود جديد لوحدنا...')
@@ -626,7 +632,7 @@ function Complete-Pairing {
 
 function Test-DeviceAndFinish {
     $test = Invoke-NodeMode '--once' 60
-    if ($test.ExitCode -eq 0 -and $test.Output -match 'كيلاني: جديد') {
+    if ($test.Output -match 'كيلاني: جديد') {
         Finish-SetupSuccess
         return
     }
@@ -679,6 +685,7 @@ function Poll-Pairing {
                     } elseif ($event.type -eq 'error') {
                         Set-SetupError ([string]$event.messageAr)
                     } elseif ($event.type -eq 'paired') {
+                        $script:PairSucceeded = $true
                         Set-SetupStep 6 'تم الربط، بنتأكد إن كل حاجة شغالة...'
                     }
                 }
@@ -693,13 +700,23 @@ function Poll-Pairing {
     }
     if ($script:PairProcess -and $script:PairProcess.HasExited) {
         if ($script:PairTimer) { $script:PairTimer.Stop() }
-        if ($script:PairProcess.ExitCode -eq 0) {
+        # Flush redirected output/exit code before judging: ExitCode
+        # read too early is $null and $null -eq 0 is false, which on
+        # 2026-12-29 turned a server-confirmed pairing (device showed
+        # connected) into an empty-detail failure and the token file
+        # was never consumed, so sync never started.
+        try { $script:PairProcess.WaitForExit() } catch { }
+        $exitCode = $null
+        try { $exitCode = $script:PairProcess.ExitCode } catch { }
+        $hasToken = $script:PairTokenPath -and (Test-Path $script:PairTokenPath)
+        if ($exitCode -eq 0 -or $hasToken -or $script:PairSucceeded) {
             Complete-Pairing
         } else {
             $detail = ''
             if (Test-Path $script:PairErrorPath) {
                 $detail = ([System.IO.File]::ReadAllText($script:PairErrorPath, [System.Text.Encoding]::UTF8)).Trim()
             }
+            if (-not $detail) { $detail = 'البرنامج وقف من غير رسالة (رمز الخروج ' + $exitCode + ').' }
             if (-not (Get-ControlText $script:SetupErrorLabel)) {
                 Set-SetupError ('الربط وقف بخطأ واضح: ' + $detail + ' دوس إعادة المحاولة، هيطلع كود جديد لوحده.')
             }
@@ -732,7 +749,16 @@ function Begin-SetupWork {
             if ([string]$script:Candidate['DEVICE_USER']) { $script:DeviceUser = [string]$script:Candidate['DEVICE_USER'] }
             $script:DevicePass = [string]$script:Candidate['DEVICE_PASS']
             Set-ControlText $script:SetupHintLabel ('لقينا بيانات الجهاز (' + $script:DeviceIp + ')، هنكمل لوحدنا من غير أسئلة.')
-            Start-PairingProcess
+            $leftoverToken = Join-Path $InstallDir '.pairing-token.tmp'
+            if (Test-Path $leftoverToken) {
+                # A previous run paired on the server but died before
+                # consuming the token: reuse it, no new code needed.
+                $script:PairTokenPath = $leftoverToken
+                Set-SetupStep 6 'لقينا ربط سابق معتمد، بنتأكد إن كل حاجة شغالة...'
+                Complete-Pairing
+            } else {
+                Start-PairingProcess
+            }
         } else {
             Set-ControlText $script:SetupHintLabel ('اكتب بيانات جهاز البصمة مرة واحدة، وبعدها الربط هيبدأ لوحده.')
             if ($script:DevicePanel) { $script:DevicePanel.Visible = $true }
@@ -761,11 +787,11 @@ function Show-SetupForm {
     $title.Location = New-Object System.Drawing.Point(20, 15)
     $form.Controls.Add($title)
 
-    $version = New-Object System.Windows.Forms.Label
-    $version.Text = 'إصدار ' + $Version + ' — نافذة عربية وأيقونة في شريط المهام'
-    $version.AutoSize = $true
-    $version.Location = New-Object System.Drawing.Point(20, 58)
-    $form.Controls.Add($version)
+    $versionLabel = New-Object System.Windows.Forms.Label
+    $versionLabel.Text = 'إصدار ' + $script:AppVersion + ' — نافذة عربية وأيقونة في شريط المهام'
+    $versionLabel.AutoSize = $true
+    $versionLabel.Location = New-Object System.Drawing.Point(20, 58)
+    $form.Controls.Add($versionLabel)
 
     $script:SetupStepLabel = New-Object System.Windows.Forms.Label
     Set-ControlText $script:SetupStepLabel ('خطوة 1 من 6: بنبدأ...')
