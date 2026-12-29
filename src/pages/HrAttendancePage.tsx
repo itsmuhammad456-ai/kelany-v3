@@ -1156,6 +1156,13 @@ function BulkApprovalView({ lang }: { lang: Lang }) {
 interface AttendanceDevice {
   id: number; name: string; model: string; serial: string;
   lastSeenAt: string | null; createdAt: string;
+  agentLastSeenAt?: string | null; agentConnected?: boolean;
+  agentStatus?: 'connected' | 'disconnected' | 'never';
+  deviceLastReadAt?: string | null; deviceReading?: boolean;
+  deviceStatus?: 'reading' | 'not-reading' | 'never';
+  lastPunchAt?: string | null;
+  lastDeviceErrorAt?: string | null; lastDeviceErrorCode?: string;
+  lastDeviceErrorAr?: string; deviceTransport?: string; agentVersion?: string;
 }
 interface UnmappedPunch { personId: string; count: number; lastAt: string }
 
@@ -1248,7 +1255,7 @@ function DevicesView({ lang, employees, onMapped }: {
         method: 'POST', body: JSON.stringify({ code: pairCode.trim() })
       });
       setMsg(ar
-        ? `تم ربط «${pairDevice.name}» بنجاح — برنامج المزامنة على كمبيوتر الاستقبال هيستلم الإعدادات لوحده ويبدأ يبعت البصمات.`
+        ? `تم ربط برنامج المزامنة بـ«${pairDevice.name}» — ده لسه مش إثبات إن جهاز البصمة بيقرأ؛ الحالة اللي تحت هتقول الحالتين منفصلين.`
         : `"${pairDevice.name}" paired — the sync program on the reception PC will receive its settings automatically and start sending punches.`);
       setPairDevice(null);
       setPairCode('');
@@ -1305,26 +1312,59 @@ function DevicesView({ lang, employees, onMapped }: {
           {ar ? 'لا توجد أجهزة مسجلة بعد — اضغط «إضافة جهاز» وسجّل جهاز البصمة، وانسخ الرمز الذي سيظهر مرة واحدة إلى وكيل المزامنة على كمبيوتر الفندق.' : 'No devices registered yet — press "Add device", register the terminal, and copy the one-time token into the sync agent on the hotel PC.'}
         </div>
       )}
-      {devices.map((d) => (
-        <div key={d.id} className="flex items-center gap-2 px-3 py-2 rounded-xl border bg-white dark:bg-slate-900 shrink-0">
-          <Fingerprint className="w-4 h-4 text-amber-500 shrink-0" />
-          <div className="min-w-0 flex-1">
-            <div className="text-sm font-extrabold truncate">{d.name}</div>
-            <div className="text-[11px] text-slate-500 truncate" dir="ltr">{[d.model, d.serial].filter(Boolean).join(' • ') || '—'}</div>
+      {devices.map((d) => {
+        const agentAt = d.agentLastSeenAt || d.lastSeenAt;
+        const agentOk = Boolean(d.agentConnected);
+        const deviceOk = Boolean(d.deviceReading);
+        const transportAr = d.deviceTransport === 'https' ? 'HTTPS'
+          : d.deviceTransport === 'sdk' ? (ar ? 'SDK منفذ 8000' : 'SDK port 8000')
+          : d.deviceTransport === 'http' ? 'HTTP/ISAPI' : '';
+        const stamp = (value?: string | null) => value ? `${String(value).slice(0, 10)} ${fmtTime(value)}` : '—';
+        return (
+        <div key={d.id} className="px-3 py-2 rounded-xl border bg-white dark:bg-slate-900 shrink-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <Fingerprint className="w-4 h-4 text-amber-500 shrink-0" />
+            <div className="min-w-0 flex-1">
+              <div className="text-sm font-extrabold truncate">{d.name}</div>
+              <div className="text-[11px] text-slate-500 truncate" dir="ltr">{[d.model, d.serial].filter(Boolean).join(' • ') || '—'}</div>
+            </div>
+            <Chip cls={agentOk ? 'bg-emerald-100 text-emerald-800 border-emerald-200' : 'bg-amber-100 text-amber-800 border-amber-200'}>
+              {ar
+                ? (agentOk ? 'برنامج المزامنة متصل' : agentAt ? 'برنامج المزامنة غير متصل' : 'برنامج المزامنة لم يتصل بعد')
+                : (agentOk ? 'Sync program connected' : agentAt ? 'Sync program disconnected' : 'Sync program never connected')}
+            </Chip>
+            <Chip cls={deviceOk ? 'bg-emerald-100 text-emerald-800 border-emerald-200' : 'bg-rose-100 text-rose-800 border-rose-200'}>
+              {ar
+                ? (deviceOk ? 'جهاز البصمة يقرأ البصمات' : 'جهاز البصمة لا يقرأ البصمات')
+                : (deviceOk ? 'Fingerprint terminal reading' : 'Fingerprint terminal not reading')}
+            </Chip>
+            <button disabled={busy} onClick={() => { setPairDevice(d); setPairCode(''); setPairErr(''); }} className={btnGold}>{ar ? 'ربط بكود قصير' : 'Pair with short code'}</button>
+            <button disabled={busy} onClick={() => regenerate(d)} className={btnGhost}>{ar ? 'تجديد الرمز' : 'Regenerate token'}</button>
+            <button disabled={busy} onClick={() => deleteDevice(d)} className="px-2.5 py-1.5 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 text-xs font-bold hover:bg-rose-100 disabled:opacity-50 shrink-0">{ar ? 'حذف الجهاز' : 'Delete device'}</button>
           </div>
-          <div className="text-center shrink-0">
-            <div className="text-[11px] font-bold" dir="ltr">{d.lastSeenAt ? `${String(d.lastSeenAt).slice(0, 10)} ${fmtTime(d.lastSeenAt)}` : '—'}</div>
-            <div className="text-[10px] text-slate-500">{ar ? 'آخر اتصال' : 'Last seen'}</div>
+          <div className="mt-2 grid grid-cols-2 lg:grid-cols-4 gap-2 text-[11px]">
+            <div className="rounded-lg bg-slate-50 dark:bg-slate-800 px-2 py-1.5">
+              <div className="text-slate-500 font-bold">{ar ? 'آخر نبضة من برنامج المزامنة' : 'Last sync-program heartbeat'}</div>
+              <div className="font-bold" dir="ltr">{stamp(agentAt)}</div>
+            </div>
+            <div className="rounded-lg bg-slate-50 dark:bg-slate-800 px-2 py-1.5">
+              <div className="text-slate-500 font-bold">{ar ? 'آخر قراءة ناجحة من جهاز البصمة' : 'Last successful terminal read'}{transportAr ? ` • ${transportAr}` : ''}</div>
+              <div className="font-bold" dir="ltr">{stamp(d.deviceLastReadAt)}</div>
+            </div>
+            <div className="rounded-lg bg-slate-50 dark:bg-slate-800 px-2 py-1.5">
+              <div className="text-slate-500 font-bold">{ar ? 'آخر بصمة وصلت' : 'Last punch received'}</div>
+              <div className="font-bold" dir="ltr">{stamp(d.lastPunchAt)}</div>
+            </div>
+            <div className={`rounded-lg px-2 py-1.5 ${d.lastDeviceErrorAr ? 'bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-200' : 'bg-slate-50 dark:bg-slate-800'}`}>
+              <div className="font-bold">{ar ? 'آخر خطأ من جهاز البصمة' : 'Last terminal error'}</div>
+              <div className="font-semibold">{d.lastDeviceErrorAr || (ar ? 'لا يوجد خطأ مسجل' : 'No recorded error')}</div>
+              {d.lastDeviceErrorAt && <div dir="ltr">{stamp(d.lastDeviceErrorAt)}</div>}
+            </div>
           </div>
-          <Chip cls={d.lastSeenAt ? 'bg-emerald-100 text-emerald-800 border-emerald-200' : 'bg-amber-100 text-amber-800 border-amber-200'}>
-            {d.lastSeenAt ? (ar ? 'متصل' : 'Connected') : (ar ? 'لم يتصل بعد' : 'Never connected')}
-          </Chip>
-          <button disabled={busy} onClick={() => { setPairDevice(d); setPairCode(''); setPairErr(''); }} className={btnGold}>{ar ? 'ربط بكود قصير' : 'Pair with short code'}</button>
-          <button disabled={busy} onClick={() => regenerate(d)} className={btnGhost}>{ar ? 'تجديد الرمز' : 'Regenerate token'}</button>
-          <button disabled={busy} onClick={() => deleteDevice(d)} className="px-2.5 py-1.5 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 text-xs font-bold hover:bg-rose-100 disabled:opacity-50 shrink-0">{ar ? 'حذف الجهاز' : 'Delete device'}</button>
-          {deleteErr[d.id] && <span className="text-[11px] font-semibold text-rose-700 shrink-0">{deleteErr[d.id]}</span>}
+          {deleteErr[d.id] && <div className="mt-1 text-[11px] font-semibold text-rose-700">{deleteErr[d.id]}</div>}
         </div>
-      ))}
+        );
+      })}
 
       <div className="shrink-0 pt-1">
         <div className="text-sm font-extrabold">{ar ? 'بصمات غير مرتبطة' : 'Unmapped punches'}{unmapped.length > 0 ? ` (${unmapped.length})` : ''}</div>

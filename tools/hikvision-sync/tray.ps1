@@ -13,7 +13,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$script:AppVersion = '2026-12-29.7'
+$script:AppVersion = '2026-12-29.8'
 $KelanyUrl = 'https://kelany-v3.vercel.app'
 $InstallBase = $env:LOCALAPPDATA
 if (-not $InstallBase) { $InstallBase = $env:USERPROFILE }
@@ -82,6 +82,8 @@ $script:AfterDeviceData = ''
 $script:Candidates = @()
 $script:CandidateIndex = 0
 $script:DeviceTestAttempts = 0
+$script:DeviceAutoRetryTimer = $null
+$script:DeviceAutoRetryCount = 0
 $script:PairAutoRetries = 0
 $script:AutoRepairAt = $null
 $script:LastWatchdogRestartAt = $null
@@ -424,11 +426,11 @@ function Install-FixedCopy {
     if (-not (Ensure-InstallDirWritable)) {
         throw 'مش قادرين نكتب في مجلد التثبيت. اتأكد إن في مساحة على القرص وإن مضاد الفيروسات مش مانع البرنامج.'
     }
-    foreach ($file in @('sync.mjs', 'setup.ps1', 'setup.bat', 'tray.ps1', 'README.md', '.env.example')) {
+    foreach ($file in @('sync.mjs', 'sdk-bridge.ps1', 'setup.ps1', 'setup.bat', 'tray.ps1', 'README.md', '.env.example')) {
         $from = Join-Path $SourceDir $file
         $to = Join-Path $InstallDir $file
         if (-not (Test-Path $from)) {
-            if ($file -in @('sync.mjs', 'tray.ps1')) {
+            if ($file -in @('sync.mjs', 'sdk-bridge.ps1', 'tray.ps1')) {
                 throw 'ملفات البرنامج ناقصة، غالبًا مضاد الفيروسات حجز ملفًا أو الفك ما كملش. نزّل الحزمة من جديد وفكها كاملة.'
             }
             continue
@@ -507,6 +509,12 @@ function Write-EnvFile([string]$Token) {
     if ($script:Candidate -and [string]$script:Candidate['GRANTED_MINORS']) { $lines += ('GRANTED_MINORS=' + [string]$script:Candidate['GRANTED_MINORS']) }
     if ($script:Candidate -and [string]$script:Candidate['FAILED_MINORS']) { $lines += ('FAILED_MINORS=' + [string]$script:Candidate['FAILED_MINORS']) }
     if ($script:Candidate -and [string]$script:Candidate['DEVICE_SERIAL']) { $lines += ('DEVICE_SERIAL=' + [string]$script:Candidate['DEVICE_SERIAL']) }
+    $existingEnv = Read-EnvFile $EnvPath
+    foreach ($key in @('DEVICE_TRANSPORT', 'DEVICE_SCHEME', 'DEVICE_PORT', 'DEVICE_SDK_PORT', 'DEVICE_SDK_DLL')) {
+        $value = [string]$existingEnv[$key]
+        if (-not $value -and $script:Candidate) { $value = [string]$script:Candidate[$key] }
+        if ($value) { $lines += ($key + '=' + $value) }
+    }
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     $text = (($lines -join "`n") + "`n")
     for ($attempt = 1; $attempt -le 5; $attempt++) {
@@ -932,6 +940,7 @@ function Start-PairingProcess {
 }
 
 function Finish-SetupSuccess {
+    if ($script:DeviceAutoRetryTimer) { try { $script:DeviceAutoRetryTimer.Stop() } catch { } }
     $script:SetupSucceeded = $true
     $script:SyncWanted = $true
     try { if ($script:EnvBackupPath -and (Test-Path $script:EnvBackupPath)) { Remove-Item $script:EnvBackupPath -Force -ErrorAction SilentlyContinue } } catch { }
@@ -1032,6 +1041,33 @@ function Show-DevicePasswordPrompt([string]$Ip, [string]$Message) {
     $script:AfterDeviceData = 'retry-test'
 }
 
+function Show-HttpEnableGuidance([string]$Detail) {
+    # One clear illustrated step, then we keep testing by ourselves.
+    # DS-K1T321 manual paths: mobile web Configuration -> System ->
+    # Security -> Enable HTTP; PC web Configuration -> Network ->
+    # Network Service -> HTTP(S). Hik-Connect attendance alone does
+    # not give Kelany a punch feed, so it is not presented as a fix.
+    $ip = if ($script:DeviceIp) { $script:DeviceIp } else { '192.168.1.162' }
+    $guide = 'خطوة واحدة بس لو HTTP مقفولة: افتح صفحة الجهاز من الموبايل/المتصفح على https://' + $ip + ' أو http://' + $ip + '، سجّل دخول، وبعدين: Configuration ← System ← Security ← علّم ☑ Enable جنب HTTP ← Save. لو القائمة دي مش ظاهرة: Configuration ← Network ← Network Service ← HTTP(S) ← فعّل HTTP وخلي المنفذ 80 وDigest ← Save. سيب النافذة دي مفتوحة؛ هنعيد اختبار HTTP وHTTPS وSDK 8000 لوحدنا كل 15 ثانية ونكمل أول ما يرد.'
+    Set-ControlText $script:SetupErrorLabel ('')
+    Set-ControlText $script:SetupHintLabel ($Detail + ' ' + $guide)
+    if ($script:SetupRetryButton) { try { $script:SetupRetryButton.Visible = $true } catch { } }
+    if ($script:DeviceAutoRetryCount -ge 40) { return }
+    if (-not $script:DeviceAutoRetryTimer) {
+        $script:DeviceAutoRetryTimer = New-Object System.Windows.Forms.Timer
+        $script:DeviceAutoRetryTimer.Interval = 15000
+        $script:DeviceAutoRetryTimer.Add_Tick({
+            $script:DeviceAutoRetryTimer.Stop()
+            if ($script:SetupSucceeded) { return }
+            $script:DeviceAutoRetryCount += 1
+            $script:DeviceTestAttempts = 0
+            Test-DeviceAndFinish
+        })
+    }
+    $script:DeviceAutoRetryTimer.Stop()
+    $script:DeviceAutoRetryTimer.Start()
+}
+
 function Test-DeviceAndFinish {
     Set-SetupStep 6 'بنتأكد إن المصادقة وجهاز البصمة شغالين...'
     $probe = Invoke-NodeMode '--test-device' 60
@@ -1105,6 +1141,8 @@ function Test-DeviceAndFinish {
         if ([string]$next['DEVICE_USER']) { $script:DeviceUser = [string]$next['DEVICE_USER'] }
         $script:DevicePass = [string]$next['DEVICE_PASS']
         $script:DeviceTestAttempts = 0
+$script:DeviceAutoRetryTimer = $null
+$script:DeviceAutoRetryCount = 0
         $envMap = Read-EnvFile $EnvPath
         if ([string]$envMap['DEVICE_TOKEN']) { Write-EnvFile ([string]$envMap['DEVICE_TOKEN']) }
         Set-ControlText $script:SetupHintLabel ('العنوان الحالي ما ردش بمصادقة، بنجرب بيانات محفوظة تانية لوحدنا...')
@@ -1112,6 +1150,10 @@ function Test-DeviceAndFinish {
         return
     }
     $detail = if ($device -and $device.messageAr) { [string]$device.messageAr } else { [string]$probe.Output }
+    if ($device -and $device.kind -in @('http-closed','timeout','http','unreachable','sdk','sdk-missing')) {
+        Show-HttpEnableGuidance ('تجربة جهاز البصمة ما نجحتش لسه، فمش هنقول إن المزامنة شغالة. ' + $detail + ' سجل التشخيص العربي محفوظ في device-diagnostics.log من غير كلمات سر.')
+        return
+    }
     Set-SetupError ('تجربة جهاز البصمة ما نجحتش، فمش هنقول إن المزامنة شغالة. ' + $detail + ' سجل التشخيص العربي محفوظ في device-diagnostics.log من غير كلمات سر. دوس إعادة المحاولة بعد ما تتأكد من الشبكة وخدمة HTTP/ISAPI.')
 }
 
@@ -1204,6 +1246,8 @@ function Begin-SetupWork {
     try {
         $script:PairAutoRetries = 0
         $script:DeviceTestAttempts = 0
+$script:DeviceAutoRetryTimer = $null
+$script:DeviceAutoRetryCount = 0
         $script:CandidateIndex = 0
         Set-SetupStep 1 'بنوقف كل نسخ المزامنة القديمة عشان ما تتنازعش...'
         Backup-EnvFile

@@ -19,6 +19,8 @@ const trayBytes = fs.readFileSync(path.join(syncDir, 'tray.ps1'));
 const tray = trayBytes.toString('utf8');
 const bat = fs.readFileSync(path.join(syncDir, 'setup.bat'), 'utf8');
 const sync = fs.readFileSync(path.join(syncDir, 'sync.mjs'), 'utf8');
+const sdkBridgeBytes = fs.readFileSync(path.join(syncDir, 'sdk-bridge.ps1'));
+const sdkBridge = sdkBridgeBytes.toString('utf8');
 
 function assertBomCrlf(bytes: Buffer, text: string) {
   assert.deepEqual([...bytes.subarray(0, 3)], [0xef, 0xbb, 0xbf]);
@@ -29,6 +31,7 @@ function assertBomCrlf(bytes: Buffer, text: string) {
 test('PowerShell files are UTF-8 BOM + CRLF so Arabic survives PS 5.1', () => {
   assertBomCrlf(setupPs1Bytes, setupPs1);
   assertBomCrlf(trayBytes, tray);
+  assertBomCrlf(sdkBridgeBytes, sdkBridge);
   assert.ok(tray.includes('تثبيت مزامنة بصمة كيلاني'));
   assert.ok(tray.includes('RightToLeft'));
 });
@@ -166,7 +169,7 @@ test('successful pairing is not read as failure (live 2026-12-29 step 6)', () =>
 test('version label does not overwrite the version string (case-insensitive vars)', () => {
   // PowerShell variables are case-insensitive: $version label assigned
   // before 'إصدار ' + $Version printed the Label object itself.
-  assert.match(tray, /\$script:AppVersion = '2026-12-29\.7'/);
+  assert.match(tray, /\$script:AppVersion = '2026-12-29\.8'/);
   assert.doesNotMatch(tray, /\$version\s*=/);
   assert.doesNotMatch(tray, /\+\s*\$Version\b/);
   assert.match(tray, /\$versionLabel\.Text = 'إصدار ' \+ \$script:AppVersion/);

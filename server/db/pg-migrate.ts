@@ -377,6 +377,13 @@ const FILES: PgMigrationFile[] = [
     name: 'schema-ax.sql',
     ids: ['101'],
   },
+  {
+    // Migration 102: sync-agent heartbeat vs fingerprint-terminal
+    // readability, last punch/error/transport (schema-ay.sql).
+    file: 'schema-ay.sql',
+    name: 'schema-ay.sql',
+    ids: ['102'],
+  },
 ];
 
 export async function runPgMigrations(): Promise<string[]> {

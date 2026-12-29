@@ -41,7 +41,15 @@ export interface AttendanceDeviceRow {
   model: string;
   serial: string;
   token_hash: string;
-  last_seen_at: string | null;
+  last_seen_at: string | Date | null;
+  agent_last_seen_at?: string | Date | null;
+  device_last_read_at?: string | Date | null;
+  last_punch_at?: string | Date | null;
+  device_last_error_at?: string | Date | null;
+  device_last_error_code?: string | null;
+  device_last_error_ar?: string | null;
+  device_transport?: string | null;
+  agent_version?: string | null;
   created_at: string;
 }
 
@@ -50,6 +58,14 @@ export interface PunchInput {
   timestamp?: unknown;
   authType?: unknown;
   result?: unknown;
+}
+
+export interface DeviceHealthInput {
+  deviceOk?: unknown;
+  transport?: unknown;
+  errorCode?: unknown;
+  errorAr?: unknown;
+  agentVersion?: unknown;
 }
 
 export interface IngestCounts {
@@ -69,15 +85,115 @@ function newDeviceToken(): string {
 }
 
 /** Public shape — token_hash NEVER leaves the server. */
+const DEVICE_HEALTH_FRESH_MS = 180000;
+
+function isoOrNull(value: string | Date | null | undefined): string | null {
+  if (!value) return null;
+  const date = value instanceof Date ? value : new Date(String(value));
+  return Number.isNaN(date.getTime()) ? String(value) : date.toISOString();
+}
+
+function isFresh(value: string | null, nowMs = Date.now()): boolean {
+  if (!value) return false;
+  const at = new Date(value).getTime();
+  return !Number.isNaN(at) && nowMs - at <= DEVICE_HEALTH_FRESH_MS && at - nowMs <= 60000;
+}
+
+/**
+ * Two honest states, never one misleading «متصل» (Muhammad,
+ * 2026-12-29): the sync program can be alive and paired while the
+ * fingerprint terminal itself does not answer HTTP/HTTPS/SDK.
+ */
 function publicDevice(row: AttendanceDeviceRow): Record<string, unknown> {
+  const agentLastSeenAt = isoOrNull(row.agent_last_seen_at || row.last_seen_at);
+  const deviceLastReadAt = isoOrNull(row.device_last_read_at);
+  const lastDeviceErrorAt = isoOrNull(row.device_last_error_at);
+  const agentConnected = isFresh(agentLastSeenAt);
+  const errorAfterRead = Boolean(
+    lastDeviceErrorAt && (!deviceLastReadAt || new Date(lastDeviceErrorAt).getTime() >= new Date(deviceLastReadAt).getTime())
+  );
+  const deviceReading = agentConnected && isFresh(deviceLastReadAt) && !errorAfterRead;
   return {
     id: row.id,
     name: row.name,
     model: row.model,
     serial: row.serial,
-    lastSeenAt: row.last_seen_at,
+    // Legacy field = agent heartbeat only; the UI must not call
+    // this terminal connectivity.
+    lastSeenAt: agentLastSeenAt,
+    agentLastSeenAt,
+    agentConnected,
+    agentStatus: agentLastSeenAt ? (agentConnected ? 'connected' : 'disconnected') : 'never',
+    deviceLastReadAt,
+    deviceReading,
+    deviceStatus: deviceReading ? 'reading' : (deviceLastReadAt || lastDeviceErrorAt ? 'not-reading' : 'never'),
+    lastPunchAt: isoOrNull(row.last_punch_at),
+    lastDeviceErrorAt,
+    lastDeviceErrorCode: String(row.device_last_error_code || ''),
+    lastDeviceErrorAr: String(row.device_last_error_ar || ''),
+    deviceTransport: String(row.device_transport || ''),
+    agentVersion: String(row.agent_version || ''),
     createdAt: row.created_at
   };
+}
+
+const DEVICE_TRANSPORTS = new Set(['http', 'https', 'sdk', 'unknown']);
+
+/**
+ * Record one agent heartbeat + terminal-health report. An empty
+ * punch batch alone never proves the terminal readable: only an
+ * explicit deviceOk report (or actual punches, handled by ingest)
+ * advances device_last_read_at.
+ */
+export async function recordDeviceHealth(
+  db: Db,
+  device: AttendanceDeviceRow,
+  health: DeviceHealthInput | undefined,
+  punchesProvedRead = false,
+  lastPunchAt: string | null = null
+): Promise<void> {
+  const now = new Date().toISOString();
+  const hasHealth = Boolean(health && typeof health === 'object');
+  const deviceOk = punchesProvedRead || (hasHealth && health!.deviceOk === true);
+  const deviceFailed = hasHealth && health!.deviceOk === false && !punchesProvedRead;
+  const transportRaw = hasHealth ? String(health!.transport || '').trim().toLowerCase() : '';
+  const transport = DEVICE_TRANSPORTS.has(transportRaw) ? transportRaw : '';
+  const errorCode = deviceFailed ? String(health!.errorCode || 'DEVICE_UNREACHABLE').trim().slice(0, 64) : '';
+  const errorAr = deviceFailed
+    ? String(health!.errorAr || 'جهاز البصمة لا يرد حاليًا.').trim().slice(0, 500)
+    : '';
+  const agentVersion = hasHealth ? String(health!.agentVersion || '').trim().slice(0, 32) : '';
+  try {
+    await db.prepare(
+      `UPDATE attendance_devices
+       SET last_seen_at = ?,
+           agent_last_seen_at = ?,
+           device_last_read_at = CASE WHEN ? THEN ? ELSE device_last_read_at END,
+           last_punch_at = CASE
+             WHEN ? IS NOT NULL AND (last_punch_at IS NULL OR ? > last_punch_at) THEN ?
+             ELSE last_punch_at END,
+           device_last_error_at = CASE WHEN ? THEN ? WHEN ? THEN NULL ELSE device_last_error_at END,
+           device_last_error_code = CASE WHEN ? THEN ? WHEN ? THEN '' ELSE device_last_error_code END,
+           device_last_error_ar = CASE WHEN ? THEN ? WHEN ? THEN '' ELSE device_last_error_ar END,
+           device_transport = CASE WHEN ? <> '' THEN ? ELSE device_transport END,
+           agent_version = CASE WHEN ? <> '' THEN ? ELSE agent_version END
+       WHERE id = ?`
+    ).run(
+      now, now,
+      deviceOk, now,
+      lastPunchAt, lastPunchAt, lastPunchAt,
+      deviceFailed, now, deviceOk,
+      deviceFailed, errorCode, deviceOk,
+      deviceFailed, errorAr, deviceOk,
+      transport, transport,
+      agentVersion, agentVersion,
+      device.id
+    );
+  } catch {
+    // A pre-102 database (migration not yet applied in a test
+    // fixture) still gets the legacy agent heartbeat.
+    await db.prepare('UPDATE attendance_devices SET last_seen_at = ? WHERE id = ?').run(now, device.id);
+  }
 }
 
 export async function listDevices(db: Db, propertyId: number): Promise<Array<Record<string, unknown>>> {
@@ -349,7 +465,8 @@ async function insertDevicePunch(
 export async function ingestDevicePunches(
   db: Db,
   device: AttendanceDeviceRow,
-  events: PunchInput[]
+  events: PunchInput[],
+  health?: DeviceHealthInput
 ): Promise<IngestCounts> {
   const counts: IngestCounts = { received: 0, inserted: 0, duplicates: 0, unmapped: 0, failed: 0 };
   const list = Array.isArray(events) ? events : [];
@@ -493,9 +610,17 @@ export async function ingestDevicePunches(
     const [empId, month] = key.split(':');
     await syncAttendanceLogs(db, device.property_id, Number(empId), month);
   }
-  await db
-    .prepare('UPDATE attendance_devices SET last_seen_at = ? WHERE id = ?')
-    .run(new Date().toISOString(), device.id);
+  const validPunchTimes = parsed
+    .filter((p) => !p.malformed && p.personId && !Number.isNaN(p.at.getTime()))
+    .map((p) => p.at.toISOString())
+    .sort();
+  await recordDeviceHealth(
+    db,
+    device,
+    health,
+    validPunchTimes.length > 0,
+    validPunchTimes.length ? validPunchTimes[validPunchTimes.length - 1] : null
+  );
   return counts;
 }
 

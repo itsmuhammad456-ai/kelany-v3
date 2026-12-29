@@ -127,8 +127,8 @@ test('diagnostic log is Arabic and carries no password or token', () => {
 });
 
 test('tray prompts password on auth marker before any LAN scan', () => {
-  assert.match(tray, /2026-12-29\.7/);
-  assert.match(sync, /2026-12-29\.7/);
+  assert.match(tray, /2026-12-29\.8/);
+  assert.match(sync, /2026-12-29\.8/);
   assert.match(tray, /--test-device/);
   assert.match(tray, /@@DEVICE@@/);
   assert.match(tray, /DEVICE_AUTH_HOST=/);
@@ -136,4 +136,69 @@ test('tray prompts password on auth marker before any LAN scan', () => {
   assert.ok(body.indexOf("kind -eq 'auth'") < body.indexOf('--find-device'));
   assert.match(body, /Show-DevicePasswordPrompt/);
   assert.doesNotMatch(body, /الجهاز مش بيرد على عنوانه المحفوظ/);
+});
+
+
+test('HTTP timeout falls back to HTTPS automatically', async () => {
+  const calls: string[] = [];
+  const fetchImpl = async (url: string, init: any = {}) => {
+    calls.push(url);
+    if (url.startsWith('http://')) {
+      throw Object.assign(new Error('fetch failed'), { cause: { code: 'ETIMEDOUT' } });
+    }
+    if (!init.headers?.Authorization) return response(401, '<userCheck/>', digest);
+    if (url.includes('deviceInfo')) return response(200, '<DeviceInfo><model>DS-K1T321EFWX-B</model></DeviceInfo>');
+    return response(200, JSON.stringify({ AcsEvent: { InfoList: [] } }));
+  };
+  const result = await probeDevice({ ...cfg, devicePass: 'new-pass' }, { fetchImpl, tcpProbeImpl: openPorts });
+  assert.equal(result.ok, true);
+  assert.equal(result.transport, 'https');
+  assert.equal(result.port, 443);
+  assert.ok(calls.some((u) => u.startsWith('https://192.168.1.162/ISAPI/AccessControl/AcsEvent')));
+});
+
+test('HTTP+HTTPS closed falls back to SDK 8000 AcsEvent', async () => {
+  const fetchImpl = async () => {
+    throw Object.assign(new Error('fetch failed'), { cause: { code: 'ECONNREFUSED' } });
+  };
+  const sdkCalls: string[] = [];
+  const sdkBridgeImpl = async (_cfg: any, requests: any[]) => {
+    sdkCalls.push(`${requests[0].method} ${requests[0].uri}`);
+    return {
+      ok: true,
+      results: [{
+        ok: true,
+        body: requests[0].uri.includes('deviceInfo')
+          ? '<DeviceInfo><model>DS-K1T321EFWX-B</model></DeviceInfo>'
+          : JSON.stringify({ AcsEvent: { InfoList: [] } })
+      }]
+    };
+  };
+  const result = await probeDevice(cfg, { fetchImpl, tcpProbeImpl: openPorts, sdkBridgeImpl });
+  assert.equal(result.ok, true);
+  assert.equal(result.transport, 'sdk');
+  assert.equal(result.port, 8000);
+  assert.ok(sdkCalls.some((c) => c.includes('POST /ISAPI/AccessControl/AcsEvent?format=json')));
+});
+
+test('SDK login password refusal is auth, not unreachable', async () => {
+  const fetchImpl = async () => {
+    throw Object.assign(new Error('fetch failed'), { cause: { code: 'ETIMEDOUT' } });
+  };
+  const sdkBridgeImpl = async () => ({ ok: false, stage: 'login', errorCode: 1, statusText: 'password error' });
+  const result = await probeDevice(cfg, { fetchImpl, tcpProbeImpl: openPorts, sdkBridgeImpl });
+  assert.equal(result.ok, false);
+  assert.equal(result.kind, 'auth');
+  assert.equal(result.transport, 'sdk');
+  assert.match(result.messageAr, /منفذ SDK 8000/);
+  assert.match(result.messageAr, /كلمة السر الجديدة/);
+});
+
+test('tray installs SDK bridge and auto-retries after one HTTP-enable step', () => {
+  assert.match(tray, /sdk-bridge\.ps1/);
+  assert.match(tray, /Configuration ← System ← Security/);
+  assert.match(tray, /Enable HTTP/);
+  assert.match(tray, /DeviceAutoRetryTimer\.Interval = 15000/);
+  assert.match(sync, /deviceHealthError/);
+  assert.match(sync, /PAIRING_ONLY/);
 });

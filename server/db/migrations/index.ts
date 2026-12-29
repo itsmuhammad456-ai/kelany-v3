@@ -95,6 +95,7 @@ import { migration098 } from './098_payment_methods_containers.ts';
 import { migration099 } from './099_laundry_own_container_link.ts';
 import { migration100 } from './100_payment_hierarchy.ts';
 import { migration101 } from './101_usd_bank_front_desk_only.ts';
+import { migration102 } from './102_device_health_status.ts';
 
 export const ALL_MIGRATIONS = [
   migration001,
@@ -193,5 +194,6 @@ export const ALL_MIGRATIONS = [
   migration098,
   migration099,
   migration100,
-  migration101
+  migration101,
+  migration102
 ];

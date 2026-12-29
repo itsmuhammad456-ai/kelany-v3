@@ -1027,7 +1027,7 @@ hrRouter.post('/devices/attendance/events', async (req, res) => {
   }
   const counts = await withTransaction(async () => {
     const txDb = getDb();
-    return await ingestDevicePunches(txDb, device, events);
+    return await ingestDevicePunches(txDb, device, events, req.body?.health);
   });
   res.json(counts);
 });
