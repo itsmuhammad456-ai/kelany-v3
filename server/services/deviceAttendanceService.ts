@@ -787,9 +787,17 @@ export async function approveDevicePairing(
   const encryptedToken = JSON.stringify({
     iv: iv.toString('base64url'),
     tag: cipher.getAuthTag().toString('base64url'),
-    data: data.toString('base64url')
+    data: data.toString('base64url'),
+    // QA 2026-12-29: fingerprint of the token inside, so poll can
+    // prove the device still holds THIS token before delivering.
+    // A hash only — the same value attendance_devices stores.
+    fp: hashDeviceToken(token)
   });
-  await db.prepare('UPDATE attendance_devices SET token_hash = ? WHERE id = ?').run(hashDeviceToken(token), deviceId);
+  // Claim the pairing FIRST (conditional pending->approved), then
+  // rotate the device token, both in the caller's transaction: a
+  // concurrent approval can never leave the device holding a token
+  // different from the one encrypted for the agent (live 2026-12-29:
+  // pairing said success, sync then 401 forever).
   const updated = await db
     .prepare(
       `UPDATE device_pairing_codes
@@ -800,6 +808,12 @@ export async function approveDevicePairing(
     .run(propertyId, deviceId, encryptedToken, serverPublicKey.toString('base64url'), actor.id, new Date().toISOString(), pairing.id);
   if (!Number(updated.changes || 0)) {
     throw devError('PAIRING_CODE_INVALID', 'كود الربط اتستخدم أو انتهى — شغّل الإعداد عشان يطلع كود جديد', 409);
+  }
+  const rotated = await db
+    .prepare('UPDATE attendance_devices SET token_hash = ? WHERE id = ? AND property_id = ?')
+    .run(hashDeviceToken(token), deviceId, propertyId);
+  if (!Number(rotated.changes || 0)) {
+    throw devError('NOT_FOUND', 'الجهاز غير موجود', 404);
   }
   // This approval rotated the device token, so any OTHER approved
   // pairing for the same device now holds a dead token — expire it
@@ -849,6 +863,28 @@ export async function pollDevicePairing(
     return { status: 'pending', expiresAt: pairing.expires_at };
   }
   if (pairing.status === 'approved') {
+    // QA 2026-12-29: never deliver a token the device no longer
+    // holds. If the token rotated after approval by ANY path, the
+    // encrypted token is dead and the agent would save it as a
+    // successful pairing, then sync 401 forever. Expire honestly
+    // so setup re-pairs with a fresh code instead.
+    let fp = '';
+    try { fp = String(JSON.parse(String(pairing.encrypted_token || '{}')).fp || ''); } catch { fp = ''; }
+    if (fp && pairing.device_id) {
+      const dev = await db
+        .prepare('SELECT token_hash FROM attendance_devices WHERE id = ?')
+        .get(pairing.device_id) as { token_hash: string } | undefined;
+      if (!dev || String(dev.token_hash || '') !== fp) {
+        await db
+          .prepare(
+            `UPDATE device_pairing_codes
+             SET status = 'expired', code_hash = '', encrypted_token = '', server_public_key = ''
+             WHERE id = ? AND status = 'approved'`
+          )
+          .run(pairingId);
+        throw devError('PAIRING_EXPIRED', 'كود الربط انتهى — شغّل الإعداد على كمبيوتر الاستقبال عشان يطلع كود جديد', 410);
+      }
+    }
     // Deliver exactly once, then wipe the ciphertext + code.
     const delivered = await db
       .prepare(

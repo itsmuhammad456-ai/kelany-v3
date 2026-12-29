@@ -127,6 +127,18 @@ export function parseAcsEvents(json, grantedMinors = DEFAULT_GRANTED_MINORS, fai
 
 // ---------- config ----------
 
+/**
+ * Merge config sources. The .env file setup wrote WINS over process
+ * environment variables: a stray DEVICE_TOKEN/KELANY_URL left in the
+ * Windows user environment from an old manual setup used to override
+ * the freshly paired .env, so pairing said success and sync then
+ * 401'd forever with the old token (live 2026-12-29). Process env
+ * only fills keys the file does not set.
+ */
+export function mergeConfig(fileEnv, processEnv) {
+  return { ...processEnv, ...fileEnv };
+}
+
 function loadEnv(envPath) {
   const out = {};
   if (!fs.existsSync(envPath)) return out;
@@ -254,11 +266,18 @@ async function pushToKelany(cfg, events) {
         body: JSON.stringify({ events }),
         signal: AbortSignal.timeout(20000)
       });
-      if (res.status === 401) throw new Error('كيلاني رفض رمز الجهاز (401) — راجع DEVICE_TOKEN في .env');
+      if (res.status === 401) {
+        const err = new Error('كيلاني رفض رمز الجهاز (401) — شغّل setup.bat reconfigure وادخل كود الربط القصير الجديد');
+        err.status = 401;
+        throw err;
+      }
       if (!res.ok) throw new Error(`كيلاني رد بخطأ (رمز ${res.status}) — هحاول تاني`);
       return await res.json();
     } catch (err) {
       lastErr = err;
+      // 401 is definitive (token rotated/dead) — retrying the same
+      // token only delays the honest error by 14 seconds.
+      if (err && err.status === 401) throw err;
       if (attempt < 3) await new Promise((r) => setTimeout(r, 2000 * 2 ** attempt));
     }
   }
@@ -285,6 +304,10 @@ async function syncOnce(cfg, statePath) {
   const { events, ignored, ignoredMinors } = parseAcsEvents(raw, cfg.grantedMinors, cfg.failedMinors);
 
   let counts = { received: 0, inserted: 0, duplicates: 0, unmapped: 0, failed: 0 };
+  // Always push at least one (possibly empty) batch: it authenticates
+  // the token and stamps last-seen, so a dead token fails honestly
+  // at setup instead of looking successful until the first punch.
+  if (!events.length) await pushToKelany(cfg, []);
   for (let i = 0; i < events.length; i += 100) {
     const part = await pushToKelany(cfg, events.slice(i, i + 100));
     for (const k of Object.keys(counts)) counts[k] += Number(part[k] || 0);
@@ -415,7 +438,22 @@ export async function pairWithKelany(kelanyUrl, options = {}) {
       if (!isValidDeviceToken(token)) {
         throw new Error('الربط وصل بس الإعدادات مش سليمة — شغّل الإعداد تاني عشان يطلع كود جديد.');
       }
-      log(`تم الربط بنجاح${body.deviceName ? ` مع «${body.deviceName}»` : ''} — الإعدادات وصلت لوحدها.`);
+      // Prove the delivered token actually authenticates BEFORE
+      // setup saves it and declares success (live 2026-12-29:
+      // pairing said success, then sync 401 forever). An empty
+      // events batch is the authenticated heartbeat.
+      const verifyRes = await fetchImpl(`${base}/api/devices/attendance/events`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ events: [] }),
+        signal: AbortSignal.timeout(20000)
+      }).catch(() => null);
+      if (!verifyRes || !verifyRes.ok) {
+        const err = new Error('الربط وصل بس كيلاني رفض الرمز — هنعيد الربط بكود جديد لوحدنا.');
+        err.code = 'PAIR_VERIFY_FAILED';
+        throw err;
+      }
+      log(`تم الربط بنجاح${body.deviceName ? ` مع «${body.deviceName}»` : ''} — الإعدادات وصلت واتأكدنا إنها شغالة.`);
       return token;
     }
     throw new Error(body.message || 'الربط ما كملش — شغّل الإعداد تاني عشان يطلع كود جديد.');
@@ -424,7 +462,7 @@ export async function pairWithKelany(kelanyUrl, options = {}) {
 
 async function runPairingMode() {
   const here = path.dirname(fileURLToPath(import.meta.url));
-  const env = { ...loadEnv(path.join(here, '.env')), ...process.env };
+  const env = mergeConfig(loadEnv(path.join(here, '.env')), process.env);
   const kelanyUrl = env.KELANY_URL || 'https://kelany-v3.vercel.app';
   const tokenFileArg = process.argv.indexOf('--token-file');
   const tokenFile = tokenFileArg >= 0 ? process.argv[tokenFileArg + 1] : '';
@@ -433,7 +471,17 @@ async function runPairingMode() {
     process.exit(1);
   }
   try {
-    const token = await pairWithKelany(kelanyUrl);
+    let token;
+    try {
+      token = await pairWithKelany(kelanyUrl);
+    } catch (err) {
+      if (!err || err.code !== 'PAIR_VERIFY_FAILED') throw err;
+      // System-side hiccup, not the manager's steps: re-pair once
+      // automatically with a fresh code instead of sending him
+      // back through setup or long-token copying.
+      console.log('حصلت مشكلة في الربط من ناحية النظام — هنطلع كود ربط جديد، اكتبه في كيلاني زي اللي قبله بالضبط.');
+      token = await pairWithKelany(kelanyUrl);
+    }
     fs.writeFileSync(tokenFile, token, { encoding: 'utf8', mode: 0o600 });
   } catch (err) {
     console.error(arabicErrorMessage(err));
@@ -443,7 +491,7 @@ async function runPairingMode() {
 
 async function main() {
   const here = path.dirname(fileURLToPath(import.meta.url));
-  const env = { ...loadEnv(path.join(here, '.env')), ...process.env };
+  const env = mergeConfig(loadEnv(path.join(here, '.env')), process.env);
   const cfg = {
     deviceIp: env.DEVICE_IP || '',
     deviceUser: env.DEVICE_USER || 'admin',

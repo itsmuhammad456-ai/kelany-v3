@@ -239,8 +239,8 @@ if ($testOk) {
 } else {
     Say-Err 'التجربة ما نجحتش. السبب غالبًا واحد من دول:'
     if ($testOutput -match 'كيلاني رفض رمز الجهاز|رمز الجهاز \(401\)') {
-        Write-Host 'رمز الجهاز غلط أو اتجدد بعد ما نسخته.'
-        Write-Host 'من كيلاني: أجهزة الحضور، تجديد الرمز، انسخ الجديد، وشغّل setup.bat reconfigure وادخل البيانات من جديد.'
+        Write-Host 'الرمز اللي مع البرنامج مش شغال — دي مشكلة ربط من ناحية النظام، مش خطواتك.'
+        Write-Host 'شغّل setup.bat reconfigure مرة واحدة وادخل كود الربط القصير الجديد في كيلاني، والبرنامج هيتأكد بنفسه إن الربط شغال قبل ما يخلص.'
     } elseif ($testOutput -match 'الجهاز رفض الدخول|الجهاز رد بخطأ') {
         Write-Host 'اسم مستخدم الجهاز أو كلمة سره غلط.'
         Write-Host 'اتأكد منهم (نفس اللي بتدخل بيهم على الجهاز)، وشغّل setup.bat reconfigure وادخل البيانات من جديد.'
@@ -257,7 +257,10 @@ if ($testOk) {
 # Both shortcuts run the same minimized command; sync.mjs refuses a
 # second copy, so icon + Startup + task can never double-run.
 $ShortcutName = 'مزامنة بصمة كيلاني.lnk'
-$syncCommand = "& '" + $nodePath + "' 'sync.mjs'"
+# Clear stray user-environment overrides first: an old DEVICE_TOKEN
+# in the Windows user environment must never override the paired
+# .env (live 2026-12-29: pairing success, then sync 401 forever).
+$syncCommand = "Remove-Item Env:DEVICE_TOKEN,Env:KELANY_URL,Env:DEVICE_IP,Env:DEVICE_USER,Env:DEVICE_PASS,Env:POLL_SECONDS -ErrorAction SilentlyContinue; & '" + $nodePath + "' 'sync.mjs'"
 function New-SyncShortcut([string]$Folder) {
     $shell = New-Object -ComObject WScript.Shell
     $link = $shell.CreateShortcut((Join-Path $Folder $ShortcutName))
@@ -298,6 +301,13 @@ try {
         -LogonType Interactive -RunLevel Limited
     Register-ScheduledTask -TaskName $TaskName -Description 'مزامنة بصمات جهاز الحضور مع كيلاني عند تسجيل دخول الويندوز' -Action $action -Trigger $trigger `
         -Settings $settings -Principal $principal -Force | Out-Null
+    if (-not $testOk -and $testOutput -match 'كيلاني رفض رمز الجهاز|رمز الجهاز \(401\)') {
+        # A rejected token will still be rejected in 30 seconds:
+        # do not start a task that loops on it. It stays registered
+        # for logon, and re-running setup after re-pairing starts it.
+        Say-Warn 'مش هشغّل المزامنة دلوقتي عشان ما تفضلش تحاول برمز مرفوض — بعد إعادة الربط بالكود القصير شغّل setup.bat تاني وهي تبدأ لوحدها.'
+        throw 'token-rejected'
+    }
     Start-ScheduledTask -TaskName $TaskName
     Start-Sleep -Seconds 3
     $state = (Get-ScheduledTask -TaskName $TaskName).State
@@ -314,11 +324,15 @@ try {
         Write-Host 'شغّل setup.bat تاني، ولو فضلت كده شغّل المزامنة يدوي من المجلد ده: node sync.mjs'
     }
 } catch {
+    if ($_.Exception.Message -eq 'token-rejected') {
+        # Registered for logon, intentionally not started (above).
+    } else {
     Say-Warn 'ما قدرتش أسجل مهمة التشغيل التلقائي على المستخدم ده.'
     Write-Host 'السبب غالبًا صلاحيات المستخدم على الجهاز ده.'
     Write-Host 'المزامنة نفسها تقدر تشغلها يدوي من المجلد ده وتسيب النافذة مفتوحة:'
     Write-Host '  node sync.mjs'
     Write-Host 'أو جرّب تشغّل setup.bat كمسؤول (كليك يمين، Run as administrator).'
+    }
 }
 
 Write-Host ''
