@@ -320,9 +320,11 @@ test('buffet + laundry accept enabled currencies (USD) with frozen rate, change 
 
     // Laundry EGP as before + collections split by currency.
     const shirt = await db.prepare("SELECT id FROM laundry_services WHERE code = 'LND-SHIRT'").get() as { id: number };
+    // QA29: laundry EGP collects into its OWN container, not the shared till.
+    const laundryCash = await db.prepare("SELECT id FROM cash_containers WHERE code = 'CNT-LAUNDRY-CASH'").get() as { id: number };
     const laundryEgp = await api('/api/laundry/orders', {
       method: 'POST', token: manager,
-      body: { billingMode: 'DIRECT_PAYMENT', items: [{ serviceId: shirt.id, quantity: 1 }], containerId: egpCash.id }
+      body: { billingMode: 'DIRECT_PAYMENT', items: [{ serviceId: shirt.id, quantity: 1 }], containerId: laundryCash.id }
     });
     assert.equal(laundryEgp.status, 201, JSON.stringify(laundryEgp.json));
     const laundryList = await api('/api/laundry/orders', { token: manager });

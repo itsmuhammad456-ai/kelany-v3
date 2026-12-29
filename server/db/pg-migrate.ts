@@ -357,6 +357,12 @@ const FILES: PgMigrationFile[] = [
     name: 'schema-au.sql',
     ids: ['098'],
   },
+  {
+    // Migration 099: laundry own-container link cleanup (schema-av.sql).
+    file: 'schema-av.sql',
+    name: 'schema-av.sql',
+    ids: ['099'],
+  },
 ];
 
 export async function runPgMigrations(): Promise<string[]> {
