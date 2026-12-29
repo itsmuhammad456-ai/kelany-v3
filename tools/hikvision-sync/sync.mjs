@@ -139,6 +139,36 @@ export function mergeConfig(fileEnv, processEnv) {
   return { ...processEnv, ...fileEnv };
 }
 
+export const FIXED_INSTALL_DIR_NAME = 'KelanyFingerprintSync';
+
+/**
+ * One fixed install home for every copy, wherever it was unzipped.
+ * Live 2026-12-29: several kelany-fingerprint-sync folders each had
+ * their own .env + sync.lock, so an old copy kept polling with a
+ * rotated/dead token (401 every 30s) while the freshly paired copy
+ * was elsewhere. Config, state and the single-instance lock now all
+ * live under %LOCALAPPDATA%\KelanyFingerprintSync on Windows.
+ */
+export function fixedInstallDir(processEnv = process.env) {
+  const base = String(processEnv.LOCALAPPDATA || '').trim();
+  return base ? path.join(base, FIXED_INSTALL_DIR_NAME) : '';
+}
+
+export function resolveConfigDir(here, processEnv = process.env, exists = fs.existsSync) {
+  const fixed = fixedInstallDir(processEnv);
+  if (fixed && exists(path.join(fixed, '.env'))) return fixed;
+  return here;
+}
+
+export function globalLockPath(here, processEnv = process.env) {
+  const fixed = fixedInstallDir(processEnv);
+  return path.join(fixed || here, 'sync.lock');
+}
+
+export function isAuthError(err) {
+  return Number(err?.status) === 401 || err?.code === 'DEVICE_UNAUTHORIZED';
+}
+
 function loadEnv(envPath) {
   const out = {};
   if (!fs.existsSync(envPath)) return out;
@@ -269,6 +299,7 @@ async function pushToKelany(cfg, events) {
       if (res.status === 401) {
         const err = new Error('كيلاني رفض رمز الجهاز (401) — شغّل setup.bat reconfigure وادخل كود الربط القصير الجديد');
         err.status = 401;
+        err.code = 'DEVICE_UNAUTHORIZED';
         throw err;
       }
       if (!res.ok) throw new Error(`كيلاني رد بخطأ (رمز ${res.status}) — هحاول تاني`);
@@ -462,7 +493,8 @@ export async function pairWithKelany(kelanyUrl, options = {}) {
 
 async function runPairingMode() {
   const here = path.dirname(fileURLToPath(import.meta.url));
-  const env = mergeConfig(loadEnv(path.join(here, '.env')), process.env);
+  const configDir = resolveConfigDir(here);
+  const env = mergeConfig(loadEnv(path.join(configDir, '.env')), process.env);
   const kelanyUrl = env.KELANY_URL || 'https://kelany-v3.vercel.app';
   const tokenFileArg = process.argv.indexOf('--token-file');
   const tokenFile = tokenFileArg >= 0 ? process.argv[tokenFileArg + 1] : '';
@@ -491,7 +523,8 @@ async function runPairingMode() {
 
 async function main() {
   const here = path.dirname(fileURLToPath(import.meta.url));
-  const env = mergeConfig(loadEnv(path.join(here, '.env')), process.env);
+  const configDir = resolveConfigDir(here);
+  const env = mergeConfig(loadEnv(path.join(configDir, '.env')), process.env);
   const cfg = {
     deviceIp: env.DEVICE_IP || '',
     deviceUser: env.DEVICE_USER || 'admin',
@@ -515,15 +548,25 @@ async function main() {
     console.error(`رمز الجهاز في .env ناقص أو مش مظبوط: وصل ${String(cfg.deviceToken).trim().length} حرف والمفروض 48 حرف بالضبط ويبدأ بـ kdev_ — غالبًا اللصق اتقص. جدّد الرمز من كيلاني وانسخه وشغّل setup.bat reconfigure.`);
     process.exit(1);
   }
-  const statePath = path.join(here, 'state.json');
+  if (process.argv.includes('--verify-auth')) {
+    await pushToKelany(cfg, []);
+    console.log('كيلاني: المصادقة ناجحة — رمز الجهاز شغال.');
+    return;
+  }
+  const statePath = path.join(configDir, 'state.json');
   const once = process.argv.includes('--once');
-  if (!once) acquireSingleInstanceLock(path.join(here, 'sync.lock'));
+  if (!once) {
+    const lockPath = globalLockPath(here);
+    fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+    acquireSingleInstanceLock(lockPath);
+  }
   console.log(`وكيل مزامنة جهاز البصمة بدأ — كل ${cfg.pollSeconds} ثانية. للإيقاف: Ctrl+C`);
   for (;;) {
     try {
       await syncOnce(cfg, statePath);
     } catch (err) {
-      console.error(`[${new Date().toLocaleTimeString('en-GB')}] خطأ: ${arabicErrorMessage(err)} — هحاول تاني بعد ${cfg.pollSeconds} ثانية`);
+      console.error(`[${new Date().toLocaleTimeString('en-GB')}] خطأ: ${arabicErrorMessage(err)}${isAuthError(err) ? ' — المزامنة وقفت عشان ما تفضلش تحاول برمز مرفوض. شغّل setup.bat مرة واحدة.' : ` — هحاول تاني بعد ${cfg.pollSeconds} ثانية`}`);
+      if (isAuthError(err)) process.exit(2);
     }
     if (once) break;
     await new Promise((r) => setTimeout(r, cfg.pollSeconds * 1000));

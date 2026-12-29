@@ -27,7 +27,7 @@ test('setup.ps1 is UTF-8 with BOM and CRLF (PowerShell 5.1 Arabic)', () => {
   assert.deepEqual([...ps1Bytes.subarray(0, 3)], [0xef, 0xbb, 0xbf]);
   assert.ok(ps1.includes('\r\n'), 'expected CRLF line endings');
   assert.ok(!/(?<!\r)\n/.test(ps1), 'expected no LF-only line endings');
-  assert.ok(ps1.includes('ربط جهاز البصمة بكيلاني'));
+  assert.ok(ps1.includes('تثبيت مزامنة جهاز البصمة مع كيلاني'));
 });
 
 test('setup.bat sets codepage 65001 and process-only execution policy bypass', () => {
@@ -57,25 +57,37 @@ test('setup creates desktop + startup shortcuts, minimized, Arabic name', () => 
   assert.match(ps1, /WScript\.Shell/);
 });
 
-test('re-running setup keeps existing .env without asking again', () => {
+test('installer is decisive: fixed folder, kills old copies/tasks/shortcuts, clears stray env', () => {
   assert.match(ps1, /param\(\[switch\]\$Reconfigure\)/);
-  assert.match(ps1, /\$hasUsableEnv -and -not \$Reconfigure/);
   assert.match(bat, /setup\.bat reconfigure|reconfigure/);
   assert.match(bat, /-Reconfigure/);
+  assert.ok(ps1.includes("Join-Path $env:LOCALAPPDATA 'KelanyFingerprintSync'"));
+  assert.match(ps1, /Get-CimInstance Win32_Process/);
+  assert.match(ps1, /Stop-Process -Id/);
+  assert.match(ps1, /Unregister-ScheduledTask/);
+  assert.match(ps1, /Remove-Item \$lnk\.FullName/);
+  assert.match(ps1, /SetEnvironmentVariable\(\$name, \$null, 'User'\)/);
+  assert.match(ps1, /Find-CandidateEnv/);
+  assert.match(ps1, /Invoke-Pairing/);
+  assert.match(ps1, /--verify-auth/);
 });
 
-test('sync.mjs refuses a second running copy (single-instance lock)', () => {
+test('sync.mjs refuses a second running copy (global single-instance lock)', () => {
   const sync = fs.readFileSync(path.join(syncDir, 'sync.mjs'), 'utf8');
   assert.match(sync, /acquireSingleInstanceLock/);
   assert.match(sync, /sync\.lock/);
+  assert.match(sync, /globalLockPath/);
+  assert.match(sync, /KelanyFingerprintSync/);
   assert.match(sync, /process\.kill\(pid, 0\)/);
 });
 
-test('setup registers the logon task with restart-on-failure and tests once', () => {
-  assert.ok(ps1.includes("'Kelany Hikvision Sync'"));
+test('setup registers one logon task, verifies auth, and does not loop on 401', () => {
   assert.match(ps1, /New-ScheduledTaskTrigger -AtLogOn/);
-  assert.match(ps1, /-RestartCount 999/);
-  assert.match(ps1, /-RestartInterval \(New-TimeSpan -Minutes 1\)/);
-  assert.match(ps1, /node sync\.mjs --once/);
+  assert.match(ps1, /-RestartCount 3/);
+  assert.doesNotMatch(ps1, /-RestartCount 999/);
+  assert.match(ps1, /--once/);
   assert.match(ps1, /POLL_SECONDS=30/);
+  const sync = fs.readFileSync(path.join(syncDir, 'sync.mjs'), 'utf8');
+  assert.match(sync, /--verify-auth/);
+  assert.match(sync, /isAuthError\(err\)\) process\.exit\(2\)/);
 });

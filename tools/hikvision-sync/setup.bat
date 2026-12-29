@@ -1,10 +1,10 @@
 @echo off
-rem Kelany Hikvision Sync - one-click setup.
-rem Double-click this file: it runs setup.ps1 which writes .env (only
-rem if missing - an existing config is kept without asking again),
-rem tests the connection once, puts a Desktop icon + Startup shortcut
-rem (minimized), and registers the logon scheduled task.
-rem To enter device data again:  setup.bat reconfigure
+rem Kelany Hikvision Sync - decisive one-click installer.
+rem Double-click: stops every old sync copy/task/shortcut, installs
+rem into %LOCALAPPDATA%\KelanyFingerprintSync (one fixed folder),
+rem pairs fresh with a short code, proves authentication, then
+rem creates one shortcut + one logon task and starts it.
+rem setup.bat reconfigure = ask for device IP/password again.
 chcp 65001 >nul
 cd /d "%~dp0"
 if /i "%~1"=="reconfigure" (
