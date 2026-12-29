@@ -1375,7 +1375,12 @@ export async function calculateStayPricing(
   // override is NOT converted — it is typed by the user in the booking
   // currency (what the wizard shows). See calculateWholeSuitePricing.
   currencyRate = 1,
-  ctx?: PricingContext & { roomRow?: { base_rate_override: number | null; room_type_id: number; base_rate: number } }
+  ctx?: PricingContext & {
+    roomRow?: { base_rate_override: number | null; room_type_id: number; base_rate: number };
+    // Preloaded rate plan (QA29 perf): `undefined` = not preloaded, query
+    // as before; `null` = preloaded and absent (same outcome as no row).
+    ratePlan?: { meal_plan: string; multiplier: number; fixed_rate: number | null } | null;
+  }
 ) {
   const nights = validateDateRange(checkInDate, checkOutDate);
   if (nightlyRateOverride !== undefined && nightlyRateOverride !== null) {
@@ -1399,9 +1404,11 @@ export async function calculateStayPricing(
   let mealPlan = 'RO';
 
   if (ratePlanId) {
-    const rp = await db
-      .prepare('SELECT meal_plan, multiplier, fixed_rate FROM rate_plans WHERE id = ? AND property_id = ?')
-      .get(ratePlanId, propertyId) as { meal_plan: string; multiplier: number; fixed_rate: number | null } | undefined;
+    const rp = ctx?.ratePlan !== undefined
+      ? ctx.ratePlan ?? undefined
+      : await db
+        .prepare('SELECT meal_plan, multiplier, fixed_rate FROM rate_plans WHERE id = ? AND property_id = ?')
+        .get(ratePlanId, propertyId) as { meal_plan: string; multiplier: number; fixed_rate: number | null } | undefined;
     if (rp) {
       mealPlan = rp.meal_plan;
       baseNightly = rp.fixed_rate !== null ? rp.fixed_rate : roundMoney(baseNightly * rp.multiplier);
@@ -2471,6 +2478,13 @@ export async function computeStandardNightlyRate(
     roomTypeId?: number | null;
     suiteId?: number | null;
     suiteMode?: string;
+    // Shared preloaded pricing inputs for batch callers (QA29 perf):
+    // without it every stay re-read tax policy, room, rate plan and
+    // seasonal rules (5 statements/stay on board + bookings list).
+    ctx?: PricingContext & {
+      roomRow?: { base_rate_override: number | null; room_type_id: number; base_rate: number };
+      ratePlan?: { meal_plan: string; multiplier: number; fixed_rate: number | null } | null;
+    };
   }
 ): Promise<number> {
   if (args.suiteId && args.suiteMode === 'WHOLE') {
@@ -2481,7 +2495,8 @@ export async function computeStandardNightlyRate(
       args.checkInDate,
       args.checkOutDate,
       args.taxExempt ?? true,
-      args.fxRate ?? 1
+      args.fxRate ?? 1,
+      args.ctx
     );
     const per = sp.perRoom.find((p) => p.roomId === args.roomId);
     if (per) return per.nightlyRate;
@@ -2506,7 +2521,8 @@ export async function computeStandardNightlyRate(
     args.checkOutDate,
     undefined,
     args.taxExempt ?? true,
-    args.fxRate ?? 1
+    args.fxRate ?? 1,
+    args.ctx
   )).nightlyRate;
 }
 
@@ -6633,6 +6649,42 @@ export async function getBookingChannelBadges(
       }
     }
 
+    // QA29 perf: preload the pricing inputs ONCE for the whole batch.
+    // Before this, computeStandardNightlyRate re-read tax policy
+    // (properties + settings), the room row, the rate plan and the
+    // seasonal rules for EVERY stay — 5 statements x stays on the
+    // frontdesk board and the bookings list (164/150 SQL measured
+    // with 6,000 bookings). All active seasonal rules are loaded
+    // unfiltered by date: priceSeasonalNights picks per-night winners
+    // by date itself, so results are identical to the per-stay
+    // overlapping query. A room missing from the map passes no
+    // roomRow, preserving the original query/ROOM_NOT_FOUND path.
+    const pricingCtxBase = stayRows.length > 0
+      ? {
+          taxPolicy: await getTaxPolicy(db, propertyId),
+          seasonalRules: await listSeasonalRules(db, propertyId, { activeOnly: true })
+        }
+      : null;
+    const roomRowById = new Map<number, { base_rate_override: number | null; room_type_id: number; base_rate: number }>();
+    const ratePlanById = new Map<number, { meal_plan: string; multiplier: number; fixed_rate: number | null }>();
+    if (pricingCtxBase) {
+      const roomIds = [...new Set(stayRows.map((s) => Number(s.room_id)).filter((n) => n > 0))];
+      for (const chunk of chunkIds(roomIds)) {
+        const rows = await db
+          .prepare(
+            `SELECT r.id, r.base_rate_override, r.room_type_id, rt.base_rate
+             FROM rooms r JOIN room_types rt ON rt.id = r.room_type_id
+             WHERE r.id IN (${placeholders(chunk)}) AND r.property_id = ?`
+          )
+          .all(...chunk, propertyId) as Array<{ id: number; base_rate_override: number | null; room_type_id: number; base_rate: number }>;
+        for (const r of rows) roomRowById.set(Number(r.id), r);
+      }
+      const planRows = await db
+        .prepare('SELECT id, meal_plan, multiplier, fixed_rate FROM rate_plans WHERE property_id = ?')
+        .all(propertyId) as Array<{ id: number; meal_plan: string; multiplier: number; fixed_rate: number | null }>;
+      for (const p of planRows) ratePlanById.set(Number(p.id), p);
+    }
+
     for (const booking of bookingRows) {
       const bookingId = Number(booking.id);
       const currency = String(booking.currency || baseCurrency).toUpperCase();
@@ -6658,7 +6710,14 @@ export async function getBookingChannelBadges(
               channelId: null,
               roomTypeId: Number(s.room_type_id),
               suiteId: (s.suite_id as number | null) ?? null,
-              suiteMode: String(booking.suite_mode || '')
+              suiteMode: String(booking.suite_mode || ''),
+              ctx: pricingCtxBase
+                ? {
+                    ...pricingCtxBase,
+                    roomRow: roomRowById.get(Number(s.room_id)),
+                    ratePlan: s.rate_plan_id ? ratePlanById.get(Number(s.rate_plan_id)) ?? null : null
+                  }
+                : undefined
             }).catch(() => null);
             directRateCache.set(key, cached);
           }
