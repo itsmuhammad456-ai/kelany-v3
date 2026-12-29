@@ -3,7 +3,7 @@ import { Wallet, X } from 'lucide-react';
 import type { Lang } from '../types';
 import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
-import { fetchContainers, type ContainerOption } from '../lib/containers';
+import { resolveContainerId, usePaymentMethods } from './payments/paymentHierarchy';
 import {
   fetchGuestCredit,
   refundGuestCredit,
@@ -40,22 +40,21 @@ export const GuestCreditLedgerModal: React.FC<{
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState('');
   const [msg, setMsg] = useState('');
-  const [containers, setContainers] = useState<ContainerOption[]>([]);
   const [mode, setMode] = useState<'none' | 'topup' | 'refund'>('none');
   const [amount, setAmount] = useState('');
-  const [containerId, setContainerId] = useState('');
+  // Payment hierarchy: top-up/refund are سداد نقدي in the base
+  // currency; the account resolves internally from the endpoint —
+  // no container picker, no shared-cash label.
+  const { methods: payMethods, error: payMethodsError } = usePaymentMethods('FRONT_DESK');
+  const containerId = resolveContainerId(payMethods, 'CASH', baseCurrency);
   const [busy, setBusy] = useState(false);
 
   const load = async () => {
     setLoading(true);
     setErr('');
     try {
-      const [d, c] = await Promise.all([
-        fetchGuestCredit(guestId),
-        fetchContainers().catch(() => [] as ContainerOption[])
-      ]);
+      const d = await fetchGuestCredit(guestId);
       setData(d);
-      setContainers(c);
     } catch (e) {
       setErr(errMessage(e));
     } finally {
@@ -75,7 +74,6 @@ export const GuestCreditLedgerModal: React.FC<{
 
   if (!open) return null;
   const bal = data?.balance;
-  const baseContainers = containers.filter((c) => (c.currency || baseCurrency) === baseCurrency && c.kind === 'CASH');
 
   const submit = async () => {
     const amt = Number(amount);
@@ -84,10 +82,10 @@ export const GuestCreditLedgerModal: React.FC<{
     setMsg('');
     try {
       if (mode === 'topup') {
-        const r = await topUpGuestCredit(guestId, { amount: amt, containerId: Number(containerId), paymentMethod: 'CASH' });
+        const r = await topUpGuestCredit(guestId, { amount: amt, containerId, paymentMethod: 'CASH' });
         setMsg(ar ? `تم تسجيل شحن ${fmtMoney(amt, baseCurrency)} — بانتظار اعتماد المدير، الشحن المعلّق لا يُصرف قبل الاعتماد (طلب ${r.approvalRequestId})` : `Top-up ${fmtMoney(amt, baseCurrency)} recorded — pending manager approval`);
       } else {
-        const r = await refundGuestCredit(guestId, { amount: amt, containerId: Number(containerId) });
+        const r = await refundGuestCredit(guestId, { amount: amt, containerId });
         setMsg(ar ? `تم تسجيل طلب استرداد ${fmtMoney(amt, baseCurrency)} — بانتظار اعتماد المدير، ولن يخرج نقد قبل الاعتماد (طلب ${r.approvalRequestId})` : `Refund ${fmtMoney(amt, baseCurrency)} requested — pending manager approval`);
       }
       setMode('none');
@@ -147,13 +145,13 @@ export const GuestCreditLedgerModal: React.FC<{
 
             <div className="flex gap-2">
               {canTopUp && (
-                <button onClick={() => { setMode(mode === 'topup' ? 'none' : 'topup'); setAmount(''); setContainerId(baseContainers[0] ? String(baseContainers[0].id) : ''); }}
+                <button onClick={() => { setMode(mode === 'topup' ? 'none' : 'topup'); setAmount(''); }}
                   className="flex-1 px-3 py-2 rounded-xl bg-[#0d2a45] text-white font-bold">
                   {ar ? 'شحن رصيد (نقدي)' : 'Top up (cash)'}
                 </button>
               )}
               {canTopUp && (
-                <button onClick={() => { setMode(mode === 'refund' ? 'none' : 'refund'); setAmount(''); setContainerId(baseContainers[0] ? String(baseContainers[0].id) : ''); }}
+                <button onClick={() => { setMode(mode === 'refund' ? 'none' : 'refund'); setAmount(''); }}
                   className="flex-1 px-3 py-2 rounded-xl border border-rose-300 text-rose-700 font-bold">
                   {ar ? 'طلب استرداد نقدي (بموافقة المدير)' : 'Request cash refund (manager approval)'}
                 </button>
@@ -169,13 +167,12 @@ export const GuestCreditLedgerModal: React.FC<{
                     <input type="number" min="0.01" step="0.01" value={amount} onChange={(e) => setAmount(e.target.value)} className="input w-full" placeholder="0.00" />
                   </div>
                   <div>
-                    <label className="label">{ar ? 'الحاوية النقدية' : 'Cash container'}</label>
-                    <select value={containerId} onChange={(e) => setContainerId(e.target.value)} className="input w-full">
-                      {baseContainers.length === 0 && <option value="">{ar ? 'لا توجد حاوية نقدية' : 'No cash container'}</option>}
-                      {baseContainers.map((c) => <option key={c.id} value={c.id}>{c.name_ar || c.name_en} ({fmtMoney(c.balance ?? 0, baseCurrency)})</option>)}
-                    </select>
+                    <label className="label">{ar ? 'طريقة الدفع' : 'Payment method'}</label>
+                    <div className="input w-full font-bold flex items-center">{ar ? 'سداد نقدي' : 'Cash'}</div>
                   </div>
                 </div>
+                {payMethodsError && <p className="text-rose-600 font-bold">{ar ? 'تعذّر تحميل طرق الدفع — اقفل النافذة وافتحها تاني.' : 'Could not load payment methods.'}</p>}
+                {payMethods && !containerId && <p className="text-rose-600 font-bold">{ar ? `السداد النقدي مش متاح بعملة ${baseCurrency} في الاستقبال — خلّي المدير يربط حساب نقدي بيها من الإعدادات.` : `Cash is not available in ${baseCurrency} at the front desk.`}</p>}
                 {mode === 'refund' && Number(amount) > 0 && bal.available < Number(amount) && (
                   <p className="text-rose-600 font-bold">{ar ? `المبلغ أكبر من المتاح (${fmtMoney(bal.available, bal.currency)})` : `More than available (${fmtMoney(bal.available, bal.currency)})`}</p>
                 )}

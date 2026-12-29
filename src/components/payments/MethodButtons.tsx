@@ -16,6 +16,9 @@ import { Banknote, Building2, Clock, CreditCard, Landmark, ReceiptText, Smartpho
 // neither (the counted cash is the proof).
 
 export interface MethodChoice {
+  /** Hierarchy key (CASH/FOLIO/BANK_INSTAPAY/FAWRY/WALLET/…) — the
+   *  employee-facing method. Preferred identity when present. */
+  key?: MethodOptionKey;
   /** Kelany payment_method to record. */
   method: 'CASH' | 'CARD' | 'WALLET' | 'BANK_TRANSFER' | 'CORPORATE_AR' | 'GUEST_CREDIT' | 'FOLIO';
   /** Container kind to pre-select (what tells InstaPay apart from
@@ -84,19 +87,22 @@ interface MethodButtonsProps {
 }
 
 export const MethodButtons: React.FC<MethodButtonsProps> = ({ value, onPick, ar, options, disabled }) => {
-  const shown = METHOD_OPTIONS.filter((o) => options ? options.includes(o.key) : ['CASH', 'BANK_INSTAPAY', 'FAWRY', 'WALLET', 'CARD'].includes(o.key));
+  const shown = options
+    ? options.map((k) => METHOD_OPTIONS.find((o) => o.key === k)).filter((o): o is MethodOptionDef => Boolean(o))
+    : METHOD_OPTIONS.filter((o) => ['CASH', 'BANK_INSTAPAY', 'FAWRY', 'WALLET', 'CARD'].includes(o.key));
   return (
     <div className="flex flex-wrap gap-1.5 md:gap-2">
       {shown.map((o) => {
-        const active = value !== null
-          && value.method === o.method
-          && (value.containerKind ?? null) === (o.containerKind ?? null);
+        const active = value !== null && (value.key
+          ? value.key === o.key
+          : value.method === o.method
+            && (value.containerKind ?? null) === (o.containerKind ?? null));
         return (
           <button
             key={o.key}
             type="button"
             disabled={disabled}
-            onClick={() => onPick({ method: o.method, containerKind: o.containerKind })}
+            onClick={() => onPick({ key: o.key, method: o.method, containerKind: o.containerKind })}
             className={`flex-1 min-w-[72px] py-2 md:py-2.5 px-1 rounded-xl border-2 font-extrabold flex flex-col items-center gap-0.5 md:gap-1 text-[11px] md:text-sm cursor-pointer disabled:opacity-40 ${
               active ? o.activeCls : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800'
             }`}

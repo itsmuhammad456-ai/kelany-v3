@@ -1,7 +1,11 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useState } from 'react';
 import { X, Delete, Clock, Printer, Save } from 'lucide-react';
 import { fmtMoney } from '../i18n';
-import { containerLabel, containersForCurrency, type ContainerOption } from '../lib/containers';
+import type { ContainerOption } from '../lib/containers';
+import {
+  AccountChoice, accountsFor, currenciesFor, methodKeyFor, offeredKeys,
+  resolveContainerId, usePaymentMethods, type PaymentDepartment
+} from './payments/paymentHierarchy';
 import { MethodButtons, needsProof, type MethodChoice } from './payments/MethodButtons';
 import { ProofCapture } from './payments/ProofCapture';
 import { FxCurrencyPicker, usePosFx } from './payments/FxCurrencyPicker';
@@ -57,7 +61,7 @@ import { FxCurrencyPicker, usePosFx } from './payments/FxCurrencyPicker';
 // one-liner, secondary text shrinks, and the confirm/save labels get
 // a short mobile version — while DUE and CHANGE stay big and clear.
 
-export type SofPayMethod = 'CASH' | 'CARD' | 'WALLET' | 'CREDIT' | 'GUEST_CREDIT';
+export type SofPayMethod = 'CASH' | 'CARD' | 'WALLET' | 'BANK_TRANSFER' | 'CREDIT' | 'GUEST_CREDIT';
 
 /** One tender line of a split payment (part cash + part card, ...). */
 export interface SofPayTender {
@@ -104,9 +108,13 @@ interface SofPaymentModalProps {
   /** Amount owed (base currency). */
   totalDue: number;
   currency: string;
-  containers: ContainerOption[];
-  /** The container the page already defaults to (e.g. buffet cash) — pre-selected when its kind matches the chosen method. */
+  /** Legacy: pages still pass their container list; the modal no
+   *  longer offers it — method+currency resolve internally from
+   *  /api/payment-methods?department=… (payment hierarchy). */
+  containers?: ContainerOption[];
   defaultContainerId?: number | null;
+  /** Department whose linked accounts resolve the payment. */
+  department?: PaymentDepartment;
   /** Order summary (items + totals) so the cashier sees what the
       guest ordered without leaving the window. */
   summary?: Array<{ label: string; value: string }>;
@@ -122,22 +130,12 @@ interface SofPaymentModalProps {
   onConfirm: (r: SofPayResult) => void;
 }
 
-const METHOD_KINDS: Record<Exclude<SofPayMethod, 'CREDIT'>, string[]> = {
-  CASH: ['CASH'],
-  CARD: ['BANK'],
-  // WALLET covers every e-wallet app: Vodafone Cash, InstaPay, Fawry —
-  // the container kind is what tells them apart (D6).
-  WALLET: ['WALLET', 'INSTAPAY', 'FAWRY'],
-  // Guest credit moves no cash and takes no container — an internal
-  // journal only (Dr 2304 / Cr revenue), capped at the balance.
-  GUEST_CREDIT: []
-};
 
 // Egyptian cash denominations the cashier actually holds.
 const QUICK_AMOUNTS = [5, 10, 20, 50, 100, 200, 500];
 
 export const SofPaymentModal: React.FC<SofPaymentModalProps> = ({
-  title, subtitle, totalDue, currency, containers, defaultContainerId, summary, ar, note, guestCreditAvailable = 0, enableGuestCredit = false, onClose, onConfirm
+  title, subtitle, totalDue, currency, defaultContainerId, department = 'FB', summary, ar, note, guestCreditAvailable = 0, enableGuestCredit = false, onClose, onConfirm
 }) => {
   // ===== Split tender (P1-1, Track 2) =====
   // A guest paying part cash + part card used to need two separate
@@ -151,6 +149,10 @@ export const SofPaymentModal: React.FC<SofPaymentModalProps> = ({
   // single whole-deferral, never mixed with collected lines.
   type TenderLine = {
     method: SofPayMethod;
+    /** Hierarchy key the cashier tapped (BANK_INSTAPAY/FAWRY/…). */
+    methodKey: string;
+    /** Employee-chosen bank account/wallet only (when several);
+     *  otherwise resolved internally, never picked. */
     containerId: string;
     tendered: string;
     /** Payment currency of this line (base unless the cashier picks another enabled currency). */
@@ -164,15 +166,15 @@ export const SofPaymentModal: React.FC<SofPaymentModalProps> = ({
     reference?: string;
     proofPhotoPath?: string;
   };
-  const [tenders, setTenders] = useState<TenderLine[]>([{ method: 'CASH', containerId: '', tendered: '', currency, staleConfirmed: false }]);
+  const [tenders, setTenders] = useState<TenderLine[]>([{ method: 'CASH', methodKey: 'CASH', containerId: '', tendered: '', currency, staleConfirmed: false }]);
   // Enabled currencies + rate preview (migration 092). `currency`
   // prop is the BASE currency the due is priced in.
   const posFx = usePosFx(currency);
+  const { methods: payMethods, error: payMethodsError } = usePaymentMethods(department);
   const [activeIdx, setActiveIdx] = useState(0);
   const active = tenders[Math.min(activeIdx, tenders.length - 1)];
   const method = active.method;
   const tendered = active.tendered;
-  const containerId = active.containerId;
 
   const due = Math.max(0, Number(totalDue.toFixed(2)));
   // Collected per line, in order: each line takes at most what is
@@ -224,62 +226,52 @@ export const SofPaymentModal: React.FC<SofPaymentModalProps> = ({
     : 0;
   const remainingAfter = Math.max(0, Number((due - collected).toFixed(2)));
 
-  const methodContainers = useMemo(() => {
-    if (method === 'CREDIT') return [];
-    const kinds = METHOD_KINDS[method];
-    const list = containersForCurrency(containers, activeCurrency).filter((c) => kinds.includes(c.kind));
-    // The cashier tapped an app button (e.g. إنستا باي): offer only
-    // containers of that app's kind — this is what stops an InstaPay
-    // payment landing in the Vodafone Cash container.
-    const hint = active.kindHint;
-    return hint ? list.filter((c) => c.kind === hint) : list;
-  }, [method, containers, activeCurrency, active.kindHint]);
-
-  // Kind of the container currently picked on the active line (keeps
-  // the app button truthful when the cashier changes containers).
-  const activeContainerKind = useMemo(() => {
-    if (!containerId) return null;
-    return containers.find((c) => c.id === Number(containerId))?.kind ?? null;
-  }, [containerId, containers]);
+  // Payment hierarchy: method + currency only. The account behind
+  // them resolves internally from the endpoint's linked list; the
+  // cashier only chooses when several bank accounts / wallets share
+  // the method+currency (AccountChoice below).
+  const activeAccounts = accountsFor(payMethods, active.methodKey, activeCurrency);
+  const resolvedIdFor = (t: TenderLine): number | null =>
+    t.method === 'CREDIT' || t.method === 'GUEST_CREDIT'
+      ? null
+      : resolveContainerId(payMethods, t.methodKey, t.currency,
+          t.containerId ? Number(t.containerId)
+            : (defaultContainerId != null && t.methodKey === 'CASH' ? defaultContainerId : null));
+  const activeResolvedId = resolvedIdFor(active);
+  const activeCurrencies = currenciesFor(payMethods, active.methodKey);
 
   /** The MethodButtons value for the active line. */
   const activeChoice: MethodChoice | null = method === 'CREDIT'
     ? null
-    : {
-        method: method as MethodChoice['method'],
-        containerKind: activeContainerKind ?? active.kindHint ?? (method === 'CASH' ? 'CASH' : method === 'CARD' ? 'BANK' : null)
-      };
+    : { key: active.methodKey as MethodChoice['key'], method: method as MethodChoice['method'], containerKind: active.kindHint ?? null };
 
   const updateLine = (idx: number, patch: Partial<TenderLine>) =>
     setTenders((prev) => prev.map((t, i) => (i === idx ? { ...t, ...patch } : t)));
 
-  // الحاوية الافتراضية: حاوية الصفحة إن كانت من نوع طريقة الدفع المختارة
-  // (مثلاً خزينة البوفيه للنقدي)، وإلا الحاوية الوحيدة من النوع ده إن وُجدت.
-  // لو فيه أكتر من حاوية، الكاشير يختار بنفسه.
-  useEffect(() => {
-    if (method === 'CREDIT' || method === 'GUEST_CREDIT') return;
-    const def = defaultContainerId != null ? methodContainers.find((c) => c.id === defaultContainerId) : undefined;
-    if (def) { updateLine(activeIdx, { containerId: String(def.id) }); return; }
-    if (methodContainers.length === 1) updateLine(activeIdx, { containerId: String(methodContainers[0].id) });
-    else updateLine(activeIdx, { containerId: '' });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [method, methodContainers, defaultContainerId]);
-
   const pickMethod = (c: MethodChoice) => {
-    // Cash/card/wallet-app buttons all land here: the method is the
-    // Kelany payment_method, the kind hint pre-selects the right
-    // container (InstaPay vs Vodafone Cash vs Fawry).
+    const key = c.key || methodKeyFor(c.method, c.containerKind);
+    // Currencies come only from the endpoint for this method: if the
+    // line's currency cannot collect by it, snap to the base (or the
+    // first currency that can) instead of offering a dead currency.
+    const curs = currenciesFor(payMethods, key);
+    const nextCurrency = curs.length === 0 || curs.includes(activeCurrency)
+      ? activeCurrency
+      : (curs.includes(currency) ? currency : curs[0]);
+    if (nextCurrency !== activeCurrency) posFx.ensureRate(nextCurrency);
     updateLine(activeIdx, {
       method: c.method as SofPayMethod,
+      methodKey: key,
       kindHint: c.containerKind ?? undefined,
       containerId: '',
+      currency: nextCurrency,
+      ...(nextCurrency !== activeCurrency ? { staleConfirmed: false } : {}),
       // Guest credit is a base-currency balance — never foreign.
       ...(c.method === 'GUEST_CREDIT' ? { currency, staleConfirmed: false } : {})
     });
   };
 
   const pickCredit = () => {
-    updateLine(activeIdx, { method: 'CREDIT', kindHint: undefined, containerId: '' });
+    updateLine(activeIdx, { method: 'CREDIT', methodKey: 'CREDIT', kindHint: undefined, containerId: '' });
   };
 
   const setTendered = (v: string) => updateLine(activeIdx, { tendered: v });
@@ -300,7 +292,7 @@ export const SofPaymentModal: React.FC<SofPaymentModalProps> = ({
 
   const addLine = () => {
     if (tenders.length >= 4 || method === 'CREDIT') return;
-    setTenders([...tenders, { method: 'CARD', containerId: '', tendered: '', currency, staleConfirmed: false }]);
+    setTenders([...tenders, { method: 'CASH', methodKey: 'CASH', containerId: '', tendered: '', currency, staleConfirmed: false }]);
     setActiveIdx(tenders.length);
   };
 
@@ -314,7 +306,7 @@ export const SofPaymentModal: React.FC<SofPaymentModalProps> = ({
   // reference + proof photo; the server refuses it otherwise (400).
   const lineProofOk = (t: TenderLine) => {
     if (t.method === 'CREDIT') return true;
-    const need = needsProof(t.method, t.containerId ? containers.find((c) => c.id === Number(t.containerId))?.kind ?? t.kindHint ?? null : t.kindHint ?? null);
+    const need = needsProof(t.method, t.kindHint ?? null);
     if (need.reference && !(t.reference || '').trim()) return false;
     if (need.photo && !(t.proofPhotoPath || '').trim()) return false;
     return true;
@@ -324,7 +316,7 @@ export const SofPaymentModal: React.FC<SofPaymentModalProps> = ({
     method === 'CREDIT'
       ? tenders.length === 1
       : collected > 0 &&
-        tenders.every((t, i) => lineCollected[i] > 0 && (t.containerId !== '' || t.method === 'GUEST_CREDIT') && t.method !== 'CREDIT') &&
+        tenders.every((t, i) => lineCollected[i] > 0 && (resolvedIdFor(t) !== null || t.method === 'GUEST_CREDIT') && t.method !== 'CREDIT') &&
         tenders.every((t) => t.method !== 'CREDIT') &&
         tenders.every((t) => lineProofOk(t)) &&
         tenders.every((t) => posFx.rateBlockAr(t.currency, t.staleConfirmed) === null);
@@ -338,7 +330,7 @@ export const SofPaymentModal: React.FC<SofPaymentModalProps> = ({
     const split: SofPayTender[] = tenders
       .map((t, i) => ({
         method: t.method,
-        containerId: t.containerId ? Number(t.containerId) : null,
+        containerId: resolvedIdFor(t),
         amount: lineCollected[i],
         currency: t.currency,
         originalAmount: lineCollectedOriginal[i],
@@ -529,7 +521,7 @@ export const SofPaymentModal: React.FC<SofPaymentModalProps> = ({
                       onClick={() => setActiveIdx(i)}
                       className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl border-2 font-bold text-xs md:text-sm ${i === activeIdx ? 'border-emerald-600 bg-emerald-50 dark:bg-emerald-900/20' : 'border-slate-200 dark:border-slate-700'}`}
                     >
-                      <span>{ar ? `طريقة ${i + 1}` : `Method ${i + 1}`}: {t.method === 'CASH' ? (ar ? 'نقدي' : 'Cash') : t.method === 'CARD' ? (ar ? 'بطاقة' : 'Card') : t.method === 'WALLET' ? (t.kindHint === 'INSTAPAY' ? 'إنستا باي' : t.kindHint === 'FAWRY' ? (ar ? 'فوري' : 'Fawry') : (ar ? 'محفظة' : 'Wallet')) : t.method === 'GUEST_CREDIT' ? (ar ? 'من رصيد العميل' : 'Guest credit') : (ar ? 'آجل' : 'Credit')}</span>
+                      <span>{ar ? `طريقة ${i + 1}` : `Method ${i + 1}`}: {t.methodKey === 'CASH' ? (ar ? 'سداد نقدي' : 'Cash') : t.methodKey === 'BANK_INSTAPAY' ? (ar ? 'تحويل بنكي / إنستاباي' : 'Bank / InstaPay') : t.methodKey === 'FAWRY' ? (ar ? 'فوري' : 'Fawry') : t.methodKey === 'WALLET' ? (ar ? 'محفظة إلكترونية' : 'E-wallet') : t.method === 'CARD' ? (ar ? 'بطاقة' : 'Card') : t.method === 'GUEST_CREDIT' ? (ar ? 'من رصيد العميل' : 'Guest credit') : (ar ? 'آجل' : 'Credit')}</span>
                       <span className="flex items-center gap-2">
                         <span>{t.currency !== currency ? `${fmtMoney(lineCollectedOriginal[i], t.currency)} = ` : ''}{fmtMoney(lineCollected[i], currency)}</span>
                         <span onClick={(e) => { e.stopPropagation(); removeLine(i); }} className="text-red-600 font-black px-1" aria-label="remove">×</span>
@@ -543,10 +535,10 @@ export const SofPaymentModal: React.FC<SofPaymentModalProps> = ({
                   guest's screen — InstaPay, Vodafone Cash and Fawry
                   are separate taps, all method WALLET, told apart by
                   the container kind they pre-select. */}
-              {method !== 'CREDIT' && method !== 'GUEST_CREDIT' && posFx.currencies.length > 1 && (
+              {method !== 'CREDIT' && method !== 'GUEST_CREDIT' && activeCurrencies.length > 1 && (
                 <FxCurrencyPicker
                   baseCurrency={currency}
-                  currencies={posFx.currencies}
+                  currencies={activeCurrencies}
                   value={activeCurrency}
                   onChange={(c) => { posFx.ensureRate(c); updateLine(activeIdx, { currency: c, staleConfirmed: false, containerId: '' }); }}
                   rateInfo={posFx.rates[activeCurrency]}
@@ -557,7 +549,12 @@ export const SofPaymentModal: React.FC<SofPaymentModalProps> = ({
               )}
               <div>
                 <div className="font-extrabold mb-1 md:mb-1.5">{ar ? 'طريقة الدفع:' : 'Payment method:'}</div>
-                <MethodButtons value={activeChoice} onPick={pickMethod} ar={ar} options={['CASH', 'BANK_INSTAPAY', 'FAWRY', 'WALLET', 'CARD', ...(enableGuestCredit && guestCreditAvailable > 0 ? ['GUEST_CREDIT' as const] : [])]} />
+                <MethodButtons value={activeChoice} onPick={pickMethod} ar={ar} options={payMethods ? offeredKeys(payMethods, { guestCredit: enableGuestCredit && guestCreditAvailable > 0 }) : ['CASH']} />
+                {payMethodsError && (
+                  <div className="mt-1.5 p-2 rounded-lg bg-rose-50 dark:bg-rose-900/20 text-rose-700 dark:text-rose-300 font-bold text-[11px] md:text-xs">
+                    {ar ? 'تعذّر تحميل طرق الدفع — اقفل النافذة وافتحها تاني، ولو استمرت بلّغ المدير.' : 'Could not load payment methods — reopen the window.'}
+                  </div>
+                )}
                 {tenders.length === 1 && (
                   <button
                     onClick={pickCredit}
@@ -584,36 +581,22 @@ export const SofPaymentModal: React.FC<SofPaymentModalProps> = ({
                   <div className="text-[10px] md:text-xs opacity-80">{ar ? 'قيد داخلي فقط (مدين 2304 / دائن إيراد البوفيه) — لا يحرّك نقدية، ويُسجَّل بانتظار اعتماد المدير.' : 'Internal journal only (Dr 2304 / Cr buffet revenue) — moves no cash, recorded pending manager approval.'}</div>
                 </div>
               ) : (
-                <label className="block">
-                  <span className="font-extrabold block mb-1">
-                    {ar
-                      ? method === 'CASH' ? 'حاوية النقدي' : method === 'CARD' ? 'حاوية البطاقات / البنك' : 'حاوية المحفظة'
-                      : method === 'CASH' ? 'Cash container' : method === 'CARD' ? 'Card / bank container' : 'Wallet container'}
-                  </span>
-                  <select
-                    value={containerId}
-                    onChange={(e) => {
-                      const id = e.target.value;
-                      // Keep the app button truthful: a hand-picked
-                      // container of another kind re-points the hint.
-                      const kind = id ? containers.find((c) => c.id === Number(id))?.kind : undefined;
-                      updateLine(activeIdx, { containerId: id, ...(method === 'WALLET' && kind ? { kindHint: kind } : {}) });
-                    }}
-                    className="w-full px-2.5 py-2 md:py-2.5 rounded-xl border bg-white dark:bg-slate-800 font-bold"
-                  >
-                    <option value="">{ar ? 'اختر الحاوية' : 'Choose container'}</option>
-                    {methodContainers.length === 0 && (
-                      <option value="" disabled>
-                        {ar
-                          ? `لا توجد حاوية ${method === 'CASH' ? 'نقدي' : method === 'CARD' ? 'بطاقات/بنك' : 'محفظة'} بعملة ${activeCurrency} — أنشئ حاوية ${activeCurrency} من صفحة الخزينة أولاً`
-                          : `No ${method === 'CASH' ? 'cash' : method === 'CARD' ? 'card/bank' : 'wallet'} container in ${activeCurrency} — create one from the Cash page first`}
-                      </option>
-                    )}
-                    {methodContainers.map((c) => (
-                      <option key={c.id} value={c.id}>{containerLabel(c, ar)}</option>
-                    ))}
-                  </select>
-                </label>
+                <>
+                  <AccountChoice
+                    methodKey={active.methodKey}
+                    accounts={activeAccounts}
+                    value={activeResolvedId}
+                    onChange={(id) => updateLine(activeIdx, { containerId: String(id) })}
+                    ar={ar}
+                  />
+                  {payMethods && activeAccounts.length === 0 && (
+                    <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-900/20 text-amber-800 dark:text-amber-200 font-bold">
+                      {ar
+                        ? `طريقة الدفع دي مش متاحة بعملة ${activeCurrency} في القسم ده — اختر عملة أو طريقة تانية، أو خلّي المدير يربط حساب بيها من الإعدادات.`
+                        : `This method cannot collect in ${activeCurrency} here — pick another currency or method.`}
+                    </div>
+                  )}
+                </>
               )}
 
               {/* D6 — electronic lines need a transaction reference +
@@ -625,7 +608,7 @@ export const SofPaymentModal: React.FC<SofPaymentModalProps> = ({
                   {ar ? 'النقدي لا يحتاج صورة — العدّ هو الإثبات.' : 'Cash needs no photo — the count is the proof.'}
                 </div>
               )}
-              {method !== 'CREDIT' && method === 'WALLET' && (
+              {method !== 'CREDIT' && (method === 'WALLET' || method === 'BANK_TRANSFER') && (
                 <div className="space-y-2">
                   <label className="block">
                     <span className="font-extrabold block mb-1">{ar ? 'رقم العملية / المرجع *' : 'Transaction reference *'}</span>

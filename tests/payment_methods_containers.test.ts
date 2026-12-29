@@ -64,7 +64,7 @@ test('methods ordered cash, folio, bank/instapay one, fawry, wallet — no chequ
   assert.ok(!codes.includes('CHEQUE'));
   const bank = methods.find((m) => m.code === 'BANK_INSTAPAY')!;
   const kinds = new Set(bank.containers.map((c: any) => c.kind));
-  assert.ok(kinds.has('BANK') && kinds.has('INSTAPAY'), 'bank + instapay containers under one method');
+  assert.ok(kinds.has('BANK') && !kinds.has('INSTAPAY'), 'one bank account container under the bank/instapay method');
   const wallet = methods.find((m) => m.code === 'WALLET')!;
   assert.ok(wallet.containers.every((c: any) => c.kind === 'WALLET'));
 });

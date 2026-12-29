@@ -494,9 +494,9 @@ export function seedDatabase(db: DatabaseSync): void {
     // a child of another (parent_box_id is NULL for all four).
     const cashBoxes = [
       { code: 'CB-MAIN', name_ar: 'الخزينة الرئيسية', name_en: 'Main Treasury', type: 'CASH', acc: '1101', open: 480000, parent: null as string | null, dept: 'ADMIN', provider: '', shared: 0, links: [['ADMIN', 1]] as Array<[string, number]> },
-      { code: 'CB-FD', name_ar: 'خزينة الاستقبال', name_en: 'Front Desk Cash Drawer', type: 'CASH', acc: '1102', open: 18000, parent: null, dept: 'FRONT_DESK', provider: '', shared: 0, links: [['FRONT_DESK', 1]] as Array<[string, number]> },
-      { code: 'CB-FB', name_ar: 'خزينة البوفيه', name_en: 'Buffet Cash Box', type: 'CASH', acc: '1103', open: 5000, parent: null, dept: 'FB', provider: '', shared: 0, links: [['FB', 1]] as Array<[string, number]> },
-      { code: 'CB-TOURS', name_ar: 'خزينة الرحلات', name_en: 'Tours Cash Box', type: 'CASH', acc: '1105', open: 0, parent: null, dept: 'TOURS', provider: '', shared: 0, links: [['TOURS', 1]] as Array<[string, number]> }
+      { code: 'CB-FD', name_ar: 'خزينة الاستقبال', name_en: 'Front Desk Cash Drawer', type: 'CASH', acc: '1102', open: 18000, parent: 'CB-MAIN', dept: 'FRONT_DESK', provider: '', shared: 0, links: [['FRONT_DESK', 1]] as Array<[string, number]> },
+      { code: 'CB-FB', name_ar: 'خزينة البوفيه', name_en: 'Buffet Cash Box', type: 'CASH', acc: '1103', open: 5000, parent: 'CB-MAIN', dept: 'FB', provider: '', shared: 0, links: [['FB', 1]] as Array<[string, number]> },
+      { code: 'CB-TOURS', name_ar: 'خزينة الرحلات', name_en: 'Tours Cash Box', type: 'CASH', acc: '1105', open: 0, parent: 'CB-MAIN', dept: 'TOURS', provider: '', shared: 0, links: [['TOURS', 1]] as Array<[string, number]> }
     ];
     const cashBoxIds: Record<string, number> = {};
     for (const cb of cashBoxes) {
@@ -540,27 +540,27 @@ export function seedDatabase(db: DatabaseSync): void {
     const ALL_BOX_CODES = ['CB-MAIN', 'CB-FD', 'CB-FB', 'CB-TOURS'];
     const containersSeed: Array<{
       code: string; name_ar: string; name_en: string; kind: string; currency: string;
-      acc: string; primary: string; provider: string; shared: number;
+      acc: string; primary: string; provider: string; shared: number; active?: number;
       portions: Record<string, number>;
     }> = [
-      { code: 'CNT-CB-FB', name_ar: 'النقدية المشتركة', name_en: 'Shared Cash', kind: 'CASH', currency: 'EGP', acc: '1103', primary: 'CB-FB', provider: '', shared: 1, portions: { 'CB-MAIN': 100000, 'CB-FD': 18000, 'CB-FB': 5000, 'CB-TOURS': 0 } },
-      { code: 'CNT-CB-BANK', name_ar: 'الحساب البنكي الرئيسي', name_en: 'Main Bank Account', kind: 'BANK', currency: 'EGP', acc: '1110', primary: 'CB-MAIN', provider: '', shared: 0, portions: { 'CB-MAIN': 350000, 'CB-FD': 0, 'CB-FB': 0, 'CB-TOURS': 0 } },
-      { code: 'CNT-CB-INSTAPAY', name_ar: 'محفظة إنستا باي', name_en: 'InstaPay Wallet', kind: 'INSTAPAY', currency: 'EGP', acc: '1111', primary: 'CB-MAIN', provider: 'INSTAPAY', shared: 0, portions: { 'CB-MAIN': 20000, 'CB-FD': 0, 'CB-FB': 0, 'CB-TOURS': 0 } },
-      { code: 'CNT-CB-VODACASH', name_ar: 'محفظة فودافون كاش', name_en: 'Vodafone Cash Wallet', kind: 'WALLET', currency: 'EGP', acc: '1112', primary: 'CB-MAIN', provider: 'VODAFONE_CASH', shared: 0, portions: { 'CB-MAIN': 10000, 'CB-FD': 0, 'CB-FB': 0, 'CB-TOURS': 0 } },
+      { code: 'CNT-CB-FB', name_ar: 'نقدي مصري', name_en: 'Egyptian Cash', kind: 'CASH', currency: 'EGP', acc: '1103', primary: 'CB-FB', provider: '', shared: 1, portions: { 'CB-MAIN': 100000, 'CB-FD': 18000, 'CB-FB': 5000, 'CB-TOURS': 0 } },
+      { code: 'CNT-CB-BANK', name_ar: 'إنستاباي / تحويل بنكي', name_en: 'InstaPay / Bank Transfer', kind: 'BANK', currency: 'EGP', acc: '1110', primary: 'CB-MAIN', provider: '', shared: 0, portions: { 'CB-MAIN': 370000, 'CB-FD': 0, 'CB-FB': 0, 'CB-TOURS': 0 } },
+      { code: 'CNT-CB-INSTAPAY', name_ar: 'محفظة إنستا باي', name_en: 'InstaPay Wallet', kind: 'INSTAPAY', currency: 'EGP', acc: '1111', primary: 'CB-MAIN', provider: 'INSTAPAY', shared: 0, active: 0, portions: { 'CB-MAIN': 0, 'CB-FD': 0, 'CB-FB': 0, 'CB-TOURS': 0 } },
+      { code: 'CNT-CB-VODACASH', name_ar: 'محفظة اتصالات كاش', name_en: 'Etisalat Cash Wallet', kind: 'WALLET', currency: 'EGP', acc: '1112', primary: 'CB-MAIN', provider: 'ETISALAT_CASH', shared: 0, portions: { 'CB-MAIN': 10000, 'CB-FD': 0, 'CB-FB': 0, 'CB-TOURS': 0 } },
       { code: 'CNT-CB-POS', name_ar: 'حساب تسوية البطاقات', name_en: 'Card Terminal Clearing', kind: 'OTHER', currency: 'EGP', acc: '1120', primary: 'CB-MAIN', provider: '', shared: 0, portions: { 'CB-MAIN': 0, 'CB-FD': 0, 'CB-FB': 0, 'CB-TOURS': 0 } },
       { code: 'CNT-FAWRY', name_ar: 'ماكينة فوري', name_en: 'Fawry Machine', kind: 'FAWRY', currency: 'EGP', acc: '1113', primary: 'CB-MAIN', provider: 'FAWRY', shared: 0, portions: { 'CB-MAIN': 0, 'CB-FD': 0, 'CB-FB': 0, 'CB-TOURS': 0 } },
       { code: 'CNT-USD-CASH', name_ar: 'دولار نقدي', name_en: 'USD Cash', kind: 'CASH', currency: 'USD', acc: '1121', primary: 'CB-MAIN', provider: '', shared: 0, portions: { 'CB-MAIN': 0, 'CB-FD': 0, 'CB-FB': 0, 'CB-TOURS': 0 } },
-      { code: 'CNT-EUR-CASH', name_ar: 'يورو نقدي', name_en: 'EUR Cash', kind: 'CASH', currency: 'EUR', acc: '1122', primary: 'CB-MAIN', provider: '', shared: 0, portions: { 'CB-MAIN': 0, 'CB-FD': 0, 'CB-FB': 0, 'CB-TOURS': 0 } },
-      { code: 'CNT-USD-BANK', name_ar: 'دولار بنكي', name_en: 'USD Bank', kind: 'BANK', currency: 'USD', acc: '1123', primary: 'CB-MAIN', provider: '', shared: 0, portions: { 'CB-MAIN': 0, 'CB-FD': 0, 'CB-FB': 0, 'CB-TOURS': 0 } }
+      { code: 'CNT-EUR-CASH', name_ar: 'يورو نقدي', name_en: 'EUR Cash', kind: 'CASH', currency: 'EUR', acc: '1122', primary: 'CB-MAIN', provider: '', shared: 0, active: 0, portions: { 'CB-MAIN': 0, 'CB-FD': 0, 'CB-FB': 0, 'CB-TOURS': 0 } },
+      { code: 'CNT-USD-BANK', name_ar: 'حساب بوكينج الدولاري', name_en: 'Booking USD Account', kind: 'BANK', currency: 'USD', acc: '1123', primary: 'CB-MAIN', provider: '', shared: 0, portions: { 'CB-MAIN': 0, 'CB-FD': 0, 'CB-FB': 0, 'CB-TOURS': 0 } }
     ];
     for (const cnt of containersSeed) {
       const total = ALL_BOX_CODES.reduce((s, code) => s + (cnt.portions[code] || 0), 0);
       const res = db.prepare(`
-        INSERT INTO cash_containers (property_id, code, name_ar, name_en, kind, currency, account_id, opening_balance, current_balance, primary_box_id, provider, account_ref, is_shared, is_mirror)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, 0)
+        INSERT INTO cash_containers (property_id, code, name_ar, name_en, kind, currency, account_id, opening_balance, current_balance, primary_box_id, provider, account_ref, is_shared, is_mirror, is_active)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, 0, ?)
       `).run(
         propertyId, cnt.code, cnt.name_ar, cnt.name_en, cnt.kind, cnt.currency,
-        coaIds[cnt.acc], total, total, cashBoxIds[cnt.primary], cnt.provider, cnt.shared
+        coaIds[cnt.acc], total, total, cashBoxIds[cnt.primary], cnt.provider, cnt.shared, cnt.active ?? 1
       );
       const containerId = Number(res.lastInsertRowid);
       // One link per box (all four), carrying that box's portion,
@@ -595,10 +595,9 @@ export function seedDatabase(db: DatabaseSync): void {
       ) VALUES (?, 'JE-OPEN-001', ?, 'ACCOUNTING', 'OPENING', 'قيد الأرصدة الافتتاحية للخزائن والبنوك', 'POSTED', ?, ?, ?, ?)
     `).run(propertyId, `${currentYear}-01-01`, openTotal, openTotal, userIds.admin, userIds.acc_manager);
     const jeOpenId = Number(jeOpen.lastInsertRowid);
-    db.prepare('INSERT INTO journal_lines (journal_entry_id, account_id, debit, credit, description) VALUES (?, ?, ?, 0, ?)').run(jeOpenId, coaIds['1103'], 123000, 'رصيد افتتاحي الحاوية النقدية المشتركة (رئيسية 100,000 + استقبال 18,000 + بوفيه 5,000)');
-    db.prepare('INSERT INTO journal_lines (journal_entry_id, account_id, debit, credit, description) VALUES (?, ?, ?, 0, ?)').run(jeOpenId, coaIds['1110'], 350000, 'رصيد افتتاحي البنك');
-    db.prepare('INSERT INTO journal_lines (journal_entry_id, account_id, debit, credit, description) VALUES (?, ?, ?, 0, ?)').run(jeOpenId, coaIds['1111'], 20000, 'رصيد افتتاحي محفظة إنستا باي');
-    db.prepare('INSERT INTO journal_lines (journal_entry_id, account_id, debit, credit, description) VALUES (?, ?, ?, 0, ?)').run(jeOpenId, coaIds['1112'], 10000, 'رصيد افتتاحي محفظة فودافون كاش');
+    db.prepare('INSERT INTO journal_lines (journal_entry_id, account_id, debit, credit, description) VALUES (?, ?, ?, 0, ?)').run(jeOpenId, coaIds['1103'], 123000, 'رصيد افتتاحي نقدي مصري (رئيسية 100,000 + استقبال 18,000 + بوفيه 5,000)');
+    db.prepare('INSERT INTO journal_lines (journal_entry_id, account_id, debit, credit, description) VALUES (?, ?, ?, 0, ?)').run(jeOpenId, coaIds['1110'], 370000, 'رصيد افتتاحي إنستاباي / تحويل بنكي');
+    db.prepare('INSERT INTO journal_lines (journal_entry_id, account_id, debit, credit, description) VALUES (?, ?, ?, 0, ?)').run(jeOpenId, coaIds['1112'], 10000, 'رصيد افتتاحي محفظة اتصالات كاش');
     db.prepare('INSERT INTO journal_lines (journal_entry_id, account_id, debit, credit, description) VALUES (?, ?, 0, ?, ?)').run(jeOpenId, coaIds['3101'], openTotal, 'رأس المال الافتتاحي');
 
     // Approval Rules

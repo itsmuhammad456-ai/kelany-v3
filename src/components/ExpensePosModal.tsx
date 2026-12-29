@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Receipt, X, AlertTriangle, CheckCircle2, ImagePlus, ClipboardPaste, Trash2,
   Loader2, Zap, Wrench, Users, Home, UtensilsCrossed, Sparkles, Car, Wifi,
@@ -12,9 +12,14 @@ import { errMessage } from '../lib/errors';
 import { cairoToday } from '../lib/dates';
 import { HelpTip } from './HelpTip';
 import {
-  applyPosKey, validatePosAmount, addQuickAmount, categoryLook, containerLook,
+  applyPosKey, validatePosAmount, addQuickAmount, categoryLook,
   POS_QUICK_AMOUNTS, type PosKey
 } from '../lib/expensePos';
+import { MethodButtons, METHOD_OPTIONS, type MethodChoice } from './payments/MethodButtons';
+import {
+  AccountChoice, accountsFor, currenciesFor, offeredKeys,
+  resolveContainerId, usePaymentMethods
+} from './payments/paymentHierarchy';
 
 // ===== POS expense entry (Muhammad 2026-12-23) =====
 // «عايزها سهل كنظام POS» + «اختيار كارت بدل قائمة منسدلة» + «حاجة احترافية»
@@ -55,11 +60,12 @@ const ICONS: Record<string, React.ReactNode> = {
 
 const KEYPAD: PosKey[] = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '.', '0', '00'];
 
-export function ExpensePosModal({ baseCur, section, categories, containers, receiptThreshold, receptionistCap, onLoadCategories, onClose, onDone, flash }: {
+export function ExpensePosModal({ baseCur, section, categories, receiptThreshold, receptionistCap, onLoadCategories, onClose, onDone, flash }: {
   baseCur: string;
   section: PosSection;
   categories: Record<PosSection, PosCategory[]>;
-  containers: PosContainer[];
+  /** Legacy list, no longer shown/picked. */
+  containers?: PosContainer[];
   receiptThreshold: number | null;
   receptionistCap?: number | null;
   onLoadCategories: (s: PosSection) => void;
@@ -86,19 +92,17 @@ export function ExpensePosModal({ baseCur, section, categories, containers, rece
   const fileRef = useRef<HTMLInputElement>(null);
   const submitGuard = useRef(false);
 
-  // Pre-select the cash source card (base currency, نقدي first) so the
-  // fast path stays 3 touches; tapping another card changes it.
-  const usableContainers = useMemo(
-    () => containers.filter((c) => String(c.currency || '').toUpperCase() === baseCur.toUpperCase()),
-    [containers, baseCur]
-  );
-  const [containerId, setContainerId] = useState<number | null>(null);
-  useEffect(() => {
-    if (containerId === null && usableContainers.length > 0) {
-      const cash = usableContainers.find((c) => /نقد|كاش|خزنة/.test(c.name_ar)) || usableContainers[0];
-      setContainerId(cash.id);
-    }
-  }, [usableContainers, containerId]);
+  // Payment hierarchy: طريقة الدفع only (سداد نقدي first/default),
+  // base currency; the account resolves internally from
+  // /api/payment-methods — buffet expenses from FB links, the rest
+  // GENERAL. Extra choice only for several bank accounts / wallets.
+  const { methods: payMethods, error: payMethodsError } = usePaymentMethods(sec === 'BUFFET' ? 'FB' : 'GENERAL');
+  const [methodKey, setMethodKey] = useState('CASH');
+  const [chosenAccountId, setChosenAccountId] = useState<number | null>(null);
+  const containerId = resolveContainerId(payMethods, methodKey, baseCur, chosenAccountId);
+  const methodOptions = offeredKeys(payMethods)
+    .filter((k) => k !== 'CARD' && k !== 'CORPORATE_AR'
+      && currenciesFor(payMethods, k).includes(baseCur.toUpperCase()));
 
   useEffect(() => {
     if (categories[sec].length === 0) onLoadCategories(sec);
@@ -157,7 +161,7 @@ export function ExpensePosModal({ baseCur, section, categories, containers, rece
     if (!selectedCategory) return setError('اختر فئة المصروف من الكروت فوق');
     const v = validatePosAmount(amount);
     if (v.ok === false) return setError(v.errorAr);
-    if (!containerId) return setError('اختر مصدر الدفع من الكروت');
+    if (!containerId) return setError(`طريقة الدفع دي مش متاحة بعملة ${baseCur} — اختر طريقة تانية، أو خلّي المدير يربط حساب بيها من الإعدادات`);
     if (!receiptPath && receiptRequired) {
       setDetailsOpen(true);
       return setError(`الإيصال إجباري من ${fmtMoney(receiptThreshold, baseCur)} فأكثر — أرفق صورة الإيصال من التفاصيل الإضافية`);
@@ -230,7 +234,7 @@ export function ExpensePosModal({ baseCur, section, categories, containers, rece
           <h3 className="font-extrabold text-lg">مصروف سريع</h3>
           <HelpTip
             label="شرح المصروف السريع"
-            text={'سجّل أي مصروف بثلاث لمسات:\n1) دوس كارت الفئة\n2) اكتب المبلغ من لوحة الأرقام\n3) دوس حفظ\nمصدر الدفع مختار جاهزًا (نقدي) وتقدر تغيّره بدوسة على كارت تاني. المستفيد والإيصال اختياريين من «تفاصيل إضافية».\nمثال: كارت كهرباء ← 450 ← حفظ.'}
+            text={'سجّل أي مصروف بثلاث لمسات:\n1) دوس كارت الفئة\n2) اكتب المبلغ من لوحة الأرقام\n3) دوس حفظ\nطريقة الدفع مختارة جاهزة (سداد نقدي) وتقدر تغيّرها بدوسة على طريقة تانية. المستفيد والإيصال اختياريين من «تفاصيل إضافية».\nمثال: كارت كهرباء ← 450 ← حفظ.'}
           />
           <div className="ms-auto text-end">
             <div className="text-[11px] font-bold opacity-80">مصروفات اليوم المعتمدة</div>
@@ -356,36 +360,21 @@ export function ExpensePosModal({ baseCur, section, categories, containers, rece
                       مسح
                     </button>
                   </div>
-                  {/* Payment source cards */}
-                  <div className="font-extrabold text-sm text-slate-700 dark:text-slate-200 pt-1">٣ — الدفع منين؟</div>
-                  {usableContainers.length === 0 ? (
-                    <p className="text-sm font-bold text-rose-600">لا توجد مصادر دفع بالعملة الأساسية ({baseCur})</p>
-                  ) : (
-                    <div className="grid grid-cols-2 gap-2">
-                      {usableContainers.map((c) => {
-                        const look = containerLook(c.name_ar);
-                        const active = containerId === c.id;
-                        const prim = c.boxes?.find((b) => b.is_primary === 1) || c.boxes?.[0];
-                        return (
-                          <button
-                            key={c.id}
-                            onClick={() => { setContainerId(c.id); setError(''); }}
-                            aria-pressed={active}
-                            className={`${cardCls(active)} !flex-row justify-start py-2.5 px-3`}
-                            style={active ? { background: look.bg, borderColor: look.ring } : undefined}
-                          >
-                            <span className="w-9 h-9 rounded-full flex items-center justify-center shrink-0" style={{ background: look.bg, color: look.fg }}>
-                              {ICONS[look.icon]}
-                            </span>
-                            <span className="text-start min-w-0">
-                              <span className="block font-extrabold text-sm truncate text-slate-800 dark:text-slate-100">{c.name_ar}</span>
-                              {prim && <span className="block text-[11px] font-bold text-slate-500 truncate">{prim.box_name_ar}</span>}
-                            </span>
-                            {active && <Check className="w-5 h-5 ms-auto shrink-0" style={{ color: look.ring }} />}
-                          </button>
-                        );
-                      })}
-                    </div>
+                  {/* Payment method — hierarchy order, cash default */}
+                  <div className="font-extrabold text-sm text-slate-700 dark:text-slate-200 pt-1">٣ — طريقة الدفع؟</div>
+                  <MethodButtons
+                    value={{ key: methodKey as MethodChoice['key'], method: (METHOD_OPTIONS.find((o) => o.key === methodKey)?.method || 'CASH') as MethodChoice['method'], containerKind: null }}
+                    onPick={(c) => { setMethodKey(c.key || 'CASH'); setChosenAccountId(null); setError(''); }}
+                    ar
+                    options={payMethods ? methodOptions : ['CASH']}
+                  />
+                  <AccountChoice methodKey={methodKey} accounts={accountsFor(payMethods, methodKey, baseCur)}
+                    value={containerId} onChange={setChosenAccountId} ar />
+                  {payMethodsError && (
+                    <p className="text-sm font-bold text-rose-600">تعذّر تحميل طرق الدفع — اقفل النافذة وافتحها تاني، ولو استمرت بلّغ المدير.</p>
+                  )}
+                  {payMethods && !containerId && (
+                    <p className="text-sm font-bold text-rose-600">طريقة الدفع دي مش متاحة بعملة {baseCur} — اختر طريقة تانية، أو خلّي المدير يربط حساب بيها من الإعدادات.</p>
                   )}
                 </div>
 

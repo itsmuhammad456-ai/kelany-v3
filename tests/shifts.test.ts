@@ -270,7 +270,7 @@ test('S1 — happy path, bulk receive (planted numbers)', async () => {
     const ctx = await setupCtx(baseUrl);
     // Seed baseline: FD shared cash 18,000.
     assert.equal(await portion(ctx, 'CNT-CB-FB', 'CB-FD'), 18000);
-    assert.equal(await portion(ctx, 'CNT-CB-INSTAPAY', 'CB-MAIN'), 20000);
+    assert.equal(await portion(ctx, 'CNT-CB-BANK', 'CB-MAIN'), 370000);
     assert.equal(await portion(ctx, 'CNT-CB-VODACASH', 'CB-MAIN'), 10000);
     assert.equal(await trialBalanced(ctx), true);
 
@@ -298,7 +298,7 @@ test('S1 — happy path, bulk receive (planted numbers)', async () => {
     const p1 = await pay(ctx, ctx.rec, { bookingId: bkA.bookingId, containerCode: 'CNT-CB-FB', method: 'CASH', amount: 2000 });
     assert.equal(p1.status, 201, JSON.stringify(p1.json));
     assert.equal(p1.json.status, 'PENDING_APPROVAL');
-    const p2 = await pay(ctx, ctx.rec, { bookingId: bkB.bookingId, containerCode: 'CNT-CB-INSTAPAY', method: 'WALLET', amount: 3500, reference: 'INST-123456', proofPhotoPath: proof1 });
+    const p2 = await pay(ctx, ctx.rec, { bookingId: bkB.bookingId, containerCode: 'CNT-CB-BANK', method: 'BANK_TRANSFER', amount: 3500, reference: 'INST-123456', proofPhotoPath: proof1 });
     assert.equal(p2.status, 201, JSON.stringify(p2.json));
     const p3 = await pay(ctx, ctx.rec, { bookingId: bkC.bookingId, containerCode: 'CNT-CB-VODACASH', method: 'WALLET', amount: 1000, reference: 'VF-987654', proofPhotoPath: proof2 });
     assert.equal(p3.status, 201, JSON.stringify(p3.json));
@@ -329,7 +329,7 @@ test('S1 — happy path, bulk receive (planted numbers)', async () => {
     assert.equal(Number(bucket(env, 'CASH')?.in), 2750);
     assert.equal(Number(bucket(env, 'CASH')?.out), 300);
     assert.equal(Number(bucket(env, 'CASH')?.net), 2450);
-    assert.equal(Number(bucket(env, 'INSTAPAY')?.in), 3500);
+    assert.equal(Number(bucket(env, 'BANK')?.in), 3500);
     assert.equal(Number(bucket(env, 'WALLET')?.in), 1000);
     // Every op shows who/when/guest/room/amount/method/reference/photo.
     for (const op of env.operations) {
@@ -373,8 +373,8 @@ test('S1 — happy path, bulk receive (planted numbers)', async () => {
     // Portions after receive: FD emptied, MAIN topped up.
     assert.equal(await portion(ctx, 'CNT-CB-FB', 'CB-FD'), 0);
     assert.equal(await portion(ctx, 'CNT-CB-FB', 'CB-MAIN'), 120150); // QA 2026-12-24: OPERATIONS expense deducts the ADMIN/MAIN portion, not FD/FB
-    assert.equal(await portion(ctx, 'CNT-CB-INSTAPAY', 'CB-FD'), 0);
-    assert.equal(await portion(ctx, 'CNT-CB-INSTAPAY', 'CB-MAIN'), 23500);
+    assert.equal(await portion(ctx, 'CNT-CB-BANK', 'CB-FD'), 0);
+    assert.equal(await portion(ctx, 'CNT-CB-BANK', 'CB-MAIN'), 373500);
     assert.equal(await portion(ctx, 'CNT-CB-VODACASH', 'CB-FD'), 0);
     assert.equal(await portion(ctx, 'CNT-CB-VODACASH', 'CB-MAIN'), 11000);
     // The buffet (FB) portion is untouched by the FD receive and by
@@ -405,7 +405,7 @@ test('S2 — shortage (pocketed cash): variance JE, transfer of counted only', a
     const bkD = await makeBooking(ctx);
     const bkE = await makeBooking(ctx);
     await pay(ctx, ctx.rec, { bookingId: bkA.bookingId, containerCode: 'CNT-CB-FB', method: 'CASH', amount: 2000 });
-    await pay(ctx, ctx.rec, { bookingId: bkB.bookingId, containerCode: 'CNT-CB-INSTAPAY', method: 'WALLET', amount: 3500, reference: 'INST-123456', proofPhotoPath: proof });
+    await pay(ctx, ctx.rec, { bookingId: bkB.bookingId, containerCode: 'CNT-CB-BANK', method: 'BANK_TRANSFER', amount: 3500, reference: 'INST-123456', proofPhotoPath: proof });
     await pay(ctx, ctx.rec, { bookingId: bkC.bookingId, containerCode: 'CNT-CB-VODACASH', method: 'WALLET', amount: 1000, reference: 'VF-987654', proofPhotoPath: proof });
     await pay(ctx, ctx.rec, { bookingId: bkD.bookingId, containerCode: 'CNT-CB-FB', method: 'CASH', amount: 250 });
     await recordExpense(ctx, 300);
@@ -510,11 +510,11 @@ test('S4 — reference-mandatory + photo-mandatory refusals', async () => {
     const before = await countPayments();
 
     // WALLET without reference → 400 REFERENCE_REQUIRED, nothing created.
-    const r1 = await pay(ctx, ctx.rec, { bookingId: bk.bookingId, containerCode: 'CNT-CB-INSTAPAY', method: 'WALLET', amount: 1000 });
+    const r1 = await pay(ctx, ctx.rec, { bookingId: bk.bookingId, containerCode: 'CNT-CB-BANK', method: 'BANK_TRANSFER', amount: 1000 });
     assert.equal(r1.status, 400);
     assert.equal(r1.json.error, 'REFERENCE_REQUIRED');
     // WALLET with reference but no photo → 400 PROOF_PHOTO_REQUIRED.
-    const r2 = await pay(ctx, ctx.rec, { bookingId: bk.bookingId, containerCode: 'CNT-CB-INSTAPAY', method: 'WALLET', amount: 1000, reference: 'INST-999' });
+    const r2 = await pay(ctx, ctx.rec, { bookingId: bk.bookingId, containerCode: 'CNT-CB-BANK', method: 'BANK_TRANSFER', amount: 1000, reference: 'INST-999' });
     assert.equal(r2.status, 400);
     assert.equal(r2.json.error, 'PROOF_PHOTO_REQUIRED');
     // BANK_TRANSFER without reference → 400; with reference, no photo → 400.
@@ -541,7 +541,7 @@ test('S4 — reference-mandatory + photo-mandatory refusals', async () => {
     const ok3 = await pay(ctx, ctx.rec, { bookingId: bk.bookingId, containerCode: 'CNT-CB-BANK', method: 'CHEQUE', amount: 500, reference: 'CHQ-77' });
     assert.equal(ok3.status, 400, JSON.stringify(ok3.json));
     // WALLET with reference + photo → 201.
-    const ok4 = await pay(ctx, ctx.rec, { bookingId: bk.bookingId, containerCode: 'CNT-CB-INSTAPAY', method: 'WALLET', amount: 1000, reference: 'INST-999', proofPhotoPath: proof });
+    const ok4 = await pay(ctx, ctx.rec, { bookingId: bk.bookingId, containerCode: 'CNT-CB-BANK', method: 'BANK_TRANSFER', amount: 1000, reference: 'INST-999', proofPhotoPath: proof });
     assert.equal(ok4.status, 201, JSON.stringify(ok4.json));
     assert.equal(await trialBalanced(ctx), true);
   } finally {
@@ -570,18 +570,18 @@ test('S5 — method correction at acceptance moves money to the right container'
     const corr = await ctx.api(`/api/shifts/operations/${op.id}/correct-method`, {
       method: 'POST',
       token: ctx.mgr,
-      body: { containerId: ctx.containers['CNT-CB-INSTAPAY'].id, reason: 'الصورة إنستا باي مش فودافون' }
+      body: { containerId: ctx.containers['CNT-CB-BANK'].id, reason: 'الصورة إنستا باي مش فودافون' }
     });
     assert.equal(corr.status, 200, JSON.stringify(corr.json));
     const db = getDb();
     const payRow = db.prepare('SELECT * FROM payments WHERE id = ?').get(Number((corr.json.payment as { id: number }).id)) as Record<string, unknown>;
-    assert.equal(Number(payRow.container_id), ctx.containers['CNT-CB-INSTAPAY'].id);
-    assert.equal(payRow.payment_method, 'WALLET');
+    assert.equal(Number(payRow.container_id), ctx.containers['CNT-CB-BANK'].id);
+    assert.equal(payRow.payment_method, 'BANK_TRANSFER');
     assert.equal(payRow.gateway_reference, 'INST-123456');
     assert.equal(Number(payRow.amount), 3500);
     // Approval payload containerId updated too.
     const apr = db.prepare('SELECT payload_json FROM approval_requests WHERE id = ?').get(Number(payRow.approval_request_id)) as { payload_json: string };
-    assert.equal((JSON.parse(apr.payload_json) as { containerId: number }).containerId, ctx.containers['CNT-CB-INSTAPAY'].id);
+    assert.equal((JSON.parse(apr.payload_json) as { containerId: number }).containerId, ctx.containers['CNT-CB-BANK'].id);
     // Arabic audit row METHOD_CORRECTED (entity_id is TEXT — bind a string).
     const audit = db.prepare(`SELECT * FROM audit_logs WHERE action = 'METHOD_CORRECTED' AND entity_id = ?`).get(String(payRow.id)) as Record<string, unknown> | undefined;
     assert.ok(audit, 'METHOD_CORRECTED audit row missing');
@@ -599,7 +599,7 @@ test('S5 — method correction at acceptance moves money to the right container'
     const withAmount = await ctx.api(`/api/shifts/operations/${op.id}/correct-method`, {
       method: 'POST',
       token: ctx.mgr,
-      body: { containerId: ctx.containers['CNT-CB-INSTAPAY'].id, reason: 'محاولة تغيير المبلغ', amount: 9999 }
+      body: { containerId: ctx.containers['CNT-CB-BANK'].id, reason: 'محاولة تغيير المبلغ', amount: 9999 }
     });
     assert.equal(withAmount.status, 200);
     const payRow2 = db.prepare('SELECT amount FROM payments WHERE id = ?').get(Number(payRow.id)) as { amount: number };
@@ -608,7 +608,7 @@ test('S5 — method correction at acceptance moves money to the right container'
     const recv = await receiveShift(ctx, ctx.mgr, shift.id, {});
     assert.equal(recv.status, 200, JSON.stringify(recv.json));
     assert.equal((recv.json.shift as { status: string }).status, 'RECEIVED');
-    assert.equal(await portion(ctx, 'CNT-CB-INSTAPAY', 'CB-MAIN'), 23500);
+    assert.equal(await portion(ctx, 'CNT-CB-BANK', 'CB-MAIN'), 373500);
     assert.equal(await portion(ctx, 'CNT-CB-VODACASH', 'CB-MAIN'), 10000);
     assert.equal(await portion(ctx, 'CNT-CB-VODACASH', 'CB-FD'), 0);
     assert.equal(await trialBalanced(ctx), true);
@@ -634,7 +634,7 @@ test('S6 — bulk vs per-operation review + SoD skip + double-approval guard', a
     const proof = await uploadProof(ctx);
     const bks = [await makeBooking(ctx), await makeBooking(ctx), await makeBooking(ctx), await makeBooking(ctx), await makeBooking(ctx)];
     const p1 = await pay(ctx, ctx.rec, { bookingId: bks[0].bookingId, containerCode: 'CNT-CB-FB', method: 'CASH', amount: 2000 });
-    const p2 = await pay(ctx, ctx.rec, { bookingId: bks[1].bookingId, containerCode: 'CNT-CB-INSTAPAY', method: 'WALLET', amount: 3500, reference: 'INST-1', proofPhotoPath: proof });
+    const p2 = await pay(ctx, ctx.rec, { bookingId: bks[1].bookingId, containerCode: 'CNT-CB-BANK', method: 'BANK_TRANSFER', amount: 3500, reference: 'INST-1', proofPhotoPath: proof });
     const p3 = await pay(ctx, ctx.rec, { bookingId: bks[2].bookingId, containerCode: 'CNT-CB-VODACASH', method: 'WALLET', amount: 1000, reference: 'VF-1', proofPhotoPath: proof });
     const p4 = await pay(ctx, ctx.rec, { bookingId: bks[3].bookingId, containerCode: 'CNT-CB-FB', method: 'CASH', amount: 250 });
     const p5 = await pay(ctx, ctx.rec2, { bookingId: bks[4].bookingId, containerCode: 'CNT-CB-FB', method: 'CASH', amount: 500 });
@@ -731,7 +731,7 @@ test('S7 — ledger matching view (warning, not a block)', async () => {
     const proof = await uploadProof(ctx);
     const bks = [await makeBooking(ctx), await makeBooking(ctx), await makeBooking(ctx), await makeBooking(ctx), await makeBooking(ctx)];
     await pay(ctx, ctx.rec, { bookingId: bks[0].bookingId, containerCode: 'CNT-CB-FB', method: 'CASH', amount: 2000 });
-    await pay(ctx, ctx.rec, { bookingId: bks[1].bookingId, containerCode: 'CNT-CB-INSTAPAY', method: 'WALLET', amount: 3500, reference: 'INST-1', proofPhotoPath: proof });
+    await pay(ctx, ctx.rec, { bookingId: bks[1].bookingId, containerCode: 'CNT-CB-BANK', method: 'BANK_TRANSFER', amount: 3500, reference: 'INST-1', proofPhotoPath: proof });
     await pay(ctx, ctx.rec, { bookingId: bks[2].bookingId, containerCode: 'CNT-CB-VODACASH', method: 'WALLET', amount: 1000, reference: 'VF-1', proofPhotoPath: proof });
     await pay(ctx, ctx.rec, { bookingId: bks[3].bookingId, containerCode: 'CNT-CB-FB', method: 'CASH', amount: 250 });
     await pay(ctx, ctx.rec2, { bookingId: bks[4].bookingId, containerCode: 'CNT-CB-FB', method: 'CASH', amount: 500 });
@@ -773,7 +773,7 @@ test('S8 — daily per-method reconciliation + mismatch flag + checked-out-with-
     const proof = await uploadProof(ctx);
     const bks = [await makeBooking(ctx), await makeBooking(ctx), await makeBooking(ctx), await makeBooking(ctx)];
     await pay(ctx, ctx.rec, { bookingId: bks[0].bookingId, containerCode: 'CNT-CB-FB', method: 'CASH', amount: 2000 });
-    await pay(ctx, ctx.rec, { bookingId: bks[1].bookingId, containerCode: 'CNT-CB-INSTAPAY', method: 'WALLET', amount: 3500, reference: 'INST-1', proofPhotoPath: proof });
+    await pay(ctx, ctx.rec, { bookingId: bks[1].bookingId, containerCode: 'CNT-CB-BANK', method: 'BANK_TRANSFER', amount: 3500, reference: 'INST-1', proofPhotoPath: proof });
     await pay(ctx, ctx.rec, { bookingId: bks[2].bookingId, containerCode: 'CNT-CB-VODACASH', method: 'WALLET', amount: 1000, reference: 'VF-1', proofPhotoPath: proof });
     await pay(ctx, ctx.rec, { bookingId: bks[3].bookingId, containerCode: 'CNT-CB-FB', method: 'CASH', amount: 750 });
     await recordExpense(ctx, 300);
@@ -788,7 +788,7 @@ test('S8 — daily per-method reconciliation + mismatch flag + checked-out-with-
     assert.equal(Number(cash?.in), 2750);
     assert.equal(Number(cash?.out), 300);
     assert.equal(Number(cash?.net), 2450);
-    assert.equal(Number(buckets.find((b) => b.key === 'INSTAPAY')?.in), 3500);
+    assert.equal(Number(buckets.find((b) => b.key === 'BANK')?.in), 3500);
     assert.equal(Number(buckets.find((b) => b.key === 'WALLET')?.in), 1000);
     assert.equal((rec.json.mismatches as unknown[]).length, 0);
 
@@ -948,7 +948,7 @@ test('S9b — receptionist lists containers via the scoped picker (migration 069
     const containers = (res.json as { containers: Array<Record<string, unknown>> }).containers;
     assert.ok(Array.isArray(containers) && containers.length > 0, 'receptionist must see containers');
     assert.ok(containers.some((c) => c.code === 'CNT-CB-FB'), 'shared cash container visible');
-    assert.ok(containers.some((c) => c.code === 'CNT-CB-INSTAPAY'), 'InstaPay container visible');
+    assert.ok(containers.some((c) => c.code === 'CNT-CB-BANK'), 'Bank/InstaPay account visible');
     for (const c of containers) {
       assert.ok(!('current_balance' in c) && !('balance' in c) && !('portions' in c),
         `picker must not leak balances: ${JSON.stringify(c)}`);

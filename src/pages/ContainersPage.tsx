@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Boxes, Plus, X, Pencil, Link2, Unlink, Trash2, Share2, Banknote, Landmark, CreditCard, Smartphone } from 'lucide-react';
+import { Boxes, Plus, X, Pencil, Link2, Unlink, Trash2, Banknote, Landmark, CreditCard, Smartphone, Power } from 'lucide-react';
 import type { HotelProperty, Lang } from '../types';
 import { apiFetch, ApiError } from '../lib/api';
 import { fmtMoney } from '../i18n';
@@ -7,15 +7,19 @@ import { Pagination, paginate, usePagination, useViewportPerPage } from '../comp
 import { errMessage } from '../lib/errors';
 
 // ===== Containers Management — إدارة الحاويات =====
-// One row per container (ALL containers, active + stopped), showing
-// its TOTAL (sum of per-box portions, counted once) and the per-box
-// breakdown: how much of this container's money physically sits in
-// each linked box. CB-MAIN is the general box — opening it shows
-// every container at its full total (see the Cash page box popup).
-// All management goes through popups: create / edit / link /
-// unlink / delete / share-all. Money itself never moves here —
-// linking starts a portion at 0, and unlinking a nonzero portion
-// is refused by the server until the money is moved out first.
+// Treasury hierarchy (Muhammad 2026-12-29): the main treasury
+// (CB-MAIN) is a MOTHER — aggregate + display only, never a
+// container's home. Inside her sit the department safes; each
+// container lives in its department safe(s), is identified by
+// payment method + currency, and a bank container carries its
+// account number / a wallet its wallet number. One row per
+// container (active + stopped) with its TOTAL (sum of portions,
+// counted once in the mother) and the portion in each safe. A
+// manager creates/stops containers and links method+currency to a
+// department here; an extra choice at payment appears ONLY when
+// several containers share method+currency in that department.
+// Money itself never moves here — linking starts a portion at 0,
+// and unlinking a nonzero portion is refused until money moves out.
 
 type ContainerPortion = { box_id: number; box_code: string; box_name_ar: string; balance: number };
 type ContainerBoxLink = { box_id: number; box_code: string; box_name_ar: string; is_primary: number };
@@ -52,7 +56,26 @@ type CashBoxLite = {
   name_en: string;
   currency: string;
   is_active: number;
+  department?: string;
+  parent_box_id?: number | null;
+  account_ref?: string;
 };
+
+type PaymentMethodLite = {
+  code: string;
+  name_ar?: string;
+  is_default?: boolean;
+  currencies?: string[];
+  containers?: Array<{ id?: number; container_id?: number; code?: string; name_ar?: string; kind?: string; currency?: string; account_ref?: string }>;
+  choices?: unknown[];
+};
+const METHOD_CODE_AR: Record<string, string> = {
+  CASH: 'سداد نقدي', FOLIO: 'على الفوليو', BANK_INSTAPAY: 'تحويل بنكي / إنستاباي',
+  BANK_TRANSFER: 'تحويل بنكي / إنستاباي', INSTAPAY: 'تحويل بنكي / إنستاباي',
+  FAWRY: 'فوري', WALLET: 'محفظة إلكترونية', CARD: 'بطاقة', CORPORATE: 'آجل شركات'
+};
+const LINK_DEPARTMENTS = ['FRONT_DESK', 'FB', 'LAUNDRY', 'TOURS', 'GENERAL'] as const;
+const LINK_DEPT_AR: Record<string, string> = { FRONT_DESK: 'الاستقبال', FB: 'البوفيه والمطعم', LAUNDRY: 'اللاندري', TOURS: 'الرحلات', GENERAL: 'عام' };
 
 type ContainerTotals = {
   grand_total_base: number;
@@ -69,6 +92,19 @@ const PROVIDERS = ['', 'INSTAPAY', 'VODAFONE_CASH', 'ORANGE_CASH', 'BANK'] as co
 const PROVIDER_AR: Record<string, string> = {
   INSTAPAY: 'إنستا باي', VODAFONE_CASH: 'فودافون كاش', ORANGE_CASH: 'أورنج كاش', BANK: 'بنك'
 };
+// Container kind -> payment method (bank+InstaPay ONE method, Fawry
+// its own, e-wallet one method chosen inside only when several).
+const METHOD_AR: Record<string, string> = {
+  CASH: 'سداد نقدي', BANK: 'تحويل بنكي / إنستاباي', INSTAPAY: 'تحويل بنكي / إنستاباي',
+  WALLET: 'محفظة إلكترونية', FAWRY: 'فوري', OTHER: 'أخرى'
+};
+const methodLabel = (kind: string, provider?: string) =>
+  kind === 'WALLET' && provider ? `${METHOD_AR.WALLET} (${PROVIDER_AR[provider] || provider})` : (METHOD_AR[kind] || KIND_AR[kind] || kind);
+const needsAccountRef = (kind: string) => kind === 'BANK' || kind === 'WALLET' || kind === 'INSTAPAY';
+const accountRefLabel = (kind: string, ar: boolean) =>
+  kind === 'BANK' ? (ar ? 'رقم الحساب البنكي *' : 'Bank account number *')
+    : kind === 'WALLET' || kind === 'INSTAPAY' ? (ar ? 'رقم المحفظة *' : 'Wallet number *')
+      : (ar ? 'رقم الحساب / المحفظة' : 'Account / wallet number');
 
 const inputCls = 'w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800';
 const labelCls = 'block font-bold mb-1 text-slate-600 dark:text-slate-300';
@@ -118,7 +154,8 @@ export const ContainersPage: React.FC<{ lang: Lang; property: HotelProperty | nu
   const [linkTarget, setLinkTarget] = useState<{ container: CashContainer; boxId: string } | null>(null);
   const [unlinkTarget, setUnlinkTarget] = useState<{ container: CashContainer; portion: ContainerPortion } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<CashContainer | null>(null);
-  const [shareConfirm, setShareConfirm] = useState(false);
+  const [methodLink, setMethodLink] = useState<{ container: CashContainer; methodCode: string; department: string } | null>(null);
+  const [methods, setMethods] = useState<PaymentMethodLite[]>([]);
   const [modalErr, setModalErr] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -156,7 +193,20 @@ export const ContainersPage: React.FC<{ lang: Lang; property: HotelProperty | nu
   const pager = usePagination(filtered.length, perPage, `${search}|${kindFilter}|${showInactive}`);
   const pageItems = paginate(filtered, pager.page, perPage);
 
-  const activeBoxes = boxes.filter((b) => b.is_active === 1);
+  const mainBox = boxes.find((b) => b.code === 'CB-MAIN');
+  const departmentBoxes = boxes.filter((b) => b.code !== 'CB-MAIN');
+  const activeBoxes = departmentBoxes.filter((b) => b.is_active === 1);
+  const currencyOptions = [...new Set([cur, ...containers.map((c) => c.currency)].filter(Boolean))];
+  const sameMethodCurrencyCount = (kind: string, currency: string, boxIds: number[], exceptId?: number) =>
+    containers.filter((c) => c.is_active === 1 && c.id !== exceptId && METHOD_AR[c.kind] === METHOD_AR[kind] && c.currency === currency && c.portions.some((pt) => boxIds.includes(pt.box_id))).length;
+  const safePortionTotals = (boxId: number) => {
+    const byCur = new Map<string, number>();
+    containers.filter((c) => c.is_active === 1).forEach((c) => {
+      const pt = c.portions.find((x) => x.box_id === boxId);
+      if (pt) byCur.set(c.currency, (byCur.get(c.currency) || 0) + pt.balance);
+    });
+    return [...byCur.entries()].filter(([, v]) => Math.abs(v) > 0.005).map(([cc, v]) => fmtMoney(v, cc)).join(' + ') || fmtMoney(0, cur);
+  };
   const grandBase = totals?.grand_total_base ?? 0;
 
   const say = (text: string, kind: 'ok' | 'err') => { setMsg(text); setMsgKind(kind); };
@@ -164,8 +214,9 @@ export const ContainersPage: React.FC<{ lang: Lang; property: HotelProperty | nu
   const doCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!createForm) return;
-    if (createForm.boxIds.length === 0) { setModalErr(ar ? 'اختر خزنة واحدة على الأقل' : 'Pick at least one box'); return; }
+    if (createForm.boxIds.length === 0 || createForm.boxIds.some((id) => boxes.find((b) => b.id === id)?.code === 'CB-MAIN')) { setModalErr(ar ? 'اختر خزنة قسم واحدة على الأقل — الخزنة الرئيسية أم تجميع وعرض فقط، الحاوية ما تسكنش فيها' : 'Pick at least one department safe — the mother is aggregate/display only'); return; }
     if (createForm.kind === 'WALLET' && !createForm.provider) { setModalErr(ar ? 'المحفظة تتطلب تحديد مزود الخدمة' : 'A wallet needs a provider'); return; }
+    if (needsAccountRef(createForm.kind) && !createForm.accountRef.trim()) { setModalErr(ar ? (createForm.kind === 'BANK' ? 'حساب البنك لازم برقمه — اكتب رقم الحساب البنكي' : 'المحفظة لازم برقمها — اكتب رقم المحفظة') : 'A bank account / wallet must carry its number'); return; }
     setBusy(true);
     setModalErr('');
     try {
@@ -179,7 +230,7 @@ export const ContainersPage: React.FC<{ lang: Lang; property: HotelProperty | nu
         })
       });
       setCreateForm(null);
-      say(ar ? `تم إنشاء حاوية ${createForm.nameAr}` : `Container ${createForm.nameAr} created`, 'ok');
+      say(ar ? `تم إنشاء حاوية ${createForm.nameAr} وربطها بطريقة «${methodLabel(createForm.kind, createForm.provider)}» بعملة ${createForm.currency} في خزنة قسمها — وتنعكس في الأم` : `Container ${createForm.nameAr} created and linked to its method+currency`, 'ok');
       await load();
     } catch (err) {
       setModalErr(errMessage(err));
@@ -266,21 +317,63 @@ export const ContainersPage: React.FC<{ lang: Lang; property: HotelProperty | nu
     }
   };
 
-  const doShareAll = async () => {
+  // Manager stops/reactivates a container from its row (server
+  // refuses stopping a nonzero container — reason shown on the page).
+  const doToggleActive = async (c: CashContainer) => {
+    setBusy(true);
+    try {
+      await apiFetch(`/api/cash/containers/${c.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ isActive: c.is_active !== 1 })
+      });
+      say(ar ? (c.is_active === 1 ? `تم إيقاف حاوية ${c.name_ar} — ما تظهرش في التحصيل وتاريخها محفوظ` : `تم تفعيل حاوية ${c.name_ar}`) : `Container ${c.code} updated`, 'ok');
+      await load();
+    } catch (err) {
+      say(errMessage(err), 'err');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // Manager links method+currency: the container (its currency is
+  // fixed) joins a payment method for one department. Creating a
+  // container already links it by kind; this adds/removes a
+  // department link explicitly. Server requires admin.settings —
+  // a refusal is shown inside the popup beside the button.
+  const loadMethods = async (department: string) => {
+    const out = await apiFetch<{ methods: PaymentMethodLite[] }>(`/api/payment-methods?department=${encodeURIComponent(department)}`);
+    setMethods(out.methods || []);
+    return out.methods || [];
+  };
+  const openMethodLink = async (c: CashContainer) => {
+    setModalErr('');
+    const safeDept = boxes.find((b) => c.portions.some((pt) => pt.box_id === b.id))?.department || '';
+    const department = (LINK_DEPARTMENTS as readonly string[]).includes(safeDept) ? safeDept : 'FRONT_DESK';
+    setMethodLink({ container: c, methodCode: '', department });
+    try {
+      const list = await loadMethods(department);
+      const linked = list.find((m) => (m.containers || []).some((x) => (x.container_id ?? x.id) === c.id));
+      setMethodLink({ container: c, methodCode: linked?.code || '', department });
+    } catch (err) {
+      setModalErr(errMessage(err));
+    }
+  };
+  const doMethodLink = async (linked: boolean) => {
+    if (!methodLink || !methodLink.methodCode) { setModalErr(ar ? 'اختر طريقة الدفع الأول' : 'Pick the payment method first'); return; }
     setBusy(true);
     setModalErr('');
     try {
-      const out = await apiFetch<{ linked: number; alreadyLinked: number; containers: number; boxes: number }>('/api/cash/containers/share-all', {
+      const out = await apiFetch<{ methods: PaymentMethodLite[] }>('/api/payment-methods/links', {
         method: 'POST',
-        body: '{}'
+        body: JSON.stringify({ methodCode: methodLink.methodCode, department: methodLink.department, containerId: methodLink.container.id, linked })
       });
-      setShareConfirm(false);
-      say(
-        ar
-          ? `تم تعميم المشاركة: ${out.linked} رابطًا جديدًا (حصصها صفر) • ${out.alreadyLinked} رابطًا كان موجودًا من قبل • ${out.containers} حاوية × ${out.boxes} خزنة — الإجمالي العام لم يتغير (${fmtMoney(grandBase, totals?.totals_currency || cur)})`
-          : `Share-all done: ${out.linked} new links (portions 0) • ${out.alreadyLinked} already linked • ${out.containers} containers × ${out.boxes} boxes — grand total unchanged (${fmtMoney(grandBase, totals?.totals_currency || cur)})`,
-        'ok'
-      );
+      setMethods(out.methods || []);
+      say(ar
+        ? (linked
+          ? `تم ربط حاوية ${methodLink.container.name_ar} بطريقة «${METHOD_CODE_AR[methodLink.methodCode] || methodLink.methodCode}» بعملة ${methodLink.container.currency} لقسم ${LINK_DEPT_AR[methodLink.department]}`
+          : `تم فك ربط حاوية ${methodLink.container.name_ar} عن طريقة «${METHOD_CODE_AR[methodLink.methodCode] || methodLink.methodCode}» لقسم ${LINK_DEPT_AR[methodLink.department]}`)
+        : `Method link ${linked ? 'added' : 'removed'} for ${methodLink.container.code}`, 'ok');
+      setMethodLink(null);
       await load();
     } catch (err) {
       setModalErr(errMessage(err));
@@ -306,13 +399,6 @@ export const ContainersPage: React.FC<{ lang: Lang; property: HotelProperty | nu
           >
             <Plus className="w-3.5 h-3.5" /> {ar ? 'حاوية جديدة' : 'New Container'}
           </button>
-          <button
-            onClick={() => { setModalErr(''); setShareConfirm(true); }}
-            className="px-3 py-1.5 rounded font-bold flex items-center gap-1 text-white"
-            style={{ background: '#0d2a45', border: '1px solid #c9a227' }}
-          >
-            <Share2 className="w-3.5 h-3.5" style={{ color: '#c9a227' }} /> {ar ? 'اجعل كل الحاويات مشتركة في كل الخزن' : 'Share all containers in all boxes'}
-          </button>
         </div>
       </div>
 
@@ -323,19 +409,33 @@ export const ContainersPage: React.FC<{ lang: Lang; property: HotelProperty | nu
       {/* Grand total strip — shared counted once */}
       <div className="shrink-0 rounded-2xl text-white px-4 py-3 flex flex-wrap items-center gap-4 shadow-md" style={{ background: 'linear-gradient(135deg, #0d2a45 0%, #14486f 60%, #0d2a45 100%)' }}>
         <div>
-          <div className="text-[11px] font-bold" style={{ color: '#c9a227' }}>{ar ? 'الإجمالي العام — كل الحاويات (المشترك مرة واحدة)' : 'Grand Total — all containers (shared counted once)'}</div>
+          <div className="text-[11px] font-bold" style={{ color: '#c9a227' }}>{ar ? 'الخزنة الرئيسية الأم — تجميع وعرض فقط (المشترك مرة واحدة)' : 'Main treasury (mother) — aggregate & display only (shared counted once)'}</div>
           <div className="text-3xl font-black leading-tight">{fmtMoney(grandBase, totals?.totals_currency || cur)}</div>
         </div>
         <div className="text-[11px] text-slate-300 max-w-[260px] leading-relaxed hidden xl:block">
-          {ar ? 'إجمالي الحاوية = مجموع حصصها في الخزن المرتبطة بها. الخزنة الرئيسية (CB-MAIN) تعرض كل حاوية بإجماليها الكامل.' : 'A container total = the sum of its portions in its linked boxes. The main treasury (CB-MAIN) shows every container at its full total.'}
+          {ar ? 'الأم ما بتستقبلش فلوس: جوّاها خزن الأقسام، وكل حاوية ساكنة في خزنة قسمها بطريقة+عملة، وإجماليها مجموع حصصها وينعكس في الأم مرة واحدة.' : 'The mother receives no money: department safes sit inside her, each container lives in its safe by method+currency, its total is the sum of portions, reflected once in the mother.'}
         </div>
         <div className="flex gap-2 ms-auto flex-wrap">
           <span className="px-2 py-0.5 rounded-lg bg-white/10 border border-[#c9a227]/50 text-center"><b style={{ color: '#c9a227' }}>{containers.filter((c) => c.is_active === 1).length}</b> {ar ? 'حاوية نشطة' : 'active containers'}</span>
-          <span className="px-2 py-0.5 rounded-lg bg-white/10 border border-white/20 text-center"><b>{activeBoxes.length}</b> {ar ? 'خزنة نشطة' : 'active boxes'}</span>
+          <span className="px-2 py-0.5 rounded-lg bg-white/10 border border-white/20 text-center"><b>{activeBoxes.length}</b> {ar ? 'خزنة قسم نشطة' : 'active department safes'}</span>
           {(totals?.by_currency || []).map((t) => (
             <span key={t.currency} className="px-2 py-0.5 rounded-lg bg-white/10 border border-white/20 text-center"><b>{fmtMoney(t.total, '')}</b> {t.currency}</span>
           ))}
         </div>
+      </div>
+
+      {/* جوّه الأم: خزن الأقسام بإجمالي حصص حاويات كل واحدة */}
+      <div className="shrink-0 flex flex-wrap items-center gap-1.5 text-[11px] font-bold">
+        <span className="text-slate-500">{ar ? 'الأم ← خزن الأقسام:' : 'Mother → department safes:'}</span>
+        {departmentBoxes.map((b) => (
+          <span key={b.id} className={`px-2 py-1 rounded-lg border bg-white dark:bg-slate-900 ${b.is_active === 0 ? 'opacity-55' : ''}`}>
+            {ar ? b.name_ar : b.name_en}{b.department ? ` (${LINK_DEPT_AR[b.department] || b.department})` : ''}: <span className="font-mono">{safePortionTotals(b.id)}</span>
+            {b.account_ref ? <span className="text-sky-700 dark:text-sky-300" dir="ltr"> • {b.account_ref}</span> : null}
+            {b.is_active === 0 ? (ar ? ' • موقوفة' : ' • stopped') : ''}
+          </span>
+        ))}
+        {departmentBoxes.length === 0 && <span className="text-rose-600">{ar ? 'لا توجد خزن أقسام — المدير يضيفها من صفحة الخزينة أولًا' : 'No department safes yet'}</span>}
+        {mainBox && <span className="ms-auto text-slate-400">{ar ? 'الحاوية ما تسكنش في الأم — تسكن في خزنة قسمها' : 'A container never lives in the mother'}</span>}
       </div>
 
       {/* Filters */}
@@ -367,10 +467,10 @@ export const ContainersPage: React.FC<{ lang: Lang; property: HotelProperty | nu
             <thead>
               <tr className="text-start border-b border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60">
                 <th className="text-start px-3 py-2 font-extrabold">{ar ? 'الحاوية' : 'Container'}</th>
-                <th className="text-start px-3 py-2 font-extrabold">{ar ? 'النوع' : 'Kind'}</th>
-                <th className="text-start px-3 py-2 font-extrabold">{ar ? 'العملة' : 'Currency'}</th>
+                <th className="text-start px-3 py-2 font-extrabold">{ar ? 'الطريقة + العملة' : 'Method + currency'}</th>
+                <th className="text-start px-3 py-2 font-extrabold">{ar ? 'رقم الحساب / المحفظة' : 'Account / wallet no.'}</th>
                 <th className="text-start px-3 py-2 font-extrabold">{ar ? 'الإجمالي' : 'Total'}</th>
-                <th className="text-start px-3 py-2 font-extrabold">{ar ? 'الحصص في الخزن' : 'Portions per box'}</th>
+                <th className="text-start px-3 py-2 font-extrabold">{ar ? 'الحصص في خزن الأقسام' : 'Portions per department safe'}</th>
                 <th className="text-start px-3 py-2 font-extrabold">{ar ? 'الحالة' : 'Status'}</th>
                 <th className="text-start px-3 py-2 font-extrabold">{ar ? 'إجراءات' : 'Actions'}</th>
               </tr>
@@ -380,16 +480,20 @@ export const ContainersPage: React.FC<{ lang: Lang; property: HotelProperty | nu
                 <tr key={c.id} className="border-b border-slate-100 dark:border-slate-800 align-top">
                   <td className="px-3 py-2">
                     <div className="flex items-center gap-1.5 font-extrabold">{kindIcon(c.kind)}<span>{ar ? c.name_ar : c.name_en}</span></div>
-                    <div className="text-[11px] text-slate-500 font-bold">{c.code}{c.provider ? ` • ${PROVIDER_AR[c.provider] || c.provider}` : ''}{c.account_ref ? ` • ${c.account_ref}` : ''}</div>
+                    <div className="text-[11px] text-slate-500 font-bold">{c.code}</div>
                   </td>
-                  <td className="px-3 py-2 font-bold">{KIND_AR[c.kind] || c.kind}{c.is_shared === 1 && <span className="block text-[10px] font-bold" style={{ color: '#c9a227' }}>{ar ? 'مشتركة' : 'Shared'}</span>}</td>
-                  <td className="px-3 py-2 font-bold">{c.currency}</td>
+                  <td className="px-3 py-2 font-bold">{methodLabel(c.kind, c.provider)} • {c.currency}
+                    {c.is_shared === 1 && <span className="block text-[10px] font-bold" style={{ color: '#c9a227' }}>{ar ? 'مشتركة بين خزن أقسام' : 'Shared across safes'}</span>}
+                    {sameMethodCurrencyCount(c.kind, c.currency, c.portions.map((pt) => pt.box_id), c.id) > 0 && c.is_active === 1 && <span className="block text-[10px] font-bold text-amber-700">{ar ? 'فيه غيرها بنفس الطريقة+العملة — اختيار إضافي عند التحصيل' : 'Another shares method+currency — extra choice at payment'}</span>}
+                  </td>
+                  <td className="px-3 py-2 font-bold">{c.account_ref ? <span dir="ltr" className="text-sky-700 dark:text-sky-300">{c.account_ref}</span> : <span className="text-slate-400">—</span>}</td>
                   <td className="px-3 py-2 font-black text-sm">{fmtMoney(c.total, c.currency)}</td>
                   <td className="px-3 py-2">
                     <div className="flex flex-wrap gap-1">
                       {c.portions.map((p) => (
                         <span key={p.box_id} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-bold">
-                          {p.box_code}: {fmtMoney(p.balance, '')}
+                          {p.box_code === 'CB-MAIN' ? (ar ? 'حصة عامة عند الأم' : 'General portion at mother') : p.box_code}: {fmtMoney(p.balance, '')}
+                          {p.box_code !== 'CB-MAIN' && (
                           <button
                             title={ar ? `فك الربط عن ${p.box_name_ar}` : `Unlink from ${p.box_name_ar}`}
                             onClick={() => { setModalErr(''); setUnlinkTarget({ container: c, portion: p }); }}
@@ -397,6 +501,7 @@ export const ContainersPage: React.FC<{ lang: Lang; property: HotelProperty | nu
                           >
                             ×
                           </button>
+                          )}
                         </span>
                       ))}
                       {c.portions.length === 0 && <span className="text-slate-400 font-bold">{ar ? 'غير مرتبطة بأي خزنة' : 'Not linked to any box'}</span>}
@@ -424,6 +529,21 @@ export const ContainersPage: React.FC<{ lang: Lang; property: HotelProperty | nu
                         className="p-1.5 rounded-lg border hover:border-amber-400 font-bold disabled:opacity-40"
                       >
                         <Link2 className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        title={ar ? 'ربط طريقة+عملة بقسم (مدير)' : 'Link method+currency to a department (manager)'}
+                        onClick={() => openMethodLink(c)}
+                        className="px-2 py-1.5 rounded-lg border hover:border-amber-400 font-bold text-[11px]"
+                      >
+                        {ar ? 'ربط طريقة' : 'Link method'}
+                      </button>
+                      <button
+                        title={c.is_active === 1 ? (ar ? 'إيقاف الحاوية (مدير)' : 'Stop container (manager)') : (ar ? 'تفعيل الحاوية (مدير)' : 'Reactivate container (manager)')}
+                        disabled={busy}
+                        onClick={() => doToggleActive(c)}
+                        className="p-1.5 rounded-lg border hover:border-rose-400 text-rose-600 font-bold disabled:opacity-40"
+                      >
+                        <Power className="w-3.5 h-3.5" />
                       </button>
                       <button
                         title={ar ? 'حذف' : 'Delete'}
@@ -457,14 +577,16 @@ export const ContainersPage: React.FC<{ lang: Lang; property: HotelProperty | nu
                 <input value={createForm.nameEn} onChange={(e) => setCreateForm({ ...createForm, nameEn: e.target.value })} className={inputCls} />
               </div>
               <div>
-                <label className={labelCls}>{ar ? 'نوع الحاوية *' : 'Container kind *'}</label>
+                <label className={labelCls}>{ar ? 'طريقة الدفع (نوع الحاوية) *' : 'Payment method (container kind) *'}</label>
                 <select value={createForm.kind} onChange={(e) => setCreateForm({ ...createForm, kind: e.target.value, provider: e.target.value === 'INSTAPAY' ? 'INSTAPAY' : e.target.value === 'WALLET' ? createForm.provider : '' })} className={inputCls}>
                   {CONTAINER_KINDS.map((k) => <option key={k} value={k}>{KIND_AR[k]}</option>)}
                 </select>
               </div>
               <div>
-                <label className={labelCls}>{ar ? 'العملة' : 'Currency'}</label>
-                <input value={createForm.currency} onChange={(e) => setCreateForm({ ...createForm, currency: e.target.value.toUpperCase() })} className={inputCls} />
+                <label className={labelCls}>{ar ? 'العملة *' : 'Currency *'}</label>
+                <select value={createForm.currency} onChange={(e) => setCreateForm({ ...createForm, currency: e.target.value })} className={inputCls}>
+                  {currencyOptions.map((cc) => <option key={cc} value={cc}>{cc}</option>)}
+                </select>
               </div>
               {(createForm.kind === 'WALLET' || createForm.kind === 'INSTAPAY') && (
                 <div>
@@ -475,17 +597,17 @@ export const ContainersPage: React.FC<{ lang: Lang; property: HotelProperty | nu
                 </div>
               )}
               <div>
-                <label className={labelCls}>{ar ? 'رقم الحساب / المحفظة' : 'Account / wallet number'}</label>
-                <input value={createForm.accountRef} onChange={(e) => setCreateForm({ ...createForm, accountRef: e.target.value })} className={inputCls} placeholder="0100xxxxxxx" />
+                <label className={labelCls}>{accountRefLabel(createForm.kind, ar)}</label>
+                <input value={createForm.accountRef} onChange={(e) => setCreateForm({ ...createForm, accountRef: e.target.value })} className={inputCls} placeholder="0100xxxxxxx" dir="ltr" />
               </div>
               <div>
                 <label className={labelCls}>{ar ? 'الرصيد الافتتاحي' : 'Opening balance'}</label>
                 <input type="number" step="0.01" min="0" value={createForm.openingBalance} onChange={(e) => setCreateForm({ ...createForm, openingBalance: e.target.value })} className={inputCls} />
-                <p className="text-[11px] text-slate-500 mt-1">{ar ? 'إذا كان أكبر من صفر يُرحَّل قيد افتتاحي متوازن (مدين حساب الحاوية / دائن رأس المال)، ويجلس المبلغ في أول خزنة مختارة.' : 'If above zero, a balanced opening journal is posted and the money sits in the first selected box.'}</p>
+                <p className="text-[11px] text-slate-500 mt-1">{ar ? 'إذا كان أكبر من صفر يُرحَّل قيد افتتاحي متوازن، ويجلس المبلغ حصةً في أول خزنة قسم مختارة وينعكس في الأم.' : 'If above zero, a balanced opening journal is posted and the money sits as a portion in the first selected department safe.'}</p>
               </div>
             </div>
             <div>
-              <label className={labelCls}>{ar ? 'الخزنة / الخزن التي تنتمي إليها *' : 'Box(es) it belongs to *'}</label>
+              <label className={labelCls}>{ar ? 'خزنة القسم التي تسكن فيها * (الأم عرض فقط)' : 'Department safe it lives in * (mother is display only)'}</label>
               <div className="flex flex-wrap gap-2">
                 {activeBoxes.map((b) => {
                   const has = createForm.boxIds.includes(b.id);
@@ -504,9 +626,15 @@ export const ContainersPage: React.FC<{ lang: Lang; property: HotelProperty | nu
               </div>
               <p className="text-[11px] text-slate-500 mt-1">
                 {ar
-                  ? 'اختر خزنة واحدة لحاوية عادية، أو أكثر لحاوية مشتركة — الحاوية المشتركة تظهر تحت كل خزنة مرتبطة بها لكنها تُحسب مرة واحدة فقط في الإجمالي.'
-                  : 'One box for a normal container, several for a shared one — a shared container is listed under every linked box but counted once in totals.'}
+                  ? 'اختر خزنة قسم واحدة لحاوية عادية، أو أكثر لحاوية مشتركة — لكل خزنة حصتها، والإجمالي مجموع الحصص ويُحسب مرة واحدة في الأم.'
+                  : 'One department safe for a normal container, several for a shared one — each safe holds its portion; counted once in the mother.'}
               </p>
+              {activeBoxes.length === 0 && <p className="text-[11px] font-bold text-rose-600 mt-1">{ar ? 'لا توجد خزنة قسم نشطة — المدير يضيف خزنة قسم من صفحة الخزينة أولًا.' : 'No active department safe — add one from the Cash page first.'}</p>}
+              <div className="mt-2 rounded-lg border border-[#c9a227]/60 bg-amber-50/60 dark:bg-amber-950/30 px-3 py-2 font-bold">
+                {ar
+                  ? `الربط: «${methodLabel(createForm.kind, createForm.provider)} • ${createForm.currency}» — ${sameMethodCurrencyCount(createForm.kind, createForm.currency, createForm.boxIds) > 0 ? 'فيه حاوية تانية بنفس الطريقة+العملة، فعند التحصيل هيظهر اختيار إضافي بينهم برقم الحساب/المحفظة' : 'دي الحاوية الوحيدة للطريقة+العملة دي، فهتتاخد تلقائيًا عند التحصيل من غير اختيار إضافي'}.`
+                  : `Link: “${methodLabel(createForm.kind, createForm.provider)} • ${createForm.currency}” — ${sameMethodCurrencyCount(createForm.kind, createForm.currency, createForm.boxIds) > 0 ? 'another container shares method+currency, so payment shows an extra choice' : 'the only one for this method+currency, taken automatically'}.`}
+              </div>
             </div>
             <div className="flex justify-end gap-2">
               <button type="button" onClick={() => setCreateForm(null)} className="px-4 py-2 rounded border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
@@ -531,8 +659,8 @@ export const ContainersPage: React.FC<{ lang: Lang; property: HotelProperty | nu
                 <input value={editForm.nameEn} onChange={(e) => setEditForm({ ...editForm, nameEn: e.target.value })} className={inputCls} />
               </div>
               <div>
-                <label className={labelCls}>{ar ? 'رقم الحساب / المحفظة' : 'Account / wallet number'}</label>
-                <input value={editForm.accountRef} onChange={(e) => setEditForm({ ...editForm, accountRef: e.target.value })} className={inputCls} />
+                <label className={labelCls}>{accountRefLabel(editForm.kind, ar)}</label>
+                <input value={editForm.accountRef} onChange={(e) => setEditForm({ ...editForm, accountRef: e.target.value })} className={inputCls} dir="ltr" />
               </div>
               <div>
                 <label className={labelCls}>{ar ? 'الحالة' : 'Status'}</label>
@@ -544,7 +672,7 @@ export const ContainersPage: React.FC<{ lang: Lang; property: HotelProperty | nu
             </div>
             <p className="text-[11px] text-slate-500">
               {ar
-                ? `النوع (${KIND_AR[editForm.kind] || editForm.kind}) والعملة (${editForm.currency}) والرصيد الافتتاحي (${fmtMoney(editForm.openingBalance, editForm.currency)}) لا تتغير بعد الإنشاء — لأن الحركات المالية مرتبطة بها. إيقاف حاوية برصيد غير صفر مرفوض من النظام.`
+                ? `الطريقة (${methodLabel(editForm.kind)}) والعملة (${editForm.currency}) والرصيد الافتتاحي (${fmtMoney(editForm.openingBalance, editForm.currency)}) لا تتغير بعد الإنشاء — لأن الحركات المالية مرتبطة بها. إيقاف حاوية برصيد غير صفر مرفوض من النظام.`
                 : `Kind (${editForm.kind}), currency (${editForm.currency}) and opening balance (${fmtMoney(editForm.openingBalance, editForm.currency)}) cannot change after creation — money movements are tied to them. Stopping a container with a nonzero balance is refused.`}
             </p>
             <div className="flex justify-end gap-2">
@@ -557,7 +685,7 @@ export const ContainersPage: React.FC<{ lang: Lang; property: HotelProperty | nu
 
       {/* --- Link popup --- */}
       {linkTarget && (
-        <ModalShell title={`${ar ? 'ربط حاوية بخزنة' : 'Link Container to a Box'} — ${linkTarget.container.code}`} onClose={() => setLinkTarget(null)}>
+        <ModalShell title={`${ar ? 'ربط حاوية بخزنة قسم' : 'Link Container to a Department Safe'} — ${linkTarget.container.code}`} onClose={() => setLinkTarget(null)}>
           <form onSubmit={doLink} className="space-y-3">
             {modalErr && <div className="p-2.5 rounded-lg bg-rose-50 text-rose-900 dark:bg-rose-950 dark:text-rose-200 text-xs font-semibold">{modalErr}</div>}
             <div>
@@ -565,7 +693,7 @@ export const ContainersPage: React.FC<{ lang: Lang; property: HotelProperty | nu
               <p className="font-extrabold">{ar ? linkTarget.container.name_ar : linkTarget.container.name_en} — {fmtMoney(linkTarget.container.total, linkTarget.container.currency)}</p>
             </div>
             <div>
-              <label className={labelCls}>{ar ? 'الخزنة *' : 'Box *'}</label>
+              <label className={labelCls}>{ar ? 'خزنة القسم *' : 'Department safe *'}</label>
               <select value={linkTarget.boxId} onChange={(e) => setLinkTarget({ ...linkTarget, boxId: e.target.value })} className={inputCls} required>
                 <option value="">{ar ? '— اختر الخزنة' : '— Select a box'}</option>
                 {unlinkedBoxes(linkTarget.container).map((b) => <option key={b.id} value={b.id}>{ar ? b.name_ar : b.name_en} ({b.code}) — {b.currency}</option>)}
@@ -630,25 +758,59 @@ export const ContainersPage: React.FC<{ lang: Lang; property: HotelProperty | nu
         </ModalShell>
       )}
 
-      {/* --- Share-all confirm --- */}
-      {shareConfirm && (
-        <ModalShell title={ar ? 'اجعل كل الحاويات مشتركة في كل الخزن' : 'Share all containers in all boxes'} onClose={() => setShareConfirm(false)}>
+      {/* --- Manager: link method+currency to a department --- */}
+      {methodLink && (
+        <ModalShell title={`${ar ? 'ربط طريقة+عملة بقسم (مدير)' : 'Link method+currency to a department (manager)'} — ${methodLink.container.code}`} onClose={() => setMethodLink(null)}>
           <div className="space-y-3">
             {modalErr && <div className="p-2.5 rounded-lg bg-rose-50 text-rose-900 dark:bg-rose-950 dark:text-rose-200 text-xs font-semibold">{modalErr}</div>}
-            <p className="font-bold">
-              {ar
-                ? `سيتم ربط كل حاوية نشطة (${containers.filter((c) => c.is_active === 1).length}) بكل خزنة نشطة (${activeBoxes.length}) — أي ${containers.filter((c) => c.is_active === 1).length * activeBoxes.length} رابطًا في المجمل.`
-                : `Every active container (${containers.filter((c) => c.is_active === 1).length}) will be linked to every active box (${activeBoxes.length}) — ${containers.filter((c) => c.is_active === 1).length * activeBoxes.length} links in total.`}
+            <p className="font-extrabold">
+              {ar ? methodLink.container.name_ar : methodLink.container.name_en} — {methodLabel(methodLink.container.kind, methodLink.container.provider)} • {methodLink.container.currency}
+              {methodLink.container.account_ref ? <span className="text-sky-700 dark:text-sky-300"> • <span dir="ltr">{methodLink.container.account_ref}</span></span> : null}
+              {' — '}{fmtMoney(methodLink.container.total, methodLink.container.currency)}
             </p>
+            <div>
+              <label className={labelCls}>{ar ? 'القسم *' : 'Department *'}</label>
+              <select
+                value={methodLink.department}
+                onChange={async (e) => {
+                  const department = e.target.value;
+                  setMethodLink({ ...methodLink, department, methodCode: '' });
+                  setModalErr('');
+                  try {
+                    const list = await loadMethods(department);
+                    const linked = list.find((m) => (m.containers || []).some((x) => (x.container_id ?? x.id) === methodLink.container.id));
+                    setMethodLink({ container: methodLink.container, department, methodCode: linked?.code || '' });
+                  } catch (err) { setModalErr(errMessage(err)); }
+                }}
+                className={inputCls}
+              >
+                {LINK_DEPARTMENTS.map((d) => <option key={d} value={d}>{LINK_DEPT_AR[d]}</option>)}
+              </select>
+            </div>
+            <div>
+              <label className={labelCls}>{ar ? 'طريقة الدفع *' : 'Payment method *'}</label>
+              <select value={methodLink.methodCode} onChange={(e) => setMethodLink({ ...methodLink, methodCode: e.target.value })} className={inputCls}>
+                <option value="">{ar ? '— اختر الطريقة' : '— Select method'}</option>
+                {methods.map((m) => {
+                  const linkedHere = (m.containers || []).some((x) => (x.container_id ?? x.id) === methodLink.container.id);
+                  const others = (m.containers || []).filter((x) => (x.container_id ?? x.id) !== methodLink.container.id && x.currency === methodLink.container.currency).length;
+                  return (
+                    <option key={m.code} value={m.code}>
+                      {METHOD_CODE_AR[m.code] || m.name_ar || m.code}{linkedHere ? (ar ? ' ✓ مرتبطة' : ' ✓ linked') : ''}{others > 0 ? (ar ? ` • فيه ${others} حاوية تانية بنفس العملة` : ` • ${others} other container(s) same currency`) : ''}
+                    </option>
+                  );
+                })}
+              </select>
+            </div>
             <ul className="list-disc ps-5 space-y-1 text-slate-600 dark:text-slate-300 font-semibold">
-              <li>{ar ? 'الروابط الجديدة تبدأ بحصة صفر — لا يظهر مال ولا يتحرك مال.' : 'New links start with a portion of 0 — no money appears or moves.'}</li>
-              <li>{ar ? 'الروابط الموجودة من قبل لا تتغير، وحصصها كما هي.' : 'Existing links are untouched, portions unchanged.'}</li>
-              <li>{ar ? 'الإجمالي العام لا يتغير — الحاوية المشتركة تُحسب مرة واحدة مهما ارتبطت بعدة خزن.' : 'The grand total does not change — a shared container is counted once however many boxes link to it.'}</li>
-              <li>{ar ? 'العملية آمنة للتكرار: الضغط مرة أخرى لا يضيف شيئًا.' : 'Safe to repeat: clicking again adds nothing.'}</li>
+              <li>{ar ? 'عملة الحاوية ثابتة — الربط بيخلي الطريقة+العملة دي تظهر في تحصيل القسم ده بس، والعملة اللي ما لهاش حاوية مرتبطة ما تظهرش.' : 'The container currency is fixed — linking makes this method+currency appear in that department’s payments only.'}</li>
+              <li>{ar ? 'لو دي الحاوية الوحيدة للطريقة+العملة في القسم هتتاخد تلقائيًا من غير اختيار إضافي؛ الاختيار الإضافي بيظهر بس عند تعدد الحاويات، وبيتميز برقم الحساب/المحفظة.' : 'The only container for method+currency is taken automatically; an extra choice appears only with several, told apart by account/wallet number.'}</li>
+              <li>{ar ? 'الربط ما بيحركش فلوس ولا بيغير حصص الخزن — الحركة تتسجل في حاوية خزنة القسم وتنعكس في الأم.' : 'Linking moves no money and changes no portions.'}</li>
             </ul>
             <div className="flex justify-end gap-2">
-              <button onClick={() => setShareConfirm(false)} className="px-4 py-2 rounded border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
-              <button onClick={doShareAll} disabled={busy} className="px-4 py-2 rounded font-bold text-white disabled:opacity-40" style={{ background: '#0d2a45', border: '1px solid #c9a227' }}>{ar ? 'تأكيد — اجعل الكل مشتركًا' : 'Confirm — Share All'}</button>
+              <button onClick={() => setMethodLink(null)} className="px-4 py-2 rounded border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
+              <button onClick={() => doMethodLink(false)} disabled={busy || !methodLink.methodCode} className="px-4 py-2 rounded border border-rose-300 text-rose-700 font-bold disabled:opacity-40">{ar ? 'فك الربط' : 'Unlink'}</button>
+              <button onClick={() => doMethodLink(true)} disabled={busy || !methodLink.methodCode} className="px-4 py-2 rounded bg-amber-500 text-slate-950 font-bold disabled:opacity-40">{ar ? 'ربط الطريقة+العملة' : 'Link method+currency'}</button>
             </div>
           </div>
         </ModalShell>

@@ -9,6 +9,11 @@ import { fmtMoney } from '../i18n';
 import { errMessage } from '../lib/errors';
 import { cairoToday } from '../lib/dates';
 import { HelpTip } from './HelpTip';
+import { MethodButtons, METHOD_OPTIONS, type MethodChoice } from './payments/MethodButtons';
+import {
+  AccountChoice, accountsFor, currenciesFor, offeredKeys,
+  resolveContainerId, usePaymentMethods
+} from './payments/paymentHierarchy';
 
 /**
  * Monthly essentials (المصروفات الأساسية الشهرية) — manager board:
@@ -45,7 +50,6 @@ type Item = {
   department: string; note: string; is_active: number | boolean;
 };
 
-type ContainerLite = { id: number; name_ar: string; currency: string; is_active: number };
 type Category = { id: number; section: string; name_ar: string };
 
 const STATUS_CLS: Record<string, string> = {
@@ -68,7 +72,6 @@ export const MonthlyEssentialsPanel: React.FC<{
   const [month, setMonth] = useState(cairoToday().slice(0, 7));
   const [view, setView] = useState<MonthView | null>(null);
   const [items, setItems] = useState<Item[]>([]);
-  const [containers, setContainers] = useState<ContainerLite[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
   const [loading, setLoading] = useState(false);
   const [msg, setMsg] = useState('');
@@ -102,9 +105,6 @@ export const MonthlyEssentialsPanel: React.FC<{
   useEffect(() => { load(); }, [load, refreshSignal]);
 
   useEffect(() => {
-    apiFetch<{ containers: ContainerLite[] }>('/api/cash/containers/picker')
-      .then((r) => setContainers((r.containers || []).filter((c) => c.is_active !== 0)))
-      .catch(() => setContainers([]));
     apiFetch<{ categories: Category[] }>('/api/expenses/categories')
       .then((r) => setCategories(r.categories || []))
       .catch(() => setCategories([]));
@@ -122,7 +122,7 @@ export const MonthlyEssentialsPanel: React.FC<{
         method: 'POST', body: JSON.stringify({ reason }), idempotent: true
       });
       setView(r.view);
-      flash(ar ? `اتعكست دفعة «${entry.nameAr}» ورجعت الفلوس لحاويتها` : 'Payment reversed');
+      flash(ar ? `اتعكست دفعة «${entry.nameAr}» ورجعت الفلوس لمصدرها` : 'Payment reversed');
     } catch (err) {
       flash(errMessage(err), 'err');
     } finally {
@@ -149,7 +149,7 @@ export const MonthlyEssentialsPanel: React.FC<{
         </h3>
         <HelpTip
           label="شرح الأساسيات الشهرية"
-          text={'بنودك الثابتة كل شهر: إيجار وكهرباء ومرتبات...\nحط لكل بند مبلغه المتوقع ويوم استحقاقه، واللوحة تقولك «فاضل عليك كام».\nالكهرباء: حط تقديري أول الشهر، ولما يوصلك الإيصال دوس «الإيصال الفعلي» وعدّله — الفرق هيظهر.\nالدفع بيتسجل مصروف حقيقي من الحاوية اللي تختارها، والمرتبات بتتاخد من مسير الرواتب المعتمد لوحدها.'}
+          text={'بنودك الثابتة كل شهر: إيجار وكهرباء ومرتبات...\nحط لكل بند مبلغه المتوقع ويوم استحقاقه، واللوحة تقولك «فاضل عليك كام».\nالكهرباء: حط تقديري أول الشهر، ولما يوصلك الإيصال دوس «الإيصال الفعلي» وعدّله — الفرق هيظهر.\nالدفع بيتسجل مصروف حقيقي بطريقة الدفع اللي تختارها، والمرتبات بتتاخد من مسير الرواتب المعتمد لوحدها.'}
         />
         <div className="ms-auto flex items-center gap-2 flex-wrap">
           <label className="flex items-center gap-1 text-xs font-bold text-slate-500">
@@ -361,7 +361,7 @@ export const MonthlyEssentialsPanel: React.FC<{
 
       {payEntry && (
         <PayModal
-          ar={ar} entry={payEntry} containers={containers.filter((c) => c.currency === baseCur)}
+          ar={ar} entry={payEntry}
           onClose={() => setPayEntry(null)}
           onDone={(v, text) => { setView(v); setPayEntry(null); flash(text); }}
           onError={(text) => flash(text, 'err')}
@@ -405,12 +405,20 @@ const ModalShell: React.FC<{ title: string; onClose: () => void; children: React
 );
 
 const PayModal: React.FC<{
-  ar: boolean; entry: Entry; containers: ContainerLite[];
+  ar: boolean; entry: Entry;
   onClose: () => void; onDone: (v: MonthView, text: string) => void; onError: (t: string) => void;
-}> = ({ ar, entry, containers, onClose, onDone, onError }) => {
+}> = ({ ar, entry, onClose, onDone, onError }) => {
   const collectable = Math.max(0, entry.remainingAmount - entry.pendingAmount);
   const [amount, setAmount] = useState(String(collectable || ''));
-  const [containerId, setContainerId] = useState<number | null>(containers[0]?.id ?? null);
+  // Payment hierarchy: طريقة الدفع only (نقدي first/default) in the
+  // entry currency; account resolves internally from the endpoint.
+  const { methods: payMethods, error: payMethodsError } = usePaymentMethods('GENERAL');
+  const [methodKey, setMethodKey] = useState('CASH');
+  const [chosenAccountId, setChosenAccountId] = useState<number | null>(null);
+  const containerId = resolveContainerId(payMethods, methodKey, entry.currency, chosenAccountId);
+  const methodOptions = offeredKeys(payMethods)
+    .filter((k) => k !== 'CARD' && k !== 'CORPORATE_AR'
+      && currenciesFor(payMethods, k).includes(entry.currency.toUpperCase()));
   const [busy, setBusy] = useState(false);
   const guard = useRef(false);
 
@@ -418,7 +426,7 @@ const PayModal: React.FC<{
     if (guard.current) return;
     const amt = Number(amount);
     if (!amt || amt <= 0) { onError(ar ? 'حط مبلغ الدفع الأول' : 'Enter the amount'); return; }
-    if (!containerId) { onError(ar ? 'اختر حاوية الدفع الأول' : 'Pick a container'); return; }
+    if (!containerId) { onError(ar ? `طريقة الدفع دي مش متاحة بعملة ${entry.currency} — اختر طريقة تانية` : 'This method is not available in this currency'); return; }
     guard.current = true;
     setBusy(true);
     try {
@@ -444,20 +452,19 @@ const PayModal: React.FC<{
         <input type="number" inputMode="decimal" min="0" step="0.01" value={amount} onChange={(e) => setAmount(e.target.value)} className={inputCls} />
       </label>
       <div className="flex flex-col gap-1">
-        <span className="text-xs font-black text-slate-600 dark:text-slate-300">{ar ? 'من حاوية' : 'From container'}</span>
-        <div className="grid grid-cols-2 gap-2">
-          {containers.map((c) => (
-            <button
-              key={c.id} onClick={() => setContainerId(c.id)}
-              className={`rounded-xl border-2 px-3 py-2 text-sm font-black cursor-pointer text-start ${containerId === c.id ? 'border-amber-500 bg-amber-50 dark:bg-amber-900/20 text-slate-900 dark:text-white' : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'}`}
-            >
-              {c.name_ar}
-            </button>
-          ))}
-        </div>
-        {containers.length === 0 && <span className="text-xs font-bold text-rose-600">{ar ? 'مفيش حاويات بالعملة الأساسية مفعلة' : 'No base-currency containers'}</span>}
+        <span className="text-xs font-black text-slate-600 dark:text-slate-300">{ar ? 'طريقة الدفع' : 'Payment method'}</span>
+        <MethodButtons
+          value={{ key: methodKey as MethodChoice['key'], method: (METHOD_OPTIONS.find((o) => o.key === methodKey)?.method || 'CASH') as MethodChoice['method'], containerKind: null }}
+          onPick={(c) => { setMethodKey(c.key || 'CASH'); setChosenAccountId(null); }}
+          ar={ar}
+          options={payMethods ? methodOptions : ['CASH']}
+        />
+        <AccountChoice methodKey={methodKey} accounts={accountsFor(payMethods, methodKey, entry.currency)}
+          value={containerId} onChange={setChosenAccountId} ar={ar} className="mt-1" />
+        {payMethodsError && <span className="text-xs font-bold text-rose-600">{ar ? 'تعذّر تحميل طرق الدفع — اقفل النافذة وافتحها تاني.' : 'Could not load payment methods.'}</span>}
+        {payMethods && !containerId && <span className="text-xs font-bold text-rose-600">{ar ? `طريقة الدفع دي مش متاحة بعملة ${entry.currency} — اختر طريقة تانية، أو خلّي المدير يربط حساب بيها من الإعدادات.` : 'This method is not available in this currency.'}</span>}
       </div>
-      <button onClick={submit} disabled={busy} className="px-4 py-2.5 rounded-xl font-black text-white cursor-pointer disabled:opacity-50 flex items-center justify-center gap-2" style={{ background: '#0d2a45' }}>
+      <button onClick={submit} disabled={busy || !containerId} className="px-4 py-2.5 rounded-xl font-black text-white cursor-pointer disabled:opacity-50 flex items-center justify-center gap-2" style={{ background: '#0d2a45' }}>
         {busy && <Loader2 className="w-4 h-4 animate-spin" />}
         {ar ? 'تأكيد الدفع' : 'Confirm payment'}
       </button>

@@ -46,7 +46,7 @@ import {
   translateMethodFilter
 } from '../services/approvalDetailService.ts';
 import { autoArchiveFbCard } from '../services/fbAutoArchive.ts';
-import { assertMethodContainerLink, ensurePaymentMethods, linkContainerByKind, linkDefaultContainers, listPaymentMethods } from '../services/paymentMethodService.ts';
+import { assertMethodContainerLink, ensurePaymentMethods, linkContainerByKind, linkDefaultContainers, listPaymentMethods, resolvePaymentContainer, METHOD_CONTAINER_KINDS } from '../services/paymentMethodService.ts';
 import { computeNewOverpaymentBase, getBookingFinancialSummary } from '../services/reservationService.ts';
 import { createPendingTopUpTx, recordTopUpFromPayment, approvePendingTopUpForPayment } from '../services/guestCreditService.ts';
 import {
@@ -3366,6 +3366,29 @@ financeRouter.get('/payment-methods', requireAuth, requirePermission('cash.view'
   const db = getDb(); const pid = req.user!.propertyId;
   res.json({ methods: await listPaymentMethods(db, pid, String(req.query.department || '') || undefined) });
 });
+// Hierarchy resolve (100): employee picks method+currency only; the
+// server returns the container+portion box internally. Two bank
+// accounts / two wallets refuse 409 ACCOUNT_CHOICE_REQUIRED with the
+// choices until accountId picks one.
+financeRouter.get('/payment-methods/resolve', requireAuth, requirePermission('cash.view', 'payments.record', 'fb.operate', 'laundry.operate', 'tours.operate', 'expenses.record', 'admin.settings'), async (req: AuthedRequest, res) => {
+  const db = getDb(); const pid = req.user!.propertyId;
+  try {
+    const resolved = await resolvePaymentContainer(db, pid, {
+      methodCode: String(req.query.methodCode || req.query.method || ''),
+      department: String(req.query.department || '') || undefined,
+      currency: String(req.query.currency || '') || undefined,
+      accountId: req.query.accountId,
+    });
+    res.json(resolved);
+  } catch (err) {
+    const e = err as AccountingError & { choices?: unknown };
+    if (e && e.code === 'ACCOUNT_CHOICE_REQUIRED') {
+      res.status(e.statusCode || 409).json({ error: e.code, message: e.message, choices: e.choices || [] });
+      return;
+    }
+    throw err;
+  }
+});
 financeRouter.post('/payment-methods', requireAuth, requirePermission('admin.settings'), async (req: AuthedRequest, res) => {
   const db = getDb(); const pid = req.user!.propertyId;
   await ensurePaymentMethods(db, pid);
@@ -3373,6 +3396,7 @@ financeRouter.post('/payment-methods', requireAuth, requirePermission('admin.set
   const code = String(b.code || '').trim().toUpperCase().replace(/[^A-Z0-9_]/g, '');
   const nameAr = String(b.nameAr || '').trim();
   if (!code || !nameAr) throw new AccountingError('VALIDATION_ERROR', 'كود الطريقة واسمها بالعربي مطلوبان', 400);
+  if (code === 'CHEQUE') throw new AccountingError('PAYMENT_METHOD_DISABLED', 'الشيك مش من طرق الدفع عندنا — الطرق هي سداد نقدي، على الفوليو، تحويل بنكي / إنستاباي، فوري، محفظة إلكترونية، بطاقة، آجل شركات', 400);
   await db.prepare(
     `INSERT INTO payment_methods (property_id, code, name_ar, sort_order, is_active, is_default, needs_container)
      VALUES (?, ?, ?, ?, true, false, ?) ON CONFLICT (property_id, code) DO UPDATE SET name_ar = EXCLUDED.name_ar, is_active = true`
@@ -3412,8 +3436,16 @@ financeRouter.post('/payment-methods/links', requireAuth, requirePermission('adm
   }
   const methodRow = await db.prepare('SELECT id FROM payment_methods WHERE property_id = ? AND code = ?').get(pid, methodCode);
   if (!methodRow) throw new AccountingError('NOT_FOUND', 'طريقة الدفع غير موجودة — أنشئها أولًا من إعدادات طرق الدفع ثم اربطها', 404);
-  const containerRow = await db.prepare('SELECT id FROM cash_containers WHERE property_id = ? AND id = ?').get(pid, containerId);
+  const containerRow = await db.prepare('SELECT id, kind, currency FROM cash_containers WHERE property_id = ? AND id = ?').get(pid, containerId) as { id: number; kind: string; currency: string } | undefined;
   if (!containerRow) throw new AccountingError('NOT_FOUND', 'الحاوية غير موجودة في هذا الفندق — حدّث الصفحة واختر من جديد', 404);
+  // Hierarchy (100): a link only joins a method to a container of
+  // the kind it owns — no separate InstaPay container.
+  if (b.linked !== false) {
+    const kinds = METHOD_CONTAINER_KINDS[methodCode];
+    if (String(containerRow.kind || '').toUpperCase() === 'INSTAPAY' || (kinds && !kinds.includes(String(containerRow.kind || '').toUpperCase()))) {
+      throw new AccountingError('CONTAINER_NOT_LINKED', 'الحاوية دي مش من نوع طريقة الدفع دي — إنستاباي بيروح الحساب البنكي اللي عليه الإنستا مش حاوية لوحده', 409);
+    }
+  }
   if (b.linked === false) {
     await db.prepare('DELETE FROM payment_method_containers WHERE property_id = ? AND method_code = ? AND container_id = ? AND department = ?')
       .run(pid, methodCode, containerId, department);

@@ -14,6 +14,11 @@ import { cairoToday } from '../lib/dates';
 import { ExpensePosModal } from '../components/ExpensePosModal';
 import { HelpTip } from '../components/HelpTip';
 import { MonthlyEssentialsPanel } from '../components/MonthlyEssentialsPanel';
+import { MethodButtons, METHOD_OPTIONS, type MethodChoice } from '../components/payments/MethodButtons';
+import {
+  AccountChoice, accountsFor, cleanAccountName, currenciesFor, offeredKeys,
+  resolveContainerId, usePaymentMethods
+} from '../components/payments/paymentHierarchy';
 
 // ===== Expenses — مصروفات الفندق =====
 // Three fully separate sections (BUFFET / OPERATIONS / FIXED), each with
@@ -557,7 +562,7 @@ export const ExpensesPage: React.FC<{ lang: Lang; property: HotelProperty | null
                       <div className="min-w-0 flex-1">
                         <div className="font-extrabold truncate">{t.name_ar}</div>
                         <div className="text-slate-500 truncate">
-                          {cat?.name_ar || '—'} • {ar ? `يوم ${t.day_of_month}` : `day ${t.day_of_month}`} • {cont?.name_ar || '—'}
+                          {cat?.name_ar || '—'} • {ar ? `يوم ${t.day_of_month}` : `day ${t.day_of_month}`} • {cont ? cleanAccountName(cont.name_ar) : '—'}
                         </div>
                       </div>
                       <strong className="font-mono whitespace-nowrap">{fmtMoney(t.amount, baseCur)}</strong>
@@ -596,7 +601,7 @@ export const ExpensesPage: React.FC<{ lang: Lang; property: HotelProperty | null
             <span>{ar ? 'الفئة' : 'Category'}</span>
             <span>{ar ? 'المستفيد' : 'Payee'}</span>
             <span className="text-end">{ar ? 'المبلغ' : 'Amount'}</span>
-            <span>{ar ? 'الحاوية / الخزنة' : 'Container / Box'}</span>
+            <span>{ar ? 'مصدر الدفع' : 'Paid from'}</span>
             <span>{ar ? 'المسجِّل' : 'Recorder'}</span>
             <span>{ar ? 'الحالة' : 'Status'}</span>
             <span />
@@ -623,7 +628,7 @@ export const ExpensesPage: React.FC<{ lang: Lang; property: HotelProperty | null
               <span className="font-bold truncate">{e.category_name_ar}</span>
               <span className="truncate">{e.payee}</span>
               <span className="font-mono font-black text-end">{fmtMoney(e.amount, e.currency || baseCur)}</span>
-              <span className="truncate text-slate-500">{e.container_name}{e.box_name ? ` • ${e.box_name}` : ''}</span>
+              <span className="truncate text-slate-500">{cleanAccountName(e.container_name)}{e.box_name ? ` • ${e.box_name}` : ''}</span>
               <span className="truncate text-slate-500">{e.recorded_by_name}</span>
               <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-extrabold text-center ${statusChip(e.status)}`}>
                 {STATUS_AR[e.status]}
@@ -652,7 +657,7 @@ export const ExpensesPage: React.FC<{ lang: Lang; property: HotelProperty | null
               </div>
               <div className="flex items-center gap-2 text-slate-500">
                 <span>{fmtDate(e.expense_date)}</span>
-                <span className="truncate">{e.container_name}{e.box_name ? ` • ${e.box_name}` : ''}</span>
+                <span className="truncate">{cleanAccountName(e.container_name)}{e.box_name ? ` • ${e.box_name}` : ''}</span>
                 <span className={`ms-auto px-1.5 py-0.5 rounded-full text-[10px] font-extrabold ${statusChip(e.status)}`}>{STATUS_AR[e.status]}</span>
                 {e.duplicate_warning === 1 && <AlertTriangle className="w-3.5 h-3.5 text-amber-500 shrink-0" />}
               </div>
@@ -681,7 +686,6 @@ export const ExpensesPage: React.FC<{ lang: Lang; property: HotelProperty | null
           baseCur={baseCur}
           section={tab}
           categories={categories}
-          containers={containers}
           receiptThreshold={receiptThreshold}
           receptionistCap={receptionistCap}
           onLoadCategories={loadCategories}
@@ -698,7 +702,6 @@ export const ExpensesPage: React.FC<{ lang: Lang; property: HotelProperty | null
           baseCur={baseCur}
           initial={templateForm}
           categories={categories.FIXED}
-          containers={containers}
           onClose={() => setTemplateForm(null)}
           onDone={() => { setTemplateForm(null); loadTemplates(); }}
           flash={flash}
@@ -737,7 +740,7 @@ function ExpenseDetailModal({ expense: e, ar, baseCur, onClose }: {
       {row(ar ? 'الفئة' : 'Category', e.category_name_ar)}
       {row(ar ? 'المستفيد' : 'Payee', e.payee)}
       {row(ar ? 'المبلغ' : 'Amount', <span className="font-mono font-black text-base">{fmtMoney(e.amount, e.currency || baseCur)}</span>)}
-      {row(ar ? 'الحاوية' : 'Container', `${e.container_name}${e.box_name ? ` • ${e.box_name}` : ''}`)}
+      {row(ar ? 'مصدر الدفع' : 'Paid from', `${cleanAccountName(e.container_name)}${e.box_name ? ` • ${e.box_name}` : ''}`)}
       {row(ar ? 'التاريخ' : 'Date', fmtDate(e.expense_date))}
       {row(ar ? 'سجّله' : 'Recorded by', `${e.recorded_by_name} • ${fmtDate(e.created_at)}`)}
       {row(ar ? 'اعتمده' : 'Approved by', e.approved_by_name || '—')}
@@ -809,12 +812,11 @@ function ReceiptImage({ storageKey, ar }: { storageKey: string; ar: boolean }) {
 }
 
 // ===== Fixed-template popup =====
-function TemplateModal({ ar, baseCur, initial, categories, containers, onClose, onDone, flash }: {
+function TemplateModal({ ar, baseCur, initial, categories, onClose, onDone, flash }: {
   ar: boolean;
   baseCur: string;
   initial: ExpenseTemplate | { id: 0 };
   categories: Category[];
-  containers: ContainerLite[];
   onClose: () => void;
   onDone: () => void;
   flash: (text: string, kind?: 'ok' | 'err') => void;
@@ -825,7 +827,23 @@ function TemplateModal({ ar, baseCur, initial, categories, containers, onClose, 
   const [categoryId, setCategoryId] = useState(isNew ? '' : String(t.category_id ?? ''));
   const [amount, setAmount] = useState(isNew ? '' : String(t.amount));
   const [day, setDay] = useState(isNew ? '1' : String(t.day_of_month));
-  const [containerId, setContainerId] = useState(isNew ? '' : String(t.container_id ?? ''));
+  // Payment hierarchy: طريقة الدفع only (نقدي first/default), base
+  // currency; account resolves internally. Editing keeps the
+  // template's existing account as the chosen one when still linked.
+  const { methods: payMethods, error: payMethodsError } = usePaymentMethods('GENERAL');
+  const [methodKey, setMethodKey] = useState('CASH');
+  const [chosenAccountId, setChosenAccountId] = useState<number | null>(isNew ? null : t.container_id);
+  const [methodTouched, setMethodTouched] = useState(false);
+  useEffect(() => {
+    if (isNew || methodTouched || !payMethods || !t.container_id) return;
+    const owner = payMethods.find((m) => m.containers.some((c) => c.container_id === t.container_id));
+    if (owner) setMethodKey(owner.code);
+  }, [payMethods, isNew, methodTouched, t.container_id]);
+  const containerId = resolveContainerId(payMethods, methodKey, baseCur, chosenAccountId)
+    ?? (!methodTouched && !isNew ? t.container_id : null);
+  const methodOptions = offeredKeys(payMethods)
+    .filter((k) => k !== 'CARD' && k !== 'CORPORATE_AR'
+      && currenciesFor(payMethods, k).includes(baseCur.toUpperCase()));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
 
@@ -837,7 +855,7 @@ function TemplateModal({ ar, baseCur, initial, categories, containers, onClose, 
     if (!Number.isFinite(amt) || amt <= 0) return setError(ar ? 'أدخل مبلغًا صحيحًا' : 'Enter a valid amount');
     const d = Number(day);
     if (!Number.isInteger(d) || d < 1 || d > 28) return setError(ar ? 'يوم الاستحقاق من 1 إلى 28' : 'Due day must be 1–28');
-    if (!containerId) return setError(ar ? 'اختر الحاوية' : 'Pick a container');
+    if (!containerId) return setError(ar ? `طريقة الدفع دي مش متاحة بعملة ${baseCur} — اختر طريقة تانية` : 'This method is not available in this currency');
     setSaving(true);
     try {
       const body = {
@@ -845,7 +863,7 @@ function TemplateModal({ ar, baseCur, initial, categories, containers, onClose, 
         category_id: Number(categoryId),
         amount: amt,
         day_of_month: d,
-        container_id: Number(containerId)
+        container_id: containerId
       };
       if (isNew) {
         await apiFetch('/api/expenses/templates', { method: 'POST', idempotent: true, body: JSON.stringify(body) });
@@ -892,18 +910,17 @@ function TemplateModal({ ar, baseCur, initial, categories, containers, onClose, 
           <input type="number" min="1" max="28" value={day} onChange={(e) => setDay(e.target.value)} className={`${inputCls} w-full text-center`} />
         </div>
         <div className="col-span-2">
-          <label className={labelCls}>{ar ? 'الدفع منين؟ — دوس كارت' : 'Paid from — tap a card'}</label>
-          <div className="flex flex-wrap gap-1.5">
-            {containers.map((c) => {
-              const prim = c.boxes?.find((b) => b.is_primary === 1) || c.boxes?.[0];
-              const active = containerId === String(c.id);
-              return (
-                <button key={c.id} type="button" onClick={() => setContainerId(String(c.id))} aria-pressed={active} className={chipCls(active)} style={chipStyle(active)}>
-                  {c.name_ar} ({c.currency}){prim ? ` — ${prim.box_name_ar}` : ''}
-                </button>
-              );
-            })}
-          </div>
+          <label className={labelCls}>{ar ? 'طريقة الدفع' : 'Payment method'}</label>
+          <MethodButtons
+            value={{ key: methodKey as MethodChoice['key'], method: (METHOD_OPTIONS.find((o) => o.key === methodKey)?.method || 'CASH') as MethodChoice['method'], containerKind: null }}
+            onPick={(c) => { setMethodKey(c.key || 'CASH'); setChosenAccountId(null); setMethodTouched(true); }}
+            ar={ar}
+            options={payMethods ? methodOptions : ['CASH']}
+          />
+          <AccountChoice methodKey={methodKey} accounts={accountsFor(payMethods, methodKey, baseCur)}
+            value={containerId} onChange={(id) => { setChosenAccountId(id); setMethodTouched(true); }} ar={ar} className="mt-2" />
+          {payMethodsError && <p className="text-[11px] font-bold text-rose-600 mt-1">{ar ? 'تعذّر تحميل طرق الدفع — اقفل النافذة وافتحها تاني.' : 'Could not load payment methods.'}</p>}
+          {payMethods && !containerId && <p className="text-[11px] font-bold text-rose-600 mt-1">{ar ? `طريقة الدفع دي مش متاحة بعملة ${baseCur} — اختر طريقة تانية.` : 'This method is not available in this currency.'}</p>}
         </div>
       </div>
       <p className="text-[11px] text-slate-500 font-bold">
@@ -915,7 +932,7 @@ function TemplateModal({ ar, baseCur, initial, categories, containers, onClose, 
         <button onClick={onClose} className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-600 font-bold cursor-pointer">
           {ar ? 'إلغاء' : 'Cancel'}
         </button>
-        <button onClick={save} disabled={saving} className="px-5 py-2 rounded-lg text-white font-bold cursor-pointer disabled:opacity-50 flex items-center gap-1.5" style={{ background: '#0d2a45' }}>
+        <button onClick={save} disabled={saving || !containerId} className="px-5 py-2 rounded-lg text-white font-bold cursor-pointer disabled:opacity-50 flex items-center gap-1.5" style={{ background: '#0d2a45' }}>
           {saving && <Loader2 className="w-4 h-4 animate-spin" />}
           {ar ? 'حفظ القالب' : 'Save template'}
         </button>

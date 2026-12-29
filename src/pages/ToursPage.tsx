@@ -3,7 +3,11 @@ import { Compass, Plus, Search, X, AlertTriangle, CalendarClock, Wallet, Landmar
 import type { HotelProperty, Lang, UserSession } from '../types';
 import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
-import { CONTAINER_KIND_AR, containersForCurrency, fetchContainers, type ContainerOption } from '../lib/containers';
+import { MethodButtons, METHOD_OPTIONS, type MethodChoice } from '../components/payments/MethodButtons';
+import {
+  AccountChoice, accountsFor, currenciesFor, offeredKeys,
+  resolveContainerId, usePaymentMethods
+} from '../components/payments/paymentHierarchy';
 import { Pagination, paginate, usePagination, useViewportPerPage } from '../components/Pagination';
 import { errMessage } from '../lib/errors';
 import { cairoToday } from '../lib/dates';
@@ -86,8 +90,6 @@ const chipCls = (active: boolean) =>
   `px-3 py-1.5 rounded-full border font-bold text-xs whitespace-nowrap ${active ? 'bg-amber-500 text-slate-950 border-amber-500' : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700'}`;
 const cardCls = (active: boolean) =>
   `text-start p-2.5 rounded-xl border-2 font-bold ${active ? 'border-amber-500 bg-amber-50 dark:bg-amber-900/20' : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800'}`;
-const containerChipLabel = (c: ContainerOption, ar: boolean) =>
-  `${ar ? c.name_ar : c.name_en} (${ar ? (CONTAINER_KIND_AR[c.kind] || c.kind) : c.kind}) — ${c.currency}${c.balance !== undefined ? ` • ${c.balance.toLocaleString()}` : ''}`;
 const inputCls = 'w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800 font-semibold';
 
 function addDays(iso: string, days: number): string {
@@ -115,7 +117,7 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
   const [tours, setTours] = useState<TourCatalogItem[]>([]);
   const [catalog, setCatalog] = useState<TourCatalogItem[]>([]);
   const [resBookings, setResBookings] = useState<ResBooking[]>([]);
-  const [containers, setContainers] = useState<ContainerOption[]>([]);
+  const { methods: payMethods, error: payMethodsError } = usePaymentMethods('TOURS');
   const [settlements, setSettlements] = useState<Settlement[]>([]);
   const [perms, setPerms] = useState<string[]>([]);
   const [msg, setMsg] = useState('');
@@ -147,17 +149,15 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
 
   const load = async () => {
     const qs = new URLSearchParams({ from: period.from, to: period.to });
-    const [ov, tRes, rbRes, cntRes, meRes] = await Promise.all([
+    const [ov, tRes, rbRes, meRes] = await Promise.all([
       apiFetch<Overview>(`/api/tours/overview?${qs.toString()}`),
       apiFetch<{ tours: TourCatalogItem[] }>('/api/tours'),
       apiFetch<{ bookings: ResBooking[] }>('/api/reservations/bookings').catch(() => ({ bookings: [] })),
-      fetchContainers().catch(() => [] as ContainerOption[]),
       apiFetch<{ user: UserSession }>('/api/auth/me').catch(() => ({ user: null as unknown as UserSession }))
     ]);
     setOverview(ov);
     setTours(tRes.tours || []);
     setResBookings((rbRes.bookings || []).filter((b) => !b.status || ['CHECKED_IN', 'CONFIRMED', 'PARTIAL_IN'].includes(b.status)));
-    setContainers(cntRes);
     setPerms(meRes.user?.permissions || []);
     if ((meRes.user?.permissions || []).some((p) => ['tours.profit.view', 'tours.settle', 'accounting.view'].includes(p))) {
       apiFetch<{ settlements: Settlement[] }>('/api/tours/settlements')
@@ -214,7 +214,6 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
   const [payCurrency, setPayCurrency] = useState(cur);
   const [tendered, setTendered] = useState('');
   const [staleConfirmed, setStaleConfirmed] = useState(false);
-  const [containerId, setContainerId] = useState<number>(0);
   const [creating, setCreating] = useState(false);
   const fx = usePosFx(cur);
 
@@ -227,7 +226,11 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
   const tenderedNum = tendered === '' ? null : Number(tendered);
   const changePreview = rate && tenderedNum !== null && tenderedNum * rate > total
     ? Math.round((tenderedNum * rate - total) * 100) / 100 : 0;
-  const payContainers = containersForCurrency(containers, payCurrency);
+  // Direct tour collection is سداد نقدي only (server rule) into the
+  // tours safe; folio is the resident path. Currency from the
+  // endpoint's CASH/TOURS link, account resolved internally.
+  const payCurrencies = currenciesFor(payMethods, 'CASH');
+  const containerId = resolveContainerId(payMethods, 'CASH', payCurrency);
   const selectedBooking = resBookings.find((b) => b.id === bookingId);
 
   const openCreate = () => {
@@ -237,8 +240,6 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
     setPayCurrency(cur);
     setTendered('');
     setStaleConfirmed(false);
-    const base = containersForCurrency(containers, cur);
-    setContainerId(base.find((c) => c.kind === 'CASH')?.id ?? base[0]?.id ?? 0);
   };
 
   const createBlock = (): string | null => {
@@ -247,8 +248,7 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
     if (customerType === 'direct') {
       const rateBlock = fx.rateBlockAr(payCurrency, staleConfirmed);
       if (rateBlock) return rateBlock;
-      if (payContainers.length === 0) return ar ? `لا توجد حاوية بعملة ${payCurrency} — أنشئها من صفحة الخزينة أولاً أو اختر عملة تانية` : `No ${payCurrency} container`;
-      if (!containerId || !payContainers.some((c) => c.id === containerId)) return ar ? 'اختر حاوية التحصيل' : 'Pick the collection container';
+      if (!containerId) return ar ? `السداد النقدي مش متاح بعملة ${payCurrency} في الرحلات — اختر عملة تانية، أو خلّي المدير يربط حساب نقدي بيها من الإعدادات` : `Cash cannot collect in ${payCurrency} for tours — pick another currency`;
       if (payCurrency !== cur && tenderedNum === null) return ar ? `اكتب المبلغ المستلم بعملة ${payCurrency} (المطلوب تقريبًا ${exactTender ?? '—'})` : 'Enter the tendered amount';
       if (rate && tenderedNum !== null && tenderedNum * rate < total - 0.005) {
         return ar ? `المستلم لا يغطي الإجمالي ${fmtMoney(total, cur)} — المطلوب ${exactTender} ${payCurrency} تقريبًا` : 'Tender does not cover the total';
@@ -276,7 +276,7 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
             adults,
             children,
             billingMode: direct ? 'DIRECT_PAYMENT' : billingMode,
-            containerId: direct ? containerId : undefined,
+            containerId: direct ? (containerId ?? undefined) : undefined,
             paymentCurrency: direct ? payCurrency : undefined,
             tenderedAmount: direct && tenderedNum !== null ? tenderedNum : undefined,
             staleRateConfirmed: staleConfirmed
@@ -300,20 +300,25 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
   // ===== Supplier settlement from the row =====
   const [settleRow, setSettleRow] = useState<TourRow | null>(null);
   const [settleAmount, setSettleAmount] = useState('');
-  const [settleContainer, setSettleContainer] = useState<number>(0);
+  const [settleMethodKey, setSettleMethodKey] = useState('CASH');
+  const [settleChosenAccount, setSettleChosenAccount] = useState<number | null>(null);
   const [settleDate, setSettleDate] = useState(today);
   const [settleNote, setSettleNote] = useState('');
   const [settling, setSettling] = useState(false);
-  const settleContainers = containersForCurrency(containers, cur);
+  const settleContainer = resolveContainerId(payMethods, settleMethodKey, cur, settleChosenAccount);
+  const settleMethodOptions = offeredKeys(payMethods)
+    .filter((k) => k !== 'CARD' && k !== 'CORPORATE_AR' && currenciesFor(payMethods, k).includes(cur.toUpperCase()));
   const [collectRow, setCollectRow] = useState<TourRow | null>(null);
   const [collectAmount, setCollectAmount] = useState('');
-  const [collectContainer, setCollectContainer] = useState<number>(0);
+  const [collectMethodKey, setCollectMethodKey] = useState('CASH');
+  const [collectChosenAccount, setCollectChosenAccount] = useState<number | null>(null);
+  const collectContainer = resolveContainerId(payMethods, collectMethodKey, cur, collectChosenAccount);
   const [collecting, setCollecting] = useState(false);
   const openCollect = (row: TourRow) => {
     setCollectRow(row);
     setCollectAmount(String(row.guestDue ?? ''));
     setErr('');
-    setCollectContainer([...settleContainers].sort((a, b) => (b.balance || 0) - (a.balance || 0))[0]?.id ?? 0);
+    setCollectMethodKey('CASH'); setCollectChosenAccount(null);
   };
   const submitCollect = async () => {
     if (!collectRow || collecting) return;
@@ -336,7 +341,7 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
     setSettleDate(today);
     setSettleNote('');
     setErr('');
-    setSettleContainer([...settleContainers].sort((a, b) => (b.balance || 0) - (a.balance || 0))[0]?.id ?? 0);
+    setSettleMethodKey('CASH'); setSettleChosenAccount(null);
   };
 
   const submitSettle = async () => {
@@ -851,9 +856,9 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
               <input value={customerName} onChange={(e) => setCustomerName(e.target.value)} placeholder={ar ? 'اسم العميل (اختياري)' : 'Customer name (optional)'} className={inputCls} />
               <FxCurrencyPicker
                 baseCurrency={cur}
-                currencies={fx.currencies}
+                currencies={payCurrencies.length ? payCurrencies : [cur]}
                 value={payCurrency}
-                onChange={(c) => { setPayCurrency(c); fx.ensureRate(c); setStaleConfirmed(false); setTendered(''); const list = containersForCurrency(containers, c); setContainerId(list.find((x) => x.kind === 'CASH')?.id ?? list[0]?.id ?? 0); }}
+                onChange={(c) => { setPayCurrency(c); fx.ensureRate(c); setStaleConfirmed(false); setTendered(''); }}
                 rateInfo={fx.rates[payCurrency]}
                 staleConfirmed={staleConfirmed}
                 onStaleConfirmed={setStaleConfirmed}
@@ -876,19 +881,13 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
                   {ar ? `الباقي للعميل: ${fmtMoney(changePreview, cur)} (معلومة فقط — لا يُسجَّل تحصيلًا)` : `Change due: ${fmtMoney(changePreview, cur)} (info only)`}
                 </div>
               )}
-              <div>
-                <div className="font-extrabold mb-1">{ar ? 'حاوية التحصيل:' : 'Collection container:'}</div>
-                <div className="flex flex-wrap gap-1.5">
-                  {payContainers.map((c) => (
-                    <button key={c.id} type="button" onClick={() => setContainerId(c.id)} className={chipCls(containerId === c.id)}>
-                      {containerChipLabel(c, ar)}
-                    </button>
-                  ))}
-                  {payContainers.length === 0 && (
-                    <span className="text-red-600 font-bold">{ar ? `لا توجد حاوية بعملة ${payCurrency} — أنشئها من صفحة الخزينة أولاً` : `No ${payCurrency} container — create one from the Cash page`}</span>
-                  )}
-                </div>
+              <div className="font-bold text-emerald-700 dark:text-emerald-300">
+                {ar ? 'سداد نقدي — يتحصّل في خزنة الرحلات' : 'Cash — collected into the tours safe'}
               </div>
+              {payMethodsError && <div className="text-red-600 font-bold">{ar ? 'تعذّر تحميل طرق الدفع — حدّث الصفحة، ولو استمرت بلّغ المدير.' : 'Could not load payment methods — refresh.'}</div>}
+              {payMethods && !containerId && (
+                <div className="text-red-600 font-bold">{ar ? `السداد النقدي مش متاح بعملة ${payCurrency} في الرحلات — اختر عملة تانية، أو خلّي المدير يربط حساب نقدي بيها من الإعدادات.` : `Cash cannot collect in ${payCurrency} for tours — pick another currency.`}</div>
+              )}
             </div>
           ) : (
             <div className="space-y-2">
@@ -967,15 +966,18 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
             <input type="number" min="0.01" step="0.01" value={settleAmount} onChange={(e) => setSettleAmount(e.target.value)} className={`${inputCls} mt-1`} />
           </label>
           <div>
-            <div className="font-extrabold mb-1">{ar ? 'حاوية الدفع (من خزنة الرحلات):' : 'Paying container:'}</div>
-            <div className="flex flex-wrap gap-1.5">
-              {settleContainers.map((c) => (
-                <button key={c.id} type="button" onClick={() => setSettleContainer(c.id)} className={chipCls(settleContainer === c.id)}>
-                  {containerChipLabel(c, ar)}
-                </button>
-              ))}
-              {settleContainers.length === 0 && <span className="text-red-600 font-bold">{ar ? `لا توجد حاوية بعملة ${cur}` : `No ${cur} container`}</span>}
-            </div>
+            <div className="font-extrabold mb-1">{ar ? 'طريقة الدفع:' : 'Payment method:'}</div>
+            <MethodButtons
+              value={{ key: settleMethodKey as MethodChoice['key'], method: (METHOD_OPTIONS.find((o) => o.key === settleMethodKey)?.method || 'CASH') as MethodChoice['method'], containerKind: null }}
+              onPick={(c) => { setSettleMethodKey(c.key || 'CASH'); setSettleChosenAccount(null); }}
+              ar={ar}
+              options={payMethods ? settleMethodOptions : ['CASH']}
+            />
+            <AccountChoice methodKey={settleMethodKey} accounts={accountsFor(payMethods, settleMethodKey, cur)}
+              value={settleContainer} onChange={setSettleChosenAccount} ar={ar} className="mt-2" />
+            {payMethods && !settleContainer && (
+              <div className="text-red-600 font-bold mt-1">{ar ? `طريقة الدفع دي مش متاحة بعملة ${cur} في الرحلات — اختر طريقة تانية.` : `This method cannot pay in ${cur} for tours.`}</div>
+            )}
           </div>
           <div className="grid grid-cols-2 gap-2">
             <label className="block">
@@ -989,7 +991,7 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
           </div>
           {err && <div className="p-2 rounded-lg bg-red-50 dark:bg-red-900/20 text-red-800 dark:text-red-200 font-semibold">{err}</div>}
           <div className="flex gap-2">
-            <button onClick={submitSettle} disabled={settling || !(Number(settleAmount) > 0)} className="flex-1 py-2.5 rounded-lg bg-amber-500 text-slate-950 font-extrabold disabled:opacity-40">
+            <button onClick={submitSettle} disabled={settling || !(Number(settleAmount) > 0) || !settleContainer} className="flex-1 py-2.5 rounded-lg bg-amber-500 text-slate-950 font-extrabold disabled:opacity-40">
               {settling ? (ar ? 'جاري السداد…' : 'Settling…') : (ar ? 'تأكيد السداد' : 'Confirm settlement')}
             </button>
             <button type="button" onClick={() => setSettleRow(null)} className="px-4 py-2.5 rounded-lg border font-bold">{ar ? 'تراجع' : 'Back'}</button>
@@ -1010,18 +1012,22 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
             <input type="number" min="0.01" step="0.01" value={collectAmount} onChange={(e) => setCollectAmount(e.target.value)} className={`${inputCls} mt-1`} />
           </label>
           <div>
-            <div className="font-extrabold mb-1">{ar ? 'حاوية التحصيل (خزنة الرحلات):' : 'Container:'}</div>
-            <div className="flex flex-wrap gap-1.5">
-              {settleContainers.map((c) => (
-                <button key={c.id} type="button" onClick={() => setCollectContainer(c.id)} className={chipCls(collectContainer === c.id)}>
-                  {containerChipLabel(c, ar)}
-                </button>
-              ))}
-            </div>
+            <div className="font-extrabold mb-1">{ar ? 'طريقة الدفع:' : 'Payment method:'}</div>
+            <MethodButtons
+              value={{ key: collectMethodKey as MethodChoice['key'], method: (METHOD_OPTIONS.find((o) => o.key === collectMethodKey)?.method || 'CASH') as MethodChoice['method'], containerKind: null }}
+              onPick={(c) => { setCollectMethodKey(c.key || 'CASH'); setCollectChosenAccount(null); }}
+              ar={ar}
+              options={payMethods ? settleMethodOptions : ['CASH']}
+            />
+            <AccountChoice methodKey={collectMethodKey} accounts={accountsFor(payMethods, collectMethodKey, cur)}
+              value={collectContainer} onChange={setCollectChosenAccount} ar={ar} className="mt-2" />
+            {payMethods && !collectContainer && (
+              <div className="text-red-600 font-bold mt-1">{ar ? `طريقة الدفع دي مش متاحة بعملة ${cur} في الرحلات — اختر طريقة تانية.` : `This method cannot collect in ${cur} for tours.`}</div>
+            )}
           </div>
           {err && <div className="p-2 rounded-lg bg-red-50 dark:bg-red-900/20 text-red-800 dark:text-red-200 font-semibold">{err}</div>}
           <div className="flex gap-2">
-            <button onClick={submitCollect} disabled={collecting || !(Number(collectAmount) > 0)} className="flex-1 py-2.5 rounded-lg bg-emerald-600 text-white font-extrabold disabled:opacity-40">
+            <button onClick={submitCollect} disabled={collecting || !(Number(collectAmount) > 0) || !collectContainer} className="flex-1 py-2.5 rounded-lg bg-emerald-600 text-white font-extrabold disabled:opacity-40">
               {collecting ? (ar ? 'جاري التحصيل…' : 'Collecting…') : (ar ? 'تأكيد التحصيل' : 'Confirm collection')}
             </button>
             <button type="button" onClick={() => setCollectRow(null)} className="px-4 py-2.5 rounded-lg border font-bold">{ar ? 'تراجع' : 'Back'}</button>

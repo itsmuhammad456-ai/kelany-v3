@@ -186,16 +186,16 @@ export function bucketFor(containerKind: string | null, paymentMethod: string): 
     case 'INSTAPAY':
       return { key: 'INSTAPAY', labelAr: 'إنستا باي', labelEn: 'InstaPay' };
     case 'WALLET':
-      return { key: 'WALLET', labelAr: 'محفظة (فودافون كاش)', labelEn: 'Wallet (Vodafone Cash)' };
+      return { key: 'WALLET', labelAr: 'محفظة إلكترونية', labelEn: 'E-wallet' };
     case 'BANK':
-      return { key: 'BANK', labelAr: 'بنك / تحويل بنكي', labelEn: 'Bank / Transfer' };
+      return { key: 'BANK', labelAr: 'إنستاباي / تحويل بنكي', labelEn: 'InstaPay / Bank Transfer' };
     case 'FAWRY':
       return { key: 'FAWRY', labelAr: 'فوري', labelEn: 'Fawry' };
     default: {
       // No container (or OTHER kind): fall back to the method.
       const m = String(paymentMethod || '').toUpperCase();
       if (m === 'CARD') return { key: 'BANK', labelAr: 'بنك / بطاقة', labelEn: 'Bank / Card' };
-      if (m === 'BANK_TRANSFER') return { key: 'BANK', labelAr: 'بنك / تحويل بنكي', labelEn: 'Bank / Transfer' };
+      if (m === 'BANK_TRANSFER') return { key: 'BANK', labelAr: 'إنستاباي / تحويل بنكي', labelEn: 'InstaPay / Bank Transfer' };
       if (m === 'WALLET') return { key: 'WALLET', labelAr: 'محفظة', labelEn: 'Wallet' };
       if (m === 'CHEQUE') return { key: 'OTHER', labelAr: 'شيك', labelEn: 'Cheque' };
       return { key: 'OTHER', labelAr: 'أخرى', labelEn: 'Other' };

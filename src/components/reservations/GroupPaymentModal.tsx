@@ -4,7 +4,11 @@ import type { Lang } from '../../types';
 import { apiFetch } from '../../lib/api';
 import { fmtMoney } from '../../i18n';
 import type { ContainerOption } from '../../lib/containers';
-import { needsProof } from '../payments/MethodButtons';
+import { MethodButtons, needsProof, METHOD_OPTIONS, type MethodChoice } from '../payments/MethodButtons';
+import {
+  AccountChoice, accountsFor, currenciesFor, offeredKeys,
+  resolveContainerId, usePaymentMethods
+} from '../payments/paymentHierarchy';
 import { ProofCapture } from '../payments/ProofCapture';
 import { errMessage } from '../../lib/errors';
 
@@ -25,7 +29,8 @@ interface GroupPaymentModalProps {
   groupName: string;
   /** Group balance due in the base currency. */
   due: number;
-  containers: ContainerOption[];
+  /** Legacy list, no longer shown/picked — method resolves internally. */
+  containers?: ContainerOption[];
   onClose: () => void;
   onPaid: () => void;
 }
@@ -41,36 +46,33 @@ interface GroupPaymentModalProps {
  * refused by the server, naming the due.
  */
 export const GroupPaymentModal: React.FC<GroupPaymentModalProps> = ({
-  lang, currency, groupId, groupCode, groupName, due, containers, onClose, onPaid
+  lang, currency, groupId, groupCode, groupName, due, onClose, onPaid
 }) => {
   const ar = lang === 'ar';
   const [amount, setAmount] = useState(String(Math.round(due * 100) / 100));
-  const [method, setMethod] = useState('CASH');
-  // Group pay is base-denominated: only base-currency containers can
-  // take it (the server asserts the same rule per split).
-  const baseContainers = containers.filter(c => (c.currency || '').toUpperCase() === currency.toUpperCase());
-  const [containerId, setContainerId] = useState<number | ''>(baseContainers[0]?.id ?? '');
+  // Payment hierarchy: method only (the group folio is
+  // base-denominated, so the currency is the base currency). The
+  // account resolves internally from /api/payment-methods; the only
+  // extra choice is bank account / wallet when several are linked.
+  const { methods: payMethods, error: payMethodsError } = usePaymentMethods('FRONT_DESK');
+  const [methodKey, setMethodKey] = useState('CASH');
+  const [chosenAccountId, setChosenAccountId] = useState<number | null>(null);
   const [reference, setReference] = useState('');
   const [notes, setNotes] = useState('');
   const [proofPhotoPath, setProofPhotoPath] = useState('');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
 
-  // D6: there is no INSTAPAY payment_method — the InstaPay button
-  // records method WALLET and pre-selects the InstaPay container.
-  const serverMethod = method === 'INSTAPAY' ? 'WALLET' : method;
-  const need = needsProof(serverMethod, baseContainers.find((c) => c.id === containerId)?.kind ?? null);
+  const serverMethod = METHOD_OPTIONS.find((o) => o.key === methodKey)?.method || 'CASH';
+  const accounts = accountsFor(payMethods, methodKey, currency);
+  const containerId = resolveContainerId(payMethods, methodKey, currency, chosenAccountId);
+  const need = needsProof(serverMethod, METHOD_OPTIONS.find((o) => o.key === methodKey)?.containerKind ?? null);
+  const methodOptions = offeredKeys(payMethods)
+    .filter((k) => currenciesFor(payMethods, k).includes(currency.toUpperCase()));
 
-  /** Pick an app button: set the method and pre-select the first
-   *  container of that app's kind. */
-  const pickMethod = (m: string) => {
-    setMethod(m);
-    const kindForButton: Record<string, string> = { CASH: 'CASH', CARD: 'BANK', BANK_TRANSFER: 'BANK', WALLET: 'WALLET', INSTAPAY: 'INSTAPAY' };
-    const kind = kindForButton[m];
-    if (kind) {
-      const first = baseContainers.find((c) => c.kind === kind);
-      if (first) setContainerId(first.id);
-    }
+  const pickMethod = (c: MethodChoice) => {
+    setMethodKey(c.key || 'CASH');
+    setChosenAccountId(null);
   };
   const [result, setResult] = useState<{
     paymentNumber: string;
@@ -85,7 +87,7 @@ export const GroupPaymentModal: React.FC<GroupPaymentModalProps> = ({
     setErr('');
     const amt = Number(amount);
     if (!(amt > 0)) { setErr(ar ? 'أدخل مبلغاً أكبر من صفر' : 'Enter an amount greater than zero'); return; }
-    if (!containerId) { setErr(ar ? 'اختر الحاوية التي سيُودع فيها المبلغ' : 'Pick the container the money goes into'); return; }
+    if (!containerId) { setErr(ar ? `طريقة الدفع دي مش متاحة بعملة ${currency} — اختر طريقة تانية، أو خلّي المدير يربط حساب بيها من الإعدادات` : `This method cannot collect in ${currency} — pick another method`); return; }
     // D6: the server refuses electronic payments without reference +
     // proof photo — block here with the same Arabic message.
     if (need.reference && !reference.trim()) { setErr(ar ? 'رقم المرجع إجباري للمدفوعات الإلكترونية — بدونه يرفض الخادم الدفعة' : 'Reference is mandatory for electronic payments'); return; }
@@ -175,28 +177,27 @@ export const GroupPaymentModal: React.FC<GroupPaymentModalProps> = ({
 
             <div>
               <label className="label">{ar ? 'طريقة الدفع' : 'Payment method'}</label>
-              <div className="flex flex-wrap gap-1.5">
-                {['CASH', 'CARD', 'BANK_TRANSFER', 'WALLET', 'INSTAPAY'].map(m => (
-                  <button key={m} onClick={() => pickMethod(m)}
-                    className={`px-3 py-1.5 rounded-lg border text-xs font-bold cursor-pointer ${method === m ? 'bg-[#0d2a45] text-white border-[#0d2a45]' : 'border-slate-200 dark:border-slate-700 hover:border-blue-300'}`}>
-                    {m === 'CASH' ? (ar ? 'نقدي' : 'Cash') : m === 'CARD' ? (ar ? 'بطاقة' : 'Card') : m === 'BANK_TRANSFER' ? (ar ? 'تحويل بنكي' : 'Bank') : m === 'WALLET' ? (ar ? 'محفظة' : 'Wallet') : 'InstaPay'}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div>
-              <label className="label">{ar ? 'الحاوية (بالعملة الأساسية فقط)' : 'Container (base currency only)'}</label>
-              {baseContainers.length === 0 ? (
-                <div className="p-2.5 rounded-lg bg-amber-50 text-amber-700 font-semibold">{ar ? 'لا توجد حاوية بالعملة الأساسية — أنشئ حاوية أولاً من صفحة النقدية' : 'No base-currency container — create one from the Cash page first'}</div>
-              ) : (
-                <select value={containerId} onChange={e => setContainerId(Number(e.target.value))} className="input">
-                  {baseContainers.map(c => (
-                    <option key={c.id} value={c.id}>{ar ? c.name_ar : c.name_en} ({c.currency}) — {fmtMoney(c.balance, c.currency)}</option>
-                  ))}
-                </select>
+              <MethodButtons
+                value={{ key: methodKey as MethodChoice['key'], method: serverMethod as MethodChoice['method'], containerKind: null }}
+                onPick={pickMethod}
+                ar={ar}
+                options={payMethods ? methodOptions : ['CASH']}
+              />
+              {payMethodsError && (
+                <div className="mt-1.5 p-2.5 rounded-lg bg-rose-50 text-rose-700 font-semibold">{ar ? 'تعذّر تحميل طرق الدفع — اقفل النافذة وافتحها تاني، ولو استمرت بلّغ المدير.' : 'Could not load payment methods — reopen the window.'}</div>
+              )}
+              {payMethods && accounts.length === 0 && (
+                <div className="mt-1.5 p-2.5 rounded-lg bg-amber-50 text-amber-700 font-semibold">{ar ? `طريقة الدفع دي مش متاحة بعملة ${currency} — اختر طريقة تانية، أو خلّي المدير يربط حساب بيها من الإعدادات.` : `This method cannot collect in ${currency} — pick another method.`}</div>
               )}
             </div>
+
+            <AccountChoice
+              methodKey={methodKey}
+              accounts={accounts}
+              value={containerId}
+              onChange={setChosenAccountId}
+              ar={ar}
+            />
 
             <div>
               <label className="label">{ar ? 'مرجع التحويل' : 'Transfer reference'}{need.reference ? ' *' : ''}</label>
@@ -205,7 +206,7 @@ export const GroupPaymentModal: React.FC<GroupPaymentModalProps> = ({
                 <div className="text-[11px] text-rose-600 mt-1 font-semibold">{ar ? 'المرجع إجباري لهذه الطريقة — بدونه يرفض الخادم الدفعة' : 'Reference is mandatory for this method'}</div>
               )}
             </div>
-            {method === 'CASH' && (
+            {methodKey === 'CASH' && (
               <div className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
                 {ar ? 'النقدي لا يحتاج صورة — العدّ هو الإثبات.' : 'Cash needs no photo — the count is the proof.'}
               </div>
@@ -220,7 +221,7 @@ export const GroupPaymentModal: React.FC<GroupPaymentModalProps> = ({
 
             <div className="flex justify-end gap-2 pt-1">
               <button onClick={onClose} className="btn-secondary text-xs">{ar ? 'إلغاء' : 'Cancel'}</button>
-              <button onClick={submit} disabled={busy || baseContainers.length === 0} className="btn-primary text-xs flex items-center gap-1.5">
+              <button onClick={submit} disabled={busy || !containerId} className="btn-primary text-xs flex items-center gap-1.5">
                 <CreditCard className="w-4 h-4" /> {busy ? '…' : (ar ? 'تسجيل الدفعة الجماعية' : 'Record Group Payment')}
               </button>
             </div>

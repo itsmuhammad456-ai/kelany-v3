@@ -113,7 +113,7 @@ test('SIM-10D: 10 compressed operating days, zero-difference reconciliation', as
   const laundryCont = await defaultContainerFor(db, pid, 'CASH', 'LAUNDRY', 'EGP');
   const toursCont = await defaultContainerFor(db, pid, 'CASH', 'TOURS', 'EGP');
   const bankCont = contByKind('BANK');
-  const instaCont = contByKind('INSTAPAY');
+  const instaCont = bankCont; // InstaPay lands in the bank account container
   const fawryCont = contByKind('FAWRY');
   const walletCont = contByKind('WALLET');
   const mainCont = (db.prepare(
@@ -192,7 +192,7 @@ test('SIM-10D: 10 compressed operating days, zero-difference reconciliation', as
   const inHouse: StayRef[] = [];
   const simBookingIds: number[] = [];
   const methodRotation: Array<[string, number]> = [
-    ['BANK_TRANSFER', bankCont], ['WALLET', instaCont], ['WALLET', fawryCont], ['WALLET', walletCont]
+    ['BANK_TRANSFER', bankCont], ['BANK_TRANSFER', instaCont], ['WALLET', fawryCont], ['WALLET', walletCont]
   ];
 
   for (let d = 0; d < 10; d++) {

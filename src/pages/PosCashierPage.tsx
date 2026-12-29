@@ -3,7 +3,11 @@ import { UtensilsCrossed, Search, Archive, X, Check, Clock, Receipt, RotateCcw, 
 import type { HotelProperty, Lang } from '../types';
 import { apiFetch } from '../lib/api';
 import { fmtMoney } from '../i18n';
-import { containerLabel, containersForCurrency, fetchContainers, type ContainerOption } from '../lib/containers';
+import { MethodButtons, METHOD_OPTIONS, type MethodChoice } from '../components/payments/MethodButtons';
+import {
+  AccountChoice, accountsFor, currenciesFor, offeredKeys,
+  resolveContainerId, usePaymentMethods
+} from '../components/payments/paymentHierarchy';
 import { Pagination, paginate, usePagination, useViewportPerPage } from '../components/Pagination';
 import { SofPaymentModal, type SofPayMethod, type SofPayResult } from '../components/SofPaymentModal';
 import { PrintModal } from '../components/PrintModal';
@@ -273,6 +277,11 @@ export const FbPage: React.FC<{
 }) => {
   const ar = lang === 'ar';
   const cur = property?.currency || 'EGP';
+  // Payment hierarchy (FB): method + currency only; accounts resolve
+  // internally from /api/payment-methods?department=FB.
+  const { methods: payMethods, error: payMethodsError } = usePaymentMethods('FB');
+  const fbMethodOptions = offeredKeys(payMethods)
+    .filter((k) => k !== 'CORPORATE_AR' && currenciesFor(payMethods, k).includes(cur.toUpperCase()));
   // POS tax is opt-in only: the server charges it only when the hotel
   // enabled pos_tax_enabled in Settings — the UI mirrors that exactly,
   // and the per-order VAT box defaults to OFF.
@@ -368,12 +377,15 @@ export const FbPage: React.FC<{
   // payment pending manager approval — cash leaves the FB box only
   // when the manager approves, and the folio due rises again.
   const [refundModal, setRefundModal] = useState<null | { order: PosOrder; max: number }>(null);
-  const [refundForm, setRefundForm] = useState({ amount: '', reason: '', containerId: '' });
+  const [refundForm, setRefundForm] = useState({ amount: '', reason: '' });
+  const [refundMethodKey, setRefundMethodKey] = useState('CASH');
+  const [refundChosenAccount, setRefundChosenAccount] = useState<number | null>(null);
+  const refundContainerId = resolveContainerId(payMethods, refundMethodKey, cur, refundChosenAccount);
   const openRefund = (order: PosOrder) => {
     const max = order.payment_status === 'PAID_DIRECT'
       ? Number(order.total_amount || 0)
       : Math.max(0, Number(order.paid_amount || 0));
-    setRefundForm({ amount: String(max), reason: '', containerId: containerId ? String(containerId) : '' });
+    setRefundForm({ amount: String(max), reason: '' }); setRefundMethodKey('CASH'); setRefundChosenAccount(null);
     setRefundModal({ order, max });
   };
   const saveRefund = async () => {
@@ -381,12 +393,11 @@ export const FbPage: React.FC<{
     const amt = Number(refundForm.amount || 0);
     if (!(amt > 0)) { setMsg(ar ? 'أدخل مبلغ الاسترداد' : 'Enter the refund amount'); return; }
     if (!refundForm.reason.trim()) { setMsg(ar ? 'الاسترداد يحتاج سبباً' : 'A refund needs a reason'); return; }
-    const cont = containers.find((c) => c.id === Number(refundForm.containerId));
-    const method = !cont ? 'CASH' : cont.kind === 'BANK' ? 'CARD' : cont.kind === 'CASH' ? 'CASH' : 'WALLET';
+    const method = METHOD_OPTIONS.find((o) => o.key === refundMethodKey)?.method || 'CASH';
     try {
       const r = await apiFetch<{ amount: number; refundableAfter: number }>(`/api/fb/orders/${refundModal.order.id}/refund`, {
         method: 'POST', idempotent: true,
-        body: JSON.stringify({ amount: amt, reason: refundForm.reason.trim(), containerId: Number(refundForm.containerId) || undefined, paymentMethod: method })
+        body: JSON.stringify({ amount: amt, reason: refundForm.reason.trim(), containerId: refundContainerId || undefined, paymentMethod: method })
       });
       setMsg(ar ? `تم تسجيل استرداد ${fmtMoney(r.amount, cur)} لطلب ${refundModal.order.order_number} — بانتظار اعتماد المدير، القابل للاسترداد بعده ${fmtMoney(r.refundableAfter, cur)}` : `Refund of ${fmtMoney(r.amount, cur)} recorded for order ${refundModal.order.order_number} — pending manager approval, refundable after it ${fmtMoney(r.refundableAfter, cur)}`);
       setRefundModal(null);
@@ -424,7 +435,9 @@ export const FbPage: React.FC<{
   const [recipeRows, setRecipeRows] = useState<{ inventoryItemId: string; quantity: string }[]>([]);
   const [stockForm, setStockForm] = useState({ warehouseId: '', movementType: 'RECEIPT', quantity: '', unitCost: '', notes: '' });
   const [settleMode, setSettleMode] = useState<'CASH' | 'PAYROLL'>('CASH');
-  const [settleContainerId, setSettleContainerId] = useState('');
+  const [settleMethodKey, setSettleMethodKey] = useState('CASH');
+  const [settleChosenAccount, setSettleChosenAccount] = useState<number | null>(null);
+  const settleContainerId = resolveContainerId(payMethods, settleMethodKey, cur, settleChosenAccount);
   const [fbSettleForm, setFbSettleForm] = useState({ amount: '', notes: '' });
   // Manager daily view + stock counts + shifts + external purchases.
   const [managerData, setManagerData] = useState<ManagerData | null>(null);
@@ -481,17 +494,19 @@ export const FbPage: React.FC<{
   const [cashBoxes, setCashBoxes] = useState<CashBoxLite[]>([]);
   // cashBoxId is kept ONLY for the buffet shift drawer (not a payment).
   const [cashBoxId, setCashBoxId] = useState<number | null>(null);
-  // Cash containers (migration 015): every payment picks a CONTAINER,
-  // never a cash box — the box is derived from it on the server.
-  const [containers, setContainers] = useState<ContainerOption[]>([]);
-  const [containerId, setContainerId] = useState<number | null>(null);
-  // Direct-pay currency (migration 092): walk-in / staff pay-now may
-  // hand over any enabled currency; the container follows it.
+  // Direct buffet pay is سداد نقدي only (server rule) into the FB
+  // safe; the employee picks the currency only — from the endpoint's
+  // CASH/FB link — and the account resolves internally.
   const directFx = usePosFx(cur);
   const [directCurrency, setDirectCurrency] = useState(cur);
   const [directTendered, setDirectTendered] = useState('');
   const [directStaleConfirmed, setDirectStaleConfirmed] = useState(false);
-  const baseContainers = containersForCurrency(containers, directCurrency);
+  const directCurrencies = currenciesFor(payMethods, 'CASH');
+  const containerId = resolveContainerId(payMethods, 'CASH', directCurrency);
+  // External purchase pays out by method (cash default), base currency.
+  const [extMethodKey, setExtMethodKey] = useState('CASH');
+  const [extChosenAccount, setExtChosenAccount] = useState<number | null>(null);
+  const extContainerId = resolveContainerId(payMethods, extMethodKey, cur, extChosenAccount);
   const [msg, setMsg] = useState('');
   const [cardModal, setCardModal] = useState<null | { kind: 'close' | 'reopen'; card: PosCard }>(null);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -499,25 +514,16 @@ export const FbPage: React.FC<{
   const didInit = React.useRef(false);
 
   const load = async () => {
-    const [mRes, cRes, bRes, cntRes] = await Promise.all([
+    const [mRes, cRes, bRes] = await Promise.all([
       apiFetch<{ categories: MenuCategory[]; items: MenuItem[] }>('/api/fb/menu'),
       apiFetch<{ cards: PosCard[]; walkInOrders: PosOrder[]; creditCards?: CreditCard[] }>('/api/fb/cards'),
-      apiFetch<{ boxes: CashBoxLite[] }>('/api/cash/boxes').catch(() => ({ boxes: [] as CashBoxLite[] })),
-      fetchContainers().catch(() => [] as ContainerOption[])
+      apiFetch<{ boxes: CashBoxLite[] }>('/api/cash/boxes').catch(() => ({ boxes: [] as CashBoxLite[] }))
     ]);
     setMenu(mRes.items);
     setCategories(mRes.categories);
     setCards(cRes.cards);
     setWalkInOrders(cRes.walkInOrders);
     setCreditCards(cRes.creditCards || []);
-    setContainers(cntRes);
-    setContainerId((prev) => {
-      const base = containersForCurrency(cntRes, directCurrency);
-      if (prev && base.some((c) => c.id === prev)) return prev;
-      const fbCash = base.find((c) => c.kind === 'CASH' && c.boxes.some((b) => b.box_code === 'CB-FB'));
-      const fdCash = base.find((c) => c.kind === 'CASH' && c.boxes.some((b) => b.box_code === 'CB-FD'));
-      return (fbCash || fdCash || base[0])?.id ?? null;
-    });
     if (bRes.boxes.length > 0) {
       setCashBoxes(bRes.boxes);
       setCashBoxId((prev) => {
@@ -605,7 +611,7 @@ export const FbPage: React.FC<{
   // call, exactly what Muhammad asked for (pay one order now, defer
   // another for later).
   const methodLabel = (m: SofPayMethod) =>
-    m === 'CASH' ? (ar ? 'نقدي' : 'Cash') : m === 'CARD' ? (ar ? 'بطاقة' : 'Card') : m === 'WALLET' ? (ar ? 'محفظة' : 'Wallet') : m === 'GUEST_CREDIT' ? (ar ? 'من رصيد العميل' : 'Guest credit') : (ar ? 'آجل' : 'Credit');
+    m === 'CASH' ? (ar ? 'سداد نقدي' : 'Cash') : m === 'BANK_TRANSFER' ? (ar ? 'تحويل بنكي / إنستاباي' : 'Bank / InstaPay') : m === 'CARD' ? (ar ? 'بطاقة' : 'Card') : m === 'WALLET' ? (ar ? 'محفظة' : 'Wallet') : m === 'GUEST_CREDIT' ? (ar ? 'من رصيد العميل' : 'Guest credit') : (ar ? 'آجل' : 'Credit');
   const showReceipt = (title: string, lines: Array<{ label: string; value: string }>, total: number, paid: number, change: number, remainingAfter: number) =>
     setReceipt({ title, lines, total, paid, change, remainingAfter });
   // Split tender (P1-1): one Sof window can collect several lines;
@@ -1195,7 +1201,7 @@ export const FbPage: React.FC<{
             ...(r.payment && r.payment.currency !== cur
               ? [{ label: ar ? 'الدفع' : 'Paid', value: `${fmtMoney(r.payment.tenderedAmount, r.payment.currency)} ${ar ? 'بسعر' : 'at'} ${r.payment.exchangeRate} = ${fmtMoney(r.payment.baseAmount, cur)}` }]
               : []),
-            { label: ar ? 'حاوية التحصيل' : 'Collection container', value: containerId ? (containers.find((c) => c.id === containerId) ? containerLabel(containers.find((c) => c.id === containerId)!, ar) : '—') : '—' }
+            { label: ar ? 'طريقة الدفع' : 'Method', value: ar ? `سداد نقدي (${directCurrency})` : `Cash (${directCurrency})` }
           ],
           r.totalAmount!, r.totalAmount!, r.payment?.changeBaseAmount || 0, 0
         );
@@ -1406,7 +1412,7 @@ export const FbPage: React.FC<{
         method: 'POST', idempotent: true,
         body: JSON.stringify({
           employeeId, mode: settleMode,
-          containerId: settleMode === 'CASH' ? (settleContainerId ? Number(settleContainerId) : undefined) : undefined
+          containerId: settleMode === 'CASH' ? (settleContainerId ?? undefined) : undefined
         })
       });
       setMsg(
@@ -1501,7 +1507,7 @@ export const FbPage: React.FC<{
     if (!extPurchaseModal) return;
     const qty = Number(extPurchaseForm.quantity || 1);
     const unit = Number(extPurchaseForm.unitCost || 0);
-    if (qty <= 0 || unit <= 0 || !containerId) { setMsg(ar ? 'الكمية وسعر الشراء والحاوية مطلوبة' : 'Quantity, purchase price and container are required'); return; }
+    if (qty <= 0 || unit <= 0 || !extContainerId) { setMsg(ar ? 'الكمية وسعر الشراء وطريقة دفع متاحة مطلوبة' : 'Quantity, purchase price and an available payment method are required'); return; }
     try {
       const r = await apiFetch<{ total: number; newBalance: number }>('/api/fb/external-purchase', {
         method: 'POST', idempotent: true,
@@ -1509,7 +1515,7 @@ export const FbPage: React.FC<{
           menuItemId: extPurchaseModal.item.id,
           description: extPurchaseForm.description || extPurchaseModal.item.name_ar,
           supplierName: extPurchaseForm.supplierName || undefined,
-          quantity: qty, unitCost: unit, containerId
+          quantity: qty, unitCost: unit, containerId: extContainerId
         })
       });
       setExtPurchaseModal(null);
@@ -2419,17 +2425,15 @@ export const FbPage: React.FC<{
                 to the FB sub-box (CB-FB), else the front-desk box. Room
                 charges post to the room folio; this only picks the till
                 that receives walk-in cash. */}
-            {(isWalkIn || (isStaff && staffPayMode === 'PAY_NOW')) && directFx.currencies.length > 1 && (
+            {(isWalkIn || (isStaff && staffPayMode === 'PAY_NOW')) && directCurrencies.length > 1 && (
               <FxCurrencyPicker
                 baseCurrency={cur}
-                currencies={directFx.currencies}
+                currencies={directCurrencies}
                 value={directCurrency}
                 onChange={(c) => {
                   directFx.ensureRate(c);
                   setDirectCurrency(c);
                   setDirectStaleConfirmed(false);
-                  const list = containersForCurrency(containers, c);
-                  setContainerId(list.find((x) => x.kind === 'CASH')?.id ?? list[0]?.id ?? null);
                 }}
                 rateInfo={directFx.rates[directCurrency]}
                 staleConfirmed={directStaleConfirmed}
@@ -2458,23 +2462,19 @@ export const FbPage: React.FC<{
                 )}
               </label>
             )}
-            {(isWalkIn || (isStaff && staffPayMode === 'PAY_NOW')) && baseContainers.length > 0 && (
-              <label className="block">
-                <span className="font-bold block mb-1">{ar ? 'حاوية التحصيل (الدفع المباشر)' : 'Collection container (direct pay)'}</span>
-                <select
-                  value={containerId ?? ''}
-                  onChange={(e) => setContainerId(Number(e.target.value))}
-                  className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800"
-                >
-                  {baseContainers.map((c) => (
-                    <option key={c.id} value={c.id}>{containerLabel(c, ar)}</option>
-                  ))}
-                </select>
-              </label>
+            {(isWalkIn || (isStaff && staffPayMode === 'PAY_NOW')) && (
+              <div className="font-bold text-emerald-700 dark:text-emerald-300 text-[11px]">
+                {ar ? 'سداد نقدي — يتحصّل في خزنة البوفيه' : 'Cash — collected into the buffet safe'}
+              </div>
             )}
-            {(isWalkIn || (isStaff && staffPayMode === 'PAY_NOW')) && baseContainers.length === 0 && (
+            {(isWalkIn || (isStaff && staffPayMode === 'PAY_NOW')) && payMethodsError && (
+              <div className="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-900/30 text-rose-700 dark:text-rose-300 text-[11px] font-semibold">
+                {ar ? 'تعذّر تحميل طرق الدفع — حدّث الصفحة، ولو استمرت بلّغ المدير.' : 'Could not load payment methods — refresh.'}
+              </div>
+            )}
+            {(isWalkIn || (isStaff && staffPayMode === 'PAY_NOW')) && payMethods && !containerId && (
               <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 text-[11px] font-semibold">
-                {ar ? `لا توجد حاوية بعملة ${directCurrency} — أنشئ حاوية بهذه العملة من صفحة الخزينة (النقدية) أولاً، فالدفع المباشر يحتاج حاوية بنفس العملة.` : `No container in ${directCurrency} — create one from the Cash page first; direct pay needs a same-currency container.`}
+                {ar ? `السداد النقدي مش متاح بعملة ${directCurrency} في البوفيه — اختر عملة تانية، أو خلّي المدير يربط حساب نقدي بيها من الإعدادات.` : `Cash cannot collect in ${directCurrency} at the buffet — pick another currency.`}
               </div>
             )}
             {!isWalkIn && !isStaff && !isCredit && (
@@ -2587,7 +2587,7 @@ export const FbPage: React.FC<{
             </button>
             <button
               onClick={submitOrder}
-              disabled={cartEntries.length === 0 || ((isWalkIn || (isStaff && staffPayMode === 'PAY_NOW')) && directCurrency !== cur && draftTotal > 0 && (!directTendered || directFx.rateBlockAr(directCurrency, directStaleConfirmed) !== null))}
+              disabled={cartEntries.length === 0 || ((isWalkIn || (isStaff && staffPayMode === 'PAY_NOW')) && (!containerId || (directCurrency !== cur && draftTotal > 0 && (!directTendered || directFx.rateBlockAr(directCurrency, directStaleConfirmed) !== null))))}
               className="w-full py-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-white font-extrabold text-base flex items-center justify-center gap-2 disabled:opacity-40"
             >
               <CreditCard className="w-5 h-5" />
@@ -2754,14 +2754,20 @@ export const FbPage: React.FC<{
                   <option value="PAYROLL">{ar ? 'خصم من الراتب' : 'Payroll deduction'}</option>
                 </select>
               </label>
-              {settleMode === 'CASH' && baseContainers.length > 0 && (
-                <select value={settleContainerId} onChange={(e) => setSettleContainerId(e.target.value)} className="px-2 py-1.5 rounded-lg border bg-white dark:bg-slate-900">
-                  <option value="">{ar ? 'اختار الحاوية' : 'Choose container'}</option>
-                  {baseContainers.map((c) => <option key={c.id} value={c.id}>{containerLabel(c, ar)}</option>)}
-                </select>
+              {settleMode === 'CASH' && (
+                <span className="flex items-center gap-2">
+                  <MethodButtons
+                    value={{ key: settleMethodKey as MethodChoice['key'], method: (METHOD_OPTIONS.find((o) => o.key === settleMethodKey)?.method || 'CASH') as MethodChoice['method'], containerKind: null }}
+                    onPick={(c) => { setSettleMethodKey(c.key || 'CASH'); setSettleChosenAccount(null); }}
+                    ar={ar}
+                    options={payMethods ? fbMethodOptions : ['CASH']}
+                  />
+                  <AccountChoice methodKey={settleMethodKey} accounts={accountsFor(payMethods, settleMethodKey, cur)}
+                    value={settleContainerId} onChange={setSettleChosenAccount} ar={ar} />
+                </span>
               )}
-              {settleMode === 'CASH' && baseContainers.length === 0 && (
-                <span className="px-2 py-1.5 rounded-lg bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300">{ar ? `لا توجد حاوية بعملة ${cur} — أنشئ حاوية من صفحة الخزينة أولاً` : `No container in ${cur} — create one from the Cash page first`}</span>
+              {settleMode === 'CASH' && payMethods && !settleContainerId && (
+                <span className="px-2 py-1.5 rounded-lg bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300">{ar ? `طريقة الدفع دي مش متاحة بعملة ${cur} في البوفيه — اختر طريقة تانية.` : `This method cannot collect in ${cur} at the buffet.`}</span>
               )}
               <button onClick={() => settleStaff()} className="px-3 py-1.5 rounded-lg bg-violet-600 text-white">{ar ? 'تحصيل كل المبالغ الآن' : 'Collect All Now'}</button>
             </div>
@@ -3426,8 +3432,6 @@ export const FbPage: React.FC<{
           subtitle={`${staffPayModal.acc.full_name} • ${staffPayModal.acc.employee_code} — ${ar ? 'تحصيل بوفيه من موظف' : 'Buffet collection from staff'}${staffPayModal.order ? ` • ${staffPayModal.order.order_number}` : ''}`}
           totalDue={staffPayModal.order ? staffPayModal.order.total_amount : staffPayModal.acc.remaining}
           currency={cur}
-          containers={containers}
-          defaultContainerId={containerId}
           summary={[
             { label: ar ? 'إجمالي حساب الموظف' : 'Staff account total', value: fmtMoney(staffPayModal.acc.total, cur) },
             { label: ar ? 'المدفوع' : 'Paid', value: fmtMoney(staffPayModal.acc.paid, cur) }
@@ -3502,11 +3506,20 @@ export const FbPage: React.FC<{
                 {fmtMoney((extPurchaseModal.item.sale_price - (Number(extPurchaseForm.unitCost) || 0)) * (Number(extPurchaseForm.quantity) || 1), cur)}
               </b>
             </div>
-            <label className="block"><span className="font-bold block mb-1">{ar ? 'تُدفع من حاوية' : 'Paid from container'}</span>
-              <select value={containerId ?? ''} onChange={(e) => setContainerId(Number(e.target.value))} className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800">
-                {baseContainers.length === 0 && <option value="">{ar ? `لا توجد حاوية بعملة ${cur} — أنشئ حاوية من صفحة الخزينة أولاً` : `No container in ${cur} — create one from the Cash page first`}</option>}
-                {baseContainers.map((c) => <option key={c.id} value={c.id}>{containerLabel(c, ar)}</option>)}
-              </select></label>
+            <div>
+              <span className="font-bold block mb-1">{ar ? 'طريقة الدفع' : 'Payment method'}</span>
+              <MethodButtons
+                value={{ key: extMethodKey as MethodChoice['key'], method: (METHOD_OPTIONS.find((o) => o.key === extMethodKey)?.method || 'CASH') as MethodChoice['method'], containerKind: null }}
+                onPick={(c) => { setExtMethodKey(c.key || 'CASH'); setExtChosenAccount(null); }}
+                ar={ar}
+                options={payMethods ? fbMethodOptions : ['CASH']}
+              />
+              <AccountChoice methodKey={extMethodKey} accounts={accountsFor(payMethods, extMethodKey, cur)}
+                value={extContainerId} onChange={setExtChosenAccount} ar={ar} className="mt-2" />
+              {payMethods && !extContainerId && (
+                <span className="block mt-1 text-[11px] font-bold text-rose-600">{ar ? `طريقة الدفع دي مش متاحة بعملة ${cur} في البوفيه — اختر طريقة تانية.` : `This method cannot pay in ${cur} at the buffet.`}</span>
+              )}
+            </div>
             <div className="flex gap-2">
               <button onClick={saveExtPurchase} className="flex-1 py-2 rounded-lg bg-violet-600 text-white font-bold">{ar ? 'تسجيل الدفع للمطعم' : 'Record Payment to Restaurant'}</button>
               <button onClick={() => setExtPurchaseModal(null)} className="px-4 py-2 rounded-lg border font-bold">{ar ? 'إلغاء' : 'Cancel'}</button>
@@ -3658,8 +3671,6 @@ export const FbPage: React.FC<{
           subtitle={`${creditPayModal.card.nameAr} • ${creditPayModal.card.phone} — ${ar ? 'كارت عميل آجل' : 'Credit customer card'}${creditPayModal.order ? ` • ${creditPayModal.order.order_number}` : ''}`}
           totalDue={creditPayModal.order ? orderRemaining(creditPayModal.order) : creditPayModal.card.remaining}
           currency={cur}
-          containers={containers}
-          defaultContainerId={containerId}
           summary={creditPayModal.card.orders.map((o) => ({
             label: `${o.order_number} — ${o.lines.map((l) => `${ar ? l.name_ar : l.name_en} × ${l.quantity}`).join('، ')}`,
             value: fmtMoney(o.total_amount, cur)
@@ -3677,8 +3688,6 @@ export const FbPage: React.FC<{
           subtitle={`${orderPayModal.card.guestNameAr} • ${orderPayModal.card.rooms.join('، ')} — ${ar ? 'طلب بوفيه' : 'Buffet order'} ${orderPayModal.order.order_number} (${orderPayModal.order.lines.map((l) => `${ar ? l.name_ar : l.name_en} × ${l.quantity}`).join('، ')})`}
           totalDue={orderRemaining(orderPayModal.order)}
           currency={cur}
-          containers={containers}
-          defaultContainerId={containerId}
           summary={orderPayModal.order.lines.map((l) => ({
             label: `${ar ? l.name_ar : l.name_en} × ${l.quantity}`,
             value: fmtMoney(l.line_total, cur)
@@ -3756,8 +3765,6 @@ export const FbPage: React.FC<{
           subtitle={`${cardPayModal.card.guestNameAr} • ${cardPayModal.card.rooms.join('، ')} — ${ar ? 'بطاقة بوفيه' : 'Buffet card'} ${cardPayModal.card.bookingNumber}`}
           totalDue={cardPayModal.allocations ? cardPayModal.allocations.reduce((s, a) => s + a.amount, 0) : buffetRemaining(cardPayModal.card)}
           currency={cur}
-          containers={containers}
-          defaultContainerId={containerId}
           summary={cardPayModal.card.openOrders.map((o) => ({
             label: `${o.order_number} — ${o.lines.map((l) => `${ar ? l.name_ar : l.name_en} × ${l.quantity}`).join('، ')}`,
             value: fmtMoney(orderRemaining(o), cur)
@@ -3870,23 +3877,24 @@ export const FbPage: React.FC<{
                 className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800"
               />
             </label>
-            <label className="block">
-              <span className="font-bold block mb-1">{ar ? 'الحاوية التي يخرج منها النقد' : 'Container the cash comes out of'}</span>
-              <select
-                value={refundForm.containerId}
-                onChange={(e) => setRefundForm({ ...refundForm, containerId: e.target.value })}
-                className="w-full px-2.5 py-2 rounded-lg border bg-white dark:bg-slate-800"
-              >
-                <option value="">{ar ? 'اختار الحاوية' : 'Choose container'}</option>
-                {containersForCurrency(containers, cur).map((c) => (
-                  <option key={c.id} value={c.id}>{containerLabel(c, ar)}</option>
-                ))}
-              </select>
-            </label>
+            <div>
+              <span className="font-bold block mb-1">{ar ? 'طريقة الاسترداد' : 'Refund method'}</span>
+              <MethodButtons
+                value={{ key: refundMethodKey as MethodChoice['key'], method: (METHOD_OPTIONS.find((o) => o.key === refundMethodKey)?.method || 'CASH') as MethodChoice['method'], containerKind: null }}
+                onPick={(c) => { setRefundMethodKey(c.key || 'CASH'); setRefundChosenAccount(null); }}
+                ar={ar}
+                options={payMethods ? fbMethodOptions : ['CASH']}
+              />
+              <AccountChoice methodKey={refundMethodKey} accounts={accountsFor(payMethods, refundMethodKey, cur)}
+                value={refundContainerId} onChange={setRefundChosenAccount} ar={ar} className="mt-2" />
+              {payMethods && !refundContainerId && (
+                <span className="block mt-1 text-[11px] font-bold text-rose-600">{ar ? `طريقة الاسترداد دي مش متاحة بعملة ${cur} في البوفيه — اختر طريقة تانية.` : `This refund method is not available in ${cur} at the buffet.`}</span>
+              )}
+            </div>
             <div className="flex gap-2">
               <button
                 onClick={saveRefund}
-                disabled={!refundForm.amount || Number(refundForm.amount) <= 0 || Number(refundForm.amount) > refundModal.max || !refundForm.reason.trim() || !refundForm.containerId}
+                disabled={!refundForm.amount || Number(refundForm.amount) <= 0 || Number(refundForm.amount) > refundModal.max || !refundForm.reason.trim() || !refundContainerId}
                 className="flex-1 py-2 rounded-lg bg-orange-600 text-white font-bold disabled:opacity-40"
               >
                 {ar ? 'تسجيل الاسترداد (بانتظار اعتماد المدير)' : 'Record refund (pending manager approval)'}

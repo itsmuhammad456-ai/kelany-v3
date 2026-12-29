@@ -363,6 +363,13 @@ const FILES: PgMigrationFile[] = [
     name: 'schema-av.sql',
     ids: ['099'],
   },
+  {
+    // Migration 100: payment hierarchy — InstaPay merged into the
+    // bank account, EGP/USD only, no cheque (schema-aw.sql).
+    file: 'schema-aw.sql',
+    name: 'schema-aw.sql',
+    ids: ['100'],
+  },
 ];
 
 export async function runPgMigrations(): Promise<string[]> {

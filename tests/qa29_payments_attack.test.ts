@@ -131,7 +131,8 @@ test('qa29 attack: payment methods/containers + migrated tours', async () => {
   await attack('nonexistent container', pay({ amount: 10, paymentMethod: 'CASH', containerId: 999999 }));
   // Controls: the legitimate pairs still work.
   await control('cash control', pay({ amount: 10.11, paymentMethod: 'CASH', containerId: cash }));
-  await control('bank+instapay one method control', pay({ amount: 10, paymentMethod: 'BANK_TRANSFER', containerId: instapay, ...ref }));
+  await attack('bank transfer into separate instapay container', pay({ amount: 10, paymentMethod: 'BANK_TRANSFER', containerId: instapay, ...ref }));
+  await control('bank+instapay one method control', pay({ amount: 10, paymentMethod: 'BANK_TRANSFER', containerId: bank, ...ref }));
   await control('fawry control', pay({ amount: 10, paymentMethod: 'WALLET', containerId: fawry, ...ref }));
   await control('wallet control', pay({ amount: 10, paymentMethod: 'WALLET', containerId: wallet, ...ref }));
 
