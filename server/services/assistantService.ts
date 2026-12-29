@@ -53,6 +53,15 @@ import {
   type SystemPage
 } from './systemKnowledgeService.ts';
 import {
+  ASSISTANT_KNOWLEDGE_VERSION,
+  findKnowledge,
+  knowledgeAllowed,
+  matchKnowledge
+} from './assistantKnowledgeService.ts';
+import { ensureMonthEntries, ensureSeedItems, getMonthView } from './monthlyEssentialsService.ts';
+import { getTourControl } from './tourControlService.ts';
+import { getLiquidityDistribution } from './ownerTasksService.ts';
+import {
   getDailyBriefing,
   resolveBriefingDate,
   type BriefingRich
@@ -585,6 +594,7 @@ export type AssistantIntent =
   | 'alerts'
   | 'guest_crm'
   | 'system_help'
+  | 'knowledge'
   | 'unknown';
 
 export interface AssistantAnswer {
@@ -729,6 +739,11 @@ function sensitiveTopicForbidden(user: AuthUser, rawQuestion: string): boolean {
   if (has('تكلفة وصفة', 'هامش ربح', 'تكلفته', 'تكلفة البوفيه') && !canSeeBuffetProfit(user)) return true;
   if (has('مصروفات الشهر كلها', 'كل المصروفات', 'مصروفات الفندق كلها')
     && !hasPerm(user, 'expenses.manage', 'accounting.view', 'approvals.decide')) return true;
+  if (has('اساسيات', 'الأساسيات', 'فاضل عليا', 'فاضل عليك')
+    && !hasPerm(user, 'monthly_essentials.manage', 'accounting.view', 'owner_reports.view')) return true;
+  if (has('الفلوس راحت فين', 'راحت فين الفلوس') && !money) return true;
+  if (has('سيولة', 'السيولة') && has('كام', 'عندنا', 'فيها')
+    && !hasPerm(user, 'cash.view', 'accounting.view', 'owner_reports.view')) return true;
   return false;
 }
 /** Approval operation_type -> Arabic label (the column is operation_type, not request_type). */
@@ -818,6 +833,8 @@ export interface DetectedIntent {
   guestQuery?: string;
   dateOffset?: number;
   guests?: number;
+  /** Knowledge entry a slang/explain question names (knowledge only). */
+  knowledgeId?: string;
   /** Route a «where/how» question names (system_help only); '__current__' = the page the user is on. */
   channelCode?: 'BOOKING_COM' | 'AIRBNB' | null;
   periodMonth?: string;
@@ -1007,6 +1024,16 @@ const JE_RE = /JE-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*/i;
 
 export function detectIntent(rawQuestion: string): DetectedIntent {
   const q = normalizeArabic(rawQuestion);
+  // Astro junior knowledge + Egyptian slang (2026-12-29): an explain
+  // question or distinctive colloquial phrase («اي يعني الفليو؟»,
+  // «فاضل عليا كام في الأساسيات؟», «الغرفة دي عليها إيه؟») goes to
+  // the versioned knowledge base first; the handler re-checks the
+  // asker's permission per entry, so a term is never explained
+  // outside his role. Teaching phrases never match an entry.
+  {
+    const entry = matchKnowledge(rawQuestion);
+    if (entry) return { intent: 'knowledge', knowledgeId: entry.id };
+  }
   const tokens = tokensOf(q);
   const has = (...words: string[]) => words.some((w) => q.includes(normalizeArabic(w)));
   const hasToken = (...words: string[]) => words.some((w) => tokens.includes(normalizeArabic(w)));
@@ -6683,6 +6710,60 @@ async function answerQuestionInner(
           refused: false,
           context: ctx ?? null
         };
+      }
+      case 'knowledge': {
+        const entry = detected.knowledgeId ? findKnowledge(detected.knowledgeId) : undefined;
+        if (!entry) return refusalAnswer(intent, PERMISSION_REFUSAL);
+        const isMgr = ['HOTEL_MANAGER', 'SYSTEM_ADMIN'].includes(user.roleCode);
+        if (!knowledgeAllowed(entry, user.permissions, isMgr)) {
+          return refusalAnswer(intent, PERMISSION_REFUSAL);
+        }
+        const src = [`معرفة أسترو • إصدار ${ASSISTANT_KNOWLEDGE_VERSION}`];
+        const base = await getBaseCurrency(db, pid);
+        if (entry.liveKind === 'essentials') {
+          const month = today.slice(0, 7);
+          await ensureSeedItems(db, pid);
+          await ensureMonthEntries(db, pid, month);
+          const view = await getMonthView(db, pid, month, today);
+          const t = view.totals;
+          const lines = view.entries
+            .filter((en) => en.remainingAmount > 0)
+            .map((en) => `${en.nameAr}: فاضل ${fmtMoney(en.remainingAmount, en.currency)} (مستحق ${en.dueDate})`)
+            .join('، ');
+          return { intent, refused: false, sources: [...src, `الأساسيات الشهرية • ${month}`], context: ctx ?? null,
+            answer: `فاضل عليك في أساسيات الشهر ده ${fmtMoney(t.totalRemaining, base)} — الإجمالي الأساسي ${fmtMoney(t.totalDue, base)} والمدفوع ${fmtMoney(t.totalPaid, base)}.${lines ? ` اللي لسه فاضل: ${lines}.` : ' كله مدفوع أو لسه ما ضبطتش مبالغ البنود.'} الكهرباء تقديرية لحد ما تحط الإيصال الفعلي، والمرتبات من المسير المعتمد من غير ازدواج.` };
+        }
+        if (entry.liveKind === 'tours_december') {
+          const year = today.slice(0, 4);
+          const control = await getTourControl(db, pid, { from: `${year}-12-01`, to: `${year}-12-31` });
+          const t = control.totals;
+          const canProfit = isMgr || hasPerm(user, 'accounting.view', 'tours.manage');
+          return { intent, refused: false, sources: [...src, `تبويب الرحلات • ديسمبر ${year}`], context: ctx ?? null,
+            answer: t.bookings === 0
+              ? `رحلات ديسمبر ${year}: لا رحلات مسجلة لسه في كيلاني 3.`
+              : `رحلات ديسمبر ${year}: ${t.bookings} رحلة، مبيعات ${fmtMoney(t.revenue, base)}، محصّل مباشر ومرحّل ${fmtMoney(t.directCollected, base)}، على الفوليو ${fmtMoney(t.onFolio, base)}، فاضل على النزلاء ${fmtMoney(t.guestDue, base)}${canProfit ? `، تكلفة الشركات ${fmtMoney(t.cost, base)} اتسدد منها ${fmtMoney(t.settled, base)} وفاضل مستحق ${fmtMoney(t.due, base)}، والربح ${fmtMoney(t.profit, base)}` : ''}.` };
+        }
+        if (entry.liveKind === 'liquidity') {
+          const liq = await getLiquidityDistribution(db, pid);
+          return { intent, refused: false, sources: [...src, `الحاويات • ${today}`], context: ctx ?? null,
+            answer: `السيولة المؤكدة عندنا ${fmtMoney(liq.grandTotalBase, base)} — دي الفلوس المؤكدة فعلًا في الحاويات، والمعلّق اللي لسه ما تأكدش مش داخل فيها.` };
+        }
+        if (entry.liveKind === 'money_where') {
+          const pnl = await getMonthlyPnL(db, pid, 1);
+          const row = pnl.months[pnl.months.length - 1];
+          const top = pnl.accounts
+            .filter((a) => a.account_type === 'EXPENSE')
+            .map((a) => ({ name: a.name_ar, amount: a.monthly[row.month] || 0 }))
+            .filter((a) => a.amount > 0)
+            .sort((a, b) => b.amount - a.amount)
+            .slice(0, 5)
+            .map((a) => `${a.name} ${fmtMoney(a.amount, base)}`)
+            .join('، ');
+          return { intent, refused: false, sources: [...src, `الدفتر • ${row.month}`], context: ctx ?? null,
+            answer: `الفلوس الشهر ده من الدفتر الحي: داخل ${fmtMoney(row.revenue, base)} وخارج مصروفات ${fmtMoney(row.expense, base)} والصافي ${fmtMoney(row.netIncome, base)}.${top ? ` أكبر بنود الخروج: ${top}.` : ''}` };
+        }
+        return { intent, refused: false, sources: src, context: ctx ?? null,
+          answer: `${entry.answer}${entry.exampleAr ? ` مثال: ${entry.exampleAr}` : ''}` };
       }
       case 'system_help': {
         const route = detected.systemRoute;

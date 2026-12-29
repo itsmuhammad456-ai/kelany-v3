@@ -89,6 +89,8 @@ export const ROLE_AGENTS: RoleAgent[] = [
       q('الفلوس هتكفي الأسبوع الجاي؟', 'توقع التدفق', 'accounting.view'),
       q('توزيع الأرباح الشهر ده عامل إزاي؟', 'حصص الشركاء', 'profit_distribution.manage'),
       q('إيه الموافقات المعلقة؟', 'الموافقات', 'approvals.view'),
+      q('فاضل عليا كام في الأساسيات الشهر ده؟', 'الأساسيات', 'monthly_essentials.manage'),
+      q('رحلات ديسمبر عاملة إيه؟', 'الرحلات', 'tours.view'),
       q('فيه حاجة غلط؟', 'التنبيهات', 'frontdesk.operate', 'reservations.view', 'housekeeping.view', 'approvals.view')
     ]
   },
@@ -123,7 +125,9 @@ export const ROLE_AGENTS: RoleAgent[] = [
       q('مين من الضيوف ناقصه مستندات؟', 'مستندات الضيوف', 'guests.view'),
       q('مين جاي بكره؟', 'تجهيز الوصول', 'reservations.view'),
       q('سعر الدولار كام؟', 'أسعار الصرف', 'payments.record', 'cash.view'),
-      q('وريني صور غرفة 101', 'صور الغرف', 'rooms.view')
+      q('وريني صور غرفة 101', 'صور الغرف', 'rooms.view'),
+      q('اي يعني الفوليو؟', 'مصطلحات', 'frontdesk.operate'),
+      q('الغرفة دي عليها إيه؟', 'حساب الغرفة', 'frontdesk.operate')
     ]
   },
   {
