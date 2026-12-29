@@ -457,7 +457,13 @@ authRouter.get('/dashboard', requireAuth, requirePermission('dashboard.view'), a
              WHERE s.property_id = ? AND s.collection_mode = 'CHANNEL_COLLECTED' AND s.extension_of_stay_id IS NULL
                AND s.status NOT IN ('CANCELLED','NO_SHOW','TENTATIVE') AND s.channel_net_receivable > 0`
           ).get(pid) as Promise<{ total: number }>
-        ]).then(([openConflicts, receivable]) => ({ openConflicts, receivable: { total: roundMoney(Number(receivable.total || 0)) } }))
+        ]).then(([openConflicts, receivable]) => ({
+          openConflicts,
+          // QA29 roles: channel money owed is accounting data (same
+          // gate as GET /channels/summary) — reception keeps the
+          // conflicts count for operations, never the receivable total.
+          receivable: { total: hasPerm('accounting.view', 'cash.view', 'owner_reports.view', 'approvals.decide') ? roundMoney(Number(receivable.total || 0)) : null }
+        }))
       : null,
     hasPerm('fb.view')
       ? db.prepare(

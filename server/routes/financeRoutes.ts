@@ -170,6 +170,19 @@ export async function createPaymentRecord(db: Db, input: CreatePaymentInput) {
       );
     }
   }
+  // QA29 roles (098 rule): physical CASH in a currency with no linked
+  // container in that currency must refuse — SAR notes cannot land
+  // converted in the base till. Bank/card settlement into a base
+  // container stays allowed (assertContainerCurrency above); cash is
+  // notes in hand, so the container currency must match exactly.
+  if (String(b.paymentMethod || 'CASH').toUpperCase() === 'CASH' && container
+    && String(container.currency || '').toUpperCase() !== String(fx.currency || '').toUpperCase()) {
+    throw new AccountingError(
+      'CASH_CURRENCY_NO_CONTAINER',
+      `مفيش حاوية نقدية بعملة ${String(fx.currency || '').toUpperCase()} — النقدي لازم يدخل حاوية بنفس العملة، والمدير ينشئ الحاوية صراحة لو عايز يقبل العملة دي`,
+      409
+    );
+  }
   // Payment method must be enabled in Settings (hotel policy) — a
   // disabled method can never be recorded, even by a direct API call.
   const method = String(b.paymentMethod || 'CASH');

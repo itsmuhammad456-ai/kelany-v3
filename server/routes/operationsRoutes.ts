@@ -89,7 +89,7 @@ const isManagerRole = (u: { roleCode?: string }) => u.roleCode === 'HOTEL_MANAGE
 // QA28 roles round: cost fields (total_cost/unit_cost/cost_price) are
 // manager/accounting data — an operator selling the item never needs
 // what it cost the hotel. Strip them server-side for everyone else.
-const COST_FIELDS = ['total_cost', 'unit_cost', 'cost_price', 'totalCost', 'unitCost'];
+const COST_FIELDS = ['total_cost', 'unit_cost', 'cost_price', 'totalCost', 'unitCost', 'cost_estimate', 'costEstimate'];
 function stripCosts<T extends Record<string, unknown>>(row: T): T {
   const c = { ...row } as Record<string, unknown>;
   for (const k of COST_FIELDS) delete c[k];
@@ -417,7 +417,9 @@ opsRouter.get('/fb/menu', requireAuth, requirePermission('fb.view'), async (req:
     }
     return { ...it, ingredients, stock_available: stockAvailable, low_stock: stockAvailable !== null && stockAvailable <= 5 };
   }));
-  res.json({ categories, items: enriched });
+  // QA29 roles: menu cost_price is manager/accounting data (same rule
+  // as fb orders) — reception/buffet sell by sale_price only.
+  res.json({ categories, items: canSeeCosts(req, 'fb.manage') ? enriched : enriched.map((it) => stripCosts(it as unknown as Record<string, unknown>)) });
 });
 
 opsRouter.post('/fb/menu', requireAuth, requirePermission('fb.manage'), async (req: AuthedRequest, res) => {
@@ -6050,6 +6052,18 @@ opsRouter.post('/housekeeping/tasks', requireAuth, requirePermission('housekeepi
         `${open.notes || ''}\n[${type}] ${notes || 'مهمة إضافية لنفس الغرفة'}`.trim(),
         open.id
       );
+      // QA29 roles: supervisor explicitly picked an assignee — dedupe
+      // must not silently keep the old assignee (the picked worker
+      // never sees the task). Reassign pre-submit open tasks + log.
+      if (assignedTo && Number(assignedTo) !== Number(open.assigned_to || 0)
+        && (req.user!.permissions || []).includes('housekeeping.assign')
+        && open.status !== 'SUBMITTED') {
+        await db.prepare('UPDATE housekeeping_tasks SET assigned_to = ? WHERE id = ?').run(Number(assignedTo), open.id);
+        await db.prepare(
+          `INSERT INTO housekeeping_task_history (property_id, task_id, old_status, new_status, actor_id, note)
+           VALUES (?, ?, ?, ?, ?, ?)`
+        ).run(pid, open.id, open.status, open.status, req.user!.id, `REASSIGNED: ${open.assigned_to ?? 'unassigned'} -> ${Number(assignedTo)}`);
+      }
       return { task: await hkTaskView(db, pid, await hkTaskRow(db, pid, open.id) as unknown as Record<string, unknown>), deduped: true };
     }
     const room = await db.prepare('SELECT id FROM rooms WHERE id = ? AND property_id = ?').get(Number(roomId), pid) as { id: number } | undefined;
@@ -6521,7 +6535,7 @@ opsRouter.post('/housekeeping/lost-found', requireAuth, requirePermission('house
   const db = getDb();
   const pid = req.user!.propertyId;
   const { roomId, stayId, taskId, itemName, description, notes } = req.body || {};
-  if (!itemName) return res.status(400).json({ error: 'ITEM_NAME_REQUIRED', message: 'itemName required' });
+  if (!itemName) return res.status(400).json({ error: 'ITEM_NAME_REQUIRED', message: 'اكتب اسم الحاجة اللي لقيتها أولاً' });
   const ins = await db
     .prepare(
       `INSERT INTO lost_found_items (property_id, room_id, stay_id, task_id, item_name, description, found_by, notes)

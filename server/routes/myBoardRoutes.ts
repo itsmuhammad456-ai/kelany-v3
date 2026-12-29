@@ -32,7 +32,7 @@ myBoardRouter.get('/board/me', requireAuth, requirePermission('board.view'), asy
   const db = getDb();
   const emp = await requireLinkedEmployee(req, res);
   if (!emp) return;
-  res.json(await getMyBoard(db, req.user!.propertyId, emp));
+  res.json(await getMyBoard(db, req.user!.propertyId, emp, req.user!));
 });
 
 myBoardRouter.get('/board/me/payslip', requireAuth, requirePermission('board.view'), async (req: AuthedRequest, res) => {

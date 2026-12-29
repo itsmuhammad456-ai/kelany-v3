@@ -113,6 +113,10 @@ export async function linkDefaultContainers(db: Db, pid: number): Promise<void> 
   const containers = await db.prepare(
     'SELECT id, code, kind, currency, provider FROM cash_containers WHERE property_id = ? AND is_active = true'
   ).all(pid) as Array<{ id: number; code: string; kind: string; currency: string; provider: string }>;
+  const laundryBox = await db.prepare(
+    "SELECT currency FROM cash_boxes WHERE property_id = ? AND department = 'LAUNDRY' ORDER BY id LIMIT 1"
+  ).get(pid) as { currency: string } | undefined;
+  const laundryCurrency = String(laundryBox?.currency || '').toUpperCase();
   const link = async (method: string, containerId: number, dept: string, isDefault: boolean) => {
     await db.prepare(
       `INSERT INTO payment_method_containers (property_id, method_code, container_id, department, is_default)
@@ -125,6 +129,13 @@ export async function linkDefaultContainers(db: Db, pid: number): Promise<void> 
     if (kind === 'CASH') {
       for (const dept of DEPARTMENTS) {
         if (isLaundryCash && dept !== 'LAUNDRY') continue;
+        // QA29 roles: laundry collects into its OWN container
+        // (CNT-LAUNDRY-CASH) — the shared base-currency cash container
+        // is not offered for LAUNDRY, so laundry cash can never land
+        // in the general till by picking the wrong row. Foreign
+        // containers stay (explicit container = currency may appear,
+        // with a laundry portion row from ensureLaundryCash).
+        if (dept === 'LAUNDRY' && !isLaundryCash && String(c.currency).toUpperCase() === laundryCurrency) continue;
         await link('CASH', c.id, dept, isLaundryCash ? dept === 'LAUNDRY' : dept !== 'LAUNDRY' && String(c.currency).toUpperCase() !== 'USD' && String(c.currency).toUpperCase() !== 'EUR');
       }
     } else if (kind === 'BANK' || kind === 'INSTAPAY') {

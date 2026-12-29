@@ -6444,7 +6444,11 @@ pmsRouter.get('/collections/today', requireAuth, requirePermission('frontdesk.op
   const db = getDb();
   const pid = req.user!.propertyId;
   const today = await todayInPropertyTimezone(db, pid);
-  const result = await computeCollections(db, pid, today);
+  // QA29 roles: same scoping as /collections/monitor — a receptionist
+  // reminder window carries only bookings he created; manager/admin/
+  // front-desk-manager see the whole desk.
+  const canSeeAllCollections = ['HOTEL_MANAGER', 'SYSTEM_ADMIN', 'FRONT_DESK_MANAGER'].includes(req.user!.roleCode);
+  const result = await computeCollections(db, pid, today, canSeeAllCollections ? undefined : { createdBy: req.user!.id });
   const window = await getWindowState(db, pid, result.rows.filter((r) => r.dueToday > 0.005).length, today);
   res.json({
     date: result.date,

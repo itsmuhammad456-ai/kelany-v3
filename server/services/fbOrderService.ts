@@ -285,7 +285,7 @@ export async function createFbOrder(
   const b = body as Record<string, any>;
   const { orderType, bookingId, stayId, customerName, cashBoxId, containerId, items, discountAmount, applyTax, staffEmployeeId, payMode, creditCustomerId } = b;
   if (!Array.isArray(items) || items.length === 0) {
-    throw new Error('أضف صنفًا واحدًا على الأقل للطلب.');
+    throw new ReservationError('VALIDATION_ERROR', 'أضف صنفًا واحدًا على الأقل للطلب.', 400);
   }
   // CREDIT orders (migration 013): a walk-in customer with his own
   // card (sitting in reception) — the employee records the order on
@@ -317,8 +317,8 @@ export async function createFbOrder(
     staffEmployee = await db.prepare('SELECT id, full_name FROM employees WHERE id = ? AND property_id = ? AND is_active = true').get(Number(staffEmployeeId), pid) as
       | { id: number; full_name: string }
       | undefined;
-    if (!staffEmployee) throw new Error('Valid staffEmployeeId required for STAFF orders');
-    if (!staffOnAccount && !cashBoxId && !containerId) throw new Error('اختر الحاوية أولاً لإتمام الدفع.');
+    if (!staffEmployee) throw new ReservationError('VALIDATION_ERROR', 'اختر الموظف صاحب طلب البوفيه أولاً', 400);
+    if (!staffOnAccount && !cashBoxId && !containerId) throw new ReservationError('VALIDATION_ERROR', 'اختر الحاوية أولاً لإتمام الدفع.', 400);
   }
 
   // F&B/POS tax is opt-in like booking tax: only when the hotel enabled
@@ -360,7 +360,7 @@ export async function createFbOrder(
           stock_qty_per_sale: number;
         }
       | undefined;
-    if (!mi) throw new Error('صنف القائمة غير موجود — حدّث القائمة واختر صنفًا تاني.');
+    if (!mi) throw new ReservationError('VALIDATION_ERROR', 'صنف القائمة غير موجود — حدّث القائمة واختر صنفًا تاني.', 400);
     // A deactivated menu item must not sell through ANY path (till,
     // repeat-last, guest portal) — is_active is the manager's off
     // switch and the portal menu already hides it; the order core is
@@ -486,7 +486,7 @@ export async function createFbOrder(
     const bk = await db.prepare('SELECT primary_guest_id, booking_number, currency FROM bookings WHERE id = ? AND property_id = ?').get(Number(bookingId), pid) as
       | { primary_guest_id: number; booking_number: string; currency: string }
       | undefined;
-    if (!bk) throw new Error('Valid bookingId required for ROOM_CHARGE');
+    if (!bk) throw new ReservationError('BOOKING_NOT_FOUND', 'حجز النزيل غير موجود — اختر نزيلًا مقيمًا من القائمة وحدّث الصفحة', 404);
     guestId = bk.primary_guest_id;
     fbBookingNumber = bk.booking_number;
     fbBookingCurrency = bk.currency;
@@ -561,7 +561,7 @@ export async function createFbOrder(
     }
     const fbBoxId = await getBoxIdByDepartment(db, pid, 'FB');
     effectiveCashTarget = await resolveCashTarget(db, pid, { containerId, cashBoxId: fbBoxId ?? cashBoxId });
-    if (!effectiveCashTarget) throw new Error('اختر الحاوية أولاً لإتمام الدفع.');
+    if (!effectiveCashTarget) throw new ReservationError('VALIDATION_ERROR', 'اختر الحاوية أولاً لإتمام الدفع.', 400);
     assertPosContainerCurrency(effectiveCashTarget, directFx);
   }
   const effectiveCashBox = effectiveCashTarget?.box;

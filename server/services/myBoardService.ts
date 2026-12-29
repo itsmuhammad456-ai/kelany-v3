@@ -98,15 +98,33 @@ async function todayStays(db: Db, propertyId: number, today: string): Promise<{ 
   return { arrivals: await shape(arrivals), departures: await shape(departures) };
 }
 
-export async function getMyBoard(db: Db, propertyId: number, employee: EmployeeRow) {
+export async function getMyBoard(
+  db: Db, propertyId: number, employee: EmployeeRow,
+  user?: { id: number; roleCode: string; permissions: string[] }
+) {
   const today = formatDateISO();
   const hrSettings0 = await getHrSettings(db, propertyId);
   const cairo = cairoToday(hrSettings0.timezone);
-  const { arrivals, departures } = await todayStays(db, propertyId, today);
-  // Collections for the shift: the same computeCollections() the
-  // receptionist reminder window uses (due-today + overdue, never
-  // trusted/pay-later — those are the manager follow-up list).
-  const collections = await computeCollections(db, propertyId, today);
+  const { arrivals: rawArrivals, departures: rawDepartures } = await todayStays(db, propertyId, today);
+  // QA29 roles: board.view is every employee's personal board, but
+  // guest name/phone/balance and the collections list are front-desk
+  // money data. Housekeeping/maintenance/buffet/laundry keep room
+  // numbers + dates (their prep work) with guest identity and dues
+  // redacted server-side; collections follow the monitor rule
+  // (manager/admin/front-desk-manager full, receptionist own
+  // bookings only, everyone else none).
+  const perms = new Set(user?.permissions || []);
+  const canGuestMoney = perms.has('reservations.view') || perms.has('frontdesk.operate')
+    || perms.has('accounting.view') || perms.has('owner_reports.view');
+  const redactStay = (r: BoardStayRow): BoardStayRow => canGuestMoney ? r : {
+    ...r, bookingNumber: '', guestName: '', phone: '', balanceDue: 0, balanceCurrency: ''
+  };
+  const arrivals = rawArrivals.map(redactStay);
+  const departures = rawDepartures.map(redactStay);
+  const canMonitor = ['HOTEL_MANAGER', 'SYSTEM_ADMIN', 'FRONT_DESK_MANAGER'].includes(user?.roleCode || '');
+  const collections = canGuestMoney
+    ? await computeCollections(db, propertyId, today, canMonitor || !user ? undefined : { createdBy: user.id })
+    : { rows: [], overdueRows: [], monitor: { dueTodayCount: 0, overdueCount: 0 }, baseCurrency: '', date: today };
 
   // ---- own attendance today + absence (source of truth:
   // computeMonthAttendance — attendance_events + APPROVED leaves.
