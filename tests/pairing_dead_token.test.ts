@@ -94,9 +94,9 @@ test('pairing start retries bounded times then fails with explicit Arabic error'
       fetchImpl, pollMs: 1, retryDelayMs: 0, requestTimeoutMs: 100,
       log: () => {}, onEvent: (e: Record<string, unknown>) => events.push(e)
     }),
-    /مش قادرين نوصل لكيلاني لطلب كود الربط بعد 3 محاولات/
+    /مش قادرين نوصل لكيلاني لطلب كود الربط بعد 5 محاولات/
   );
-  assert.equal(attempts, 3);
+  assert.equal(attempts, 5);
   assert.ok(events.some((e) => e.type === 'retry'));
   assert.ok(events.some((e) => e.type === 'error'));
 });

@@ -27,6 +27,7 @@
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -64,7 +65,7 @@ export function isValidDeviceToken(token) {
   return /^kdev_[A-Za-z0-9_-]{43}$/.test(String(token || '').trim());
 }
 
-export const SYNC_VERSION = '2026-12-29.3';
+export const SYNC_VERSION = '2026-12-29.6';
 export const DEFAULT_KELANY_URL = 'https://kelany-v3.vercel.app';
 
 export const DEFAULT_GRANTED_MINORS = [1, 38, 40, 43, 46, 54, 63, 66, 69, 72, 75, 77];
@@ -153,8 +154,59 @@ export const FIXED_INSTALL_DIR_NAME = 'KelanyFingerprintSync';
  * live under %LOCALAPPDATA%\KelanyFingerprintSync on Windows.
  */
 export function fixedInstallDir(processEnv = process.env) {
-  const base = String(processEnv.LOCALAPPDATA || '').trim();
+  const home = String(processEnv.KELANY_SYNC_HOME || '').trim();
+  if (home) return home;
+  const base = String(processEnv.LOCALAPPDATA || processEnv.USERPROFILE || processEnv.TEMP || '').trim();
   return base ? path.join(base, FIXED_INSTALL_DIR_NAME) : '';
+}
+
+export function decodeB64Config(env) {
+  const out = { ...env };
+  for (const [b64Key, key] of [['DEVICE_PASS_B64', 'DEVICE_PASS'], ['DEVICE_USER_B64', 'DEVICE_USER']]) {
+    if (out[b64Key]) {
+      try { out[key] = Buffer.from(String(out[b64Key]), 'base64').toString('utf8'); } catch { /* keep plain */ }
+    }
+  }
+  return out;
+}
+
+export function normalizeKelanyUrl(raw) {
+  const value = String(raw || '').trim().replace(/\/$/, '');
+  if (value === DEFAULT_KELANY_URL) return value;
+  // Local test servers only; a stray old-system URL never wins.
+  if (/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(value)) return value;
+  return DEFAULT_KELANY_URL;
+}
+
+export function subnetHosts(ip) {
+  const parts = String(ip || '').trim().split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return [];
+  const hosts = [];
+  for (let i = 1; i <= 254; i += 1) {
+    if (i === parts[3]) continue;
+    hosts.push(`${parts[0]}.${parts[1]}.${parts[2]}.${i}`);
+  }
+  return hosts;
+}
+
+export function isHikvisionResponse(status, headers, bodyText) {
+  const auth = String(headers?.get?.('www-authenticate') || headers?.['www-authenticate'] || '');
+  const server = String(headers?.get?.('server') || headers?.server || '');
+  const body = String(bodyText || '');
+  if (/hikvision|isapi|acsEvent/i.test(server + body)) return true;
+  return status === 401 && /digest/i.test(auth) && /hikvision|isapi/i.test(auth + server + body);
+}
+
+export function updateEnvIp(envPath, newIp) {
+  try {
+    let text = fs.existsSync(envPath) ? fs.readFileSync(envPath, 'utf8') : '';
+    if (/^DEVICE_IP=.*$/m.test(text)) text = text.replace(/^DEVICE_IP=.*$/m, `DEVICE_IP=${newIp}`);
+    else text += `\nDEVICE_IP=${newIp}\n`;
+    const tmp = envPath + '.tmp-' + process.pid;
+    fs.writeFileSync(tmp, text);
+    fs.renameSync(tmp, envPath);
+    return true;
+  } catch { return false; }
 }
 
 export function resolveConfigDir(here, processEnv = process.env, exists = fs.existsSync) {
@@ -175,7 +227,7 @@ export function isAuthError(err) {
 /** Atomic status snapshot for the tray icon (no secrets, counts only). */
 export function writeSyncStatus(statusPath, patch) {
   if (!statusPath) return;
-  const tmp = statusPath + '.tmp';
+  const tmp = statusPath + '.tmp-' + process.pid;
   try {
     let prev = {};
     try {
@@ -188,7 +240,8 @@ export function writeSyncStatus(statusPath, patch) {
     const next = { ...prev, ...cleanPatch, version: SYNC_VERSION, updatedAt: new Date().toISOString() };
     fs.mkdirSync(path.dirname(statusPath), { recursive: true });
     fs.writeFileSync(tmp, JSON.stringify(next, null, 2));
-    fs.renameSync(tmp, statusPath);
+    try { fs.renameSync(tmp, statusPath); }
+    catch { fs.copyFileSync(tmp, statusPath); fs.rmSync(tmp, { force: true }); }
   } catch {
     // Status is only for the tray icon; never let it kill sync or
     // mask the real sync error.
@@ -263,44 +316,129 @@ function digestHeader(challenge, method, uri, username, password) {
   const nonce = get('nonce');
   const qop = get('qop');
   const opaque = get('opaque');
-  const ha1 = md5(`${username}:${realm}:${password}`);
-  const ha2 = md5(`${method}:${uri}`);
+  const algorithm = (challenge.match(/algorithm=([A-Za-z0-9-]+)/) || [])[1] || 'MD5';
+  const hash = (s) => crypto.createHash(/sha-?256/i.test(algorithm) ? 'sha256' : 'md5').update(s).digest('hex');
+  let ha1 = hash(`${username}:${realm}:${password}`);
+  if (/-sess$/i.test(algorithm)) {
+    const sessCnonce = crypto.randomBytes(8).toString('hex');
+    ha1 = hash(`${ha1}:${nonce}:${sessCnonce}`);
+  }
+  const ha2 = hash(`${method}:${uri}`);
   const nc = '00000001';
   const cnonce = crypto.randomBytes(8).toString('hex');
   const response = qop
-    ? md5(`${ha1}:${nonce}:${nc}:${cnonce}:${qop.split(',')[0].trim()}:${ha2}`)
-    : md5(`${ha1}:${nonce}:${ha2}`);
+    ? hash(`${ha1}:${nonce}:${nc}:${cnonce}:${qop.split(',')[0].trim()}:${ha2}`)
+    : hash(`${ha1}:${nonce}:${ha2}`);
   let header =
-    `Digest username="${username}", realm="${realm}", nonce="${nonce}", uri="${uri}", response="${response}"`;
+    `Digest username="${username}", realm="${realm}", nonce="${nonce}", uri="${uri}", response="${response}", algorithm=${algorithm}`;
   if (qop) header += `, qop=${qop.split(',')[0].trim()}, nc=${nc}, cnonce="${cnonce}"`;
   if (opaque) header += `, opaque="${opaque}"`;
   return header;
 }
 
-async function devicePost(cfg, uri, bodyObj) {
+async function deviceFetch(cfg, uri, bodyObj, timeoutMs = 15000) {
   const url = `http://${cfg.deviceIp}${uri}`;
   const body = JSON.stringify(bodyObj);
-  let res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body,
-    signal: AbortSignal.timeout(15000)
-  });
+  const attempt = async (headers) => {
+    const { res, body: parsed } = await requestJsonWithDeadline(fetch, url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...headers },
+      body
+    }, timeoutMs, 'اتصال جهاز البصمة').catch((err) => {
+      const wrapped = new Error(arabicErrorMessage(err));
+      wrapped.code = 'DEVICE_UNREACHABLE';
+      throw wrapped;
+    });
+    return { res, parsed };
+  };
+  let { res, parsed } = await attempt({});
   if (res.status === 401) {
     const challenge = res.headers.get('www-authenticate') || '';
-    if (!/digest/i.test(challenge)) throw new Error('الجهاز رفض الدخول — راجع اسم المستخدم وكلمة السر');
-    res = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: digestHeader(challenge, 'POST', uri, cfg.deviceUser, cfg.devicePass)
-      },
-      body,
-      signal: AbortSignal.timeout(15000)
-    });
+    if (!/digest/i.test(challenge)) {
+      const err = new Error('الجهاز رفض الدخول — راجع اسم المستخدم وكلمة السر');
+      err.code = 'DEVICE_AUTH';
+      throw err;
+    }
+    ({ res, parsed } = await attempt({
+      Authorization: digestHeader(challenge, 'POST', uri, cfg.deviceUser, cfg.devicePass)
+    }));
   }
-  if (!res.ok) throw new Error(`الجهاز رد بخطأ (رمز ${res.status}) — راجع بيانات الجهاز وحاول تاني`);
-  return await res.json();
+  if (res.status === 401 || res.status === 403) {
+    const err = new Error('الجهاز رفض الدخول — راجع اسم المستخدم وكلمة السر');
+    err.code = 'DEVICE_AUTH';
+    throw err;
+  }
+  if (!res.ok) {
+    const err = new Error(`الجهاز رد بخطأ (رمز ${res.status}) — راجع بيانات الجهاز وحاول تاني`);
+    err.code = 'DEVICE_HTTP';
+    err.status = res.status;
+    throw err;
+  }
+  return parsed;
+}
+
+async function devicePost(cfg, uri, bodyObj) {
+  return deviceFetch(cfg, uri, bodyObj);
+}
+
+/**
+ * Self-heal a moved terminal IP (DHCP): scan the /24 around the
+ * saved address, identify Hikvision ISAPI responders, and adopt
+ * only one that accepts our credentials. Bounded concurrency and
+ * per-host deadlines; never adopts an unverified address.
+ */
+export async function findDeviceOnLan(cfg, options = {}) {
+  const fetchImpl = options.fetchImpl || fetch;
+  let hosts = options.hosts;
+  if (!hosts) {
+    const hostSet = new Set(subnetHosts(cfg.deviceIp));
+    try {
+      for (const addrs of Object.values(os.networkInterfaces())) {
+        for (const addr of addrs || []) {
+          if (addr.family === 'IPv4' && !addr.internal) {
+            for (const host of subnetHosts(addr.address)) hostSet.add(host);
+          }
+        }
+      }
+    } catch { /* saved subnet only */ }
+    hosts = [...hostSet];
+  }
+  const concurrency = options.concurrency || 32;
+  const timeoutMs = options.timeoutMs || 700;
+  let index = 0;
+  let found = '';
+  const worker = async () => {
+    while (!found && index < hosts.length) {
+      const host = hosts[index++];
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        let res;
+        let text = '';
+        try {
+          res = await fetchImpl(`http://${host}/ISAPI/System/deviceInfo`, { signal: controller.signal });
+          text = await res.text().catch(() => '');
+        } finally { clearTimeout(timer); }
+        // Never spray credentials at a non-Hikvision 401.
+        if (!isHikvisionResponse(res.status, res.headers, text)) continue;
+        const serialMatch = text.match(/<serialNumber>([^<]+)<\/serialNumber>/i);
+        if (cfg.deviceSerial && serialMatch && serialMatch[1].trim() !== cfg.deviceSerial) continue;
+        // Verify with our credentials before adopting the address.
+        const probeCfg = { ...cfg, deviceIp: host };
+        await deviceFetch(probeCfg, '/ISAPI/AccessControl/AcsEvent?format=json', {
+          AcsEventCond: {
+            searchID: crypto.randomUUID(), searchResultPosition: 0, maxResults: 1,
+            major: 5, minor: 0,
+            startTime: localIso(new Date(Date.now() - 60000)),
+            endTime: localIso(new Date())
+          }
+        }, 4000);
+        found = host;
+      } catch { /* not our terminal / wrong credentials */ }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, hosts.length || 1) }, worker));
+  return found;
 }
 
 /** Device-local ISO with offset, e.g. 2026-12-21T08:00:00+02:00. */
@@ -322,7 +460,13 @@ async function fetchDeviceEvents(cfg, fromDate, toDate) {
   const pageSize = 30; // capability max on DS-K1T-series terminals
   const all = [];
   let position = 0;
+  const fetchDeadline = Date.now() + 90000;
   for (let page = 0; page < 200; page += 1) {
+    if (Date.now() > fetchDeadline) {
+      const err = new Error('قراءة بصمات الجهاز طولت أكثر من اللازم — هنحاول تاني لوحدنا.');
+      err.code = 'DEVICE_UNREACHABLE';
+      throw err;
+    }
     const json = await devicePost(cfg, uri, {
       AcsEventCond: {
         searchID,
@@ -340,6 +484,11 @@ async function fetchDeviceEvents(cfg, fromDate, toDate) {
     position += list.length;
     const more = String(acs.responseStatusStrg || '').toUpperCase() === 'MORE';
     if (!more || list.length === 0) break;
+    if (page === 199) {
+      const err = new Error('بصمات الجهاز كتير جدًا في الفترة دي — هنقسمها ونحاول تاني لوحدنا.');
+      err.code = 'DEVICE_UNREACHABLE';
+      throw err;
+    }
   }
   return { AcsEvent: { InfoList: all } };
 }
@@ -351,27 +500,24 @@ async function pushToKelany(cfg, events) {
   let lastErr;
   for (let attempt = 0; attempt < 4; attempt += 1) {
     try {
-      const res = await fetch(url, {
+      const { res, body } = await requestJsonWithDeadline(fetch, url, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${cfg.deviceToken}`
         },
-        body: JSON.stringify({ events }),
-        signal: AbortSignal.timeout(20000)
-      });
+        body: JSON.stringify({ events })
+      }, 20000, 'إرسال البصمات لكيلاني');
       if (res.status === 401) {
-        const err = new Error('كيلاني رفض رمز الجهاز (401) — شغّل setup.bat مرة واحدة وادخل كود الربط القصير الجديد');
+        const err = new Error('كيلاني رفض رمز الجهاز (401) — هنفتح الربط بكود قصير جديد لوحدنا');
         err.status = 401;
         err.code = 'DEVICE_UNAUTHORIZED';
         throw err;
       }
       if (!res.ok) throw new Error(`كيلاني رد بخطأ (رمز ${res.status}) — هحاول تاني`);
-      return await res.json();
+      return body;
     } catch (err) {
       lastErr = err;
-      // 401 is definitive (token rotated/dead) — retrying the same
-      // token only delays the honest error by 14 seconds.
       if (err && err.status === 401) throw err;
       if (attempt < 3) await new Promise((r) => setTimeout(r, 2000 * 2 ** attempt));
     }
@@ -381,50 +527,69 @@ async function pushToKelany(cfg, events) {
 
 // ---------- main loop ----------
 
-async function syncOnce(cfg, statePath, statusPath = '') {
-  let watermark = null;
-  try {
-    const state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
-    if (state.lastEventTime) watermark = new Date(state.lastEventTime);
-  } catch { /* first run */ }
-  const now = new Date();
-  // First run: last 24h, so a test punch from setup is not missed.
-  // Later runs: watermark minus 5 minutes overlap (server dedup
-  // makes the overlap harmless; it covers clock/paging edges).
-  const from = watermark
-    ? new Date(watermark.getTime() - 5 * 60000)
-    : new Date(now.getTime() - 24 * 3600000);
-
-  const raw = await fetchDeviceEvents(cfg, from, now);
+async function syncChunk(cfg, from, to, statusPath) {
+  const raw = await fetchDeviceEvents(cfg, from, to);
   const { events, ignored, ignoredMinors } = parseAcsEvents(raw, cfg.grantedMinors, cfg.failedMinors);
-
   let counts = { received: 0, inserted: 0, duplicates: 0, unmapped: 0, failed: 0 };
-  // Always push at least one (possibly empty) batch: it authenticates
-  // the token and stamps last-seen, so a dead token fails honestly
-  // at setup instead of looking successful until the first punch.
   if (!events.length) await pushToKelany(cfg, []);
   for (let i = 0; i < events.length; i += 100) {
     const part = await pushToKelany(cfg, events.slice(i, i + 100));
     for (const k of Object.keys(counts)) counts[k] += Number(part[k] || 0);
   }
-  if (events.length) {
-    const last = events[events.length - 1].timestamp;
-    if (!watermark || new Date(last) > watermark) {
-      fs.writeFileSync(statePath, JSON.stringify({ lastEventTime: last }, null, 2));
+  return { events, ignored, ignoredMinors, counts };
+}
+
+async function syncOnce(cfg, statePath, statusPath = '') {
+  let watermark = null;
+  for (const candidatePath of [statePath, statePath + '.bak']) {
+    try {
+      const state = JSON.parse(fs.readFileSync(candidatePath, 'utf8'));
+      if (state.lastEventTime && !Number.isNaN(Date.parse(state.lastEventTime))) {
+        watermark = new Date(state.lastEventTime);
+        break;
+      }
+    } catch { /* first run / corrupt state: try backup */ }
+  }
+  const now = new Date();
+  const from = watermark
+    ? new Date(watermark.getTime() - 5 * 60000)
+    : new Date(now.getTime() - 7 * 24 * 3600000);
+  // Hourly chunks: a long outage advances the watermark piece by
+  // piece instead of failing forever on one giant window.
+  let totalEvents = 0;
+  let totalIgnored = 0;
+  let lastPunchAt = '';
+  const totalCounts = { received: 0, inserted: 0, duplicates: 0, unmapped: 0, failed: 0 };
+  for (let chunkStart = from; chunkStart < now; chunkStart = new Date(chunkStart.getTime() + 3600000)) {
+    const chunkEnd = new Date(Math.min(now.getTime(), chunkStart.getTime() + 3600000));
+    const { events, ignored, counts } = await syncChunk(cfg, chunkStart, chunkEnd, statusPath);
+    totalEvents += events.length;
+    totalIgnored += ignored;
+    for (const k of Object.keys(totalCounts)) totalCounts[k] += counts[k];
+    if (events.length) {
+      lastPunchAt = events[events.length - 1].timestamp;
+      const stateText = JSON.stringify({ lastEventTime: lastPunchAt }, null, 2);
+      const stateTmp = statePath + '.tmp-' + process.pid;
+      try {
+        fs.writeFileSync(stateTmp, stateText);
+        fs.renameSync(stateTmp, statePath);
+        fs.copyFileSync(statePath, statePath + '.bak');
+      } catch {
+        try { fs.writeFileSync(statePath, stateText); } catch { /* dedup covers retry */ }
+      }
     }
   }
   writeSyncStatus(statusPath, {
     state: 'running',
     lastSyncAt: new Date().toISOString(),
-    lastPunchAt: events.length ? events[events.length - 1].timestamp : undefined,
-    lastCounts: counts,
+    lastPunchAt: lastPunchAt || undefined,
+    lastCounts: totalCounts,
     lastErrorAr: ''
   });
   const stamp = now.toLocaleTimeString('en-GB');
   console.log(
-    `[${stamp}] جهاز: ${events.length} بصمة (${ignored} حدث غير حضور تم تجاهله` +
-    `${ignored ? ` ${JSON.stringify(ignoredMinors)}` : ''}) | كيلاني: جديد ${counts.inserted}، ` +
-    `مكرر ${counts.duplicates}، غير مرتبط ${counts.unmapped}، فاشل ${counts.failed}`
+    `[${stamp}] جهاز: ${totalEvents} بصمة (${totalIgnored} حدث غير حضور تم تجاهله) | كيلاني: جديد ${totalCounts.inserted}، ` +
+    `مكرر ${totalCounts.duplicates}، غير مرتبط ${totalCounts.unmapped}، فاشل ${totalCounts.failed}`
   );
 }
 
@@ -435,13 +600,35 @@ async function syncOnce(cfg, statePath, statusPath = '') {
  * is taken over. Exits 0 when another copy is alive so the scheduled
  * task restart-on-failure does not loop. --once bypasses the lock.
  */
-export function acquireSingleInstanceLock(lockPath) {
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+export function lockDecision({ pid, alive, mtimeMs, nowMs = Date.now() }) {
+  if (!pid && mtimeMs && nowMs - mtimeMs < 10000) return 'wait';
+  if (alive) return 'blocked';
+  return 'takeover';
+}
+
+export function acquireSingleInstanceLock(lockPath, options = {}) {
+  const staleMs = options.staleMs || 180000;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
       const fd = fs.openSync(lockPath, 'wx');
-      fs.writeSync(fd, String(process.pid));
+      fs.writeSync(fd, `${process.pid}|${Date.now()}|${lockPath}`);
       fs.closeSync(fd);
-      const release = () => { try { fs.unlinkSync(lockPath); } catch { /* gone */ } };
+      const heartbeat = setInterval(() => {
+        try {
+          const current = fs.readFileSync(lockPath, 'utf8');
+          if (current.startsWith(String(process.pid) + '|')) {
+            const now = new Date();
+            fs.utimesSync(lockPath, now, now);
+          }
+        } catch { /* lock replaced */ }
+      }, 30000);
+      heartbeat.unref?.();
+      const release = () => {
+        try {
+          const current = fs.readFileSync(lockPath, 'utf8');
+          if (current.startsWith(String(process.pid) + '|')) fs.unlinkSync(lockPath);
+        } catch { /* gone */ }
+      };
       process.on('exit', release);
       process.on('SIGINT', () => process.exit(0));
       process.on('SIGTERM', () => process.exit(0));
@@ -449,13 +636,21 @@ export function acquireSingleInstanceLock(lockPath) {
     } catch (err) {
       if (err.code !== 'EEXIST') throw err;
       let pid = 0;
-      try { pid = Number(fs.readFileSync(lockPath, 'utf8').trim()); } catch { /* unreadable */ }
+      let mtime = 0;
+      try { pid = Number(String(fs.readFileSync(lockPath, 'utf8')).split('|')[0]); } catch { /* unreadable */ }
+      try { mtime = fs.statSync(lockPath).mtimeMs; } catch { /* raced */ }
       let alive = false;
       if (pid > 0 && pid !== process.pid) {
-        try { process.kill(pid, 0); alive = true; } catch { alive = false; }
+        try { process.kill(pid, 0); alive = true; }
+        catch (killErr) { alive = killErr?.code === 'EPERM'; }
       }
-      if (alive) {
-        console.log('المزامنة شغالة أصلًا في نافذة تانية — النسخة دي هتقفل عشان ما يحصلش تكرار.');
+      const decision = lockDecision({ pid, alive, mtimeMs: mtime });
+      if (decision === 'wait') {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+        continue;
+      }
+      if (decision === 'blocked') {
+        console.log('المزامنة شغالة أصلًا في نسخة تانية — النسخة دي هتقفل عشان ما يحصلش تكرار.');
         process.exit(0);
       }
       try { fs.unlinkSync(lockPath); } catch { /* raced */ }
@@ -463,7 +658,6 @@ export function acquireSingleInstanceLock(lockPath) {
   }
   return false;
 }
-
 
 /**
  * Short-code pairing (default setup path — no long token to copy).
@@ -483,7 +677,7 @@ export async function pairWithKelany(kelanyUrl, options = {}) {
   const onEvent = typeof options.onEvent === 'function' ? options.onEvent : () => {};
   const pollMs = options.pollMs || 3000;
   const requestTimeoutMs = options.requestTimeoutMs || 8000;
-  const startAttempts = options.startAttempts || 3;
+  const startAttempts = options.startAttempts || 5;
   const base = String(kelanyUrl || DEFAULT_KELANY_URL).replace(/\/$/, '');
   const emit = (type, data = {}) => {
     try { onEvent({ type, ...data }); } catch { /* status UI must never break pairing */ }
@@ -672,29 +866,46 @@ async function runPairingMode() {
 async function main() {
   const here = path.dirname(fileURLToPath(import.meta.url));
   const configDir = resolveConfigDir(here);
-  const env = mergeConfig(loadEnv(path.join(configDir, '.env')), process.env);
+  const env = decodeB64Config(mergeConfig(loadEnv(path.join(configDir, '.env')), process.env));
   const cfg = {
-    deviceIp: env.DEVICE_IP || '',
+    deviceIp: String(env.DEVICE_IP || '').trim(),
     deviceUser: env.DEVICE_USER || 'admin',
     devicePass: env.DEVICE_PASS || '',
-    kelanyUrl: env.KELANY_URL || DEFAULT_KELANY_URL,
-    deviceToken: env.DEVICE_TOKEN || '',
-    pollSeconds: Math.max(10, Number(env.POLL_SECONDS || 30)),
+    kelanyUrl: normalizeKelanyUrl(env.KELANY_URL),
+    deviceToken: String(env.DEVICE_TOKEN || '').trim(),
+    pollSeconds: Math.min(300, Math.max(10, Number(env.POLL_SECONDS || 30) || 30)),
+    deviceSerial: String(env.DEVICE_SERIAL || '').trim(),
     grantedMinors: parseMinorList(env.GRANTED_MINORS, DEFAULT_GRANTED_MINORS),
     failedMinors: parseMinorList(env.FAILED_MINORS, DEFAULT_FAILED_MINORS)
   };
+  const findOnly = process.argv.includes('--find-device');
+  if (cfg.deviceIp && !/^\d{1,3}(\.\d{1,3}){3}(:\d{1,5})?$/.test(cfg.deviceIp)) {
+    console.error('عنوان جهاز البصمة في الإعدادات مش مظبوط — شغّل setup.bat مرة واحدة وهيصلحه لوحده.');
+    process.exit(1);
+  }
   const missing = [
     ['DEVICE_IP', cfg.deviceIp],
     ['DEVICE_PASS', cfg.devicePass],
-    ['DEVICE_TOKEN', cfg.deviceToken]
+    ...(findOnly ? [] : [['DEVICE_TOKEN', cfg.deviceToken]])
   ].filter(([, v]) => !v).map(([k]) => k);
   if (missing.length) {
     console.error(`ناقص في ملف .env: ${missing.join('، ')} — انسخ .env.example إلى .env واملأه (شوف README.md)`);
     process.exit(1);
   }
-  if (!isValidDeviceToken(cfg.deviceToken)) {
+  if (!findOnly && !isValidDeviceToken(cfg.deviceToken)) {
     console.error(`رمز الجهاز في .env ناقص أو مش مظبوط: وصل ${String(cfg.deviceToken).trim().length} حرف والمفروض 48 حرف بالضبط ويبدأ بـ kdev_ — غالبًا اللصق اتقص. شغّل setup.bat مرة واحدة وهيطلع كود ربط قصير جديد.`);
     process.exit(1);
+  }
+  if (process.argv.includes('--find-device')) {
+    const found = await findDeviceOnLan(cfg);
+    if (found) {
+      console.log(`DEVICE_FOUND=${found}`);
+      console.log(`لقينا جهاز البصمة على العنوان ${found}.`);
+    } else {
+      console.log('ما لقيناش جهاز بصمة بيقبل البيانات المحفوظة في الشبكة الحالية.');
+      process.exitCode = 3;
+    }
+    return;
   }
   if (process.argv.includes('--verify-auth')) {
     await pushToKelany(cfg, []);
@@ -707,25 +918,82 @@ async function main() {
   if (!once) {
     const lockPath = globalLockPath(here);
     fs.mkdirSync(path.dirname(lockPath), { recursive: true });
-    acquireSingleInstanceLock(lockPath);
+    if (!acquireSingleInstanceLock(lockPath)) {
+      console.error('مش قادرين ناخد قفل المزامنة — الأيقونة هتحاول تاني لوحدها.');
+      process.exit(1);
+    }
   }
   writeSyncStatus(statusPath, { state: 'running', pollSeconds: cfg.pollSeconds, lastErrorAr: '' });
   console.log(`وكيل مزامنة جهاز البصمة بدأ — كل ${cfg.pollSeconds} ثانية. للإيقاف: Ctrl+C`);
+  let unreachableCount = 0;
+  let deviceAuthCount = 0;
+  let lastLanScanAt = 0;
   for (;;) {
     try {
       await syncOnce(cfg, statePath, statusPath);
+      unreachableCount = 0;
+      deviceAuthCount = 0;
     } catch (err) {
-      writeSyncStatus(statusPath, { state: isAuthError(err) ? 'auth-error' : 'error', lastErrorAr: arabicErrorMessage(err) });
+      if (!once && err?.code === 'DEVICE_UNREACHABLE') {
+        unreachableCount += 1;
+        if (unreachableCount >= 3 && Date.now() - lastLanScanAt > 600000) {
+          lastLanScanAt = Date.now();
+          try {
+            const found = await findDeviceOnLan(cfg);
+            if (found && found !== cfg.deviceIp) {
+              cfg.deviceIp = found;
+              updateEnvIp(path.join(configDir, '.env'), found);
+              console.log(`عنوان جهاز البصمة اتغير، لقيناه على ${found} وحدثنا الإعدادات لوحدنا.`);
+              unreachableCount = 0;
+            }
+          } catch { /* keep retrying saved address */ }
+        }
+      }
+      if (err?.code === 'DEVICE_AUTH') deviceAuthCount += 1;
+      writeSyncStatus(statusPath, {
+        state: isAuthError(err) ? 'auth-error' : (err?.code === 'DEVICE_AUTH' && deviceAuthCount >= 3 ? 'device-auth' : 'error'),
+        lastErrorAr: arabicErrorMessage(err)
+      });
+      if (!once && err?.code === 'DEVICE_AUTH' && deviceAuthCount >= 3) {
+        console.error('جهاز البصمة رفض كلمة السر 3 مرات — وقفنا المحاولة عشان ما يقفلش الحساب، والأيقونة هتفتح الإعداد لوحدها.');
+        process.exit(3);
+      }
       console.error(`[${new Date().toLocaleTimeString('en-GB')}] خطأ: ${arabicErrorMessage(err)}${isAuthError(err) ? ' — المزامنة وقفت عشان ما تفضلش تحاول برمز مرفوض. شغّل setup.bat مرة واحدة.' : ` — هحاول تاني بعد ${cfg.pollSeconds} ثانية`}`);
       if (isAuthError(err)) process.exit(2);
     }
     if (once) break;
-    await new Promise((r) => setTimeout(r, cfg.pollSeconds * 1000));
+    const backoffSeconds = deviceAuthCount > 0
+      ? Math.min(1800, cfg.pollSeconds * 2 ** deviceAuthCount)
+      : cfg.pollSeconds;
+    await new Promise((r) => setTimeout(r, backoffSeconds * 1000));
   }
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isMain) {
+process.on('unhandledRejection', (err) => {
+  console.error(`خطأ غير متوقع: ${arabicErrorMessage(err)} — البرنامج هيقفل والأيقونة هتشغله تاني لوحدها.`);
+  process.exit(1);
+});
+process.on('uncaughtException', (err) => {
+  console.error(`خطأ غير متوقع: ${arabicErrorMessage(err)} — البرنامج هيقفل والأيقونة هتشغله تاني لوحدها.`);
+  process.exit(1);
+});
+
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try {
+    const argvPath = fs.realpathSync(path.resolve(process.argv[1]));
+    const modulePath = fs.realpathSync(fileURLToPath(import.meta.url));
+    return process.platform === 'win32'
+      ? argvPath.toLowerCase() === modulePath.toLowerCase()
+      : argvPath === modulePath;
+  } catch { return false; }
+}
+if (isMainModule()) {
   if (process.argv.includes('--pair')) runPairingMode();
-  else main();
+  else {
+    main().catch((err) => {
+      console.error(`خطأ: ${arabicErrorMessage(err)} — الأيقونة هتحاول تاني لوحدها.`);
+      process.exit(isAuthError(err) ? 2 : 1);
+    });
+  }
 }

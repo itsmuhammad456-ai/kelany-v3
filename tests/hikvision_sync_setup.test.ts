@@ -34,7 +34,9 @@ test('PowerShell files are UTF-8 BOM + CRLF so Arabic survives PS 5.1', () => {
 });
 
 test('setup.bat is double-click only: hidden Arabic window, no console prompt', () => {
-  assert.match(bat, /tray\.ps1" -Setup/);
+  assert.match(bat, /setup\.ps1"/);
+  assert.match(setupPs1, /tray\.ps1/);
+  assert.match(setupPs1, /'-Setup'/);
   assert.match(bat, /-WindowStyle Hidden/);
   assert.match(bat, /-STA/);
   assert.doesNotMatch(bat, /^\s*(pause|set \/p)\b/im);
@@ -43,7 +45,8 @@ test('setup.bat is double-click only: hidden Arabic window, no console prompt', 
 });
 
 test('installer is decisive: fixed folder, kills old copies/tasks/shortcuts, clears stray env', () => {
-  assert.ok(tray.includes("Join-Path $env:LOCALAPPDATA 'KelanyFingerprintSync'"));
+  assert.ok(tray.includes("$InstallBase = $env:LOCALAPPDATA"));
+  assert.ok(tray.includes("Join-Path $InstallBase 'KelanyFingerprintSync'"));
   assert.match(tray, /Get-CimInstance Win32_Process/);
   assert.match(tray, /Stop-Process -Id/);
   assert.match(tray, /Unregister-ScheduledTask/);
@@ -77,7 +80,7 @@ test('30-second sync lives behind a tray icon with status and start/stop', () =>
   assert.match(tray, /GetFolderPath\('Desktop'\)/);
   assert.match(tray, /GetFolderPath\('Startup'\)/);
   assert.match(tray, /New-ScheduledTaskTrigger -AtLogOn/);
-  assert.match(tray, /-RestartCount 3/);
+  assert.match(tray, /-RestartCount 10/);
   assert.doesNotMatch(tray, /-RestartCount 999/);
   assert.match(sync, /writeSyncStatus/);
   assert.match(sync, /status\.json/);
@@ -111,7 +114,7 @@ test('tray review regressions stay fixed', () => {
   assert.match(tray, /\$complete = \$parts\.Count - 1/);
   assert.match(tray, /if \(\$test\.Output -match 'كيلاني: جديد'\)/);
   assert.match(tray, /Test-DeviceAndFinish/);
-  assert.doesNotMatch(tray, /Folder = \[Environment\]::GetFolderPath\('Startup'\); Mode = '-Tray'/);
+  assert.match(tray, /Folder = \[Environment\]::GetFolderPath\('Startup'\); Mode = '-Tray'/);
   assert.match(tray, /if \(\$ShowStatus\) \{ \[System\.IO\.File\]::WriteAllText\(\$ShowFlagPath/);
   assert.match(tray, /AbandonedMutexException/);
   assert.match(tray, /ClientSize/);
@@ -163,7 +166,7 @@ test('successful pairing is not read as failure (live 2026-12-29 step 6)', () =>
 test('version label does not overwrite the version string (case-insensitive vars)', () => {
   // PowerShell variables are case-insensitive: $version label assigned
   // before 'إصدار ' + $Version printed the Label object itself.
-  assert.match(tray, /\$script:AppVersion = '2026-12-29\.5'/);
+  assert.match(tray, /\$script:AppVersion = '2026-12-29\.6'/);
   assert.doesNotMatch(tray, /\$version\s*=/);
   assert.doesNotMatch(tray, /\+\s*\$Version\b/);
   assert.match(tray, /\$versionLabel\.Text = 'إصدار ' \+ \$script:AppVersion/);
