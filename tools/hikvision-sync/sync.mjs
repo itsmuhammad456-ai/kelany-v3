@@ -69,7 +69,7 @@ export function isValidDeviceToken(token) {
   return /^kdev_[A-Za-z0-9_-]{43}$/.test(String(token || '').trim());
 }
 
-export const SYNC_VERSION = '2026-12-29.8';
+export const SYNC_VERSION = '2026-12-29.9';
 export const DEFAULT_KELANY_URL = 'https://kelany-v3.vercel.app';
 
 export const DEFAULT_GRANTED_MINORS = [1, 38, 40, 43, 46, 54, 63, 66, 69, 72, 75, 77];
@@ -1220,7 +1220,7 @@ async function syncChunk(cfg, from, to, statusPath) {
   return { events, ignored, ignoredMinors, counts };
 }
 
-async function syncOnce(cfg, statePath, statusPath = '') {
+export async function syncOnce(cfg, statePath, statusPath = '') {
   let watermark = null;
   for (const candidatePath of [statePath, statePath + '.bak']) {
     try {
@@ -1414,7 +1414,7 @@ export async function pairWithKelany(kelanyUrl, options = {}) {
   log('خطوة 5 من 6: افتح كيلاني، الحضور والانصراف، أجهزة الحضور،');
   log('واضغط «ربط بكود قصير» جنب جهاز البصمة واكتب الكود ده.');
   log(`الكود صالح ${Math.round(expiresInSeconds / 60)} دقائق — مستني الربط...`);
-  const deadline = Date.now() + expiresInSeconds * 1000;
+  let deadline = Date.now() + expiresInSeconds * 1000;
   let lastWaitLog = Date.now();
   let transientPollErrors = 0;
   for (;;) {
@@ -1448,6 +1448,11 @@ export async function pairWithKelany(kelanyUrl, options = {}) {
       continue;
     }
     if (res.ok && body.status === 'pending') {
+      // The server slides expiry while this agent is alive and
+      // polling, so a code Muhammad is looking at never dies under
+      // him. It only expires after setup stops polling.
+      const serverDeadline = Date.parse(String(body.expiresAt || ''));
+      if (!Number.isNaN(serverDeadline) && serverDeadline > deadline) deadline = serverDeadline;
       if (Date.now() - lastWaitLog >= 15000) {
         lastWaitLog = Date.now();
         const secondsLeft = Math.max(0, Math.round((deadline - Date.now()) / 1000));
@@ -1623,12 +1628,43 @@ async function main() {
     return;
   }
   if (process.argv.includes('--verify-auth')) {
-    await pushToKelany(cfg, [], {
-      deviceOk: false, transport: 'unknown', errorCode: 'PAIRING_ONLY',
-      errorAr: 'برنامج المزامنة اتربط، ولسه ما اتأكدناش إن جهاز البصمة بيقرأ البصمات.',
-      agentVersion: SYNC_VERSION
-    });
-    console.log('كيلاني: المصادقة ناجحة — رمز الجهاز شغال.');
+    try {
+      await pushToKelany(cfg, [], {
+        deviceOk: false, transport: 'unknown', errorCode: 'PAIRING_ONLY',
+        errorAr: 'برنامج المزامنة اتربط، ولسه ما اتأكدناش إن جهاز البصمة بيقرأ البصمات.',
+        agentVersion: SYNC_VERSION
+      }, 2);
+      console.log('@@AUTH@@ ' + JSON.stringify({ ok: true, kind: 'ok' }));
+      console.log('كيلاني: المصادقة ناجحة — رمز الجهاز شغال.');
+    } catch (err) {
+      // Only a real 401 means the saved pairing is dead. A timeout,
+      // firewall block, DNS failure or Kelany 5xx on the reception
+      // PC must NEVER make setup generate a new code: approving it
+      // rotates the token and kills a pairing that was healthy.
+      const kind = isAuthError(err) ? 'auth' : classifyNetworkError(err);
+      console.log('@@AUTH@@ ' + JSON.stringify({ ok: false, kind, status: Number(err?.status || 0), messageAr: arabicErrorMessage(err) }));
+      console.error(isAuthError(err)
+        ? 'كيلاني رفض رمز الجهاز (401) — الربط المحفوظ ميت فعلًا.'
+        : `ما قدرناش نتأكد من الربط بسبب الشبكة، ومش هنبطل الربط المحفوظ: ${arabicErrorMessage(err)}`);
+      process.exitCode = isAuthError(err) ? 2 : 5;
+    }
+    return;
+  }
+  if (process.argv.includes('--diagnose')) {
+    const started = Date.now();
+    const kelany = await (async () => {
+      try {
+        const { res } = await requestJsonWithDeadline(fetch, `${cfg.kelanyUrl}/api/health`, {}, 10000, 'فحص كيلاني');
+        return { ok: res.ok, status: res.status, kind: res.ok ? 'ok' : 'http' };
+      } catch (err) { return { ok: false, status: 0, kind: classifyNetworkError(err), messageAr: arabicErrorMessage(err) }; }
+    })();
+    const ports = {};
+    for (const port of [80, 443, 8000]) ports[String(port)] = await tcpProbe(cfg.deviceIp, port, 3000);
+    const result = { version: SYNC_VERSION, kelany, deviceIp: cfg.deviceIp, ports, elapsedMs: Date.now() - started };
+    console.log('@@DIAGNOSE@@ ' + JSON.stringify(result));
+    console.log(kelany.ok ? 'كيلاني بيرد على كمبيوتر الاستقبال.' : `كيلاني ما ردش من كمبيوتر الاستقبال: ${kelany.messageAr || ('رمز ' + kelany.status)}`);
+    console.log(`منافذ جهاز البصمة: 80=${ports['80'].open ? 'مفتوح' : 'مقفول/مهلة'}، 443=${ports['443'].open ? 'مفتوح' : 'مقفول/مهلة'}، 8000=${ports['8000'].open ? 'مفتوح' : 'مقفول/مهلة'}.`);
+    if (!kelany.ok) process.exitCode = 5;
     return;
   }
   const statePath = path.join(configDir, 'state.json');
@@ -1646,6 +1682,7 @@ async function main() {
   console.log(`وكيل مزامنة جهاز البصمة بدأ — كل ${cfg.pollSeconds} ثانية. للإيقاف: Ctrl+C`);
   let unreachableCount = 0;
   let deviceAuthCount = 0;
+  let kelanyAuthCount = 0;
   let lastLanScanAt = 0;
   let lastTransportHealAt = 0;
   for (;;) {
@@ -1653,6 +1690,7 @@ async function main() {
       await syncOnce(cfg, statePath, statusPath);
       unreachableCount = 0;
       deviceAuthCount = 0;
+      kelanyAuthCount = 0;
     } catch (err) {
       const deviceErrorCodes = ['DEVICE_UNREACHABLE','DEVICE_TIMEOUT','DEVICE_HTTP_CLOSED','DEVICE_HTTP','DEVICE_SDK','DEVICE_SDK_MISSING','DEVICE_AUTH','DEVICE_LOCKED'];
       if (!once && deviceErrorCodes.includes(err?.code) && err?.code !== 'DEVICE_AUTH' && err?.code !== 'DEVICE_LOCKED' && Date.now() - lastTransportHealAt > 300000) {
@@ -1696,20 +1734,20 @@ async function main() {
         }
       }
       if (err?.code === 'DEVICE_AUTH') deviceAuthCount += 1;
+      if (isAuthError(err)) kelanyAuthCount += 1;
       writeSyncStatus(statusPath, {
         state: isAuthError(err) ? 'auth-error' : (err?.code === 'DEVICE_AUTH' && deviceAuthCount >= 3 ? 'device-auth' : 'error'),
         lastErrorAr: arabicErrorMessage(err)
       });
       if (!once && err?.code === 'DEVICE_AUTH' && deviceAuthCount >= 3) {
-        console.error('جهاز البصمة رفض كلمة السر 3 مرات — وقفنا المحاولة عشان ما يقفلش الحساب، والأيقونة هتفتح الإعداد لوحدها.');
-        process.exit(3);
+        console.error('جهاز البصمة رفض كلمة السر 3 مرات — هنهدي المحاولات عشان ما يقفلش الحساب، والخدمة هتفضل حية والأيقونة هتفتح الإعداد لوحدها.');
       }
-      console.error(`[${new Date().toLocaleTimeString('en-GB')}] خطأ: ${arabicErrorMessage(err)}${isAuthError(err) ? ' — المزامنة وقفت عشان ما تفضلش تحاول برمز مرفوض. شغّل setup.bat مرة واحدة.' : ` — هحاول تاني بعد ${cfg.pollSeconds} ثانية`}`);
-      if (isAuthError(err)) process.exit(2);
+      console.error(`[${new Date().toLocaleTimeString('en-GB')}] خطأ: ${arabicErrorMessage(err)} — الخدمة لسه حية وهتحاول تاني لوحدها، والبصمات محفوظة على الجهاز لحد ما توصل.`);
     }
     if (once) break;
-    const backoffSeconds = deviceAuthCount > 0
-      ? Math.min(1800, cfg.pollSeconds * 2 ** deviceAuthCount)
+    const authBackoffCount = Math.max(deviceAuthCount, kelanyAuthCount);
+    const backoffSeconds = authBackoffCount > 0
+      ? Math.min(300, cfg.pollSeconds * 2 ** Math.min(authBackoffCount, 4))
       : cfg.pollSeconds;
     await new Promise((r) => setTimeout(r, backoffSeconds * 1000));
   }
@@ -1739,7 +1777,7 @@ if (isMainModule()) {
   else {
     main().catch((err) => {
       console.error(`خطأ: ${arabicErrorMessage(err)} — الأيقونة هتحاول تاني لوحدها.`);
-      process.exit(isAuthError(err) ? 2 : 1);
+      process.exit(1);
     });
   }
 }

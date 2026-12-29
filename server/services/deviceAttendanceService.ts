@@ -773,13 +773,24 @@ function sha256Hex(value: string): string {
 }
 
 async function expireStalePairings(db: Db): Promise<void> {
+  const now = new Date();
   await db
     .prepare(
       `UPDATE device_pairing_codes
-       SET status = 'expired', code_hash = '', encrypted_token = '', server_public_key = ''
+       SET status = 'expired', encrypted_token = '', server_public_key = ''
        WHERE status IN ('pending','approved') AND expires_at <= ?`
     )
-    .run(new Date().toISOString());
+    .run(now.toISOString());
+  // Keep only the code hash for one day after a terminal state so
+  // re-entering the same code says used/expired/approved instead
+  // of the misleading generic wrong-or-expired. Ciphertext is
+  // already wiped above/on delivery.
+  await db
+    .prepare(
+      `UPDATE device_pairing_codes SET code_hash = ''
+       WHERE status IN ('consumed','expired') AND expires_at <= ?`
+    )
+    .run(new Date(now.getTime() - 24 * 3600000).toISOString());
 }
 
 export async function startDevicePairing(
@@ -871,8 +882,16 @@ export async function approveDevicePairing(
   if (!device) throw devError('NOT_FOUND', 'الجهاز غير موجود', 404);
   await expireStalePairings(db);
   const pairing = await db
-    .prepare(`SELECT * FROM device_pairing_codes WHERE code_hash = ? AND status = 'pending'`)
+    .prepare(`SELECT * FROM device_pairing_codes WHERE code_hash = ? ORDER BY id DESC LIMIT 1`)
     .get(sha256Hex(code)) as PairingRow | undefined;
+  if (pairing && pairing.status !== 'pending') {
+    const message = pairing.status === 'consumed'
+      ? 'كود الربط ده اتستخدم خلاص والربط وصل لبرنامج المزامنة — ما تدخلوش تاني، بصم على الجهاز للتجربة'
+      : pairing.status === 'approved'
+        ? 'كود الربط ده اتقبل خلاص وبرنامج المزامنة بيستلمه — ما تدخلوش تاني'
+        : 'كود الربط ده انتهى لأن نافذة الإعداد وقفت عن المتابعة — شغّل setup.bat مرة واحدة عشان يطلع كود جديد';
+    throw devError(pairing.status === 'expired' ? 'PAIRING_EXPIRED' : 'PAIRING_CONSUMED', message, 409);
+  }
   if (!pairing) {
     const entry = failures && now - failures.windowStart < 10 * 60000
       ? failures
@@ -937,7 +956,7 @@ export async function approveDevicePairing(
   await db
     .prepare(
       `UPDATE device_pairing_codes
-       SET status = 'expired', code_hash = '', encrypted_token = '', server_public_key = ''
+       SET status = 'expired', encrypted_token = '', server_public_key = ''
        WHERE device_id = ? AND status = 'approved' AND id != ?`
     )
     .run(deviceId, pairing.id);
@@ -975,7 +994,20 @@ export async function pollDevicePairing(
     throw devError('PAIRING_UNAUTHORIZED', 'طلب الربط غير صالح — شغّل الإعداد من الأول', 401);
   }
   if (pairing.status === 'pending') {
-    return { status: 'pending', expiresAt: pairing.expires_at };
+    // Sliding expiry while the setup agent is alive and polling:
+    // a code on Muhammad's screen must not die before he enters
+    // it. If setup closes, polling stops and the code expires.
+    // Cap the whole attempt at two hours from creation.
+    const createdMs = Date.parse(String((pairing as PairingRow & { created_at?: string }).created_at || ''));
+    const capMs = Number.isNaN(createdMs) ? Date.now() + 2 * 3600000 : createdMs + 2 * 3600000;
+    const nextExpiryMs = Math.min(Date.now() + PAIRING_TTL_MINUTES * 60000, capMs);
+    let expiresAt = pairing.expires_at;
+    if (nextExpiryMs > Date.parse(pairing.expires_at)) {
+      expiresAt = new Date(nextExpiryMs).toISOString();
+      await db.prepare(`UPDATE device_pairing_codes SET expires_at = ? WHERE id = ? AND status = 'pending'`)
+        .run(expiresAt, pairingId);
+    }
+    return { status: 'pending', expiresAt };
   }
   if (pairing.status === 'approved') {
     // QA 2026-12-29: never deliver a token the device no longer
@@ -993,7 +1025,7 @@ export async function pollDevicePairing(
         await db
           .prepare(
             `UPDATE device_pairing_codes
-             SET status = 'expired', code_hash = '', encrypted_token = '', server_public_key = ''
+             SET status = 'expired', encrypted_token = '', server_public_key = ''
              WHERE id = ? AND status = 'approved'`
           )
           .run(pairingId);
@@ -1004,7 +1036,7 @@ export async function pollDevicePairing(
     const delivered = await db
       .prepare(
         `UPDATE device_pairing_codes
-         SET status = 'consumed', code_hash = '', encrypted_token = '', server_public_key = ''
+         SET status = 'consumed', encrypted_token = '', server_public_key = ''
          WHERE id = ? AND status = 'approved'`
       )
       .run(pairingId);

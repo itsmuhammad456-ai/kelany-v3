@@ -13,7 +13,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$script:AppVersion = '2026-12-29.8'
+$script:AppVersion = '2026-12-29.9'
 $KelanyUrl = 'https://kelany-v3.vercel.app'
 $InstallBase = $env:LOCALAPPDATA
 if (-not $InstallBase) { $InstallBase = $env:USERPROFILE }
@@ -95,6 +95,9 @@ $script:IconCache = @{}
 $script:ContinueButton = $null
 $script:LastShowFlagTime = $null
 $script:LastTip = ''
+$script:ExistingHealthy = $false
+$script:ReceptionRepairSummary = ''
+$script:RescueStarted = $false
 
 function New-ArabicFont([float]$Size, [bool]$Bold = $false) {
     $style = [System.Drawing.FontStyle]::Regular
@@ -532,7 +535,7 @@ function Write-EnvFile([string]$Token) {
     }
 }
 
-function Invoke-NodeMode([string]$Mode, [int]$TimeoutSeconds = 45) {
+function Invoke-NodeMode([string]$Mode, [int]$TimeoutSeconds = 45, [string]$SyncFile = '') {
     $outPath = Join-Path $InstallDir ('node-' + $Mode.Trim('-') + '-' + $PID + '.log')
     $errPath = Join-Path $InstallDir ('node-' + $Mode.Trim('-') + '-' + $PID + '.err.log')
     $proc = Start-Process -FilePath $script:NodePath `
@@ -792,6 +795,124 @@ function Show-StatusForm {
     $form.Activate()
 }
 
+
+function Write-ReceptionDiagnostic([string]$Line) {
+    try {
+        $path = Join-Path $InstallDir 'reception-diagnostics.log'
+        [System.IO.File]::AppendAllText($path, ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' ' + $Line + "`r`n"), [System.Text.Encoding]::UTF8)
+    } catch { }
+}
+
+function Repair-ReceptionPc {
+    # Muhammad proved the same Wi-Fi worked from his personal PC;
+    # the reception PC is therefore repaired/inspected specifically:
+    # public network profile, Windows Firewall/AV block rules,
+    # sleep/power saving, permissions and old copies. Every repair
+    # is best-effort without admin; failures become one precise
+    # Arabic diagnostic instead of a generic sync failure.
+    $notes = New-Object System.Collections.ArrayList
+    try {
+        foreach ($profile in @(Get-NetConnectionProfile -ErrorAction SilentlyContinue)) {
+            if ([string]$profile.NetworkCategory -eq 'Public') {
+                try {
+                    Set-NetConnectionProfile -InterfaceIndex $profile.InterfaceIndex -NetworkCategory Private -ErrorAction Stop
+                    [void]$notes.Add('حوّلنا شبكة الاستقبال من عامة لخاصة')
+                } catch {
+                    [void]$notes.Add('شبكة الاستقبال مصنفة عامة وويندوز رفض تحويلها لخاصة من غير مسؤول')
+                }
+            }
+        }
+    } catch { }
+    try {
+        $psPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        foreach ($program in @($script:NodePath, $psPath)) {
+            if (-not $program -or -not (Test-Path $program)) { continue }
+            $ruleName = 'Kelany Fingerprint Sync - ' + [System.IO.Path]::GetFileName($program)
+            try {
+                $existing = Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue
+                if (-not $existing) {
+                    New-NetFirewallRule -DisplayName $ruleName -Direction Outbound -Action Allow -Program $program -Profile Any -ErrorAction Stop | Out-Null
+                    [void]$notes.Add('أضفنا سماح جدار حماية لبرنامج المزامنة')
+                }
+            } catch {
+                [void]$notes.Add('جدار حماية ويندوز رفض إضافة سماح لبرنامج المزامنة من غير مسؤول')
+            }
+            try {
+                $blocks = @(Get-NetFirewallRule -Direction Outbound -Action Block -Enabled True -ErrorAction SilentlyContinue |
+                    Where-Object { $_.DisplayName -match '(?i)node|powershell|kelany|hikvision' })
+                if ($blocks.Count -gt 0) { [void]$notes.Add('لقينا قاعدة حجب صادرة في جدار الحماية باسم Node/PowerShell/كيلاني') }
+            } catch { }
+        }
+    } catch { }
+    try {
+        $powercfg = Join-Path $env:SystemRoot 'System32\powercfg.exe'
+        if (Test-Path $powercfg) {
+            & $powercfg /change standby-timeout-ac 0 2>$null | Out-Null
+            & $powercfg /change hibernate-timeout-ac 0 2>$null | Out-Null
+            & $powercfg /setacvalueindex SCHEME_CURRENT SUB_SLEEP RTCWAKE 1 2>$null | Out-Null
+            & $powercfg /setacvalueindex SCHEME_CURRENT SUB_USB USBSELECTIVESUSPEND 0 2>$null | Out-Null
+            & $powercfg /setactive SCHEME_CURRENT 2>$null | Out-Null
+            [void]$notes.Add('منعنا نوم كمبيوتر الاستقبال وهو على الكهرباء')
+        }
+    } catch { }
+    try {
+        $icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
+        $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+        if (Test-Path $icacls) { & $icacls $InstallDir /grant ($me + ':(OI)(CI)F') /T 2>$null | Out-Null }
+    } catch { }
+    try {
+        $defender = Get-MpComputerStatus -ErrorAction SilentlyContinue
+        if ($defender -and -not $defender.RealTimeProtectionEnabled) {
+            [void]$notes.Add('حماية ويندوز الفورية مقفولة على الاستقبال')
+        }
+    } catch { }
+    $script:ReceptionRepairSummary = (@($notes | Select-Object -Unique) -join '؛ ')
+    if ($script:ReceptionRepairSummary) { Write-ReceptionDiagnostic $script:ReceptionRepairSummary }
+    return $script:ReceptionRepairSummary
+}
+
+function Start-DaemonAndVerify([int]$Seconds = 45) {
+    $startedAt = Get-Date
+    Start-Tray
+    for ($i = 0; $i -lt ($Seconds * 2); $i++) {
+        if ($script:SyncProcess -and $script:SyncProcess.HasExited) {
+            # Tray watchdog restarts it; give that loop a chance.
+            Start-Sleep -Milliseconds 500
+            continue
+        }
+        $status = Read-SyncStatus
+        if ($status -and $status.lastSyncAt) {
+            try {
+                if (([DateTime]::Parse([string]$status.lastSyncAt)).ToLocalTime() -ge $startedAt.AddSeconds(-5)) { return $true }
+            } catch { }
+        }
+        Start-Sleep -Milliseconds 500
+        if ($script:SetupForm -and -not $script:SetupForm.IsDisposed) { try { $script:SetupForm.Refresh() } catch { } }
+    }
+    return $false
+}
+
+function Ensure-DaemonRescue {
+    # Setup must never leave reception with no service. If a valid
+    # saved/new token exists, tray + 30-second daemon + watchdog
+    # task are (re)created and started even when verification just
+    # failed; the daemon retries and sends the device backlog.
+    try {
+        if ($script:RescueStarted -and $script:NotifyIcon) { return $true }
+        if (-not (Test-Path $EnvPath)) { return $false }
+        $envMap = Read-EnvFile $EnvPath
+        if ([string]$envMap['DEVICE_TOKEN'] -notmatch '^kdev_[A-Za-z0-9_-]{43}$') { return $false }
+        if (-not $script:NodePath) { $script:NodePath = Find-NodePath }
+        if (-not $script:NodePath) { return $false }
+        try { Create-ShortcutsAndTask } catch { }
+        $script:SyncWanted = $true
+        Start-Tray
+        $script:RescueStarted = $true
+        Write-ReceptionDiagnostic 'شغلنا خدمة المزامنة والمراقب رغم خطأ الإعداد عشان ما تقفش بصمات.'
+        return $true
+    } catch { return $false }
+}
+
 function Start-Tray {
     try { [System.IO.File]::WriteAllText((Join-Path $InstallDir 'ready.flag'), (Get-Date).ToString('o')) } catch { }
     if (Test-Path $ShowFlagPath) { try { Remove-Item $ShowFlagPath -Force } catch { } }
@@ -882,6 +1003,13 @@ function Create-ShortcutsAndTask {
             -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
         $verifyTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop
         if (-not $verifyTask) { throw 'task missing after register' }
+        # Independent watchdog: every minute, start tray if it died.
+        # The tray mutex makes the duplicate exit harmlessly.
+        $watchdogName = $TaskName + ' - مراقبة'
+        $watchdogTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Days 3650)
+        Register-ScheduledTask -TaskName $watchdogName `
+            -Description 'مراقبة مزامنة بصمة كيلاني كل دقيقة وإعادة تشغيلها لو وقفت' `
+            -Action $action -Trigger $watchdogTrigger -Settings $settings -Principal $principal -Force | Out-Null
     } catch {
         Set-ControlText $script:SetupHintLabel 'المزامنة شغالة من الأيقونة واختصار بدء التشغيل، بس مهمة الويندوز المجدولة ما اتعملتش.'
     }
@@ -895,6 +1023,7 @@ function Set-SetupStep([int]$Step, [string]$Message) {
 }
 
 function Set-SetupError([string]$Message, [bool]$ShowRetry = $true) {
+    [void](Ensure-DaemonRescue)
     Restore-EnvBackup
     Set-ControlText $script:SetupErrorLabel ($Message)
     if ($script:SetupRetryButton) { try { $script:SetupRetryButton.Visible = $ShowRetry } catch { } }
@@ -947,21 +1076,7 @@ function Finish-SetupSuccess {
     Set-SetupStep 6 'بنشغّل أيقونة المزامنة في شريط المهام...'
     try { Create-ShortcutsAndTask } catch { Set-ControlText $script:SetupHintLabel 'المزامنة هتشتغل من الأيقونة، بس اختصار سطح المكتب أو مهمة التشغيل ما اتعملوش.' }
     Stop-SyncChild
-    $daemonStartedAt = Get-Date
-    Start-Tray
-    $daemonOk = $false
-    for ($i = 0; $i -lt 90; $i++) {
-        if ($script:SyncProcess -and $script:SyncProcess.HasExited) { break }
-        $daemonStatus = Read-SyncStatus
-        if ($daemonStatus -and $daemonStatus.lastSyncAt) {
-            try {
-                if (([DateTime]::Parse([string]$daemonStatus.lastSyncAt)).ToLocalTime() -ge $daemonStartedAt.AddSeconds(-5)) { $daemonOk = $true; break }
-            } catch { }
-        }
-        if ($i -ge 20 -and $script:SyncProcess -and -not $script:SyncProcess.HasExited -and $daemonStatus -and $daemonStatus.state -eq 'running') { $daemonOk = $true; break }
-        Start-Sleep -Milliseconds 500
-        if ($script:SetupForm -and -not $script:SetupForm.IsDisposed) { $script:SetupForm.Refresh() }
-    }
+    $daemonOk = Start-DaemonAndVerify 45
     if (-not $daemonOk) {
         Set-SetupError 'الربط واختبار الجهاز نجحوا، بس عملية المزامنة الدائمة ما ثبتتش إنها شغالة. دوس إعادة المحاولة وهنصلحها لوحدنا.'
         return
@@ -1005,6 +1120,12 @@ function Complete-Pairing {
         Remove-Item $script:PairTokenPath -Force -ErrorAction SilentlyContinue
     }
     if ($verify.Output -notmatch 'المصادقة ناجحة') {
+        $auth = Get-DeviceMarker ([string]$verify.Output) '@@AUTH@@'
+        if (-not $auth -or [string]$auth.kind -ne 'auth') {
+            [void](Ensure-DaemonRescue)
+            Set-SetupError ('الربط وصل، بس الشبكة قطعت أثناء التأكيد. مش هنعيد الربط ولا نولد كود تاني؛ الخدمة شغالة وهتحاول كل 30 ثانية. ' + [string]$verify.Output)
+            return
+        }
         if ($script:PairAttempt -lt 1) {
             $script:PairAttempt += 1
             Set-ControlText $script:SetupHintLabel ('الرمز ما اتأكدش، هنعيد الربط مرة واحدة بكود جديد لوحدنا...')
@@ -1090,7 +1211,8 @@ function Test-DeviceAndFinish {
             Show-DevicePasswordPrompt $script:DeviceIp 'جهاز البصمة بيرد وطلب مصادقة، بس كلمة السر المحفوظة مرفوضة. اكتب كلمة السر الجديدة مرة واحدة ودوس متابعة.'
             return
         }
-        Set-SetupError ('جهاز البصمة وكلمة السر شغالين، بس المزامنة الفعلية مع كيلاني ما كملتش، فمش هنقول إنها شغالة. دوس إعادة المحاولة. ' + $test.Output)
+        [void](Ensure-DaemonRescue)
+        Set-SetupError ('جهاز البصمة وكلمة السر شغالين، بس مزامنة التجربة ما كملتش. ما وقفناش الخدمة: هي شغالة وهتحاول كل 30 ثانية وتبعت البصمات المحفوظة على الجهاز أول ما الاتصال يرجع. ' + $test.Output)
         return
     }
     # Any Digest/auth response proves the terminal is reachable.
@@ -1198,6 +1320,8 @@ function Poll-Pairing {
                         Set-SetupError ([string]$event.messageAr)
                     } elseif ($event.type -eq 'paired') {
                         $script:PairSucceeded = $true
+                        Set-ControlText $script:SetupCodeLabel ('تم')
+                        Set-ControlText $script:SetupCountdownLabel ('الكود اتقبل واتستخدم خلاص — ما تدخلوش تاني')
                         Set-SetupStep 6 'تم الربط، بنتأكد إن كل حاجة شغالة...'
                     }
                 }
@@ -1249,8 +1373,39 @@ function Begin-SetupWork {
 $script:DeviceAutoRetryTimer = $null
 $script:DeviceAutoRetryCount = 0
         $script:CandidateIndex = 0
-        Set-SetupStep 1 'بنوقف كل نسخ المزامنة القديمة عشان ما تتنازعش...'
+        $script:ExistingHealthy = $false
+        $script:RescueStarted = $false
+        Set-SetupStep 1 'بنفحص الربط الحالي قبل ما نوقف أي حاجة...'
         Backup-EnvFile
+        if (-not $script:NodePath -or -not (Test-Path $script:NodePath)) { $script:NodePath = Find-NodePath }
+        if (-not $Reconfigure) { $script:Candidates = @(Find-CandidateEnvs) } else { $script:Candidates = @() }
+        if ($script:NodePath -and @($script:Candidates).Count -gt 0) {
+            $preflightCandidate = @($script:Candidates)[0]
+            $preflightToken = [string]$preflightCandidate['DEVICE_TOKEN']
+            if ([string]$preflightCandidate['_path'] -eq $EnvPath -and $preflightToken -match '^kdev_[A-Za-z0-9_-]{43}$') {
+                # Live 2026-12-29 20:29: setup killed a healthy
+                # daemon, generated a code, failed its own --once,
+                # and left nothing running. Prove health FIRST with
+                # a real sync (backlog included) while it still runs.
+                $freshStatus = Read-SyncStatus
+                $freshDaemon = $false
+                if ($freshStatus -and $freshStatus.state -eq 'running' -and $freshStatus.lastSyncAt) {
+                    try { $freshDaemon = ((Get-Date) - ([DateTime]::Parse([string]$freshStatus.lastSyncAt)).ToLocalTime()).TotalSeconds -le 90 } catch { }
+                }
+                $preflight = $null
+                if (-not $freshDaemon) {
+                    $sourceSync = Join-Path $SourceDir 'sync.mjs'
+                    $preflight = Invoke-NodeMode '--once' 180 $sourceSync
+                }
+                if ($freshDaemon -or ($preflight -and $preflight.Output -match 'كيلاني: جديد')) {
+                    $script:ExistingHealthy = $true
+                    Write-ReceptionDiagnostic 'الربط الحالي سليم وقرأ الجهاز قبل التحديث؛ مش هنولد كود ولا نبطل الربط.'
+                } else {
+                    Write-ReceptionDiagnostic ('فحص الربط الحالي قبل التحديث ما نجحش: ' + $(if ($preflight) { [string]$preflight.Output } else { 'حالة قديمة' }))
+                }
+            }
+        }
+        Set-SetupStep 1 'بنوقف النسخ القديمة لحظة التحديث بس...'
         $remaining = Stop-OldCopies
         if (-not $script:OwnsMutex -and $script:Mutex) {
             for ($i = 0; $i -lt 60 -and -not $script:OwnsMutex; $i++) {
@@ -1277,8 +1432,21 @@ $script:DeviceAutoRetryCount = 0
         }
         Set-SetupStep 2 'بنثبت نسخة واحدة في مكان ثابت...'
         Install-FixedCopy
+        [void](Repair-ReceptionPc)
         Set-SetupStep 3 'بندور على بيانات جهاز البصمة المحفوظة...'
-        if (-not $Reconfigure) { $script:Candidates = @(Find-CandidateEnvs) } else { $script:Candidates = @() }
+        if (@($script:Candidates).Count -eq 0 -and -not $Reconfigure) { $script:Candidates = @(Find-CandidateEnvs) }
+        if ($script:ExistingHealthy -and @($script:Candidates).Count -gt 0) {
+            $script:Candidate = @($script:Candidates)[0]
+            $script:DeviceIp = [string]$script:Candidate['DEVICE_IP']
+            if ([string]$script:Candidate['DEVICE_USER']) { $script:DeviceUser = [string]$script:Candidate['DEVICE_USER'] }
+            $script:DevicePass = [string]$script:Candidate['DEVICE_PASS']
+            Write-EnvFile ([string]$script:Candidate['DEVICE_TOKEN'])
+            Set-ControlText $script:SetupCodeLabel ('تم')
+            Set-ControlText $script:SetupCountdownLabel ('الربط الحالي سليم — مفيش كود جديد')
+            Set-ControlText $script:SetupHintLabel ('الربط الحالي كان شغال وقرأ الجهاز، فحدثنا البرنامج وهنشغل الخدمة بنفس الربط من غير كود.')
+            Finish-SetupSuccess
+            return
+        }
         if (@($script:Candidates).Count -gt 0) {
             $script:Candidate = @($script:Candidates)[0]
             $script:DeviceIp = [string]$script:Candidate['DEVICE_IP']
@@ -1319,6 +1487,15 @@ $script:DeviceAutoRetryCount = 0
                 $verify = Invoke-NodeMode '--verify-auth' 120
                 if ($verify.Output -match 'المصادقة ناجحة') {
                     Test-DeviceAndFinish
+                    return
+                }
+                $auth = Get-DeviceMarker ([string]$verify.Output) '@@AUTH@@'
+                if (-not $auth -or [string]$auth.kind -ne 'auth') {
+                    $diagnose = Invoke-NodeMode '--diagnose' 60
+                    Write-ReceptionDiagnostic ('تعذر تأكيد الربط من غير رفض 401: ' + [string]$verify.Output + ' | ' + [string]$diagnose.Output)
+                    [void](Ensure-DaemonRescue)
+                    $repair = if ($script:ReceptionRepairSummary) { ' إصلاحات الاستقبال: ' + $script:ReceptionRepairSummary + '.' } else { '' }
+                    Set-SetupError ('ما قدرناش نوصل لكيلاني من كمبيوتر الاستقبال، فمش هنولد كود ولا نبطل الربط المحفوظ. الخدمة شغالة وهتحاول كل 30 ثانية وتبعت البصمات المحفوظة أول ما الشبكة ترجع.' + $repair + ' ' + [string]$diagnose.Output)
                     return
                 }
             }

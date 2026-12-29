@@ -89,11 +89,12 @@ test('30-second sync lives behind a tray icon with status and start/stop', () =>
   assert.match(sync, /status\.json/);
 });
 
-test('sync refuses a second copy and exits on 401 instead of looping', () => {
+test('sync refuses a second copy and stays alive retrying on 401', () => {
   assert.match(sync, /acquireSingleInstanceLock/);
   assert.match(sync, /globalLockPath/);
   assert.match(sync, /KelanyFingerprintSync/);
-  assert.match(sync, /isAuthError\(err\)\) process\.exit\(2\)/);
+  assert.doesNotMatch(sync, /if \(isAuthError\(err\)\) process\.exit/);
+  assert.match(sync, /الخدمة لسه حية وهتحاول تاني لوحدها/);
 });
 
 test('only kelany-v3 is targeted and no secret is printed', () => {
@@ -169,8 +170,26 @@ test('successful pairing is not read as failure (live 2026-12-29 step 6)', () =>
 test('version label does not overwrite the version string (case-insensitive vars)', () => {
   // PowerShell variables are case-insensitive: $version label assigned
   // before 'إصدار ' + $Version printed the Label object itself.
-  assert.match(tray, /\$script:AppVersion = '2026-12-29\.8'/);
+  assert.match(tray, /\$script:AppVersion = '2026-12-29\.9'/);
   assert.doesNotMatch(tray, /\$version\s*=/);
   assert.doesNotMatch(tray, /\+\s*\$Version\b/);
   assert.match(tray, /\$versionLabel\.Text = 'إصدار ' \+ \$script:AppVersion/);
+});
+
+
+test('setup never kills a healthy pairing or leaves reception dead (live 2026-12-29 20:29)', () => {
+  const preflight = tray.indexOf("Invoke-NodeMode '--once' 180 $sourceSync");
+  const kill = tray.indexOf('$remaining = Stop-OldCopies');
+  assert.ok(preflight > 0 && kill > preflight, 'health preflight must run before killing old copies');
+  assert.match(tray, /ExistingHealthy/);
+  assert.match(tray, /مش هنولد كود ولا نبطل الربط/);
+  assert.match(tray, /function Ensure-DaemonRescue/);
+  assert.match(tray, /function Repair-ReceptionPc/);
+  assert.match(tray, /Get-NetConnectionProfile/);
+  assert.match(tray, /New-NetFirewallRule/);
+  assert.match(tray, /standby-timeout-ac 0/);
+  assert.match(tray, /مراقبة.*كل دقيقة|RepetitionInterval \(New-TimeSpan -Minutes 1\)/);
+  assert.match(tray, /@@AUTH@@/);
+  assert.match(sync, /Only a real 401 means the saved pairing is dead/);
+  assert.match(tray, /الكود اتقبل واتستخدم خلاص/);
 });

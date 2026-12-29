@@ -226,7 +226,7 @@ test('QA28 pairing attacks: invalid points, poll-guess DoS, races, in-flight tok
       api(`/api/hr/attendance-devices/${dev1.id}/pair`, { method: 'POST', token: mgr, body: { code: race.start.json.code } }),
       api(`/api/hr/attendance-devices/${dev2.id}/pair`, { method: 'POST', token: mgr, body: { code: race.start.json.code } })
     ]);
-    assert.deepEqual([r1.status, r2.status].sort(), [200, 400], `${r1.status}/${r2.status}`);
+    assert.deepEqual([r1.status, r2.status].sort(), [200, 409], `${r1.status}/${r2.status}`);
     const loserToken = r1.status === 200 ? dev2.token : liveToken;
     const loserSync = await api('/api/devices/attendance/events', {
       method: 'POST', token: loserToken, body: { events: [] }

@@ -108,6 +108,7 @@ test('short-code pairing: approve, encrypted delivery, sync 200, single-use, exp
     });
     assert.equal(pending.status, 200);
     assert.equal(pending.json.status, 'pending');
+    assert.ok(Date.parse(String(pending.json.expiresAt)) >= Date.parse(String(start.json.expiresAt)));
     const wrongSecret = await api('/api/devices/pairing/poll', {
       method: 'POST', body: { pairingId: start.json.pairingId, pollSecret: 'wrong-secret' }
     });
@@ -163,7 +164,8 @@ test('short-code pairing: approve, encrypted delivery, sync 200, single-use, exp
     const reapprove = await api(`/api/hr/attendance-devices/${deviceId}/pair`, {
       method: 'POST', token: mgr, body: { code: start.json.code }
     });
-    assert.equal(reapprove.status, 400, JSON.stringify(reapprove.json));
+    assert.equal(reapprove.status, 409, JSON.stringify(reapprove.json));
+    assert.match(String(reapprove.json.message || ''), /اتستخدم خلاص/);
 
     // Expiry: force a fresh pairing past its deadline; approval and
     // poll both refuse in Arabic.
@@ -178,7 +180,7 @@ test('short-code pairing: approve, encrypted delivery, sync 200, single-use, exp
     const expiredApprove = await api(`/api/hr/attendance-devices/${deviceId}/pair`, {
       method: 'POST', token: mgr, body: { code: start2.json.code }
     });
-    assert.equal(expiredApprove.status, 400, JSON.stringify(expiredApprove.json));
+    assert.equal(expiredApprove.status, 409, JSON.stringify(expiredApprove.json));
     assert.match(String(expiredApprove.json.message || ''), /انتهى|كود الربط/);
     const expiredPoll = await api('/api/devices/pairing/poll', {
       method: 'POST', body: { pairingId: start2.json.pairingId, pollSecret: start2.json.pollSecret }
