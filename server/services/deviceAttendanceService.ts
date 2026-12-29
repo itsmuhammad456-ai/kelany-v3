@@ -163,37 +163,27 @@ export async function recordDeviceHealth(
     ? String(health!.errorAr || 'جهاز البصمة لا يرد حاليًا.').trim().slice(0, 500)
     : '';
   const agentVersion = hasHealth ? String(health!.agentVersion || '').trim().slice(0, 32) : '';
-  try {
-    await db.prepare(
-      `UPDATE attendance_devices
-       SET last_seen_at = ?,
-           agent_last_seen_at = ?,
-           device_last_read_at = CASE WHEN ? THEN ? ELSE device_last_read_at END,
-           last_punch_at = CASE
-             WHEN ? IS NOT NULL AND (last_punch_at IS NULL OR ? > last_punch_at) THEN ?
-             ELSE last_punch_at END,
-           device_last_error_at = CASE WHEN ? THEN ? WHEN ? THEN NULL ELSE device_last_error_at END,
-           device_last_error_code = CASE WHEN ? THEN ? WHEN ? THEN '' ELSE device_last_error_code END,
-           device_last_error_ar = CASE WHEN ? THEN ? WHEN ? THEN '' ELSE device_last_error_ar END,
-           device_transport = CASE WHEN ? <> '' THEN ? ELSE device_transport END,
-           agent_version = CASE WHEN ? <> '' THEN ? ELSE agent_version END
-       WHERE id = ?`
-    ).run(
-      now, now,
-      deviceOk, now,
-      lastPunchAt, lastPunchAt, lastPunchAt,
-      deviceFailed, now, deviceOk,
-      deviceFailed, errorCode, deviceOk,
-      deviceFailed, errorAr, deviceOk,
-      transport, transport,
-      agentVersion, agentVersion,
-      device.id
-    );
-  } catch {
-    // A pre-102 database (migration not yet applied in a test
-    // fixture) still gets the legacy agent heartbeat.
-    await db.prepare('UPDATE attendance_devices SET last_seen_at = ? WHERE id = ?').run(now, device.id);
+  // Build the SET list in JS: binding JS booleans / nulls into CASE
+  // expressions poisoned the Postgres transaction live (25P02 on
+  // 2026-12-29) while SQLite accepted them. Only strings are bound.
+  const sets: string[] = ['last_seen_at = ?', 'agent_last_seen_at = ?'];
+  const params: unknown[] = [now, now];
+  if (deviceOk) {
+    sets.push('device_last_read_at = ?', 'device_last_error_at = NULL',
+      "device_last_error_code = ''", "device_last_error_ar = ''");
+    params.push(now);
+  } else if (deviceFailed) {
+    sets.push('device_last_error_at = ?', 'device_last_error_code = ?', 'device_last_error_ar = ?');
+    params.push(now, errorCode, errorAr);
   }
+  if (lastPunchAt) {
+    sets.push('last_punch_at = CASE WHEN last_punch_at IS NULL OR ? > last_punch_at THEN ? ELSE last_punch_at END');
+    params.push(lastPunchAt, lastPunchAt);
+  }
+  if (transport) { sets.push('device_transport = ?'); params.push(transport); }
+  if (agentVersion) { sets.push('agent_version = ?'); params.push(agentVersion); }
+  params.push(device.id);
+  await db.prepare(`UPDATE attendance_devices SET ${sets.join(', ')} WHERE id = ?`).run(...params);
 }
 
 export async function listDevices(db: Db, propertyId: number): Promise<Array<Record<string, unknown>>> {
