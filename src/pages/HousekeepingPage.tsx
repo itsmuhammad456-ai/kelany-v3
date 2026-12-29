@@ -282,7 +282,7 @@ export const HousekeepingPage: React.FC<{ lang: Lang; refreshSignal: number; onN
   }, [tasks, filter, search]);
   const { page, setPage, totalPages } = usePagination(filtered.length, perPage, `${filter}|${search}`);
   const pageTasks = paginate(filtered, page, perPage);
-  const mineTasks = useMemo(() => tasks.filter((t) => t.assigned_to === me?.id), [tasks, me]);
+  const mineTasks = useMemo(() => tasks.filter((t) => t.assigned_to === me?.id || (!t.assigned_to && ['PENDING','NEEDS_RECLEAN','ON_HOLD'].includes(t.status))), [tasks, me]);
   const { page: minePage, setPage: setMinePage, totalPages: mineTotal } = usePagination(mineTasks.length, perPage, 'mine');
   const minePageTasks = paginate(mineTasks, minePage, perPage);
   const lostFiltered = useMemo(() => (lostFilter ? lostItems.filter((i) => i.status === lostFilter) : lostItems), [lostItems, lostFilter]);
@@ -322,6 +322,13 @@ export const HousekeepingPage: React.FC<{ lang: Lang; refreshSignal: number; onN
   const transition = (task: HkTask, status: string, extra?: Record<string, unknown>) =>
     act(() => apiFetch(`/api/housekeeping/tasks/${task.id}`, { method: 'PATCH', body: JSON.stringify({ status, ...(extra || {}) }) }), ar ? 'تمام، اتسجلت' : 'Saved', task.id);
 
+  const toggleAllChecklist = async (task: HkTask) => {
+    const items = task.checklist.map((it) => ({ ...it, done: true }));
+    await act(async () => {
+      const r = await apiFetch<{ task: HkTask }>(`/api/housekeeping/tasks/${task.id}`, { method: 'PATCH', body: JSON.stringify({ checklistJson: JSON.stringify(items) }) });
+      setDetailTask(r.task);
+    }, ar ? 'تمام، علّمت الكل' : 'All marked', task.id);
+  };
   const toggleChecklist = async (task: HkTask, itemId: string) => {
     const items = task.checklist.map((it) => (it.id === itemId ? { ...it, done: !it.done } : it));
     await act(async () => {
@@ -384,7 +391,14 @@ export const HousekeepingPage: React.FC<{ lang: Lang; refreshSignal: number; onN
             <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-800 text-base font-bold">{taskError.text}</div>
           )}
           {pa ? (
-            <button onClick={pa.fn} className="w-full min-h-16 rounded-2xl bg-[#c9a227] text-slate-950 text-xl font-black active:scale-[0.99]">{pa.label}</button>
+            <button onClick={() => {
+              if (!t.assigned_to && me) {
+                void act(async () => {
+                  await apiFetch(`/api/housekeeping/tasks/${t.id}`, { method: 'PATCH', body: JSON.stringify({ assignedTo: me.id }) });
+                  await apiFetch(`/api/housekeeping/tasks/${t.id}`, { method: 'PATCH', body: JSON.stringify({ status: 'IN_PROGRESS' }) });
+                }, ar ? 'تمام، الغرفة بقت عليك وبدأت' : 'Claimed and started', t.id);
+              } else pa.fn();
+            }} className="w-full min-h-16 rounded-2xl bg-[#c9a227] text-slate-950 text-xl font-black active:scale-[0.99]">{!t.assigned_to && ar ? 'دي غرفتي — ابدأ تنضيف' : pa.label}</button>
           ) : (
             <div className="w-full min-h-16 rounded-2xl bg-emerald-50 border border-emerald-300 text-emerald-800 text-lg font-black flex items-center justify-center">{ar ? 'مفيش حاجة تعملها هنا دلوقتي' : 'Nothing to do here now'}</div>
           )}
@@ -896,7 +910,7 @@ export const HousekeepingPage: React.FC<{ lang: Lang; refreshSignal: number; onN
       {createOpen && <CreateTaskModal lang={lang} rooms={rooms} team={team} workDate={workDate} onClose={() => setCreateOpen(false)} onDone={async () => { setCreateOpen(false); await load(); }} />}
       {assignOpen && <AssignModal lang={lang} tasks={tasks.filter((t) => t.status === 'PENDING')} team={team} workDate={workDate} onClose={() => setAssignOpen(false)} onDone={async () => { setAssignOpen(false); await load(); }} />}
       {coverageOpen && <CoverageModal lang={lang} team={team} workDate={workDate} onClose={() => setCoverageOpen(false)} onDone={async () => { setCoverageOpen(false); await load(); }} />}
-      {detailTask && <TaskDetailModal lang={lang} task={detailTask} canInspect={canInspect} onClose={() => setDetailTask(null)} onTick={(itemId) => toggleChecklist(detailTask, itemId)} onTransition={async (status, extra) => { await transition(detailTask, status, extra); setDetailTask(null); }} onInspect={() => { setInspectTask(detailTask); setDetailTask(null); }} />}
+      {detailTask && <TaskDetailModal lang={lang} task={detailTask} canInspect={canInspect} onClose={() => setDetailTask(null)} onTick={(itemId) => toggleChecklist(detailTask, itemId)} onTickAll={() => toggleAllChecklist(detailTask)} onTransition={async (status, extra) => { await transition(detailTask, status, extra); setDetailTask(null); }} onInspect={() => { setInspectTask(detailTask); setDetailTask(null); }} />}
       {inspectTask && <InspectModal lang={lang} task={inspectTask} onClose={() => setInspectTask(null)} onDone={async () => { setInspectTask(null); await load(); await loadLeader(leaderPeriod); }} />}
       {lostNewOpen && <LostNewModal lang={lang} rooms={rooms} tasks={tasks} onClose={() => setLostNewOpen(false)} onDone={async () => { setLostNewOpen(false); await load(); }} />}
       {claimItem && <ClaimModal lang={lang} item={claimItem} onClose={() => setClaimItem(null)} onDone={async () => { setClaimItem(null); await load(); }} />}
@@ -1248,9 +1262,9 @@ function CoverageModal({ lang, team, workDate, onClose, onDone }: { lang: Lang; 
 }
 
 // ===== Task detail modal (checklist ticking) =====
-function TaskDetailModal({ lang, task, canInspect, onClose, onTick, onTransition, onInspect }: {
+function TaskDetailModal({ lang, task, canInspect, onClose, onTick, onTickAll, onTransition, onInspect }: {
   lang: Lang; task: HkTask; canInspect: boolean;
-  onClose: () => void; onTick: (itemId: string) => void;
+  onClose: () => void; onTick: (itemId: string) => void; onTickAll?: () => void;
   onTransition: (status: string, extra?: Record<string, unknown>) => void;
   onInspect: () => void;
 }) {
@@ -1279,10 +1293,11 @@ function TaskDetailModal({ lang, task, canInspect, onClose, onTick, onTransition
       {task.inspection_notes && <div className="p-2 rounded bg-sky-50 dark:bg-sky-900/20 text-sky-800 dark:text-sky-200 text-xs">{ar ? 'ملاحظات الفحص: ' : 'Inspection notes: '}{task.inspection_notes}</div>}
       <div>
         <div className="font-bold text-xs mb-1">{ar ? `قائمة التحقق (${task.checklist_done}/${task.checklist_total})` : `Checklist (${task.checklist_done}/${task.checklist_total})`}</div>
+        {onTickAll && !task.checklist_complete && <button onClick={onTickAll} className="w-full min-h-12 rounded-xl bg-[#c9a227] text-slate-950 text-base font-black mb-2">{ar ? 'علّم الكل — خلصتهم' : 'Mark all done'}</button>}
         <div className="space-y-1">
           {task.checklist.map((it) => (
-            <label key={it.id} className="flex items-center gap-2 p-2 rounded-lg border text-xs cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800">
-              <input type="checkbox" checked={it.done} onChange={() => onTick(it.id)} className="w-4 h-4" />
+            <label key={it.id} className="flex items-center gap-2 p-3 rounded-lg border text-sm cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800">
+              <input type="checkbox" checked={it.done} onChange={() => onTick(it.id)} className="w-6 h-6" />
               <span className={it.done ? 'line-through text-slate-400' : 'font-bold'}>{it.label_ar}</span>
               {it.required && <span className="text-[10px] text-rose-600 font-bold">({ar ? 'إلزامي' : 'required'})</span>}
             </label>
@@ -1318,7 +1333,7 @@ function InspectModal({ lang, task, onClose, onDone }: { lang: Lang; task: HkTas
     setErr('');
     try {
       const fullNote = [note, failedItems.length > 0 ? `${ar ? 'بنود فاشلة: ' : 'Failed items: '}${failedItems.join('، ')}` : ''].filter(Boolean).join(' — ');
-      await apiFetch(`/api/housekeeping/tasks/${task.id}/inspect`, { method: 'POST', body: JSON.stringify({ score: Number(score), note: fullNote, pass }) });
+      await apiFetch(`/api/housekeeping/tasks/${task.id}/inspect`, { method: 'POST', body: JSON.stringify({ score: pass ? Math.max(70, Number(score) || 90) : Math.min(69, Number(score) || 60), note: fullNote, pass }) });
       onDone();
     } catch (e2) { setErr(errMessage(e2)); }
   };

@@ -1441,7 +1441,8 @@ opsRouter.post('/fb/orders', requireAuth, requirePermission('fb.operate'), async
         }
       }
     }
-    return await (await createFbOrder(db, pid, req.user!, body));
+    const out = await createFbOrder(db, pid, req.user!, body);
+    return { statusCode: out.statusCode, body: canSeeCosts(req, 'fb.manage') ? out.body : stripCosts(out.body as unknown as Record<string, unknown>) };
   });
 });
 
@@ -1458,7 +1459,8 @@ opsRouter.post('/fb/orders/repeat', requireAuth, requirePermission('fb.operate')
     const pid = req.user!.propertyId;
     const bookingId = Number((req.body as Record<string, unknown> | undefined)?.bookingId);
     if (!bookingId) throw new ReservationError('VALIDATION_ERROR', 'اختر الحجز أولاً', 400);
-    return await (await repeatLastFbOrder(db, pid, req.user!, bookingId));
+    const out = await repeatLastFbOrder(db, pid, req.user!, bookingId);
+    return { statusCode: out.statusCode, body: canSeeCosts(req, 'fb.manage') ? out.body : stripCosts(out.body as unknown as Record<string, unknown>) };
   });
 });
 
@@ -1756,7 +1758,7 @@ opsRouter.patch('/fb/orders/:id', requireAuth, requirePermission('fb.operate'), 
       after: { orderId, orderNumber: ord.order_number, oldTotal, newTotal: totalAmount }
     });
     broadcastEvent(pid, 'FB_ORDER_EDITED', { orderId, orderNumber: ord.order_number, totalAmount });
-    return { body: { ok: true, orderId, orderNumber: ord.order_number, oldTotal, totalAmount, subtotal, discountAmount: disc, taxAmount, totalCost, lossWarning } };
+    return { body: canSeeCosts(req, 'fb.manage') ? { ok: true, orderId, orderNumber: ord.order_number, oldTotal, totalAmount, subtotal, discountAmount: disc, taxAmount, totalCost, lossWarning } : { ok: true, orderId, orderNumber: ord.order_number, oldTotal, totalAmount, subtotal, discountAmount: disc, taxAmount, lossWarning } };
   });
   return;
 });
@@ -5783,7 +5785,8 @@ opsRouter.post('/maintenance/tickets', requireAuth, requirePermission('maintenan
   if (b.stopSaleRoom && b.roomId && b.confirmOutOfOrder && !isManagerRole(req.user!) && !(req.user!.permissions || []).includes('rooms.manage')) {
     const conflicts = await outOfOrderConflicts(db, pid, Number(b.roomId));
     if (conflicts.length > 0) {
-      res.status(403).json({ error: 'OOO_CONFIRM_FORBIDDEN', message: 'الغرفة عليها حجز حالي/قادم — تأكيد إخراجها من الخدمة للمدير أو مدير الاستقبال فقط', conflicts });
+      const seeConflicts = isManagerRole(req.user!) || (req.user!.permissions || []).includes('reservations.view');
+      res.status(403).json({ error: 'OOO_CONFIRM_FORBIDDEN', message: 'الغرفة عليها حجز حالي/قادم — تأكيد إخراجها من الخدمة للمدير أو مدير الاستقبال فقط', conflicts: seeConflicts ? conflicts : [], conflictCount: conflicts.length });
       return;
     }
   }
@@ -5793,7 +5796,8 @@ opsRouter.post('/maintenance/tickets', requireAuth, requirePermission('maintenan
       res.status(409).json({
         error: 'OOO_CONFLICT',
         message: `تنبيه: الغرفة عليها ${conflicts.length} حجز حالي/قادم — إخراجها من الخدمة سيمنع أي حجز جديد ولن يلغي الحجوزات الحالية. أكّد لو عايز تكمل.`,
-        conflicts
+        conflicts: (isManagerRole(req.user!) || (req.user!.permissions || []).includes('reservations.view')) ? conflicts : [],
+        conflictCount: conflicts.length
       });
       return;
     }
@@ -5964,12 +5968,16 @@ opsRouter.get('/housekeeping/tasks', requireAuth, requirePermission('housekeepin
   const conds: string[] = ['ht.property_id = ?'];
   const vals: Array<string | number | null> = [pid];
   if (mine) {
-    conds.push('ht.assigned_to = ?');
+    // Own rooms plus unassigned open rooms she can claim herself —
+    // work must not stop because no supervisor assigned it.
+    conds.push("(ht.assigned_to = ? OR (ht.assigned_to IS NULL AND ht.status IN ('PENDING','NEEDS_RECLEAN','ON_HOLD')))");
     vals.push(req.user!.id);
   }
   if (workDate) {
-    conds.push('ht.work_date = ?');
-    vals.push(workDate);
+    // Open tasks from earlier days stay visible instead of silently
+    // blocking today's board for the same rooms.
+    conds.push("(ht.work_date = ? OR (ht.work_date < ? AND ht.status IN ('PENDING','IN_PROGRESS','SUBMITTED','NEEDS_RECLEAN','ON_HOLD','INSPECTED')))");
+    vals.push(workDate, workDate);
   }
   if (status) {
     conds.push('ht.status = ?');
@@ -6189,7 +6197,8 @@ opsRouter.patch('/housekeeping/tasks/:id', requireAuth, requirePermission('house
       if (!perms.includes('housekeeping.assign') && !perms.includes('housekeeping.operate')) {
         throw new ReservationError('ASSIGN_PERMISSION_REQUIRED', 'إعادة إسناد مهام النظافة للمشرف فقط', 403);
       }
-      if (!perms.includes('housekeeping.assign')) throw new ReservationError('ASSIGN_PERMISSION_REQUIRED', 'إعادة إسناد مهام النظافة للمشرف فقط', 403);
+      const selfClaim = Number(assignedTo) === req.user!.id && !task.assigned_to;
+      if (!perms.includes('housekeeping.assign') && !selfClaim) throw new ReservationError('ASSIGN_PERMISSION_REQUIRED', 'إعادة إسناد مهام النظافة للمشرف فقط — تقدر تستلم غرفة بلا عامل بنفسك بس', 403);
       if (['SUBMITTED','INSPECTED','READY'].includes(task.status)) throw new ReservationError('REASSIGN_AFTER_SUBMIT', 'لا يمكن إعادة إسناد مهمة بعد تسليمها للفحص — حتى لا يفحص العامل عمله بنفسه', 409);
       await assertHkUser(db, pid, Number(assignedTo));
       const prev = task.assigned_to;
