@@ -45,7 +45,7 @@ import { assertMenuItemStockLinked, createFbOrder, creditBalance, deductFbStock,
 import { createApprovalRequest } from '../services/approvalService.ts';
 import { createSpendTx, getGuestCreditBalance } from '../services/guestCreditService.ts';
 import { getTourControl, getTourOverview, getTourProfitReport, listTourSettlements, recordSupplierSettlement } from '../services/tourControlService.ts';
-import { collectMigratedTourDue, importKelany1Tours, TourMigrationError } from '../services/tourMigrationService.ts';
+import { cancelTourBooking, collectMigratedTourDue, importKelany1Tours, TourMigrationError } from '../services/tourMigrationService.ts';
 import { canViewSalaries, createEmployee, stripSalaryFields } from '../services/hrService.ts';
 import { todayBoard } from '../services/attendanceService.ts';
 import { pointsLeaderboard } from '../services/payrollRunService.ts';
@@ -5264,6 +5264,24 @@ opsRouter.post('/tours/bookings/:id/collect-migrated-due', requireAuth, requireP
         userId: req.user!.id, username: req.user!.username
       });
       return { statusCode: 201, body: { ok: true, ...out } };
+    } catch (err) {
+      if (err instanceof TourMigrationError) throw new ReservationError(err.code, err.message, err.statusCode);
+      throw err;
+    }
+  });
+});
+
+// Manager cancellation of a native tour booking (journal reversed,
+// folio charge removed, direct cash refunded). Migrated rows refuse.
+opsRouter.post('/tours/bookings/:id/cancel', requireAuth, requirePermission('tours.manage'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db: Db) => {
+    try {
+      const out = await cancelTourBooking(db, req.user!.propertyId, {
+        tourBookingId: Number(req.params.id),
+        reason: String((req.body || {}).reason || ''),
+        userId: req.user!.id, username: req.user!.username
+      });
+      return { statusCode: 200, body: { ok: true, ...out } };
     } catch (err) {
       if (err instanceof TourMigrationError) throw new ReservationError(err.code, err.message, err.statusCode);
       throw err;

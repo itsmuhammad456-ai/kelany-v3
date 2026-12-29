@@ -179,4 +179,25 @@ test('kelany1 tours migration: idempotent import, no historical journals, later 
   assert.equal(report.json.totals.profit, 2750);
   assert.equal(report.json.glCheck.revenueDiff, 0);
   assert.equal(report.json.glCheck.settledDiff, 0);
+
+  // Migrated rows cannot be cancelled away; a native labelled booking can.
+  const cancelMigrated = await api(`/api/tours/bookings/${dueRow.id}/cancel`, {
+    method: 'POST', token: manager, body: { reason: 'تجربة إلغاء' }
+  });
+  assert.equal(cancelMigrated.status, 409, JSON.stringify(cancelMigrated.json));
+  const catalog = await api('/api/tours', { token: manager });
+  const seedTour = (catalog.json.tours as any[]).find((x) => Number(x.adult_price) > 0);
+  assert.ok(seedTour);
+  const native = await api('/api/tours/bookings', {
+    method: 'POST', token: manager,
+    body: { tourId: seedTour.id, tourDate: '2026-12-30', customerName: 'تجريبي معلّم', adults: 1, children: 0, billingMode: 'DIRECT_PAYMENT', containerId: egpCash.id }
+  });
+  assert.equal(native.status, 201, JSON.stringify(native.json));
+  const cancelled = await api(`/api/tours/bookings/${native.json.tourBookingId}/cancel`, {
+    method: 'POST', token: manager, body: { reason: 'تنظيف حجز تجريبي معلّم' }
+  });
+  assert.equal(cancelled.status, 200, JSON.stringify(cancelled.json));
+  const finalOverview = await api('/api/tours/overview?from=2026-12-01&to=2026-12-31', { token: manager });
+  assert.equal(finalOverview.json.kpis.periodBookings, 2, 'cancelled native booking leaves period numbers');
+  assert.equal(finalOverview.json.kpis.periodRevenue, 5350);
 });

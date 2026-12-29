@@ -357,3 +357,74 @@ export async function collectMigratedTourDue(
     return { collectionId, amount, guestDueAfter: roundMoney(guestDue - amount), journalEntryId: je.id };
   });
 }
+
+/**
+ * Manager cancellation of a native tour booking (also the cleanup path
+ * for labelled live-test bookings): reverses its journal, removes the
+ * folio charge, refunds the tours container portion for direct cash,
+ * and marks the booking CANCELLED so period numbers exclude it.
+ * Migrated Kelany 1 rows and bookings with settlements/collections
+ * refuse — their money history is never silently erased.
+ */
+export async function cancelTourBooking(
+  db: Db, propertyId: number,
+  params: { tourBookingId: number; reason: string; userId: number; username?: string }
+): Promise<{ tourBookingId: number; status: string }> {
+  const reason = String(params.reason || '').trim();
+  if (reason.length < 3) throw new TourMigrationError('REASON_REQUIRED', 'سبب إلغاء حجز الرحلة مطلوب', 400);
+  const booking = (await db
+    .prepare('SELECT * FROM tour_bookings WHERE id = ? AND property_id = ?')
+    .get(params.tourBookingId, propertyId)) as Record<string, unknown> | undefined;
+  if (!booking) throw new TourMigrationError('NOT_FOUND', 'حجز الرحلة غير موجود', 404);
+  if (String(booking.status) === 'CANCELLED') throw new TourMigrationError('ALREADY_CANCELLED', 'حجز الرحلة ملغى بالفعل', 409);
+  if (String(booking.source_system || '') === 'KELANY1') {
+    throw new TourMigrationError('MIGRATED_LOCKED', 'الرحلات المرحّلة من كيلاني 1 لا تُلغى من هنا — تاريخها المالي محفوظ كما هو', 409);
+  }
+  const allocations = Number(((await db
+    .prepare('SELECT COUNT(*) AS n FROM tour_settlement_allocations WHERE tour_booking_id = ?')
+    .get(params.tourBookingId)) as { n: number }).n);
+  const collections = Number(((await db
+    .prepare('SELECT COUNT(*) AS n FROM tour_guest_collections WHERE tour_booking_id = ?')
+    .get(params.tourBookingId)) as { n: number }).n);
+  if (allocations > 0 || collections > 0) {
+    throw new TourMigrationError('HAS_SETTLEMENTS', 'الحجز عليه سدادات أو تحصيلات مسجلة — عالجه بتصحيح مدير موثّق لا بالإلغاء', 409);
+  }
+  const { reverseJournalEntry } = await import('./accountingService.ts');
+  return await withTransaction(async () => {
+    if (booking.journal_entry_id) {
+      await reverseJournalEntry(db, propertyId, Number(booking.journal_entry_id), params.userId, params.username || '', `إلغاء حجز رحلة ${String(booking.tour_booking_number)}: ${reason}`);
+    }
+    await db.prepare("DELETE FROM folio_charges WHERE property_id = ? AND source_module = 'TOURS' AND source_id = ?")
+      .run(propertyId, String(params.tourBookingId));
+    if (String(booking.billing_mode) === 'DIRECT_PAYMENT') {
+      const tx = (await db
+        .prepare(
+          `SELECT container_id, cash_box_id, signed_amount, currency FROM cash_container_transactions
+           WHERE property_id = ? AND journal_entry_id = ? AND signed_amount > 0
+           ORDER BY id DESC LIMIT 1`
+        )
+        .get(propertyId, Number(booking.journal_entry_id || 0))) as Record<string, unknown> | undefined;
+      if (tx?.container_id) {
+        const container = (await db.prepare('SELECT * FROM cash_containers WHERE id = ? AND property_id = ?')
+          .get(Number(tx.container_id), propertyId)) as never;
+        await applyContainerDelta(db, propertyId, container, -Number(tx.signed_amount), {
+          txType: 'WITHDRAWAL', boxTxType: 'PAYMENT',
+          description: `رد تحصيل رحلة ملغاة ${String(booking.tour_booking_number)}`,
+          boxId: tx.cash_box_id ? Number(tx.cash_box_id) : null,
+          referenceType: 'TOUR_CANCEL', referenceId: String(params.tourBookingId),
+          userId: params.userId
+        });
+      }
+    }
+    await db.prepare("UPDATE tour_bookings SET status = 'CANCELLED' WHERE id = ? AND property_id = ?")
+      .run(params.tourBookingId, propertyId);
+    await writeArabicAuditLog(db, {
+      propertyId, userId: params.userId, username: params.username,
+      action: 'TOUR_BOOKING_CANCELLED', entityType: 'TOUR_BOOKING', entityId: params.tourBookingId,
+      entityLabel: String(booking.tour_booking_number),
+      messageAr: `تم إلغاء حجز الرحلة ${String(booking.tour_booking_number)} بسبب: ${reason} — عُكس قيده وحُذف بند الفوليو`,
+      after: { status: 'CANCELLED', reason }
+    });
+    return { tourBookingId: params.tourBookingId, status: 'CANCELLED' };
+  });
+}
