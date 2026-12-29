@@ -85,14 +85,13 @@ export interface ServicesSummary {
 
 const FALLBACK_CURRENCIES = ['EGP', 'USD', 'EUR', 'SAR', 'AED', 'GBP'];
 const ALL_PAYMENT_METHODS = [
-  { code: 'CASH', ar: 'نقدي', en: 'Cash' },
+  { code: 'CASH', ar: 'سداد نقدي', en: 'Cash' },
   { code: 'CARD', ar: 'بطاقة ائتمان', en: 'Card' },
   // WALLET is the method for every e-wallet app — InstaPay, Vodafone
   // Cash and Fawry are told apart by the CONTAINER KIND, not the
   // method (there is no INSTAPAY payment_method).
   { code: 'WALLET', ar: 'محفظة إلكترونية', en: 'E-Wallet' },
-  { code: 'BANK_TRANSFER', ar: 'تحويل بنكي', en: 'Bank Transfer' },
-  { code: 'CHEQUE', ar: 'شيك', en: 'Cheque' },
+  { code: 'BANK_TRANSFER', ar: 'تحويل بنكي / إنستاباي', en: 'Bank / InstaPay' },
   { code: 'CORPORATE_AR', ar: 'آجل شركات', en: 'Corporate AR' }
 ];
 
@@ -491,7 +490,7 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
       // transaction reference + proof photo — block here with the same
       // Arabic message instead of letting the submit fail.
       const need = partNeedsProof(p);
-      if (need.reference && !p.reference.trim()) { setError(ar ? 'رقم المرجع إجباري للمدفوعات الإلكترونية (إنستا باي / محفظة / فوري / تحويل بنكي / شيك) — بدونه يرفض الخادم الدفعة' : 'Reference is mandatory for electronic payments — the server refuses the payment without it'); return; }
+      if (need.reference && !p.reference.trim()) { setError(ar ? 'رقم المرجع إجباري للمدفوعات الإلكترونية (تحويل بنكي / إنستاباي / محفظة / فوري) — بدونه يرفض الخادم الدفعة' : 'Reference is mandatory for electronic payments — the server refuses the payment without it'); return; }
       if (need.photo && !p.proofPhotoPath.trim()) { setError(ar ? 'صورة إثبات التحويل إجبارية — الصق لقطة واتساب (Ctrl+V) في خانة الصورة' : 'Transfer proof photo is mandatory — paste the WhatsApp screenshot (Ctrl+V)'); return; }
       if (p.currency !== baseCurrency && !p.manualRate) {
         const info = fxInfo[p.key];
@@ -775,12 +774,12 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
                     </div>
                   ) : (
                     <div>
-                      <label className="text-[11px] font-medium text-slate-500 block mb-1">{ar ? 'الحاوية' : 'Container'}</label>
+                      <label className="text-[11px] font-medium text-slate-500 block mb-1">{ar ? 'الحاوية المرتبطة بالطريقة' : 'Linked container'}</label>
                       <select data-testid="container-picker" value={p.containerId} onChange={e => updatePart(p.key, 'containerId', Number(e.target.value))} className="input py-1.5 text-xs">
                         {containersForCurrency(containers, p.currency).length === 0 && (
                           <option value={0}>{ar ? `لا توجد حاوية بعملة ${p.currency}` : `No container in ${p.currency}`}</option>
                         )}
-                        {containersForCurrency(containers, p.currency).map(c => (
+                        {containersForCurrency(containers, p.currency).filter(c => p.paymentMethod === 'BANK_TRANSFER' ? ['BANK','INSTAPAY'].includes(c.kind) : p.paymentMethod === 'WALLET' ? ['WALLET','FAWRY'].includes(c.kind) : p.paymentMethod === 'CARD' ? ['BANK','OTHER'].includes(c.kind) : true).map(c => (
                           <option key={c.id} value={c.id}>{containerLabel(c, ar)}</option>
                         ))}
                       </select>

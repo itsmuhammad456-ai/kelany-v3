@@ -91,6 +91,7 @@ import { migration094 } from './094_tours_catalog_fx.ts';
 import { migration095 } from './095_monthly_essentials.ts';
 import { migration096 } from './096_assistant_learning_v2.ts';
 import { migration097 } from './097_tours_kelany1_migration.ts';
+import { migration098 } from './098_payment_methods_containers.ts';
 
 export const ALL_MIGRATIONS = [
   migration001,
@@ -185,5 +186,6 @@ export const ALL_MIGRATIONS = [
   migration094,
   migration095,
   migration096,
-  migration097
+  migration097,
+  migration098
 ];

@@ -564,7 +564,7 @@ export const EnvelopeModal: React.FC<EnvelopeModalProps> = ({ lang, user, shiftI
                                     value={correctChoice}
                                     onPick={setCorrectChoice}
                                     ar={ar}
-                                    options={['INSTAPAY', 'VODAFONE', 'FAWRY', 'BANK_TRANSFER']}
+                                    options={['BANK_INSTAPAY', 'FAWRY', 'WALLET']}
                                   />
                                   <div className="mt-1.5 text-[11px] text-slate-500 font-semibold">
                                     {ar ? `المسجَّل الآن: ${op.container_name_ar || ''} (${op.payment_method}) — التصحيح ينقل المبلغ إلى حاوية التطبيق الصحيح بنفس العملة والمبلغ، دون تغيير المبلغ أو المرجع.` : `Currently recorded: ${op.container_name_ar || ''} (${op.payment_method}) — correction moves the money to the right app container, same currency and amount, without changing the amount or reference.`}

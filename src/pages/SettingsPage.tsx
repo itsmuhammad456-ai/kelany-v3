@@ -35,10 +35,10 @@ type EffectiveSettings = {
 const CURRENCIES = ['EGP', 'USD', 'EUR', 'SAR', 'AED', 'GBP', 'KWD', 'QAR', 'BHD', 'OMR', 'JOD', 'TRY'];
 const TIMEZONES = ['Africa/Cairo', 'Asia/Riyadh', 'Asia/Dubai', 'Asia/Qatar', 'Asia/Kuwait', 'Asia/Bahrain', 'Asia/Muscat', 'Asia/Amman', 'Africa/Tunis', 'Europe/Paris', 'Europe/London', 'Europe/Berlin', 'Asia/Istanbul', 'America/New_York'];
 const PAYMENT_METHODS = [
-  { code: 'CASH', ar: 'نقدي', en: 'Cash' },
+  { code: 'CASH', ar: 'سداد نقدي (الأساسية دائمًا أولًا)', en: 'Cash (always first/default)' },
+  { code: 'BANK_TRANSFER', ar: 'تحويل بنكي / إنستاباي (طريقة واحدة)', en: 'Bank / InstaPay (one method)' },
+  { code: 'WALLET', ar: 'فوري / محفظة إلكترونية (حسب الحاوية المرتبطة)', en: 'Fawry / e-wallet (by linked container)' },
   { code: 'CARD', ar: 'بطاقة', en: 'Card' },
-  { code: 'BANK_TRANSFER', ar: 'تحويل بنكي', en: 'Bank Transfer' },
-  { code: 'CHEQUE', ar: 'شيك', en: 'Cheque' },
   { code: 'CORPORATE_AR', ar: 'آجل شركات', en: 'Corporate AR' }
 ];
 const FX_SOURCES = ['open.er-api.com', 'frankfurter'];
@@ -697,7 +697,7 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
               </>)}
               {modal === 'payments' && (<>
                 <div className="space-y-2">
-                  <span className="block text-xs font-semibold">{ar ? 'طرق الدفع المفعلة' : 'Enabled payment methods'}</span>
+                  <span className="block text-xs font-semibold">{ar ? 'طرق الدفع المفعلة — سداد نقدي أولًا دائمًا، ثم على الفوليو حيث ينطبق، ولا شيك إلا لو أنشأته صراحة. الحاويات والعملات المرتبطة بكل طريقة وقسم تُدار من صفحة الخزينة والحاويات، والعملة لا تظهر إلا لو لها حاوية مفعّلة مرتبطة.' : 'Enabled payment methods'}</span>
                   {PAYMENT_METHODS.map((m) => (
                     <label key={m.code} className="flex items-center gap-2 text-sm cursor-pointer">
                       <input type="checkbox" checked={((form.payment_methods_enabled as string[]) || []).includes(m.code)} onChange={(e) => { const cur = ((form.payment_methods_enabled as string[]) || []); set('payment_methods_enabled', e.target.checked ? [...cur, m.code] : cur.filter((c) => c !== m.code)); }} className="w-4 h-4 accent-amber-500" />

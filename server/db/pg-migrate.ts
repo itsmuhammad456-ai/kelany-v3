@@ -350,6 +350,13 @@ const FILES: PgMigrationFile[] = [
     name: 'schema-at.sql',
     ids: ['097'],
   },
+  {
+    // Migration 098: payment methods linked to containers + laundry
+    // box/container (schema-au.sql).
+    file: 'schema-au.sql',
+    name: 'schema-au.sql',
+    ids: ['098'],
+  },
 ];
 
 export async function runPgMigrations(): Promise<string[]> {

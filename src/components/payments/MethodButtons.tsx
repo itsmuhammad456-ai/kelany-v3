@@ -17,15 +17,15 @@ import { Banknote, Building2, Clock, CreditCard, Landmark, ReceiptText, Smartpho
 
 export interface MethodChoice {
   /** Kelany payment_method to record. */
-  method: 'CASH' | 'CARD' | 'WALLET' | 'BANK_TRANSFER' | 'CHEQUE' | 'CORPORATE_AR' | 'GUEST_CREDIT';
+  method: 'CASH' | 'CARD' | 'WALLET' | 'BANK_TRANSFER' | 'CORPORATE_AR' | 'GUEST_CREDIT' | 'FOLIO';
   /** Container kind to pre-select (what tells InstaPay apart from
    *  Vodafone Cash). Null when the method has no container. */
   containerKind: string | null;
 }
 
 export type MethodOptionKey =
-  | 'CASH' | 'CARD' | 'INSTAPAY' | 'VODAFONE' | 'FAWRY'
-  | 'BANK_TRANSFER' | 'CHEQUE' | 'CORPORATE_AR' | 'GUEST_CREDIT';
+  | 'CASH' | 'FOLIO' | 'BANK_INSTAPAY' | 'FAWRY' | 'WALLET' | 'CARD'
+  | 'CORPORATE_AR' | 'GUEST_CREDIT';
 
 export interface MethodOptionDef {
   key: MethodOptionKey;
@@ -41,17 +41,18 @@ export interface MethodOptionDef {
 }
 
 export const METHOD_OPTIONS: MethodOptionDef[] = [
-  { key: 'CASH', method: 'CASH', containerKind: 'CASH', labelAr: 'نقدي', labelEn: 'Cash', activeCls: 'border-emerald-600 bg-emerald-50 dark:bg-emerald-900/30 text-emerald-700 dark:text-emerald-300', icon: <Banknote className="w-5 h-5 md:w-6 md:h-6" />, needsReference: false, needsPhoto: false },
-  { key: 'CARD', method: 'CARD', containerKind: 'BANK', labelAr: 'بطاقة', labelEn: 'Card', activeCls: 'border-blue-600 bg-blue-50 dark:bg-blue-900/30 text-blue-700 dark:text-blue-300', icon: <CreditCard className="w-5 h-5 md:w-6 md:h-6" />, needsReference: false, needsPhoto: false },
-  { key: 'INSTAPAY', method: 'WALLET', containerKind: 'INSTAPAY', labelAr: 'إنستا باي', labelEn: 'InstaPay', activeCls: 'border-violet-600 bg-violet-50 dark:bg-violet-900/30 text-violet-700 dark:text-violet-300', icon: <Smartphone className="w-5 h-5 md:w-6 md:h-6" />, needsReference: true, needsPhoto: true },
-  { key: 'VODAFONE', method: 'WALLET', containerKind: 'WALLET', labelAr: 'فودافون كاش', labelEn: 'Vodafone Cash', activeCls: 'border-red-600 bg-red-50 dark:bg-red-900/30 text-red-700 dark:text-red-300', icon: <Wallet className="w-5 h-5 md:w-6 md:h-6" />, needsReference: true, needsPhoto: true },
+  // Muhammad 2026-12-29: «سداد نقدي» always first/default, then
+  // «على الفوليو» where it applies, bank transfer + InstaPay are ONE
+  // method, Fawry is its own (he has the machine), the e-wallet is
+  // one method (choose the linked wallet inside it), and there is
+  // NO cheque unless a manager creates it explicitly in settings.
+  { key: 'CASH', method: 'CASH', containerKind: 'CASH', labelAr: 'سداد نقدي', labelEn: 'Cash', activeCls: 'border-emerald-600 bg-emerald-50 dark:bg-emerald-900/30 text-emerald-700 dark:text-emerald-300', icon: <Banknote className="w-5 h-5 md:w-6 md:h-6" />, needsReference: false, needsPhoto: false },
+  { key: 'FOLIO', method: 'FOLIO', containerKind: null, labelAr: 'على الفوليو', labelEn: 'On folio', activeCls: 'border-[#c9a227] bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300', icon: <ReceiptText className="w-5 h-5 md:w-6 md:h-6" />, needsReference: false, needsPhoto: false },
+  { key: 'BANK_INSTAPAY', method: 'BANK_TRANSFER', containerKind: 'BANK', labelAr: 'تحويل بنكي / إنستاباي', labelEn: 'Bank / InstaPay', activeCls: 'border-violet-600 bg-violet-50 dark:bg-violet-900/30 text-violet-700 dark:text-violet-300', icon: <Smartphone className="w-5 h-5 md:w-6 md:h-6" />, needsReference: true, needsPhoto: true },
   { key: 'FAWRY', method: 'WALLET', containerKind: 'FAWRY', labelAr: 'فوري', labelEn: 'Fawry', activeCls: 'border-amber-600 bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300', icon: <Landmark className="w-5 h-5 md:w-6 md:h-6" />, needsReference: true, needsPhoto: true },
-  { key: 'BANK_TRANSFER', method: 'BANK_TRANSFER', containerKind: 'BANK', labelAr: 'تحويل بنكي', labelEn: 'Bank Transfer', activeCls: 'border-[#0d2a45] bg-slate-100 dark:bg-slate-800 text-[#0d2a45] dark:text-slate-100', icon: <Building2 className="w-5 h-5 md:w-6 md:h-6" />, needsReference: true, needsPhoto: true },
-  { key: 'CHEQUE', method: 'CHEQUE', containerKind: 'BANK', labelAr: 'شيك', labelEn: 'Cheque', activeCls: 'border-slate-600 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200', icon: <ReceiptText className="w-5 h-5 md:w-6 md:h-6" />, needsReference: true, needsPhoto: false },
+  { key: 'WALLET', method: 'WALLET', containerKind: 'WALLET', labelAr: 'محفظة إلكترونية', labelEn: 'E-wallet', activeCls: 'border-red-600 bg-red-50 dark:bg-red-900/30 text-red-700 dark:text-red-300', icon: <Wallet className="w-5 h-5 md:w-6 md:h-6" />, needsReference: true, needsPhoto: true },
+  { key: 'CARD', method: 'CARD', containerKind: 'BANK', labelAr: 'بطاقة', labelEn: 'Card', activeCls: 'border-blue-600 bg-blue-50 dark:bg-blue-900/30 text-blue-700 dark:text-blue-300', icon: <CreditCard className="w-5 h-5 md:w-6 md:h-6" />, needsReference: false, needsPhoto: false },
   { key: 'CORPORATE_AR', method: 'CORPORATE_AR', containerKind: null, labelAr: 'آجل شركات', labelEn: 'Corporate AR', activeCls: 'border-slate-600 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200', icon: <Clock className="w-5 h-5 md:w-6 md:h-6" />, needsReference: false, needsPhoto: false },
-  // Guest credit (migration 041): no container, no reference, no
-  // photo — an internal journal only (Dr 2304 / Cr revenue). Shown
-  // only by callers that pass it in `options`.
   { key: 'GUEST_CREDIT', method: 'GUEST_CREDIT', containerKind: null, labelAr: 'من رصيد العميل', labelEn: 'Guest credit', activeCls: 'border-[#c9a227] bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300', icon: <Wallet className="w-5 h-5 md:w-6 md:h-6" />, needsReference: false, needsPhoto: false }
 ];
 
@@ -69,7 +70,6 @@ export function needsProof(method: string, containerKind: string | null): { refe
   if (opt) return { reference: opt.needsReference, photo: opt.needsPhoto };
   const m = String(method || '').toUpperCase();
   if (m === 'WALLET' || m === 'BANK_TRANSFER') return { reference: true, photo: true };
-  if (m === 'CHEQUE') return { reference: true, photo: false };
   return { reference: false, photo: false };
 }
 
@@ -84,7 +84,7 @@ interface MethodButtonsProps {
 }
 
 export const MethodButtons: React.FC<MethodButtonsProps> = ({ value, onPick, ar, options, disabled }) => {
-  const shown = METHOD_OPTIONS.filter((o) => !options || options.includes(o.key));
+  const shown = METHOD_OPTIONS.filter((o) => options ? options.includes(o.key) : ['CASH', 'BANK_INSTAPAY', 'FAWRY', 'WALLET', 'CARD'].includes(o.key));
   return (
     <div className="flex flex-wrap gap-1.5 md:gap-2">
       {shown.map((o) => {

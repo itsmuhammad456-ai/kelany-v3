@@ -298,7 +298,7 @@ test('buffet + laundry accept enabled currencies (USD) with frozen rate, change 
     // ===== 10. Laundry direct in USD: suit 220, tendered 5 USD =====
     const suit = await db.prepare("SELECT id, price FROM laundry_services WHERE code = 'LND-SUIT'").get() as { id: number; price: number };
     assert.equal(Number(suit.price), 220);
-    const fdBox = await db.prepare("SELECT id FROM cash_boxes WHERE code = 'CB-FD'").get() as { id: number };
+    const fdBox = await db.prepare("SELECT id FROM cash_boxes WHERE code = 'CB-LAUNDRY'").get() as { id: number }; // 098: laundry money lands in the laundry box, CB-MAIN is only the aggregate
     const usdFdBefore = await portion(usdCash.id, fdBox.id);
     const laundry = await api('/api/laundry/orders', {
       method: 'POST', token: manager,
@@ -315,7 +315,7 @@ test('buffet + laundry accept enabled currencies (USD) with frozen rate, change 
     const laundryRow = await db.prepare('SELECT * FROM laundry_orders WHERE id = ?').get(laundry.json.orderId) as any;
     assert.equal(laundryRow.pay_currency, 'USD');
     assert.equal(Number(laundryRow.pay_original_amount), 4.4);
-    assert.equal(await portion(usdCash.id, fdBox.id), usdFdBefore + 4.4, 'USD container FD portion +4.40');
+    assert.equal(await portion(usdCash.id, fdBox.id), usdFdBefore + 4.4, 'USD container laundry portion +4.40');
     assert.equal(await journalBalanced(Number(laundryRow.journal_entry_id)), 220);
 
     // Laundry EGP as before + collections split by currency.

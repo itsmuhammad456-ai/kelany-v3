@@ -15,6 +15,7 @@ import { getBaseCurrency, storedRateOrNull, sumInBaseCurrency } from '../service
 import { InventoryError, evaluateLowStock, recordStockMovement } from '../services/inventoryService.ts';
 import { cancelPurchaseRequest, createPurchaseRequest, decidePurchaseRequest, receivePurchaseOrder } from '../services/purchaseRequestService.ts';
 import { applyContainerDelta, assertContainerCurrency, containerAmountForPayment, containerLiveBalance, getBoxIdByDepartment, getDefaultContainerForBox, getPortionBalance, resolveCashTarget, type ContainerRow, type ResolvedCashTarget } from '../services/cashContainerService.ts';
+import { assertMethodContainerLink } from '../services/paymentMethodService.ts';
 import { assertPosContainerCurrency, payFxResponse, posFxColumns, posFxLabelAr, resolvePosPaymentFx, settlePosFx, type PosFx } from '../services/paymentFxService.ts';
 import { broadcastEvent } from '../ws.ts';
 import { emitNotification } from '../services/notificationService.ts';
@@ -177,6 +178,9 @@ async function assertPosContainerChoice(db: Db, pid: number, containerId: unknow
   const container = await db.prepare('SELECT * FROM cash_containers WHERE id = ? AND property_id = ?').get(Number(containerId), pid) as ContainerRow | undefined;
   if (!container) throw new ReservationError('CONTAINER_NOT_FOUND', 'الحاوية غير موجودة — حدّث الصفحة واختر من جديد', 404);
   assertPosContainerCurrency({ container, box: { currency: fx.currency } }, fx);
+  // 098: only containers explicitly linked to a payment method collect;
+  // a currency with no linked container refuses here in Arabic.
+  await assertMethodContainerLink(db, pid, { storedMethod: 'CASH', containerId: container.id });
 }
 
 // QA 2026-12-26 — strict client money (closes the 2026-12-25 open

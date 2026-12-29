@@ -1378,7 +1378,7 @@ export const CashPage: React.FC<{ lang: Lang; property: HotelProperty | null; re
           في المؤكد، ولا في إجمالي الخزائن. */}
       <div className="shrink-0 rounded-2xl border-2 bg-white dark:bg-slate-900 px-4 py-2 flex flex-wrap items-center gap-x-5 gap-y-2 shadow-sm" style={{ borderColor: '#c9a227' }}>
         <div>
-          <div className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400">{ar ? '✓ مؤكَّد — فلوس فعلية معتمدة/مسوّاة (المعلق غير داخل فيه)' : '✓ Confirmed — approved / settled money (pending NOT included)'}</div>
+          <div className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400">{ar ? '✓ الخزنة الرئيسية (تجميع كل الخزن والحاويات المرتبطة — الحركة تُسجَّل مرة واحدة في حاويتها وتنعكس هنا فقط)' : '✓ Main treasury (aggregate of all linked safes/containers — each movement recorded once in its container)'}</div>
           <div className="text-xl font-black leading-tight text-emerald-700 dark:text-emerald-400">{fmtMoney(grandBase, totals?.totals_currency || cur)}</div>
         </div>
         <div className="border-s-2 border-dashed border-amber-300 ps-5">

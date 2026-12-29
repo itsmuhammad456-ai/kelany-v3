@@ -155,7 +155,8 @@ export async function getContainerPortions(db: Db, propertyId: number, container
  * never picked by the user at payment time:
  *   FRONT_DESK (booking payments) -> CB-FD
  *   FB         (buffet / POS)     -> CB-FB
- *   LAUNDRY    (laundry)          -> CB-FD (accommodation box)
+ *   LAUNDRY    (laundry)          -> CB-LAUNDRY (its own box, 098;
+ *                                   CB-MAIN is only the aggregate)
  *   TOURS      (tours)            -> CB-TOURS
  *   ADMIN      (treasury/payroll) -> CB-MAIN
  * Lookup is by the box's department column first, with the canonical
@@ -171,7 +172,7 @@ export async function getBoxIdByDepartment(db: Db, propertyId: number, departmen
   const codeByDept: Record<string, string> = {
     FRONT_DESK: 'CB-FD',
     FB: 'CB-FB',
-    LAUNDRY: 'CB-FD',
+    LAUNDRY: 'CB-LAUNDRY',
     TOURS: 'CB-TOURS',
     ADMIN: 'CB-MAIN'
   };

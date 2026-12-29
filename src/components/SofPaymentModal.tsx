@@ -557,7 +557,7 @@ export const SofPaymentModal: React.FC<SofPaymentModalProps> = ({
               )}
               <div>
                 <div className="font-extrabold mb-1 md:mb-1.5">{ar ? 'طريقة الدفع:' : 'Payment method:'}</div>
-                <MethodButtons value={activeChoice} onPick={pickMethod} ar={ar} options={['CASH', 'CARD', 'INSTAPAY', 'VODAFONE', 'FAWRY', ...(enableGuestCredit && guestCreditAvailable > 0 ? ['GUEST_CREDIT' as const] : [])]} />
+                <MethodButtons value={activeChoice} onPick={pickMethod} ar={ar} options={['CASH', 'BANK_INSTAPAY', 'FAWRY', 'WALLET', 'CARD', ...(enableGuestCredit && guestCreditAvailable > 0 ? ['GUEST_CREDIT' as const] : [])]} />
                 {tenders.length === 1 && (
                   <button
                     onClick={pickCredit}

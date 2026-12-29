@@ -46,6 +46,7 @@ import {
   translateMethodFilter
 } from '../services/approvalDetailService.ts';
 import { autoArchiveFbCard } from '../services/fbAutoArchive.ts';
+import { assertMethodContainerLink, ensurePaymentMethods, linkDefaultContainers, listPaymentMethods } from '../services/paymentMethodService.ts';
 import { computeNewOverpaymentBase, getBookingFinancialSummary } from '../services/reservationService.ts';
 import { createPendingTopUpTx, recordTopUpFromPayment, approvePendingTopUpForPayment } from '../services/guestCreditService.ts';
 import {
@@ -176,6 +177,12 @@ export async function createPaymentRecord(db: Db, input: CreatePaymentInput) {
   if (!enabledMethods.includes(method)) {
     throw new AccountingError('PAYMENT_METHOD_DISABLED', `طريقة الدفع ${method} غير مفعلة في إعدادات الفندق`, 400);
   }
+  // 098: container must be explicitly linked to the method; no cheque
+  // unless a manager created it. Department from the caller when given.
+  await assertMethodContainerLink(db, pid, {
+    storedMethod: method, methodCode: b.paymentMethodCode ? String(b.paymentMethodCode) : null,
+    containerId: container?.id ?? null, department: b.department ? String(b.department) : null
+  });
 
   // Shifts (D6) — fraud controls, enforced here so EVERY entry point
   // is covered (booking modal, split, group pay, buffet per-order /
@@ -3291,6 +3298,65 @@ async function nextContainerCode(db: Db, propertyId: number): Promise<string> {
 // (boxes, transfers, per-container transactions) stays cash.view-only.
 // Scoped picker (069): payment/operate roles pick a container without
 // seeing balances, transactions or totals.
+
+// ===== PAYMENT METHODS ↔ CONTAINERS (098) =====
+// Ordered methods with only their explicitly linked containers for the
+// department: cash first/default, folio second, bank+InstaPay one
+// method, Fawry its own, e-wallet one method (choose the linked
+// wallet inside it), no cheque unless a manager created it, and a
+// currency only where a linked active container holds it.
+financeRouter.get('/payment-methods', requireAuth, requirePermission('cash.view', 'payments.record', 'fb.operate', 'laundry.operate', 'tours.operate', 'expenses.record', 'admin.settings'), async (req: AuthedRequest, res) => {
+  const db = getDb(); const pid = req.user!.propertyId;
+  res.json({ methods: await listPaymentMethods(db, pid, String(req.query.department || '') || undefined) });
+});
+financeRouter.post('/payment-methods', requireAuth, requirePermission('admin.settings'), async (req: AuthedRequest, res) => {
+  const db = getDb(); const pid = req.user!.propertyId;
+  await ensurePaymentMethods(db, pid);
+  const b = req.body || {};
+  const code = String(b.code || '').trim().toUpperCase().replace(/[^A-Z0-9_]/g, '');
+  const nameAr = String(b.nameAr || '').trim();
+  if (!code || !nameAr) throw new AccountingError('VALIDATION_ERROR', 'كود الطريقة واسمها بالعربي مطلوبان', 400);
+  await db.prepare(
+    `INSERT INTO payment_methods (property_id, code, name_ar, sort_order, is_active, is_default, needs_container)
+     VALUES (?, ?, ?, ?, true, false, ?) ON CONFLICT (property_id, code) DO UPDATE SET name_ar = EXCLUDED.name_ar, is_active = true`
+  ).run(pid, code, nameAr, Number(b.sortOrder || 50), b.needsContainer !== false);
+  res.json({ ok: true, methods: await listPaymentMethods(db, pid) });
+});
+financeRouter.patch('/payment-methods/:code', requireAuth, requirePermission('admin.settings'), async (req: AuthedRequest, res) => {
+  const db = getDb(); const pid = req.user!.propertyId;
+  await ensurePaymentMethods(db, pid);
+  const code = String(req.params.code || '').toUpperCase();
+  const b = req.body || {};
+  if (b.isActive !== undefined) {
+    await db.prepare('UPDATE payment_methods SET is_active = ? WHERE property_id = ? AND code = ?').run(b.isActive === true, pid, code);
+  }
+  if (b.sortOrder !== undefined) {
+    await db.prepare('UPDATE payment_methods SET sort_order = ? WHERE property_id = ? AND code = ?').run(Number(b.sortOrder), pid, code);
+  }
+  if (b.nameAr) {
+    await db.prepare('UPDATE payment_methods SET name_ar = ? WHERE property_id = ? AND code = ?').run(String(b.nameAr), pid, code);
+  }
+  res.json({ ok: true, methods: await listPaymentMethods(db, pid) });
+});
+financeRouter.post('/payment-methods/links', requireAuth, requirePermission('admin.settings'), async (req: AuthedRequest, res) => {
+  const db = getDb(); const pid = req.user!.propertyId;
+  await ensurePaymentMethods(db, pid);
+  const b = req.body || {};
+  const methodCode = String(b.methodCode || '').toUpperCase();
+  const department = String(b.department || 'GENERAL').toUpperCase();
+  const containerId = Number(b.containerId || 0);
+  if (!methodCode || !containerId) throw new AccountingError('VALIDATION_ERROR', 'طريقة الدفع والحاوية مطلوبتان للربط', 400);
+  if (b.linked === false) {
+    await db.prepare('DELETE FROM payment_method_containers WHERE property_id = ? AND method_code = ? AND container_id = ? AND department = ?')
+      .run(pid, methodCode, containerId, department);
+  } else {
+    await db.prepare(
+      `INSERT INTO payment_method_containers (property_id, method_code, container_id, department, is_default)
+       VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`
+    ).run(pid, methodCode, containerId, department, b.isDefault === true);
+  }
+  res.json({ ok: true, methods: await listPaymentMethods(db, pid, department) });
+});
 financeRouter.get('/cash/containers/picker', requireAuth, requirePermission('cash.view', 'payments.record', 'fb.operate', 'laundry.operate', 'tours.operate', 'expenses.record', 'hr.payroll.prepare', 'monthly_essentials.manage'), async (req: AuthedRequest, res) => {
   const db = getDb(); const pid = req.user!.propertyId;
   const containers = await enrichContainers(db, pid);
