@@ -2761,6 +2761,7 @@ export const FbPage: React.FC<{
                     onPick={(c) => { setSettleMethodKey(c.key || 'CASH'); setSettleChosenAccount(null); }}
                     ar={ar}
                     options={payMethods ? fbMethodOptions : ['CASH']}
+                    currency={cur}
                   />
                   <AccountChoice methodKey={settleMethodKey} accounts={accountsFor(payMethods, settleMethodKey, cur)}
                     value={settleContainerId} onChange={setSettleChosenAccount} ar={ar} />

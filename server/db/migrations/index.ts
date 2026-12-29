@@ -94,6 +94,7 @@ import { migration097 } from './097_tours_kelany1_migration.ts';
 import { migration098 } from './098_payment_methods_containers.ts';
 import { migration099 } from './099_laundry_own_container_link.ts';
 import { migration100 } from './100_payment_hierarchy.ts';
+import { migration101 } from './101_usd_bank_front_desk_only.ts';
 
 export const ALL_MIGRATIONS = [
   migration001,
@@ -191,5 +192,6 @@ export const ALL_MIGRATIONS = [
   migration097,
   migration098,
   migration099,
-  migration100
+  migration100,
+  migration101
 ];

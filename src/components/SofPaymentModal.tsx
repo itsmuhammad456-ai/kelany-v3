@@ -549,7 +549,7 @@ export const SofPaymentModal: React.FC<SofPaymentModalProps> = ({
               )}
               <div>
                 <div className="font-extrabold mb-1 md:mb-1.5">{ar ? 'طريقة الدفع:' : 'Payment method:'}</div>
-                <MethodButtons value={activeChoice} onPick={pickMethod} ar={ar} options={payMethods ? offeredKeys(payMethods, { guestCredit: enableGuestCredit && guestCreditAvailable > 0 }) : ['CASH']} />
+                <MethodButtons value={activeChoice} onPick={pickMethod} ar={ar} currency={activeCurrency} options={payMethods ? offeredKeys(payMethods, { guestCredit: enableGuestCredit && guestCreditAvailable > 0 }) : ['CASH']} />
                 {payMethodsError && (
                   <div className="mt-1.5 p-2 rounded-lg bg-rose-50 dark:bg-rose-900/20 text-rose-700 dark:text-rose-300 font-bold text-[11px] md:text-xs">
                     {ar ? 'تعذّر تحميل طرق الدفع — اقفل النافذة وافتحها تاني، ولو استمرت بلّغ المدير.' : 'Could not load payment methods — reopen the window.'}

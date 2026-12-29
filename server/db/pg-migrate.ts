@@ -370,6 +370,13 @@ const FILES: PgMigrationFile[] = [
     name: 'schema-aw.sql',
     ids: ['100'],
   },
+  {
+    // Migration 101: USD bank (Booking) account links to FRONT_DESK
+    // only — never buffet/laundry/tours (schema-ax.sql).
+    file: 'schema-ax.sql',
+    name: 'schema-ax.sql',
+    ids: ['101'],
+  },
 ];
 
 export async function runPgMigrations(): Promise<string[]> {

@@ -201,8 +201,16 @@ export async function linkContainerByKind(
     }
   } else if (kind === 'BANK') {
     // The container IS the bank account (EGP = the InstaPay/transfer
-    // account, USD = the Booking dollar account).
-    for (const dept of DEPARTMENTS) await link('BANK_INSTAPAY', dept, currency === 'EGP');
+    // account, USD = the Booking dollar account). Muhammad
+    // 2026-12-29: the USD account belongs to accommodation ONLY —
+    // «الحساب الدولاري هيرتبط بخزنة الاقامة فقط» — never buffet,
+    // laundry or tours, so picking USD there never offers a bank
+    // transfer. InstaPay itself is EGP-only.
+    if (currency === 'USD') {
+      await link('BANK_INSTAPAY', 'FRONT_DESK', false);
+    } else {
+      for (const dept of DEPARTMENTS) await link('BANK_INSTAPAY', dept, currency === 'EGP');
+    }
   } else if (kind === 'FAWRY') {
     for (const dept of DEPARTMENTS) await link('FAWRY', dept, true);
   } else if (kind === 'WALLET') {
@@ -239,6 +247,10 @@ function linkCollects(l: LinkRow, department: string | null): boolean {
   if (kinds && !kinds.includes(String(l.kind || '').toUpperCase())) return false;
   if (String(l.kind || '').toUpperCase() === 'INSTAPAY') return false;
   const dept = department || String(l.department || '').toUpperCase();
+  // Muhammad 2026-12-29: the USD bank (Booking) account collects for
+  // accommodation only. A stale or hand-made link to buffet/laundry/
+  // tours/general never lists and never resolves.
+  if (String(l.method_code).toUpperCase() === 'BANK_INSTAPAY' && currency === 'USD' && dept !== 'FRONT_DESK') return false;
   if (String(l.method_code).toUpperCase() === 'CASH' && currency === 'EGP') {
     if (dept === 'LAUNDRY' && l.code !== 'CNT-LAUNDRY-CASH') return false;
     if (dept !== 'LAUNDRY' && l.code === 'CNT-LAUNDRY-CASH') return false;
@@ -491,6 +503,18 @@ export async function assertMethodContainerLink(
     throw new AccountingError(
       'CONTAINER_NOT_LINKED',
       'إنستاباي مش حاوية لوحده — فلوس الإنستاباي بتدخل الحساب البنكي اللي عليه الإنستا، اختر طريقة «تحويل بنكي / إنستاباي»',
+      409
+    );
+  }
+  // Muhammad 2026-12-29: a USD bank transfer lands in the Booking
+  // dollar account, which belongs to accommodation only — buffet,
+  // laundry and tours never collect into it, link row or not.
+  if (codes.includes('BANK_INSTAPAY') && dept && dept !== 'FRONT_DESK'
+    && String(container.kind).toUpperCase() === 'BANK'
+    && String(container.currency).toUpperCase() === 'USD') {
+    throw new AccountingError(
+      'CONTAINER_NOT_LINKED',
+      'الحساب الدولاري بتاع بوكينج مرتبط بخزنة الإقامة بس — التحويل الدولاري ما يدخلش من البوفيه ولا اللاندري ولا الرحلات، اختر سداد نقدي دولار أو على الفوليو',
       409
     );
   }

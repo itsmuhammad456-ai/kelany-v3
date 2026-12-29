@@ -154,9 +154,16 @@ test('resolver: cash lands in department safe portion, folio none, bank/wallet/f
   assert.equal(bankEgp.container?.name_ar, 'إنستاباي / تحويل بنكي');
   assert.equal(bankEgp.container?.kind, 'BANK');
   assert.deepEqual(bankEgp.choices, [], 'one EGP account: automatic');
+  // Muhammad 2026-12-29 (101): the USD Booking account is
+  // accommodation only — tours/buffet USD bank transfer refuses.
   const bankUsd = await resolvePaymentContainer(db as never, 1,
-    { methodCode: 'BANK_TRANSFER', department: 'TOURS', currency: 'USD' });
+    { methodCode: 'BANK_TRANSFER', department: 'FRONT_DESK', currency: 'USD' });
   assert.equal(bankUsd.container?.name_ar, 'حساب بوكينج الدولاري');
+  await assert.rejects(
+    resolvePaymentContainer(db as never, 1,
+      { methodCode: 'BANK_TRANSFER', department: 'TOURS', currency: 'USD' }),
+    (e: any) => e.code === 'CURRENCY_WITHOUT_CONTAINER'
+  );
   const wallet = await resolvePaymentContainer(db as never, 1,
     { methodCode: 'WALLET', department: 'FB', currency: 'EGP' });
   assert.equal(wallet.container?.name_ar, 'محفظة اتصالات كاش');

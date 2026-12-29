@@ -264,12 +264,18 @@ export const AccountChoice: React.FC<AccountChoiceProps> = ({
 /** Method keys the endpoint actually offers here, in hierarchy order. */
 export function offeredKeys(
   methods: ApiPaymentMethod[] | null,
-  opts: { folio?: boolean; corporateAr?: boolean; guestCredit?: boolean } = {}
+  opts: { folio?: boolean; corporateAr?: boolean; guestCredit?: boolean; currency?: string } = {}
 ): MethodOptionKey[] {
   const keys: MethodOptionKey[] = [];
   for (const m of methods || []) {
     if (m.code === 'FOLIO' && !opts.folio) continue;
     if (m.code === 'CORPORATE_AR' && !opts.corporateAr) continue;
+    // Department + currency + container together (Muhammad,
+    // 2026-12-29): with a currency picked, a container method shows
+    // only when a linked container in THIS department holds it —
+    // USD in the buffet is cash/folio, never bank/InstaPay.
+    if (opts.currency && m.needs_container
+      && !m.currencies.includes(opts.currency.toUpperCase())) continue;
     if (m.code in ORDER) keys.push(m.code as MethodOptionKey);
   }
   if (opts.guestCredit) keys.push('GUEST_CREDIT');

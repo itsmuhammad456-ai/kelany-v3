@@ -84,9 +84,12 @@ interface MethodButtonsProps {
   /** Which buttons to show (default: all). */
   options?: MethodOptionKey[];
   disabled?: boolean;
+  /** Payment currency: InstaPay is EGP-only, so with USD the bank
+   *  button reads «تحويل بنكي» alone (Muhammad, 2026-12-29). */
+  currency?: string;
 }
 
-export const MethodButtons: React.FC<MethodButtonsProps> = ({ value, onPick, ar, options, disabled }) => {
+export const MethodButtons: React.FC<MethodButtonsProps> = ({ value, onPick, ar, options, disabled, currency }) => {
   const shown = options
     ? options.map((k) => METHOD_OPTIONS.find((o) => o.key === k)).filter((o): o is MethodOptionDef => Boolean(o))
     : METHOD_OPTIONS.filter((o) => ['CASH', 'BANK_INSTAPAY', 'FAWRY', 'WALLET', 'CARD'].includes(o.key));
@@ -108,7 +111,9 @@ export const MethodButtons: React.FC<MethodButtonsProps> = ({ value, onPick, ar,
             }`}
           >
             {o.icon}
-            {ar ? o.labelAr : o.labelEn}
+            {o.key === 'BANK_INSTAPAY' && currency && currency.toUpperCase() !== 'EGP'
+              ? (ar ? 'تحويل بنكي' : 'Bank transfer')
+              : (ar ? o.labelAr : o.labelEn)}
           </button>
         );
       })}

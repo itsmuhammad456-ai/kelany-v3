@@ -971,7 +971,7 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
               value={{ key: settleMethodKey as MethodChoice['key'], method: (METHOD_OPTIONS.find((o) => o.key === settleMethodKey)?.method || 'CASH') as MethodChoice['method'], containerKind: null }}
               onPick={(c) => { setSettleMethodKey(c.key || 'CASH'); setSettleChosenAccount(null); }}
               ar={ar}
-              options={payMethods ? settleMethodOptions : ['CASH']}
+              options={payMethods ? settleMethodOptions : ['CASH']} currency={cur}
             />
             <AccountChoice methodKey={settleMethodKey} accounts={accountsFor(payMethods, settleMethodKey, cur)}
               value={settleContainer} onChange={setSettleChosenAccount} ar={ar} className="mt-2" />
@@ -1017,7 +1017,7 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
               value={{ key: collectMethodKey as MethodChoice['key'], method: (METHOD_OPTIONS.find((o) => o.key === collectMethodKey)?.method || 'CASH') as MethodChoice['method'], containerKind: null }}
               onPick={(c) => { setCollectMethodKey(c.key || 'CASH'); setCollectChosenAccount(null); }}
               ar={ar}
-              options={payMethods ? settleMethodOptions : ['CASH']}
+              options={payMethods ? settleMethodOptions : ['CASH']} currency={cur}
             />
             <AccountChoice methodKey={collectMethodKey} accounts={accountsFor(payMethods, collectMethodKey, cur)}
               value={collectContainer} onChange={setCollectChosenAccount} ar={ar} className="mt-2" />

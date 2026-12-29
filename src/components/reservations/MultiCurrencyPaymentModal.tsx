@@ -713,7 +713,7 @@ export const MultiCurrencyPaymentModal: React.FC<MultiCurrencyPaymentModalProps>
                     method WALLET, told apart by container kind. */}
                 <div>
                   <label className="text-[11px] font-medium text-slate-500 block mb-1">{ar ? 'طريقة الدفع' : 'Method'}</label>
-                  <MethodButtons value={partChoice(p)} onPick={(c) => pickMethodForPart(p.key, c)} ar={ar} options={methodOptionsForPart(p)} />
+                  <MethodButtons value={partChoice(p)} onPick={(c) => pickMethodForPart(p.key, c)} ar={ar} currency={p.currency} options={methodOptionsForPart(p)} />
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">

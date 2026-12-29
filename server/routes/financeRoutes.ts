@@ -3445,6 +3445,13 @@ financeRouter.post('/payment-methods/links', requireAuth, requirePermission('adm
     if (String(containerRow.kind || '').toUpperCase() === 'INSTAPAY' || (kinds && !kinds.includes(String(containerRow.kind || '').toUpperCase()))) {
       throw new AccountingError('CONTAINER_NOT_LINKED', 'الحاوية دي مش من نوع طريقة الدفع دي — إنستاباي بيروح الحساب البنكي اللي عليه الإنستا مش حاوية لوحده', 409);
     }
+    // Muhammad 2026-12-29: the USD bank (Booking) account links to
+    // accommodation only — never buffet/laundry/tours/general.
+    if (methodCode === 'BANK_INSTAPAY' && department !== 'FRONT_DESK'
+      && String(containerRow.kind || '').toUpperCase() === 'BANK'
+      && String(containerRow.currency || '').toUpperCase() === 'USD') {
+      throw new AccountingError('CONTAINER_NOT_LINKED', 'الحساب الدولاري بتاع بوكينج مرتبط بخزنة الإقامة بس — ما يتربطش بالبوفيه ولا اللاندري ولا الرحلات', 409);
+    }
   }
   if (b.linked === false) {
     await db.prepare('DELETE FROM payment_method_containers WHERE property_id = ? AND method_code = ? AND container_id = ? AND department = ?')
