@@ -19,6 +19,7 @@ import { applyContainerDelta, getBoxIdByDepartment, resolveCashTarget, type Reso
 import { assertPosContainerCurrency, payFxResponse, posFxColumns, posFxLabelAr, resolvePosPaymentFx, settlePosFx, type PosFx } from './paymentFxService.ts';
 import { broadcastEvent } from '../ws.ts';
 import { assertBusinessDayOpen } from './dayLockService.ts';
+import { assertMethodContainerLink } from './paymentMethodService.ts';
 
 
 export type FbOrderUser = AuthUser;
@@ -563,6 +564,12 @@ export async function createFbOrder(
     effectiveCashTarget = await resolveCashTarget(db, pid, { containerId, cashBoxId: fbBoxId ?? cashBoxId });
     if (!effectiveCashTarget) throw new ReservationError('VALIDATION_ERROR', 'اختر الحاوية أولاً لإتمام الدفع.', 400);
     assertPosContainerCurrency(effectiveCashTarget, directFx);
+    // QA29 (098): walk-in buffet cash lands only in a container
+    // explicitly linked to CASH for FB — the laundry container and
+    // the bank/wallet pots refuse instead of absorbing buffet money.
+    if (effectiveCashTarget.container) {
+      await assertMethodContainerLink(db, pid, { storedMethod: 'CASH', containerId: effectiveCashTarget.container.id, department: 'FB', currency: directFx.currency });
+    }
   }
   const effectiveCashBox = effectiveCashTarget?.box;
   const effectiveContainer = effectiveCashTarget?.container ?? null;

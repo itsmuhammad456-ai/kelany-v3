@@ -371,6 +371,12 @@ test('buffet + laundry accept enabled currencies (USD) with frozen rate, change 
        VALUES (1, 'CNT-ZZZ-CASH', 'عملة اختبار', 'Test Currency', 'CASH', 'ZZZ', ?, ?, '', false, true, 0, 0)`
     ).run(usdRow.account_id, usdRow.primary_box_id);
     const zzzContainerId = Number(zzzIns.lastInsertRowid);
+    // QA29 (098): a container cloned straight into the DB also needs
+    // its method link (the API create path links by kind itself).
+    await db.prepare(
+      `INSERT INTO payment_method_containers (property_id, method_code, container_id, department, is_default)
+       VALUES (1, 'CASH', ?, 'LAUNDRY', false) ON CONFLICT DO NOTHING`
+    ).run(zzzContainerId);
     const portions = await db.prepare('SELECT cash_box_id FROM cash_box_containers WHERE container_id = ?').all(usdCash.id) as Array<{ cash_box_id: number }>;
     for (const p of portions) {
       await db.prepare(

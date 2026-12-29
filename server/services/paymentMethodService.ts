@@ -113,40 +113,50 @@ export async function linkDefaultContainers(db: Db, pid: number): Promise<void> 
   const containers = await db.prepare(
     'SELECT id, code, kind, currency, provider FROM cash_containers WHERE property_id = ? AND is_active = true'
   ).all(pid) as Array<{ id: number; code: string; kind: string; currency: string; provider: string }>;
+  for (const c of containers) await linkContainerByKind(db, pid, c, true);
+}
+
+/**
+ * Link ONE container to its method/departments by kind. Used at seed
+ * time (with defaults) and when a manager explicitly creates a
+ * container (QA29: creation is the explicit decision 098 asks for —
+ * without the link the new currency could never collect; defaults
+ * stay with the existing containers, and deliberately unlinked
+ * containers are never re-linked by someone else's creation).
+ */
+export async function linkContainerByKind(
+  db: Db, pid: number,
+  c: { id: number; code: string; kind: string; currency: string },
+  withDefaults: boolean
+): Promise<void> {
+  const link = async (method: string, dept: string, isDefault: boolean) => {
+    await db.prepare(
+      `INSERT INTO payment_method_containers (property_id, method_code, container_id, department, is_default)
+       VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`
+    ).run(pid, method, c.id, dept, withDefaults && isDefault);
+  };
+  const kind = String(c.kind || '').toUpperCase();
+  const isLaundryCash = c.code === 'CNT-LAUNDRY-CASH';
   const laundryBox = await db.prepare(
     "SELECT currency FROM cash_boxes WHERE property_id = ? AND department = 'LAUNDRY' ORDER BY id LIMIT 1"
   ).get(pid) as { currency: string } | undefined;
   const laundryCurrency = String(laundryBox?.currency || '').toUpperCase();
-  const link = async (method: string, containerId: number, dept: string, isDefault: boolean) => {
-    await db.prepare(
-      `INSERT INTO payment_method_containers (property_id, method_code, container_id, department, is_default)
-       VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`
-    ).run(pid, method, containerId, dept, isDefault);
-  };
-  for (const c of containers) {
-    const kind = String(c.kind || '').toUpperCase();
-    const isLaundryCash = c.code === 'CNT-LAUNDRY-CASH';
-    if (kind === 'CASH') {
-      for (const dept of DEPARTMENTS) {
-        if (isLaundryCash && dept !== 'LAUNDRY') continue;
-        // QA29 roles: laundry collects into its OWN container
-        // (CNT-LAUNDRY-CASH) — the shared base-currency cash container
-        // is not offered for LAUNDRY, so laundry cash can never land
-        // in the general till by picking the wrong row. Foreign
-        // containers stay (explicit container = currency may appear,
-        // with a laundry portion row from ensureLaundryCash).
-        if (dept === 'LAUNDRY' && !isLaundryCash && String(c.currency).toUpperCase() === laundryCurrency) continue;
-        await link('CASH', c.id, dept, isLaundryCash ? dept === 'LAUNDRY' : dept !== 'LAUNDRY' && String(c.currency).toUpperCase() !== 'USD' && String(c.currency).toUpperCase() !== 'EUR');
-      }
-    } else if (kind === 'BANK' || kind === 'INSTAPAY') {
-      for (const dept of DEPARTMENTS) await link('BANK_INSTAPAY', c.id, dept, kind === 'INSTAPAY');
-    } else if (kind === 'FAWRY') {
-      for (const dept of DEPARTMENTS) await link('FAWRY', c.id, dept, true);
-    } else if (kind === 'WALLET') {
-      for (const dept of DEPARTMENTS) await link('WALLET', c.id, dept, true);
-    } else if (kind === 'OTHER') {
-      for (const dept of ['FRONT_DESK', 'FB', 'GENERAL']) await link('CARD', c.id, dept, true);
+  if (kind === 'CASH') {
+    for (const dept of DEPARTMENTS) {
+      if (isLaundryCash && dept !== 'LAUNDRY') continue;
+      // QA29 roles: laundry collects into its OWN container — the shared
+      // base-currency cash container is not offered for LAUNDRY.
+      if (dept === 'LAUNDRY' && !isLaundryCash && String(c.currency).toUpperCase() === laundryCurrency) continue;
+      await link('CASH', dept, isLaundryCash ? dept === 'LAUNDRY' : dept !== 'LAUNDRY' && String(c.currency).toUpperCase() !== 'USD' && String(c.currency).toUpperCase() !== 'EUR');
     }
+  } else if (kind === 'BANK' || kind === 'INSTAPAY') {
+    for (const dept of DEPARTMENTS) await link('BANK_INSTAPAY', dept, kind === 'INSTAPAY');
+  } else if (kind === 'FAWRY') {
+    for (const dept of DEPARTMENTS) await link('FAWRY', dept, true);
+  } else if (kind === 'WALLET') {
+    for (const dept of DEPARTMENTS) await link('WALLET', dept, true);
+  } else if (kind === 'OTHER') {
+    for (const dept of ['FRONT_DESK', 'FB', 'GENERAL']) await link('CARD', dept, true);
   }
 }
 
@@ -188,11 +198,24 @@ export async function listPaymentMethods(db: Db, pid: number, department?: strin
  */
 export async function assertMethodContainerLink(
   db: Db, pid: number,
-  opts: { storedMethod?: string | null; methodCode?: string | null; containerId?: unknown; department?: string | null }
+  opts: { storedMethod?: string | null; methodCode?: string | null; containerId?: unknown; department?: string | null; currency?: string | null }
 ): Promise<void> {
   await ensurePaymentMethods(db, pid);
-  const stored = String(opts.storedMethod || '').toUpperCase();
-  const codes = opts.methodCode ? [String(opts.methodCode).toUpperCase()] : methodCodesForStoredMethod(stored);
+  const stored = String(opts.storedMethod || '').trim().toUpperCase();
+  // QA29: a client-supplied methodCode must never widen the stored
+  // method — CASH + paymentMethodCode=BANK_INSTAPAY used to land cash
+  // in the bank container. The code is only honoured when it is one
+  // of the codes the stored method may belong to.
+  const allowedCodes = methodCodesForStoredMethod(stored);
+  const claimed = opts.methodCode ? String(opts.methodCode).trim().toUpperCase() : '';
+  if (claimed && !allowedCodes.includes(claimed)) {
+    throw new AccountingError(
+      'CONTAINER_NOT_LINKED',
+      'طريقة الدفع المختارة لا تطابق حاوية التحصيل — اختر الطريقة والحاوية المرتبطة بها من جديد',
+      409
+    );
+  }
+  const codes = claimed ? [claimed] : allowedCodes;
   if (stored === 'CHEQUE' || codes.includes('CHEQUE')) {
     const cheque = await db.prepare(
       "SELECT id FROM payment_methods WHERE property_id = ? AND code = 'CHEQUE' AND is_active = true"
@@ -215,6 +238,34 @@ export async function assertMethodContainerLink(
     throw new AccountingError(
       'CONTAINER_NOT_LINKED',
       'حاوية التحصيل دي مش مرتبطة بطريقة الدفع دي — اختر من الحاويات المرتبطة بالطريقة، أو خلّي المدير يربطها من الإعدادات',
+      409
+    );
+  }
+  // QA29: the container itself must hold the payment currency. A
+  // currency with no linked container in that currency never collects
+  // converted into a base-currency till (SAR into EGP cash, USD into
+  // the EGP drawer) — creating that container is the manager's
+  // explicit decision, exactly as the method list already shows.
+  const container = await db.prepare(
+    'SELECT kind, currency FROM cash_containers WHERE id = ? AND property_id = ?'
+  ).get(Number(opts.containerId), pid) as { kind: string; currency: string } | undefined;
+  if (!container) {
+    throw new AccountingError('CONTAINER_NOT_LINKED', 'حاوية التحصيل غير موجودة في هذا الفندق — حدّث الصفحة واختر من جديد', 404);
+  }
+  if (opts.currency && String(container.currency).toUpperCase() !== String(opts.currency).trim().toUpperCase()) {
+    throw new AccountingError(
+      'CONTAINER_CURRENCY_MISMATCH',
+      `عملة الدفعة ${String(opts.currency).toUpperCase()} لا تدخل حاوية بعملة ${String(container.currency).toUpperCase()} — اختر حاوية بنفس عملة الدفعة، ولو مش موجودة خلّي المدير ينشئها ويربطها صراحة`,
+      409
+    );
+  }
+  // QA29: stored WALLET is Fawry / e-wallet (InstaPay legacy aside) —
+  // it must never land in a BANK container labelled as a wallet.
+  // Bank + InstaPay collect as BANK_TRANSFER under their one method.
+  if (stored === 'WALLET' && String(container.kind).toUpperCase() === 'BANK') {
+    throw new AccountingError(
+      'CONTAINER_NOT_LINKED',
+      'المحفظة الإلكترونية لا تدخل الحساب البنكي — التحويل البنكي وإنستاباي طريقة واحدة، اخترها أو اختر حاوية المحفظة',
       409
     );
   }

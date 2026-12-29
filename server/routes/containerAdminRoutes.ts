@@ -108,6 +108,10 @@ containerAdminRouter.post('/cash/containers/:id/delete', requireAuth, requirePer
         409
       );
     }
+    // QA29: method links (098) reference the container too — deleting
+    // a linked zero container used to die on the FK (500). The links
+    // go with it; no orphan rows, no stranded method buttons.
+    await db.prepare('DELETE FROM payment_method_containers WHERE property_id = ? AND container_id = ?').run(pid, containerId);
     await db.prepare('DELETE FROM cash_box_containers WHERE property_id = ? AND container_id = ?').run(pid, containerId);
     await db.prepare('DELETE FROM cash_containers WHERE id = ? AND property_id = ?').run(containerId, pid);
     await writeArabicAuditLog(db, {

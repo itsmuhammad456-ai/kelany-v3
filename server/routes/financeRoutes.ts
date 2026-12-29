@@ -46,7 +46,7 @@ import {
   translateMethodFilter
 } from '../services/approvalDetailService.ts';
 import { autoArchiveFbCard } from '../services/fbAutoArchive.ts';
-import { assertMethodContainerLink, ensurePaymentMethods, linkDefaultContainers, listPaymentMethods } from '../services/paymentMethodService.ts';
+import { assertMethodContainerLink, ensurePaymentMethods, linkContainerByKind, linkDefaultContainers, listPaymentMethods } from '../services/paymentMethodService.ts';
 import { computeNewOverpaymentBase, getBookingFinancialSummary } from '../services/reservationService.ts';
 import { createPendingTopUpTx, recordTopUpFromPayment, approvePendingTopUpForPayment } from '../services/guestCreditService.ts';
 import {
@@ -102,6 +102,8 @@ export type CreatePaymentInput = {
   user: AuthedRequest['user'] & { id: number; username: string };
   body: Record<string, unknown>;
   fx: ResolvedFx;
+  /** Server-derived collecting department (QA29) — never client body. */
+  department?: string;
 };
 
 /**
@@ -145,7 +147,12 @@ export async function createPaymentRecord(db: Db, input: CreatePaymentInput) {
   // client cashBoxId still wins. Old callers that still send
   // cashBoxId keep working — the box's default (mirror) container is
   // resolved for them.
-  const target = await resolveCashTarget(db, pid, { containerId: b.containerId, cashBoxId: b.cashBoxId ?? (bookingId ? await getBoxIdByDepartment(db, pid, 'FRONT_DESK') : undefined) });
+  // QA29: an inbound collection with no explicit box lands in the
+  // front-desk portion (bank/InstaPay containers' primary box is the
+  // main treasury aggregate — collecting into its portion directly
+  // bypassed the department safes). Internal callers (buffet) pass
+  // their own box explicitly.
+  const target = await resolveCashTarget(db, pid, { containerId: b.containerId, cashBoxId: b.cashBoxId ?? (direction === 'INBOUND' ? await getBoxIdByDepartment(db, pid, 'FRONT_DESK') : undefined) });
   if (!target) throw new AccountingError('CASH_BOX_NOT_FOUND', 'اختر الحاوية التي سيُودع فيها المبلغ', 404);
   const container = target.container;
   const cb = target.box;
@@ -191,11 +198,26 @@ export async function createPaymentRecord(db: Db, input: CreatePaymentInput) {
     throw new AccountingError('PAYMENT_METHOD_DISABLED', `طريقة الدفع ${method} غير مفعلة في إعدادات الفندق`, 400);
   }
   // 098: container must be explicitly linked to the method; no cheque
-  // unless a manager created it. Department from the caller when given.
+  // unless a manager created it. QA29: the department is derived
+  // server-side (internal caller, else front desk) — a client-sent
+  // department/paymentMethodCode used to spoof the link check and
+  // land front-desk cash in the laundry container or the bank.
   await assertMethodContainerLink(db, pid, {
-    storedMethod: method, methodCode: b.paymentMethodCode ? String(b.paymentMethodCode) : null,
-    containerId: container?.id ?? null, department: b.department ? String(b.department) : null
+    storedMethod: method,
+    containerId: container?.id ?? null,
+    department: input.department || 'FRONT_DESK',
+    currency: fx.currency
   });
+  // QA29: CB-MAIN is the aggregate of the linked safes, never a
+  // collection portion reception picks — inbound money lands in the
+  // collecting department's own portion and the aggregate reflects it.
+  if (direction === 'INBOUND' && String(cb.code || '').toUpperCase() === 'CB-MAIN') {
+    throw new AccountingError(
+      'MAIN_TREASURY_AGGREGATE',
+      'الخزنة الرئيسية تجميع للخزن المرتبطة وليست حاوية تحصيل — سجّل التحصيل في خزنة القسم (استقبال/بوفيه/رحلات) وستظهر في الرئيسية تلقائيًا',
+      409
+    );
+  }
 
   // Shifts (D6) — fraud controls, enforced here so EVERY entry point
   // is covered (booking modal, split, group pay, buffet per-order /
@@ -320,6 +342,27 @@ export async function createPaymentRecord(db: Db, input: CreatePaymentInput) {
     }
   }
 
+  // QA29: a booking refund may never exceed what was actually
+  // collected (approved inbound) minus refunds already approved or
+  // pending — a refund on a booking with zero collected used to
+  // record freely and, once approved, invent guest-AR money out.
+  // Per-order buffet refunds keep their own stricter cap below.
+  if (direction === 'REFUND' && bookingId && !posOrderId) {
+    const sums = await db.prepare(
+      `SELECT
+         COALESCE(SUM(CASE WHEN status = 'APPROVED' AND direction = 'INBOUND' THEN amount ELSE 0 END), 0) AS collected,
+         COALESCE(SUM(CASE WHEN status IN ('APPROVED', 'PENDING_APPROVAL') AND direction = 'REFUND' THEN amount ELSE 0 END), 0) AS refunded
+       FROM payments WHERE booking_id = ? AND property_id = ?`
+    ).get(bookingId, pid) as { collected: number; refunded: number };
+    const refundable = roundMoney(Number(sums.collected || 0) - Number(sums.refunded || 0));
+    if (amount > refundable + 0.005) {
+      throw new AccountingError(
+        'REFUND_EXCEEDS_COLLECTED',
+        `مبلغ الاسترداد ${amount} أكبر من القابل للاسترداد على هذا الحجز (${Math.max(refundable, 0)}) — لا يُسترد أكثر مما تم تحصيله فعلًا`,
+        409
+      );
+    }
+  }
   if (posOrderId && bookingId) {
     const po = await db.prepare('SELECT booking_id FROM pos_orders WHERE id=? AND property_id=?').get(posOrderId, pid) as {booking_id:number|null}|undefined;
     if (!po || Number(po.booking_id||0) !== Number(bookingId)) throw new AccountingError('ORDER_BOOKING_MISMATCH', 'طلب البوفيه المختار لا يخص هذا الحجز', 409);
@@ -3356,10 +3399,21 @@ financeRouter.post('/payment-methods/links', requireAuth, requirePermission('adm
   const db = getDb(); const pid = req.user!.propertyId;
   await ensurePaymentMethods(db, pid);
   const b = req.body || {};
-  const methodCode = String(b.methodCode || '').toUpperCase();
-  const department = String(b.department || 'GENERAL').toUpperCase();
+  const methodCode = String(b.methodCode || '').trim().toUpperCase();
+  const department = String(b.department || 'GENERAL').trim().toUpperCase();
   const containerId = Number(b.containerId || 0);
   if (!methodCode || !containerId) throw new AccountingError('VALIDATION_ERROR', 'طريقة الدفع والحاوية مطلوبتان للربط', 400);
+  // QA29: links to a nonexistent method/container or a bogus
+  // department used to insert silently (or 500 on the FK) — a link
+  // only ever joins a real method, a real container of this hotel,
+  // and a real department.
+  if (!['FRONT_DESK', 'FB', 'LAUNDRY', 'TOURS', 'GENERAL'].includes(department)) {
+    throw new AccountingError('VALIDATION_ERROR', 'قسم الربط غير صحيح — اختر قسمًا معروفًا (استقبال/بوفيه/لاندري/رحلات/عام)', 400);
+  }
+  const methodRow = await db.prepare('SELECT id FROM payment_methods WHERE property_id = ? AND code = ?').get(pid, methodCode);
+  if (!methodRow) throw new AccountingError('NOT_FOUND', 'طريقة الدفع غير موجودة — أنشئها أولًا من إعدادات طرق الدفع ثم اربطها', 404);
+  const containerRow = await db.prepare('SELECT id FROM cash_containers WHERE property_id = ? AND id = ?').get(pid, containerId);
+  if (!containerRow) throw new AccountingError('NOT_FOUND', 'الحاوية غير موجودة في هذا الفندق — حدّث الصفحة واختر من جديد', 404);
   if (b.linked === false) {
     await db.prepare('DELETE FROM payment_method_containers WHERE property_id = ? AND method_code = ? AND container_id = ? AND department = ?')
       .run(pid, methodCode, containerId, department);
@@ -3769,6 +3823,11 @@ financeRouter.post('/cash/containers', requireAuth, requirePermission('cash.oper
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, false)`
     ).run(pid, code, nameAr, nameEn, kind, currency, accountId, opening, opening, primaryBoxId, provider, String(b.accountRef || b.account_ref || ''), isShared);
     const containerId = Number(ins.lastInsertRowid);
+    // QA29 (098): creating a container is the manager's explicit
+    // decision — link it to its payment method by kind so its
+    // currency can actually collect (never as a new default).
+    await ensurePaymentMethods(db, pid);
+    await linkContainerByKind(db, pid, { id: containerId, code, kind, currency }, false);
     for (const box of boxes) {
       // Migration 023: the opening money physically sits in the
       // first linked box — that link carries the opening portion,

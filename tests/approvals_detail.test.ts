@@ -211,11 +211,15 @@ test('BOOKING_PAYMENT with FX: USD 100 @ 50 → 5000 EGP, due drops by the booki
     // A manual FX rate needs the fx-override permission (manager/admin) —
     // reception cannot pass exchangeRate explicitly.
     const mgr = await loginAs(api, 'manager');
+    // QA29 (098): USD collects into the USD container, never converted
+    // into the EGP till — the fixture picks the linked USD pot.
+    const usdContainer = getDb().prepare("SELECT id FROM cash_containers WHERE code = 'CNT-USD-CASH'").get() as { id: number };
     const approvalId = await recordPayment(api, mgr, 5000, 'det-fx-1', {
       bookingId,
       currency: 'USD',
       originalAmount: 100,
-      exchangeRate: 50
+      exchangeRate: 50,
+      containerId: usdContainer.id
     });
     const res = await detail(api, admin, approvalId);
     assert.equal(res.status, 200, JSON.stringify(res.json));
@@ -545,7 +549,11 @@ test('DISCOUNT / REFUND / CANCEL_FEE / MANUAL_JOURNAL / GENERIC kinds', async ()
     assert.equal((discDet.json.detail as Record<string, unknown>).kind, 'DISCOUNT');
     assert.equal(((discDet.json.detail as Record<string, Record<string, unknown>>).discount as Record<string, unknown>).discount, 500);
 
-    // Refund payment.
+    // Refund payment. QA29: a refund may not exceed collected, so the
+    // booking first collects (and the manager approves) the 300.
+    const collectId = await recordPayment(api, rec, 300, 'det-refund-collect-1', {});
+    const collectDec = await decide(api, admin, collectId, 'APPROVED', 'collected before refund');
+    assert.equal(collectDec.status, 200, JSON.stringify(collectDec.json));
     const refundId = await recordPayment(api, rec, 300, 'det-refund-1', { direction: 'REFUND' });
     const refDet = await detail(api, admin, refundId);
     assert.equal((refDet.json.detail as Record<string, unknown>).kind, 'REFUND');

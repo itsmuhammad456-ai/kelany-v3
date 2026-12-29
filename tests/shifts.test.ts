@@ -524,10 +524,11 @@ test('S4 — reference-mandatory + photo-mandatory refusals', async () => {
     const r4 = await pay(ctx, ctx.rec, { bookingId: bk.bookingId, containerCode: 'CNT-CB-BANK', method: 'BANK_TRANSFER', amount: 2000, reference: 'BNK-111' });
     assert.equal(r4.status, 400);
     assert.equal(r4.json.error, 'PROOF_PHOTO_REQUIRED');
-    // CHEQUE without reference → 400 (photo optional for cheques).
+    // QA29 (098): no cheque at all unless a manager created it —
+    // refused with or without a reference, nothing created.
     const r5 = await pay(ctx, ctx.rec, { bookingId: bk.bookingId, containerCode: 'CNT-CB-BANK', method: 'CHEQUE', amount: 500 });
     assert.equal(r5.status, 400);
-    assert.equal(r5.json.error, 'REFERENCE_REQUIRED');
+    assert.equal(r5.json.error, 'PAYMENT_METHOD_DISABLED');
     assert.equal(await countPayments(), before, 'Refusals must create no payment row');
 
     // CASH with neither → 201. CARD with neither → 201 (gateway flow).
@@ -536,9 +537,9 @@ test('S4 — reference-mandatory + photo-mandatory refusals', async () => {
     assert.equal(ok1.status, 201, JSON.stringify(ok1.json));
     const ok2 = await pay(ctx, ctx.rec, { bookingId: bk.bookingId, containerCode: 'CNT-CB-POS', method: 'CARD', amount: 1000 });
     assert.equal(ok2.status, 201, JSON.stringify(ok2.json));
-    // CHEQUE with reference, no photo → 201.
+    // CHEQUE with reference → still refused (098: no cheque method).
     const ok3 = await pay(ctx, ctx.rec, { bookingId: bk.bookingId, containerCode: 'CNT-CB-BANK', method: 'CHEQUE', amount: 500, reference: 'CHQ-77' });
-    assert.equal(ok3.status, 201, JSON.stringify(ok3.json));
+    assert.equal(ok3.status, 400, JSON.stringify(ok3.json));
     // WALLET with reference + photo → 201.
     const ok4 = await pay(ctx, ctx.rec, { bookingId: bk.bookingId, containerCode: 'CNT-CB-INSTAPAY', method: 'WALLET', amount: 1000, reference: 'INST-999', proofPhotoPath: proof });
     assert.equal(ok4.status, 201, JSON.stringify(ok4.json));
@@ -791,11 +792,23 @@ test('S8 — daily per-method reconciliation + mismatch flag + checked-out-with-
     assert.equal(Number(buckets.find((b) => b.key === 'WALLET')?.in), 1000);
     assert.equal((rec.json.mismatches as unknown[]).length, 0);
 
-    // Plant a mismatch: InstaPay recorded as WALLET on the BANK container.
+    // Plant a mismatch: InstaPay recorded as WALLET on the BANK
+    // container. QA29 (098) refuses recording that pair via the API,
+    // so the legacy row is planted directly — reconciliation must
+    // still flag historical mismatches.
     await openShift(ctx, ctx.rec, 18000); // next shift after handover
     const bkX = await makeBooking(ctx);
     const wrong = await pay(ctx, ctx.rec, { bookingId: bkX.bookingId, containerCode: 'CNT-CB-BANK', method: 'WALLET', amount: 1500, reference: 'INST-777', proofPhotoPath: proof });
-    assert.equal(wrong.status, 201, JSON.stringify(wrong.json));
+    assert.equal(wrong.status, 409, JSON.stringify(wrong.json));
+    {
+      const db = getDb();
+      const bankCont = db.prepare("SELECT id FROM cash_containers WHERE code = 'CNT-CB-BANK'").get() as { id: number };
+      const src = db.prepare('SELECT * FROM payments ORDER BY id DESC LIMIT 1').get() as Record<string, unknown>;
+      const cols = Object.keys(src).filter((c) => c !== 'id');
+      const row: Record<string, unknown> = { ...src, payment_number: 'PAY-QA29-LEGACY', payment_method: 'WALLET', container_id: bankCont.id, amount: 1500, booking_id: bkX.bookingId, approval_request_id: null, receipt_number: null };
+      db.prepare(`INSERT INTO payments (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`)
+        .run(...cols.map((c) => row[c] as never));
+    }
     const rec2 = await ctx.api(`/api/shifts/reconciliation?date=${ctx.today}`, { token: ctx.mgr });
     assert.equal(rec2.status, 200);
     const flags = rec2.json.mismatches as Array<Record<string, unknown>>;

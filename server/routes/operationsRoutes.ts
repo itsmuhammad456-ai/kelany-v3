@@ -180,7 +180,7 @@ async function assertPosContainerChoice(db: Db, pid: number, containerId: unknow
   assertPosContainerCurrency({ container, box: { currency: fx.currency } }, fx);
   // 098: only containers explicitly linked to a payment method collect;
   // a currency with no linked container refuses here in Arabic.
-  await assertMethodContainerLink(db, pid, { storedMethod: 'CASH', containerId: container.id });
+  await assertMethodContainerLink(db, pid, { storedMethod: 'CASH', containerId: container.id, department: 'FB', currency: fx.currency });
 }
 
 // QA 2026-12-26 — strict client money (closes the 2026-12-25 open
@@ -2092,6 +2092,7 @@ opsRouter.post('/fb/orders/:id/pay', requireAuth, requirePermission('fb.operate'
   await runIdempotent(req, res, async (txDb: Db) => {
     const pay = await createPaymentRecord(txDb, {
       propertyId: pid,
+      department: 'FB',
       user: req.user!,
       body: {
         bookingId: order.booking_id,
@@ -2219,6 +2220,7 @@ opsRouter.post('/fb/orders/:id/refund', requireAuth, requirePermission('fb.opera
   await runIdempotent(req, res, async (txDb: Db) => {
     const pay = await createPaymentRecord(txDb, {
       propertyId: pid,
+      department: 'FB',
       user: req.user!,
       body: {
         bookingId: order.booking_id || undefined,
@@ -2399,6 +2401,7 @@ opsRouter.post('/fb/cards/:bookingId/pay', requireAuth, requirePermission('fb.op
       originalLeft = roundFx(originalLeft - allocOriginal);
       await createPaymentRecord(txDb, {
         propertyId: pid,
+        department: 'FB',
         user: req.user!,
         body: {
           bookingId,
@@ -4470,6 +4473,11 @@ opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operat
   await runIdempotent(req, res, async (db: Db) => {
     const pid = req.user!.propertyId;
     const { bookingId, stayId, expectedDeliveryDate, billingMode, items } = req.body || {};
+    // QA29: billingMode vocabulary is fixed — a bogus/CHEQUE mode used
+    // to fall through to a folio charge (or a journal with no guest).
+    if (billingMode !== undefined && !['DIRECT_PAYMENT', 'ROOM_CHARGE', 'GUEST_CREDIT'].includes(String(billingMode))) {
+      throw new ReservationError('VALIDATION_ERROR', 'طريقة سداد اللاندري غير صحيحة — نقدي مباشر أو على الفوليو أو من رصيد الضيف', 400);
+    }
     if (!Array.isArray(items) || items.length === 0) throw new ReservationError('VALIDATION_ERROR', 'أضف صنف لاندري واحدًا على الأقل', 400);
     if (items.length > 50) throw new ReservationError('VALIDATION_ERROR', 'عدد أصناف اللاندري كبير جدًا — الحد الأقصى 50 صنفًا في الطلب', 400);
     // A ROOM_CHARGE order must have a booking to charge — otherwise the
@@ -4579,6 +4587,17 @@ opsRouter.post('/laundry/orders', requireAuth, requirePermission('laundry.operat
       if (!laundryTarget) throw new ReservationError('VALIDATION_ERROR', 'اختر الحاوية أولاً لتحصيل اللاندري نقدًا', 400);
       await assertDeptContainer(db, pid, laundryTarget.container, laundryBoxId, 'اللاندري');
       assertPosContainerCurrency(laundryTarget, laundryFx);
+      // QA29 (098): direct laundry is cash into a container explicitly
+      // linked to CASH for LAUNDRY (its own container by default); an
+      // explicit non-cash method (cheque above all) refuses, never
+      // silently records as cash.
+      const lndMethod = String(req.body?.paymentMethod || 'CASH').trim().toUpperCase();
+      if (lndMethod !== 'CASH') {
+        throw new ReservationError('PAYMENT_METHOD_DISABLED', 'سداد اللاندري المباشر نقدي في حاوية اللاندري — الطرق الأخرى تكون على الفوليو ثم تُحصّل من الاستقبال', 400);
+      }
+      if (laundryTarget.container) {
+        await assertMethodContainerLink(db, pid, { storedMethod: 'CASH', containerId: laundryTarget.container.id, department: 'LAUNDRY', currency: laundryFx.currency });
+      }
     }
     const laundryBox = laundryTarget?.box;
     const laundryContainer = laundryTarget?.container ?? null;
@@ -4973,6 +4992,11 @@ opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'
   await runIdempotent(req, res, async (db: Db) => {
     const pid = req.user!.propertyId;
     const { tourId, tourDate, bookingId, stayId, guestId, customerName, adults, children, billingMode, cashBoxId, containerId, participants } = req.body || {};
+    // QA29: billingMode vocabulary is fixed — a bogus/CHEQUE mode used
+    // to fall through to folio/AR with no collection at all.
+    if (billingMode !== undefined && !['DIRECT_PAYMENT', 'ROOM_CHARGE', 'GUEST_CREDIT'].includes(String(billingMode))) {
+      throw new ReservationError('VALIDATION_ERROR', 'طريقة سداد الرحلة غير صحيحة — مباشر أو على الفوليو أو من رصيد الضيف', 400);
+    }
     const tour = await db.prepare('SELECT * FROM tours WHERE id = ? AND property_id = ?').get(Number(tourId), pid) as
       | { id: number; name_ar: string; supplier_id: number | null; is_active: boolean | number; capacity: number; adult_price: number; child_price: number; cost_per_person: number; commission_percent: number }
       | undefined;
@@ -5064,6 +5088,17 @@ opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'
       if (!tourTarget) throw new ReservationError('VALIDATION_ERROR', 'اختر الحاوية أولاً لتحصيل الرحلة نقدًا', 400);
       await assertDeptContainer(db, pid, tourTarget.container, toursBoxId, 'الرحلات');
       assertPosContainerCurrency(tourTarget, tourFx);
+      // QA29 (098): direct tour collection is cash into a container
+      // explicitly linked to CASH for TOURS — the bank/wallet pots
+      // (portion-linked to the tours box since the seed) refuse, and
+      // an explicit cheque/other method never records as cash.
+      const tourMethod = String(req.body?.paymentMethod || 'CASH').trim().toUpperCase();
+      if (tourMethod !== 'CASH') {
+        throw new ReservationError('PAYMENT_METHOD_DISABLED', 'تحصيل الرحلة المباشر نقدي في حاوية الرحلات — الطرق الأخرى تكون على الفوليو ثم تُحصّل من الاستقبال', 400);
+      }
+      if (tourTarget.container) {
+        await assertMethodContainerLink(db, pid, { storedMethod: 'CASH', containerId: tourTarget.container.id, department: 'TOURS', currency: tourFx.currency });
+      }
     }
     const tourBox = tourTarget?.box;
     const tourContainer = tourTarget?.container ?? null;

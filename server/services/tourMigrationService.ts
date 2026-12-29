@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
-import { withTransaction, type Db } from '../db/database.ts';
+import { isPostgres, withTransaction, type Db } from '../db/database.ts';
 import { formatDateISO, parseStrictMoney, roundMoney } from '../utils/crypto.ts';
 import { getAccountIdByRole, getCostCenterIdByCode, nextSequenceNumber, postJournalEntry } from './accountingService.ts';
 import { applyContainerDelta, assertContainerCurrency, getBoxIdByDepartment, resolveCashTarget } from './cashContainerService.ts';
 import { getBaseCurrency } from './fxService.ts';
 import { writeArabicAuditLog } from '../middleware/auth.ts';
+import { assertMethodContainerLink } from './paymentMethodService.ts';
 
 /**
  * Kelany 1 → Kelany 3 tours migration (migration 097).
@@ -196,6 +197,21 @@ export async function importKelany1Tours(
     throw new TourMigrationError('INVALID_ROWS', 'أرسل صفوف الرحلات المرحّلة أولاً', 400);
   }
   const rows = rawRows.map((r, i) => validateRow((r || {}) as Record<string, unknown>, i));
+  // QA29: historical amounts are base-currency figures — a row whose
+  // collected currency is foreign/bogus used to import 1:1 as EGP and
+  // corrupt the open guest due. Convert in Kelany 1 first, or the
+  // manager records the FX explicitly; never guess a rate here.
+  const baseCurrency = (await getBaseCurrency(db, propertyId)).toUpperCase();
+  for (let i = 0; i < rows.length; i++) {
+    if (!rows[i].collectedCurrency) rows[i].collectedCurrency = baseCurrency;
+    if (rows[i].collectedCurrency !== baseCurrency) {
+      throw new TourMigrationError(
+        'INVALID_ROW',
+        `صف ${i + 1}: عملة التحصيل التاريخي ${rows[i].collectedCurrency} ليست العملة الأساسية ${baseCurrency} — حوّل المبلغ للعملة الأساسية بسعره التاريخي قبل الترحيل حتى لا يُرحَّل 1:1`,
+        400
+      );
+    }
+  }
   const refs = rows.map(kelany1SourceRef);
   if (new Set(refs).size !== refs.length) {
     throw new TourMigrationError('DUPLICATE_ROWS', 'فيه صفوف مكررة حرفيًا في الملف — راجعها قبل الترحيل', 400);
@@ -310,9 +326,33 @@ export async function collectMigratedTourDue(
     cashBoxId: toursBoxId ?? undefined
   });
   if (!target) throw new TourMigrationError('CASH_BOX_REQUIRED', 'خزنة الرحلات غير موجودة — لا يمكن التحصيل نقدًا', 400);
-  if (target.container) await assertContainerCurrency(db, propertyId, target.container, await getBaseCurrency(db, propertyId));
+  if (target.container) {
+    await assertContainerCurrency(db, propertyId, target.container, await getBaseCurrency(db, propertyId));
+    // QA29 (098): migrated-due collection is tours cash — bank /
+    // wallet / laundry pots refuse even though the seed portion-links
+    // every container to the tours box.
+    await assertMethodContainerLink(db, propertyId, {
+      storedMethod: 'CASH', containerId: target.container.id, department: 'TOURS',
+      currency: await getBaseCurrency(db, propertyId)
+    });
+  }
 
   return await withTransaction(async () => {
+    // QA29: re-read the due INSIDE the transaction (row-locked on
+    // Postgres) — two concurrent full collections both passed the
+    // pre-check above and double-collected the same due.
+    if (isPostgres()) {
+      await db.prepare('SELECT id FROM tour_bookings WHERE id = ? AND property_id = ? FOR UPDATE').get(params.tourBookingId, propertyId);
+    }
+    const laterNow = (await db
+      .prepare('SELECT COALESCE(SUM(amount), 0) AS s FROM tour_guest_collections WHERE tour_booking_id = ?')
+      .get(params.tourBookingId)) as { s: number };
+    const dueNow = roundMoney(
+      Number(booking.total_amount || 0) - Number(booking.historical_collected_amount || 0) - Number(laterNow.s || 0)
+    );
+    if (amount > dueNow) {
+      throw new TourMigrationError('OVER_COLLECTION', `مبلغ التحصيل ${amount} يتجاوز المتبقي على النزيل ${Math.max(dueNow, 0)} — لا يُسجَّل تحصيل أكبر من المستحق`, 409);
+    }
     const je = await postJournalEntry(db, {
       propertyId,
       entryDate: formatDateISO(),

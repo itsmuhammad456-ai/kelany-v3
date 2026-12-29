@@ -1,4 +1,4 @@
-import { withTransaction, type Db } from '../db/database.ts';
+import { isPostgres, withTransaction, type Db } from '../db/database.ts';
 import { formatDateISO, parseStrictMoney, roundMoney } from '../utils/crypto.ts';
 import {
   assertCashBoxBaseCurrency,
@@ -16,6 +16,8 @@ import {
 import { getBaseCurrency } from './fxService.ts';
 import { getBookingFinancialSummary } from './reservationService.ts';
 import { writeArabicAuditLog } from '../middleware/auth.ts';
+import { assertMethodContainerLink } from './paymentMethodService.ts';
+import { assertDayOpen } from './dayLockService.ts';
 
 
 export class TourControlError extends Error {
@@ -655,9 +657,15 @@ export async function recordSupplierSettlement(
   const amount = parseStrictMoney(params.amount);
   if (amount === null) throw new TourControlError('INVALID_AMOUNT', 'مبلغ السداد يجب أن يكون رقمًا عاديًا أكبر من صفر وبالقرش بالضبط', 400);
   const settlementDate = params.settlementDate || formatDateISO();
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(settlementDate)) {
-    throw new TourControlError('INVALID_DATE', 'settlementDate must be YYYY-MM-DD', 400);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(settlementDate) || Number.isNaN(Date.parse(settlementDate))) {
+    throw new TourControlError('INVALID_DATE', 'تاريخ السداد غير صالح — اختر تاريخًا صحيحًا', 400);
   }
+  // QA29: the journal used to post at any client date — backdated
+  // into a closed month or future-dated at will.
+  if (settlementDate > formatDateISO()) {
+    throw new TourControlError('INVALID_DATE', 'تاريخ السداد في المستقبل — السداد يُسجَّل بتاريخ اليوم أو تاريخ مفتوح سابق', 400);
+  }
+  await assertDayOpen(db, propertyId, settlementDate);
   const supplier = (await db.prepare('SELECT id, name FROM suppliers WHERE id = ? AND property_id = ?').get(params.supplierId, propertyId)) as
     | { id: number; name: string }
     | undefined;
@@ -699,10 +707,52 @@ export async function recordSupplierSettlement(
     cashBoxId: toursBoxId ?? undefined
   });
   if (!target) throw new TourControlError('CASH_BOX_REQUIRED', 'خزنة الرحلات غير موجودة — لا يمكن السداد نقدًا', 400);
-  if (target.container) await assertContainerCurrency(db, propertyId, target.container, await getBaseCurrency(db, propertyId));
-  else await assertCashBoxBaseCurrency(db, propertyId, target.box);
+  if (target.container) {
+    await assertContainerCurrency(db, propertyId, target.container, await getBaseCurrency(db, propertyId));
+    // QA29 (098): supplier settlement pays from tours cash — bank /
+    // wallet / laundry pots refuse (seed portion-links are not a
+    // payment-method link).
+    await assertMethodContainerLink(db, propertyId, {
+      storedMethod: 'CASH', containerId: target.container.id, department: 'TOURS',
+      currency: await getBaseCurrency(db, propertyId)
+    });
+  } else await assertCashBoxBaseCurrency(db, propertyId, target.box);
 
   return await withTransaction(async () => {
+    // QA29: re-derive the open due INSIDE the transaction (booking
+    // rows locked on Postgres) — two concurrent settlements both
+    // passed the pre-check and paid the same company due twice.
+    if (isPostgres()) {
+      await db.prepare(
+        `SELECT tb.id FROM tour_bookings tb JOIN tours t ON t.id = tb.tour_id
+         WHERE tb.property_id = ? AND COALESCE(tb.supplier_id, t.supplier_id) = ? AND tb.status != 'CANCELLED'
+         FOR UPDATE OF tb`
+      ).all(propertyId, params.supplierId);
+    }
+    const openNow = (await db
+      .prepare(
+        `SELECT tb.id AS id, tb.tour_booking_number AS num, tb.total_cost AS cost,
+                COALESCE((SELECT SUM(a.amount) FROM tour_settlement_allocations a WHERE a.tour_booking_id = tb.id), 0)
+                + COALESCE(tb.historical_supplier_paid_amount, 0) AS settled
+         FROM tour_bookings tb JOIN tours t ON t.id = tb.tour_id
+         WHERE tb.property_id = ? AND COALESCE(tb.supplier_id, t.supplier_id) = ? AND tb.status != 'CANCELLED'
+         ORDER BY tb.tour_date ASC, tb.id ASC`
+      )
+      .all(propertyId, params.supplierId)) as Array<{ id: number; num: string; cost: number; settled: number }>;
+    const openRowsNow = openNow
+      .map((r) => ({ id: r.id, num: r.num, openDue: roundMoney(Math.max(Number(r.cost || 0) - Number(r.settled || 0), 0)) }))
+      .filter((r) => r.openDue > 0);
+    const totalOpenNow = roundMoney(openRowsNow.reduce((sum, r) => sum + r.openDue, 0));
+    if (amount > totalOpenNow) {
+      throw new TourControlError(
+        'OVER_SETTLEMENT',
+        `مبلغ السداد ${amount} يتجاوز المستحق المفتوح للشركة ${totalOpenNow} — لا يُسجَّل سداد أكبر من المستحق`,
+        409
+      );
+    }
+    if (params.tourBookingId && !openRowsNow.some((r) => r.id === Number(params.tourBookingId))) {
+      throw new TourControlError('BOOKING_NOT_OPEN', 'الحجز المحدد ليس له مستحق مفتوح لدى هذه الشركة', 409);
+    }
     const settlementNumber = await nextSequenceNumber(db, 'tour_supplier_settlements', 'settlement_number', 'TSS', propertyId);
     const settlementId = Number(
       (
@@ -718,8 +768,8 @@ export async function recordSupplierSettlement(
 
     // FIFO allocation: the named booking first, then oldest open first.
     const ordered = params.tourBookingId
-      ? [openRows.find((r) => r.id === Number(params.tourBookingId))!, ...openRows.filter((r) => r.id !== Number(params.tourBookingId))]
-      : openRows;
+      ? [openRowsNow.find((r) => r.id === Number(params.tourBookingId))!, ...openRowsNow.filter((r) => r.id !== Number(params.tourBookingId))]
+      : openRowsNow;
     let remaining = amount;
     const allocations: Array<{ tourBookingId: number; amount: number }> = [];
     for (const row of ordered) {

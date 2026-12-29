@@ -763,15 +763,17 @@ function serverMethodForKind(kind: string): string {
 }
 
 async function containerByKind(db: Db, propertyId: number, kind: string, currency?: string): Promise<ContainerRow | null> {
+  // QA29: active containers only — correcting into a deactivated
+  // container stranded the money where no collection may land.
   const cur = currency ? String(currency).toUpperCase() : '';
   if (cur) {
     const exact = await db
-      .prepare(`SELECT * FROM cash_containers WHERE property_id = ? AND kind = ? AND UPPER(currency) = ? ORDER BY id LIMIT 1`)
+      .prepare(`SELECT * FROM cash_containers WHERE property_id = ? AND kind = ? AND UPPER(currency) = ? AND is_active = true ORDER BY id LIMIT 1`)
       .get(propertyId, kind, cur) as ContainerRow | undefined;
     if (exact) return exact;
   }
   return (
-    (await db.prepare(`SELECT * FROM cash_containers WHERE property_id = ? AND kind = ? ORDER BY id LIMIT 1`).get(propertyId, kind) as
+    (await db.prepare(`SELECT * FROM cash_containers WHERE property_id = ? AND kind = ? AND is_active = true ORDER BY id LIMIT 1`).get(propertyId, kind) as
       | ContainerRow
       | undefined) || null
   );
@@ -916,6 +918,16 @@ export async function correctPaymentMethod(
   const newDisplayKey = String(newMethodRaw || '').trim().toUpperCase();
   if (!(DISPLAY_METHODS as readonly string[]).includes(newDisplayKey)) {
     throw new ApprovalError('INVALID_METHOD', `طريقة الدفع غير صالحة — المسموح: ${DISPLAY_METHODS.join('، ')}`, 400);
+  }
+  // QA29 (098): no cheque unless a manager explicitly created an
+  // active CHEQUE method — correct-method must not resurrect it.
+  if (newDisplayKey === 'CHEQUE') {
+    const cheque = await db.prepare(
+      "SELECT id FROM payment_methods WHERE property_id = ? AND code = 'CHEQUE' AND is_active = true"
+    ).get(propertyId).catch(() => undefined);
+    if (!cheque) {
+      throw new ApprovalError('PAYMENT_METHOD_DISABLED', 'الشيك مش من طرق الدفع عندنا — لو المدير عايز يفعّله ينشئه صراحة من إعدادات طرق الدفع', 400);
+    }
   }
   const reason = String(reasonRaw || '').trim();
   const row = await getApprovalRequestOrThrow(db, propertyId, approvalId);
