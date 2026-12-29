@@ -166,7 +166,7 @@ test('successful pairing is not read as failure (live 2026-12-29 step 6)', () =>
 test('version label does not overwrite the version string (case-insensitive vars)', () => {
   // PowerShell variables are case-insensitive: $version label assigned
   // before 'إصدار ' + $Version printed the Label object itself.
-  assert.match(tray, /\$script:AppVersion = '2026-12-29\.6'/);
+  assert.match(tray, /\$script:AppVersion = '2026-12-29\.7'/);
   assert.doesNotMatch(tray, /\$version\s*=/);
   assert.doesNotMatch(tray, /\+\s*\$Version\b/);
   assert.match(tray, /\$versionLabel\.Text = 'إصدار ' \+ \$script:AppVersion/);

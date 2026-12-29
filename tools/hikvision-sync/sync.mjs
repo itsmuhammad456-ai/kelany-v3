@@ -26,6 +26,7 @@
 // counts in the log, and add that minor to GRANTED_MINORS.
 
 import crypto from 'node:crypto';
+import net from 'node:net';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -65,7 +66,7 @@ export function isValidDeviceToken(token) {
   return /^kdev_[A-Za-z0-9_-]{43}$/.test(String(token || '').trim());
 }
 
-export const SYNC_VERSION = '2026-12-29.6';
+export const SYNC_VERSION = '2026-12-29.7';
 export const DEFAULT_KELANY_URL = 'https://kelany-v3.vercel.app';
 
 export const DEFAULT_GRANTED_MINORS = [1, 38, 40, 43, 46, 54, 63, 66, 69, 72, 75, 77];
@@ -193,8 +194,30 @@ export function isHikvisionResponse(status, headers, bodyText) {
   const auth = String(headers?.get?.('www-authenticate') || headers?.['www-authenticate'] || '');
   const server = String(headers?.get?.('server') || headers?.server || '');
   const body = String(bodyText || '');
-  if (/hikvision|isapi|acsEvent/i.test(server + body)) return true;
-  return status === 401 && /digest/i.test(auth) && /hikvision|isapi/i.test(auth + server + body);
+  // Real Hikvision firmware does not always say "Hikvision": the
+  // DS-K1T family can answer realm="IP Camera", Server: App-webs/,
+  // a <userCheck> document, or "Document Error: Unauthorized".
+  // The old check missed those, so a live terminal at the saved IP
+  // was reported as "not answering" and the password box never
+  // appeared after Muhammad reset the device password in SADP.
+  if (/hikvision|isapi|acsEvent|app-webs|dnvrs-webs|hikvision-webs|userCheck|Document Error:\s*Unauthorized|std-cgi\.com|isapi\.org/i.test(server + body)) return true;
+  return status === 401 && /digest/i.test(auth) &&
+    /hikvision|isapi|ip camera|access terminal|app-webs|dnvrs-webs/i.test(auth + server + body);
+}
+
+export function isDigestAuthChallenge(status, headers) {
+  const auth = String(headers?.get?.('www-authenticate') || headers?.['www-authenticate'] || '');
+  return Number(status) === 401 && /digest/i.test(auth);
+}
+
+export function classifyNetworkError(err) {
+  const code = String(err?.cause?.code || err?.causeCode || err?.code || err?.name || '');
+  const msg = String(err?.message || '');
+  if (/KELANY_TIMEOUT|TimeoutError|AbortError|ETIMEDOUT|timed out/i.test(code + ' ' + msg)) return 'timeout';
+  if (/ECONNREFUSED/i.test(code + ' ' + msg)) return 'refused';
+  if (/EHOSTUNREACH|ENETUNREACH|ENOTFOUND|EAI_AGAIN/i.test(code + ' ' + msg)) return 'unreachable';
+  if (/ECONNRESET|EPIPE|UND_ERR_SOCKET/i.test(code + ' ' + msg)) return 'reset';
+  return 'network';
 }
 
 export function updateEnvIp(envPath, newIp) {
@@ -336,67 +359,310 @@ function digestHeader(challenge, method, uri, username, password) {
   return header;
 }
 
-async function deviceFetch(cfg, uri, bodyObj, timeoutMs = 15000) {
-  const url = `http://${cfg.deviceIp}${uri}`;
-  const body = JSON.stringify(bodyObj);
-  const attempt = async (headers) => {
-    const { res, body: parsed } = await requestJsonWithDeadline(fetch, url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...headers },
-      body
-    }, timeoutMs, 'اتصال جهاز البصمة').catch((err) => {
-      const wrapped = new Error(arabicErrorMessage(err));
-      wrapped.code = 'DEVICE_UNREACHABLE';
-      throw wrapped;
-    });
-    return { res, parsed };
-  };
-  let { res, parsed } = await attempt({});
-  if (res.status === 401) {
-    const challenge = res.headers.get('www-authenticate') || '';
-    if (!/digest/i.test(challenge)) {
-      const err = new Error('الجهاز رفض الدخول — راجع اسم المستخدم وكلمة السر');
-      err.code = 'DEVICE_AUTH';
-      throw err;
+function splitDeviceAddress(raw) {
+  const value = String(raw || '').trim();
+  const match = value.match(/^(\d{1,3}(?:\.\d{1,3}){3})(?::(\d{1,5}))?$/);
+  return { host: match ? match[1] : value, httpPort: match?.[2] ? Number(match[2]) : 80 };
+}
+
+export function tcpProbe(host, port, timeoutMs = 2500, connectImpl = net.connect) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let socket;
+    const done = (result) => {
+      if (settled) return;
+      settled = true;
+      try { socket?.destroy(); } catch { /* already closed */ }
+      resolve({ host, port, ...result });
+    };
+    try {
+      socket = connectImpl({ host, port });
+    } catch (err) {
+      done({ open: false, kind: classifyNetworkError(err), code: String(err?.code || '') });
+      return;
     }
-    ({ res, parsed } = await attempt({
-      Authorization: digestHeader(challenge, 'POST', uri, cfg.deviceUser, cfg.devicePass)
+    socket.setTimeout?.(timeoutMs);
+    socket.once('connect', () => done({ open: true, kind: 'open', code: '' }));
+    socket.once('timeout', () => done({ open: false, kind: 'timeout', code: 'ETIMEDOUT' }));
+    socket.once('error', (err) => done({
+      open: false,
+      kind: classifyNetworkError(err),
+      code: String(err?.code || '')
     }));
+  });
+}
+
+function deviceNetworkError(err, uri) {
+  const kind = classifyNetworkError(err);
+  const wrapped = new Error(
+    kind === 'timeout'
+      ? 'انتهت مهلة اتصال جهاز البصمة — الجهاز ما ردش على خدمة HTTP/ISAPI في الوقت المحدد.'
+      : kind === 'refused'
+        ? 'جهاز البصمة رفض اتصال HTTP/ISAPI — الخدمة مقفولة أو المنفذ مش مفتوح، وده غير رفض كلمة السر.'
+        : 'مش قادرين نوصل لجهاز البصمة على الشبكة — اتأكد إن الكمبيوتر والجهاز على نفس الشبكة.'
+  );
+  wrapped.code = kind === 'timeout' ? 'DEVICE_TIMEOUT' : kind === 'refused' ? 'DEVICE_HTTP_CLOSED' : 'DEVICE_UNREACHABLE';
+  wrapped.kind = kind;
+  wrapped.causeCode = String(err?.cause?.code || err?.code || '');
+  wrapped.uri = uri;
+  return wrapped;
+}
+
+async function rawDeviceRequest(cfg, method, uri, bodyObj, options = {}) {
+  const fetchImpl = options.fetchImpl || fetch;
+  const timeoutMs = options.timeoutMs || 8000;
+  const { host, httpPort } = splitDeviceAddress(cfg.deviceIp);
+  const authority = httpPort === 80 ? host : `${host}:${httpPort}`;
+  const url = `http://${authority}${uri}`;
+  const headers = { ...(options.headers || {}) };
+  let body;
+  if (bodyObj !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    body = JSON.stringify(bodyObj);
   }
-  if (res.status === 401 || res.status === 403) {
-    const err = new Error('الجهاز رفض الدخول — راجع اسم المستخدم وكلمة السر');
-    err.code = 'DEVICE_AUTH';
-    throw err;
+  const controller = new AbortController();
+  let timer = null;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      try { controller.abort(); } catch { /* settled */ }
+      const err = new Error('device request timeout');
+      err.code = 'ETIMEDOUT';
+      reject(err);
+    }, timeoutMs);
+  });
+  const work = (async () => {
+    const res = await fetchImpl(url, { method, headers, body, signal: controller.signal });
+    const text = typeof res.text === 'function' ? await res.text().catch(() => '') : '';
+    let parsed = {};
+    try { parsed = text ? JSON.parse(text) : {}; } catch { parsed = {}; }
+    return { res, text, parsed, url, host, httpPort };
+  })();
+  try {
+    return await Promise.race([work, deadline]);
+  } catch (err) {
+    throw deviceNetworkError(err, uri);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
-  if (!res.ok) {
-    const err = new Error(`الجهاز رد بخطأ (رمز ${res.status}) — راجع بيانات الجهاز وحاول تاني`);
+}
+
+function authErrorFromResponse(out, uri) {
+  const locked = /<lockStatus>\s*locked\s*<\/lockStatus>|"lockStatus"\s*:\s*"locked"/i.test(out.text || '');
+  const unlockMatch = String(out.text || '').match(/<unlockTime>\s*(\d+)\s*<\/unlockTime>|"unlockTime"\s*:\s*(\d+)/i);
+  const err = new Error(locked
+    ? `جهاز البصمة قافل الدخول مؤقتًا بعد محاولات غلط${unlockMatch ? `، استنى ${unlockMatch[1] || unlockMatch[2]} ثانية` : ''} وبعدين اكتب كلمة السر الجديدة.`
+    : 'الجهاز رفض الدخول — راجع اسم المستخدم وكلمة السر');
+  err.code = locked ? 'DEVICE_LOCKED' : 'DEVICE_AUTH';
+  err.kind = locked ? 'locked' : 'auth';
+  err.status = out.res.status;
+  err.uri = uri;
+  return err;
+}
+
+/**
+ * One authenticated ISAPI request. A 401 Digest challenge proves the
+ * terminal IS reachable; it must never be flattened into
+ * "unreachable". A stale nonce is retried once with the fresh
+ * challenge, then a second 401 is a real credential refusal.
+ */
+export async function deviceRequest(cfg, method, uri, bodyObj, options = {}) {
+  let out = await rawDeviceRequest(cfg, method, uri, bodyObj, options);
+  for (let authAttempt = 0; authAttempt < 2 && out.res.status === 401; authAttempt += 1) {
+    const challenge = out.res.headers.get('www-authenticate') || '';
+    if (!/digest/i.test(challenge)) throw authErrorFromResponse(out, uri);
+    out = await rawDeviceRequest(cfg, method, uri, bodyObj, {
+      ...options,
+      headers: {
+        ...(options.headers || {}),
+        Authorization: digestHeader(challenge, method, uri, cfg.deviceUser || 'admin', cfg.devicePass || '')
+      }
+    });
+    if (out.res.status === 401 && !/stale\s*=\s*"?true/i.test(out.res.headers.get('www-authenticate') || '')) break;
+  }
+  if (out.res.status === 401 || out.res.status === 403) throw authErrorFromResponse(out, uri);
+  if (!out.res.ok) {
+    const err = new Error(`الجهاز رد بخطأ HTTP ${out.res.status} على ${uri} — دي مش مشكلة كلمة سر ولا غياب شبكة.`);
     err.code = 'DEVICE_HTTP';
-    err.status = res.status;
+    err.kind = 'http';
+    err.status = out.res.status;
+    err.uri = uri;
     throw err;
   }
-  return parsed;
+  return out;
+}
+
+async function deviceFetch(cfg, uri, bodyObj, timeoutMs = 15000, options = {}) {
+  const out = await deviceRequest(cfg, 'POST', uri, bodyObj, { ...options, timeoutMs });
+  return out.parsed;
 }
 
 async function devicePost(cfg, uri, bodyObj) {
   return deviceFetch(cfg, uri, bodyObj);
 }
 
+export function appendDeviceDiagnostic(logPath, result) {
+  if (!logPath) return false;
+  try {
+    fs.mkdirSync(path.dirname(logPath), { recursive: true });
+    try {
+      if (fs.statSync(logPath).size > 256 * 1024) fs.renameSync(logPath, logPath + '.old');
+    } catch { /* first log */ }
+    const ports = (result.ports || []).map((p) => `${p.port}:${p.open ? 'مفتوح' : p.kind}`).join('، ');
+    const line = [
+      new Date().toISOString(),
+      `النتيجة=${result.kind || ''}`,
+      `العنوان=${result.ip || ''}`,
+      `HTTP=${result.httpStatus || ''}`,
+      `المسار=${result.uri || ''}`,
+      `المنافذ=${ports}`,
+      `رمز_الشبكة=${result.causeCode || ''}`,
+      `الرسالة=${String(result.messageAr || '').replace(/\s+/g, ' ')}`
+    ].join(' | ') + '\n';
+    fs.appendFileSync(logPath, line, 'utf8');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Precise setup probe for DS-K1T321EFWX-B and family:
+ * TCP 80 (HTTP/ISAPI) + TCP 8000 (Hikvision SDK, diagnostic only),
+ * unauthenticated GET /ISAPI/System/deviceInfo, authenticated
+ * deviceInfo, then authenticated POST /ISAPI/AccessControl/AcsEvent.
+ * Port 8000 open with 80 closed means the terminal is present but
+ * HTTP/ISAPI is closed/disabled — not a password problem and not
+ * "device absent". Any Digest challenge is reachable/auth.
+ */
+export async function probeDevice(cfg, options = {}) {
+  const { host, httpPort } = splitDeviceAddress(cfg.deviceIp);
+  const timeoutMs = options.timeoutMs || 6000;
+  const tcpProbeImpl = options.tcpProbeImpl || tcpProbe;
+  const ports = await Promise.all([
+    tcpProbeImpl(host, httpPort, Math.min(timeoutMs, 3000)),
+    tcpProbeImpl(host, 8000, Math.min(timeoutMs, 3000))
+  ]);
+  const base = { ip: host, httpPort, ports, uri: '/ISAPI/System/deviceInfo' };
+  const finish = (result) => {
+    const full = { ...base, ...result };
+    if (options.logPath) appendDeviceDiagnostic(options.logPath, full);
+    return full;
+  };
+  let challengeOut = null;
+  try {
+    challengeOut = await rawDeviceRequest(cfg, 'GET', '/ISAPI/System/deviceInfo', undefined, {
+      fetchImpl: options.fetchImpl, timeoutMs
+    });
+  } catch (err) {
+    const sdkOpen = ports.some((p) => p.port === 8000 && p.open);
+    const httpOpen = ports.some((p) => p.port === httpPort && p.open);
+    if (sdkOpen && !httpOpen) {
+      return finish({
+        ok: false, kind: 'http-closed', causeCode: err.causeCode || '',
+        messageAr: 'جهاز البصمة موجود على الشبكة ومنفذ هيكفيجن 8000 مفتوح، بس خدمة HTTP/ISAPI على منفذ 80 مقفولة أو مش مفعّلة. دي مش كلمة سر غلط.'
+      });
+    }
+    return finish({
+      ok: false,
+      kind: err.kind === 'timeout' ? 'timeout' : err.kind === 'refused' ? 'http-closed' : 'unreachable',
+      causeCode: err.causeCode || '',
+      messageAr: err.message
+    });
+  }
+  const challengeStatus = challengeOut.res.status;
+  const recognized = isHikvisionResponse(challengeStatus, challengeOut.res.headers, challengeOut.text);
+  const digestChallenge = isDigestAuthChallenge(challengeStatus, challengeOut.res.headers);
+  try {
+    const info = await deviceRequest(cfg, 'GET', '/ISAPI/System/deviceInfo', undefined, {
+      fetchImpl: options.fetchImpl, timeoutMs
+    });
+    const model = (info.text.match(/<model>([^<]+)<\/model>/i) || [])[1] || '';
+    // Authenticated deviceInfo alone is not sync success: prove the
+    // exact AcsEvent path the daemon polls also accepts us.
+    await deviceRequest(cfg, 'POST', '/ISAPI/AccessControl/AcsEvent?format=json', {
+      AcsEventCond: {
+        searchID: crypto.randomUUID(), searchResultPosition: 0, maxResults: 1,
+        major: 5, minor: 0,
+        startTime: localIso(new Date(Date.now() - 60000)),
+        endTime: localIso(new Date())
+      }
+    }, { fetchImpl: options.fetchImpl, timeoutMs });
+    return finish({
+      ok: true, kind: 'ok', httpStatus: 200, recognized, digestChallenge, model,
+      uri: '/ISAPI/AccessControl/AcsEvent?format=json',
+      messageAr: 'جهاز البصمة رد على HTTP/ISAPI وكلمة السر ومسار قراءة البصمات شغالين.'
+    });
+  } catch (err) {
+    if (err.code === 'DEVICE_AUTH' || err.code === 'DEVICE_LOCKED') {
+      return finish({
+        ok: false, kind: err.kind || 'auth', httpStatus: err.status || challengeStatus,
+        recognized, digestChallenge, uri: err.uri || base.uri,
+        messageAr: 'جهاز البصمة بيرد على الشبكة وطلب مصادقة، بس كلمة السر المحفوظة مرفوضة. اكتب كلمة السر الجديدة مرة واحدة.'
+      });
+    }
+    if (err.code === 'DEVICE_HTTP') {
+      // Some firmware can reject deviceInfo yet serve AcsEvent.
+      // deviceRequest above stops at deviceInfo, so try the real
+      // polling path once before calling it an HTTP/path failure.
+      try {
+        await deviceRequest(cfg, 'POST', '/ISAPI/AccessControl/AcsEvent?format=json', {
+          AcsEventCond: {
+            searchID: crypto.randomUUID(), searchResultPosition: 0, maxResults: 1,
+            major: 5, minor: 0,
+            startTime: localIso(new Date(Date.now() - 60000)),
+            endTime: localIso(new Date())
+          }
+        }, { fetchImpl: options.fetchImpl, timeoutMs });
+        return finish({
+          ok: true, kind: 'ok', httpStatus: 200, recognized, digestChallenge,
+          uri: '/ISAPI/AccessControl/AcsEvent?format=json',
+          messageAr: 'مسار قراءة البصمات شغال رغم رفض مسار بيانات الجهاز.'
+        });
+      } catch (acsErr) {
+        if (acsErr.code === 'DEVICE_AUTH' || acsErr.code === 'DEVICE_LOCKED') {
+          return finish({
+            ok: false, kind: acsErr.kind || 'auth', httpStatus: acsErr.status || 401,
+            recognized, digestChallenge, uri: acsErr.uri,
+            messageAr: 'جهاز البصمة بيرد وطلب مصادقة، بس كلمة السر المحفوظة مرفوضة. اكتب كلمة السر الجديدة مرة واحدة.'
+          });
+        }
+        err = acsErr;
+      }
+    }
+    const sdkOpen = ports.some((p) => p.port === 8000 && p.open);
+    return finish({
+      ok: false,
+      kind: err.kind || (err.code === 'DEVICE_HTTP' ? 'http' : 'unreachable'),
+      httpStatus: err.status || challengeStatus,
+      recognized, digestChallenge, uri: err.uri || base.uri, causeCode: err.causeCode || '',
+      messageAr: sdkOpen && err.code !== 'DEVICE_HTTP'
+        ? 'جهاز البصمة موجود ومنفذ 8000 مفتوح، بس HTTP/ISAPI ما كملش الرد. دي مش كلمة سر غلط.'
+        : err.message
+    });
+  }
+}
+
 /**
  * Self-heal a moved terminal IP (DHCP): scan the /24 around the
  * saved address, identify Hikvision ISAPI responders, and adopt
- * only one that accepts our credentials. Bounded concurrency and
- * per-host deadlines; never adopts an unverified address.
+ * only one that accepts our credentials. If a terminal answers a
+ * Digest challenge but rejects the saved password, return it as
+ * authHost so setup asks for the new password at that exact IP
+ * instead of claiming no device answered.
  */
-export async function findDeviceOnLan(cfg, options = {}) {
+export async function findDeviceOnLanDetailed(cfg, options = {}) {
   const fetchImpl = options.fetchImpl || fetch;
   let hosts = options.hosts;
   if (!hosts) {
     const hostSet = new Set(subnetHosts(cfg.deviceIp));
+    const savedHost = splitDeviceAddress(cfg.deviceIp).host;
+    if (savedHost) hostSet.add(savedHost);
     try {
       for (const addrs of Object.values(os.networkInterfaces())) {
         for (const addr of addrs || []) {
           if (addr.family === 'IPv4' && !addr.internal) {
             for (const host of subnetHosts(addr.address)) hostSet.add(host);
+            hostSet.add(addr.address);
           }
         }
       }
@@ -404,42 +670,71 @@ export async function findDeviceOnLan(cfg, options = {}) {
     hosts = [...hostSet];
   }
   const concurrency = options.concurrency || 32;
-  const timeoutMs = options.timeoutMs || 700;
+  const timeoutMs = options.timeoutMs || 900;
   let index = 0;
   let found = '';
+  let authHost = '';
+  let authRecognized = false;
+  const diagnostics = { scanned: 0, httpResponses: 0, digestChallenges: 0, recognized: 0 };
   const worker = async () => {
     while (!found && index < hosts.length) {
       const host = hosts[index++];
+      diagnostics.scanned += 1;
       try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), timeoutMs);
-        let res;
-        let text = '';
-        try {
-          res = await fetchImpl(`http://${host}/ISAPI/System/deviceInfo`, { signal: controller.signal });
-          text = await res.text().catch(() => '');
-        } finally { clearTimeout(timer); }
-        // Never spray credentials at a non-Hikvision 401.
-        if (!isHikvisionResponse(res.status, res.headers, text)) continue;
-        const serialMatch = text.match(/<serialNumber>([^<]+)<\/serialNumber>/i);
-        if (cfg.deviceSerial && serialMatch && serialMatch[1].trim() !== cfg.deviceSerial) continue;
-        // Verify with our credentials before adopting the address.
         const probeCfg = { ...cfg, deviceIp: host };
-        await deviceFetch(probeCfg, '/ISAPI/AccessControl/AcsEvent?format=json', {
-          AcsEventCond: {
-            searchID: crypto.randomUUID(), searchResultPosition: 0, maxResults: 1,
-            major: 5, minor: 0,
-            startTime: localIso(new Date(Date.now() - 60000)),
-            endTime: localIso(new Date())
+        const out = await rawDeviceRequest(probeCfg, 'GET', '/ISAPI/System/deviceInfo', undefined, {
+          fetchImpl, timeoutMs
+        });
+        diagnostics.httpResponses += 1;
+        const digest = isDigestAuthChallenge(out.res.status, out.res.headers);
+        const recognized = isHikvisionResponse(out.res.status, out.res.headers, out.text);
+        if (digest) diagnostics.digestChallenges += 1;
+        if (recognized) diagnostics.recognized += 1;
+        if (!digest && !recognized) continue;
+        const serialMatch = out.text.match(/<serialNumber>([^<]+)<\/serialNumber>/i);
+        if (cfg.deviceSerial && serialMatch && serialMatch[1].trim() !== cfg.deviceSerial) continue;
+        if (!recognized && host !== splitDeviceAddress(cfg.deviceIp).host) {
+          // A Digest challenge on the ISAPI path is enough to ask
+          // for the password, but Never spray credentials
+          // at an unidentified host with saved credentials at an unidentified LAN host.
+          if (!authHost) authHost = host;
+          continue;
+        }
+        try {
+          await deviceRequest(probeCfg, 'POST', '/ISAPI/AccessControl/AcsEvent?format=json', {
+            AcsEventCond: {
+              searchID: crypto.randomUUID(), searchResultPosition: 0, maxResults: 1,
+              major: 5, minor: 0,
+              startTime: localIso(new Date(Date.now() - 60000)),
+              endTime: localIso(new Date())
+            }
+          }, { fetchImpl, timeoutMs: Math.max(timeoutMs, 4000) });
+          found = host;
+        } catch (err) {
+          if ((err.code === 'DEVICE_AUTH' || err.code === 'DEVICE_LOCKED') && (!authHost || recognized && !authRecognized)) {
+            authHost = host;
+            authRecognized = recognized;
           }
-        }, 4000);
-        found = host;
-      } catch { /* not our terminal / wrong credentials */ }
+        }
+      } catch { /* no HTTP/ISAPI answer from this host */ }
     }
   };
   await Promise.all(Array.from({ length: Math.min(concurrency, hosts.length || 1) }, worker));
-  return found;
+  const result = { found, authHost: found ? '' : authHost, diagnostics };
+  if (options.logPath) {
+    appendDeviceDiagnostic(options.logPath, {
+      kind: found ? 'scan-found' : authHost ? 'scan-auth' : 'scan-none',
+      ip: found || authHost || splitDeviceAddress(cfg.deviceIp).host,
+      messageAr: `بحث الشبكة: فحصنا ${diagnostics.scanned} عنوان، رد HTTP ${diagnostics.httpResponses}، تحديات مصادقة ${diagnostics.digestChallenges}، أجهزة هيكفيجن معروفة ${diagnostics.recognized}.`
+    });
+  }
+  return result;
 }
+
+export async function findDeviceOnLan(cfg, options = {}) {
+  return (await findDeviceOnLanDetailed(cfg, options)).found;
+}
+
 
 /** Device-local ISO with offset, e.g. 2026-12-21T08:00:00+02:00. */
 function localIso(d) {
@@ -878,7 +1173,7 @@ async function main() {
     grantedMinors: parseMinorList(env.GRANTED_MINORS, DEFAULT_GRANTED_MINORS),
     failedMinors: parseMinorList(env.FAILED_MINORS, DEFAULT_FAILED_MINORS)
   };
-  const findOnly = process.argv.includes('--find-device');
+  const findOnly = process.argv.includes('--find-device') || process.argv.includes('--test-device');
   if (cfg.deviceIp && !/^\d{1,3}(\.\d{1,3}){3}(:\d{1,5})?$/.test(cfg.deviceIp)) {
     console.error('عنوان جهاز البصمة في الإعدادات مش مظبوط — شغّل setup.bat مرة واحدة وهيصلحه لوحده.');
     process.exit(1);
@@ -896,13 +1191,26 @@ async function main() {
     console.error(`رمز الجهاز في .env ناقص أو مش مظبوط: وصل ${String(cfg.deviceToken).trim().length} حرف والمفروض 48 حرف بالضبط ويبدأ بـ kdev_ — غالبًا اللصق اتقص. شغّل setup.bat مرة واحدة وهيطلع كود ربط قصير جديد.`);
     process.exit(1);
   }
+  const diagnosticLogPath = path.join(configDir, 'device-diagnostics.log');
+  if (process.argv.includes('--test-device')) {
+    const result = await probeDevice(cfg, { logPath: diagnosticLogPath });
+    console.log('@@DEVICE@@ ' + JSON.stringify(result));
+    console.log(result.messageAr);
+    if (!result.ok) process.exitCode = result.kind === 'auth' || result.kind === 'locked' ? 4 : 3;
+    return;
+  }
   if (process.argv.includes('--find-device')) {
-    const found = await findDeviceOnLan(cfg);
-    if (found) {
-      console.log(`DEVICE_FOUND=${found}`);
-      console.log(`لقينا جهاز البصمة على العنوان ${found}.`);
+    const result = await findDeviceOnLanDetailed(cfg, { logPath: diagnosticLogPath });
+    console.log('@@DEVICE_SCAN@@ ' + JSON.stringify(result));
+    if (result.found) {
+      console.log(`DEVICE_FOUND=${result.found}`);
+      console.log(`لقينا جهاز البصمة على العنوان ${result.found} وكلمة السر المحفوظة شغالة عليه.`);
+    } else if (result.authHost) {
+      console.log(`DEVICE_AUTH_HOST=${result.authHost}`);
+      console.log(`لقينا جهاز بصمة بيرد وبيطلب مصادقة على العنوان ${result.authHost}، بس كلمة السر المحفوظة مرفوضة.`);
+      process.exitCode = 4;
     } else {
-      console.log('ما لقيناش جهاز بصمة بيقبل البيانات المحفوظة في الشبكة الحالية.');
+      console.log('ما لقيناش جهاز بصمة بيرد على HTTP/ISAPI في الشبكة الحالية.');
       process.exitCode = 3;
     }
     return;
@@ -934,7 +1242,7 @@ async function main() {
       unreachableCount = 0;
       deviceAuthCount = 0;
     } catch (err) {
-      if (!once && err?.code === 'DEVICE_UNREACHABLE') {
+      if (!once && ['DEVICE_UNREACHABLE','DEVICE_TIMEOUT','DEVICE_HTTP_CLOSED'].includes(err?.code)) {
         unreachableCount += 1;
         if (unreachableCount >= 3 && Date.now() - lastLanScanAt > 600000) {
           lastLanScanAt = Date.now();

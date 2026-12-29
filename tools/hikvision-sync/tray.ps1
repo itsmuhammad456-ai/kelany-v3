@@ -13,7 +13,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$script:AppVersion = '2026-12-29.6'
+$script:AppVersion = '2026-12-29.7'
 $KelanyUrl = 'https://kelany-v3.vercel.app'
 $InstallBase = $env:LOCALAPPDATA
 if (-not $InstallBase) { $InstallBase = $env:USERPROFILE }
@@ -1008,22 +1008,95 @@ function Complete-Pairing {
     Test-DeviceAndFinish
 }
 
+function Get-DeviceMarker([string]$Output, [string]$Marker) {
+    foreach ($line in @($Output -split "`r?`n")) {
+        if ($line.StartsWith($Marker + ' ')) {
+            try { return ($line.Substring($Marker.Length + 1) | ConvertFrom-Json) } catch { return $null }
+        }
+    }
+    return $null
+}
+
+function Show-DevicePasswordPrompt([string]$Ip, [string]$Message) {
+    if ($Ip) {
+        $script:DeviceIp = $Ip
+        if ($script:DeviceIpBox) { Set-ControlText $script:DeviceIpBox $Ip }
+    }
+    Set-ControlText $script:SetupErrorLabel ('')
+    Set-ControlText $script:SetupHintLabel $Message
+    if ($script:DevicePanel) { $script:DevicePanel.Visible = $true
+        if ($script:SetupForm -and $script:ContinueButton) { $script:SetupForm.AcceptButton = $script:ContinueButton }
+    }
+    Set-ControlText $script:DevicePassBox ('')
+    if ($script:DevicePassBox) { try { $script:DevicePassBox.Focus() | Out-Null } catch { } }
+    $script:AfterDeviceData = 'retry-test'
+}
+
 function Test-DeviceAndFinish {
-    $test = Invoke-NodeMode '--once' 180
-    if ($test.Output -match 'كيلاني: جديد') {
-        Finish-SetupSuccess
+    Set-SetupStep 6 'بنتأكد إن المصادقة وجهاز البصمة شغالين...'
+    $probe = Invoke-NodeMode '--test-device' 60
+    $device = Get-DeviceMarker ([string]$probe.Output) '@@DEVICE@@'
+    if ($device -and $device.kind -eq 'ok') {
+        $test = Invoke-NodeMode '--once' 180
+        if ($test.Output -match 'كيلاني: جديد') {
+            Finish-SetupSuccess
+            return
+        }
+        if ($test.Output -match 'رفض رمز الجهاز|كيلاني رفض رمز الجهاز') {
+            if ($script:PairAttempt -lt 1) {
+                $script:PairAttempt += 1
+                Set-ControlText $script:SetupHintLabel ('الرمز اترفض، هنعيد الربط مرة واحدة بكود جديد لوحدنا...')
+                Start-PairingProcess
+                return
+            }
+        }
+        if ($test.Output -match 'الجهاز رفض الدخول|قافل الدخول') {
+            Show-DevicePasswordPrompt $script:DeviceIp 'جهاز البصمة بيرد وطلب مصادقة، بس كلمة السر المحفوظة مرفوضة. اكتب كلمة السر الجديدة مرة واحدة ودوس متابعة.'
+            return
+        }
+        Set-SetupError ('جهاز البصمة وكلمة السر شغالين، بس المزامنة الفعلية مع كيلاني ما كملتش، فمش هنقول إنها شغالة. دوس إعادة المحاولة. ' + $test.Output)
         return
     }
-    if ($test.Output -match 'رفض رمز الجهاز|401') {
-        if ($script:PairAttempt -lt 1) {
-            $script:PairAttempt += 1
-            Set-ControlText $script:SetupHintLabel ('الرمز اترفض، هنعيد الربط مرة واحدة بكود جديد لوحدنا...')
-            Start-PairingProcess
+    # Any Digest/auth response proves the terminal is reachable.
+    # Ask for the new password immediately; never scan first and
+    # never call this "device not answering".
+    if ($device -and ($device.kind -eq 'auth' -or $device.kind -eq 'locked')) {
+        Show-DevicePasswordPrompt ([string]$device.ip) ([string]$device.messageAr + ' اكتبها في الخانة اللي ظهرت ودوس متابعة.')
+        return
+    }
+    if ($probe.Output -match 'الجهاز رفض الدخول|قافل الدخول') {
+        Show-DevicePasswordPrompt $script:DeviceIp 'جهاز البصمة بيرد وطلب مصادقة، بس كلمة السر المحفوظة مرفوضة. اكتب كلمة السر الجديدة مرة واحدة ودوس متابعة.'
+        return
+    }
+    # Only a non-auth failure earns a LAN scan: timeout, refused
+    # HTTP/ISAPI, unreachable, or an HTTP/path error.
+    if ($script:DeviceTestAttempts -lt 1) {
+        $script:DeviceTestAttempts += 1
+        $reason = if ($device -and $device.messageAr) { [string]$device.messageAr } else { 'اختبار الجهاز ما كملش.' }
+        Set-ControlText $script:SetupHintLabel ($reason + ' بندور على الجهاز في الشبكة لوحدنا...')
+        $scan = Invoke-NodeMode '--find-device' 180
+        $scanResult = Get-DeviceMarker ([string]$scan.Output) '@@DEVICE_SCAN@@'
+        $foundIp = ''
+        $authIp = ''
+        if ($scanResult -and $scanResult.found) { $foundIp = [string]$scanResult.found }
+        elseif ($scan.Output -match 'DEVICE_FOUND=(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})') { $foundIp = $Matches[1] }
+        if ($scanResult -and $scanResult.authHost) { $authIp = [string]$scanResult.authHost }
+        elseif ($scan.Output -match 'DEVICE_AUTH_HOST=(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})') { $authIp = $Matches[1] }
+        if ($foundIp) {
+            $script:DeviceIp = $foundIp
+            $envMap = Read-EnvFile $EnvPath
+            if ([string]$envMap['DEVICE_TOKEN']) { Write-EnvFile ([string]$envMap['DEVICE_TOKEN']) }
+            Set-ControlText $script:SetupHintLabel ('لقينا جهاز البصمة على عنوان (' + $foundIp + ') وكلمة السر شغالة، بنتأكد تاني...')
+            Test-DeviceAndFinish
+            return
+        }
+        if ($authIp) {
+            Show-DevicePasswordPrompt $authIp 'لقينا جهاز البصمة بيرد وبيطلب مصادقة على العنوان ده، بس كلمة السر المحفوظة مرفوضة. اكتب كلمة السر الجديدة مرة واحدة ودوس متابعة.'
             return
         }
     }
-    # Wrong saved password/IP: try every other saved candidate
-    # ourselves before asking the manager for anything.
+    # Another saved candidate may live on a different subnet. Try it
+    # only after the current address and LAN scan gave no auth reply.
     if ($script:CandidateIndex + 1 -lt @($script:Candidates).Count) {
         $script:CandidateIndex += 1
         $next = @($script:Candidates)[$script:CandidateIndex]
@@ -1031,40 +1104,15 @@ function Test-DeviceAndFinish {
         $script:DeviceIp = [string]$next['DEVICE_IP']
         if ([string]$next['DEVICE_USER']) { $script:DeviceUser = [string]$next['DEVICE_USER'] }
         $script:DevicePass = [string]$next['DEVICE_PASS']
+        $script:DeviceTestAttempts = 0
         $envMap = Read-EnvFile $EnvPath
         if ([string]$envMap['DEVICE_TOKEN']) { Write-EnvFile ([string]$envMap['DEVICE_TOKEN']) }
-        Set-ControlText $script:SetupHintLabel ('البيانات المحفوظة الأولى ما نفعتش، بنجرب بيانات محفوظة تانية لوحدنا...')
+        Set-ControlText $script:SetupHintLabel ('العنوان الحالي ما ردش بمصادقة، بنجرب بيانات محفوظة تانية لوحدنا...')
         Test-DeviceAndFinish
         return
     }
-    if ($test.Output -notmatch 'الجهاز رفض الدخول') {
-        # IP may have moved (DHCP): scan the LAN and adopt the
-        # terminal that accepts our credentials, then retest.
-        if ($script:DeviceTestAttempts -lt 1) {
-            $script:DeviceTestAttempts += 1
-            Set-ControlText $script:SetupHintLabel ('الجهاز مش بيرد على عنوانه المحفوظ، بندور عليه في الشبكة لوحدنا...')
-            $scan = Invoke-NodeMode '--find-device' 180
-            if ($scan.Output -match 'DEVICE_FOUND=(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})') {
-                $script:DeviceIp = $Matches[1]
-                $envMap = Read-EnvFile $EnvPath
-                if ([string]$envMap['DEVICE_TOKEN']) { Write-EnvFile ([string]$envMap['DEVICE_TOKEN']) }
-                Set-ControlText $script:SetupHintLabel ('لقينا جهاز البصمة على عنوان جديد (' + $script:DeviceIp + ')، بنتأكد تاني...')
-                Test-DeviceAndFinish
-                return
-            }
-            Start-Sleep -Seconds 3
-            Test-DeviceAndFinish
-            return
-        }
-    }
-    if ($test.Output -match 'الجهاز رفض الدخول') {
-        Set-ControlText $script:SetupHintLabel ('جهاز البصمة رفض كلمة السر المحفوظة. اكتبها مرة واحدة في الخانة اللي ظهرت ودوس متابعة.')
-        if ($script:DevicePanel) { $script:DevicePanel.Visible = $true; if ($script:SetupForm -and $script:ContinueButton) { $script:SetupForm.AcceptButton = $script:ContinueButton } }
-        Set-ControlText $script:DevicePassBox ('')
-        $script:AfterDeviceData = 'retry-test'
-        return
-    }
-    Set-SetupError ('تجربة جهاز البصمة ما نجحتش بعد ما جربنا البيانات المحفوظة ودورنا في الشبكة، فمش هنقول إن المزامنة شغالة. اتأكد إن الجهاز شغال وإن الكمبيوتر والجهاز على نفس الشبكة، ودوس إعادة المحاولة. ' + $test.Output)
+    $detail = if ($device -and $device.messageAr) { [string]$device.messageAr } else { [string]$probe.Output }
+    Set-SetupError ('تجربة جهاز البصمة ما نجحتش، فمش هنقول إن المزامنة شغالة. ' + $detail + ' سجل التشخيص العربي محفوظ في device-diagnostics.log من غير كلمات سر. دوس إعادة المحاولة بعد ما تتأكد من الشبكة وخدمة HTTP/ISAPI.')
 }
 
 function Poll-Pairing {
