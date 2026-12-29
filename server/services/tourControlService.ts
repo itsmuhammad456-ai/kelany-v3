@@ -395,44 +395,39 @@ export async function getTourProfitReport(
   }
   const where = conditions.join(' AND ');
 
-  const byTourRaw = (await db
+  // Aggregate in JS with the settled map (allocations + historical
+  // Kelany 1 paid): the correlated SQL version breaks Postgres
+  // GROUP BY (42803) once the historical sum joins the select list.
+  const settledMap = await settledByBooking(db, propertyId);
+  const bookingRows = (await db
     .prepare(
-      `SELECT t.id AS id, t.name_ar AS label, COUNT(*) AS bookings,
-              COALESCE(SUM(tb.adults + tb.children), 0) AS participants,
-              COALESCE(SUM(tb.total_amount), 0) AS revenue,
-              COALESCE(SUM(tb.total_cost), 0) AS cost,
-              COALESCE(SUM(tb.commission_amount), 0) AS commission,
-              COALESCE((
-                SELECT SUM(a.amount) FROM tour_settlement_allocations a
-                JOIN tour_bookings tb2 ON tb2.id = a.tour_booking_id
-                WHERE tb2.tour_id = t.id AND tb2.property_id = ?
-              ), 0) + COALESCE(SUM(tb.historical_supplier_paid_amount), 0) AS settled
-       FROM tour_bookings tb JOIN tours t ON t.id = tb.tour_id
-       WHERE ${where}
-       GROUP BY t.id ORDER BY revenue DESC`
-    )
-    .all(propertyId, ...params)) as Array<{ id: number; label: string; bookings: number; participants: number; revenue: number; cost: number; commission: number; settled: number }>;
-
-  const bySupplierRaw = (await db
-    .prepare(
-      `SELECT COALESCE(s.id, 0) AS id, COALESCE(s.name, '—') AS label, COUNT(*) AS bookings,
-              COALESCE(SUM(tb.adults + tb.children), 0) AS participants,
-              COALESCE(SUM(tb.total_amount), 0) AS revenue,
-              COALESCE(SUM(tb.total_cost), 0) AS cost,
-              COALESCE(SUM(tb.commission_amount), 0) AS commission,
-              COALESCE((
-                SELECT SUM(a.amount) FROM tour_settlement_allocations a
-                JOIN tour_supplier_settlements st ON st.id = a.settlement_id
-                JOIN tour_bookings tb2 ON tb2.id = a.tour_booking_id
-                JOIN tours t2 ON t2.id = tb2.tour_id
-                WHERE st.property_id = ? AND COALESCE(tb2.supplier_id, t2.supplier_id) = COALESCE(tb.supplier_id, t.supplier_id)
-              ), 0) + COALESCE(SUM(tb.historical_supplier_paid_amount), 0) AS settled
+      `SELECT tb.id AS id, tb.tour_id AS tour_id, t.name_ar AS tour_label,
+              COALESCE(tb.supplier_id, t.supplier_id) AS supplier_id, s.name AS supplier_label,
+              tb.adults AS adults, tb.children AS children,
+              tb.total_amount AS revenue, tb.total_cost AS cost, tb.commission_amount AS commission
        FROM tour_bookings tb JOIN tours t ON t.id = tb.tour_id
        LEFT JOIN suppliers s ON s.id = COALESCE(tb.supplier_id, t.supplier_id)
-       WHERE ${where}
-       GROUP BY COALESCE(tb.supplier_id, t.supplier_id), s.id, s.name ORDER BY revenue DESC`
+       WHERE ${where}`
     )
-    .all(propertyId, ...params)) as Array<{ id: number; label: string; bookings: number; participants: number; revenue: number; cost: number; commission: number; settled: number }>;
+    .all(...params)) as Array<Record<string, unknown>>;
+  type Agg = { id: number; label: string; bookings: number; participants: number; revenue: number; cost: number; commission: number; settled: number };
+  const aggregate = (keyOf: (r: Record<string, unknown>) => number, labelOf: (r: Record<string, unknown>) => string): Agg[] => {
+    const map = new Map<number, Agg>();
+    for (const r of bookingRows) {
+      const id = keyOf(r);
+      const agg = map.get(id) || { id, label: labelOf(r), bookings: 0, participants: 0, revenue: 0, cost: 0, commission: 0, settled: 0 };
+      agg.bookings += 1;
+      agg.participants += Number(r.adults || 0) + Number(r.children || 0);
+      agg.revenue = roundMoney(agg.revenue + Number(r.revenue || 0));
+      agg.cost = roundMoney(agg.cost + Number(r.cost || 0));
+      agg.commission = roundMoney(agg.commission + Number(r.commission || 0));
+      agg.settled = roundMoney(agg.settled + (settledMap.get(Number(r.id)) || 0));
+      map.set(id, agg);
+    }
+    return [...map.values()].sort((a, b) => b.revenue - a.revenue);
+  };
+  const byTourRaw = aggregate((r) => Number(r.tour_id), (r) => String(r.tour_label || ''));
+  const bySupplierRaw = aggregate((r) => Number(r.supplier_id || 0), (r) => String(r.supplier_label || '—'));
 
   const byTour = byTourRaw.map((r) =>
     toProfitRow(`tour-${r.id}`, r.label, r)
