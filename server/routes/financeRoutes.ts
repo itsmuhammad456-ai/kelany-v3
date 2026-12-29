@@ -998,7 +998,8 @@ financeRouter.get('/approvals', requireAuth, requirePermission('approvals.view')
   const db = getDb();
   const pid = req.user!.propertyId;
   const isManager = isManagerRole(req.user!);
-  const status = req.query.status ? String(req.query.status) : '';
+  const statusRaw = req.query.status ? String(req.query.status).toUpperCase() : '';
+  const status = statusRaw === 'PENDING' ? 'PENDING_APPROVAL' : statusRaw;
   const direction = req.query.direction ? String(req.query.direction).toUpperCase() : '';
   const method = req.query.method ? String(req.query.method).toUpperCase() : '';
   const source = req.query.source ? String(req.query.source) : '';

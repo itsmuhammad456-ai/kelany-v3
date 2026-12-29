@@ -25,7 +25,7 @@ import { ESSENTIAL_SEED_ITEMS } from '../db/migrations/095_monthly_essentials.ts
  */
 
 export type EssentialKind = 'GENERAL' | 'ELECTRICITY' | 'PAYROLL';
-export type EssentialStatus = 'UPCOMING' | 'DUE' | 'OVERDUE' | 'PARTIAL' | 'PAID';
+export type EssentialStatus = 'NOT_SET' | 'UPCOMING' | 'DUE' | 'OVERDUE' | 'PARTIAL' | 'PAID';
 
 export type EssentialItemRow = {
   id: number;
@@ -358,10 +358,14 @@ const STATUS_AR: Record<EssentialStatus, string> = {
   DUE: 'مستحق',
   OVERDUE: 'متأخر',
   PARTIAL: 'مدفوع جزئيًا',
-  PAID: 'مدفوع'
+  PAID: 'مدفوع',
+  NOT_SET: 'لم يُدخل المبلغ بعد'
 };
 
 export function entryStatus(dueAmount: number, paidAmount: number, dueDate: string, today: string): EssentialStatus {
+  // A zero amount means Muhammad has not entered it yet — never a
+  // false overdue alarm with nothing remaining.
+  if (dueAmount <= 0 && paidAmount <= 0) return 'NOT_SET';
   if (dueAmount > 0 && paidAmount >= dueAmount) return 'PAID';
   if (paidAmount > 0) return 'PARTIAL';
   if (dueDate < today) return 'OVERDUE';
@@ -463,7 +467,7 @@ export async function getMonthView(db: Db, propertyId: number, month: string, to
       status,
       statusAr: STATUS_AR[status],
       daysToDue,
-      dueSoon: status !== 'PAID' && daysToDue >= 0 && daysToDue <= DUE_SOON_DAYS,
+      dueSoon: status !== 'PAID' && status !== 'NOT_SET' && daysToDue >= 0 && daysToDue <= DUE_SOON_DAYS,
       overdue: status === 'OVERDUE' || (status === 'PARTIAL' && dueDate < today),
       payroll: link,
       payments: payRows.map((p) => ({
@@ -511,7 +515,7 @@ export async function getMonthView(db: Db, propertyId: number, month: string, to
       confirmedLiquidity,
       currency: base,
       remainingAfterEssentials: roundMoney(confirmedLiquidity - headline.totalRemaining),
-      coversRemaining: confirmedLiquidity >= headline.totalRemaining,
+      coversRemaining: headline.totalRemaining > 0 && confirmedLiquidity >= headline.totalRemaining,
       fxUnconvertedCurrencies: liquidity.fxUnconvertedCurrencies
     }
   };

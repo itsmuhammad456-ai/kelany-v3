@@ -51,6 +51,7 @@ type Category = { id: number; section: string; name_ar: string };
 const STATUS_CLS: Record<string, string> = {
   PAID: 'bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300',
   PARTIAL: 'bg-sky-100 dark:bg-sky-900/40 text-sky-700 dark:text-sky-300',
+  NOT_SET: 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300',
   OVERDUE: 'bg-rose-100 dark:bg-rose-900/40 text-rose-700 dark:text-rose-300',
   DUE: 'bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300',
   UPCOMING: 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
@@ -197,9 +198,11 @@ export const MonthlyEssentialsPanel: React.FC<{
               <div className="text-xs font-bold text-slate-500">{ar ? 'السيولة المؤكدة' : 'Confirmed liquidity'}</div>
               <div className="font-mono font-black text-xl text-slate-900 dark:text-white">{fmtMoney(view.liquidity.confirmedLiquidity, baseCur)}</div>
               <div className={`text-[11px] font-bold ${view.liquidity.coversRemaining ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
-                {view.liquidity.coversRemaining
-                  ? (ar ? `تكفي الفاضل ويتبقى ${fmtMoney(view.liquidity.remainingAfterEssentials, baseCur)}` : 'Covers the remainder')
-                  : (ar ? `لا تكفي الفاضل — ناقص ${fmtMoney(-view.liquidity.remainingAfterEssentials, baseCur)}` : 'Does not cover the remainder')}
+                {view.totals.totalRemaining <= 0
+                  ? (ar ? 'لسه مفيش مبالغ مدخلة أو مفيش فاضل — دخّل بنودك عشان الرقم يبقى حقيقي' : 'No amounts entered yet, or nothing remaining')
+                  : view.liquidity.coversRemaining
+                    ? (ar ? `تكفي الفاضل ويتبقى ${fmtMoney(view.liquidity.remainingAfterEssentials, baseCur)}` : 'Covers the remainder')
+                    : (ar ? `لا تكفي الفاضل — ناقص ${fmtMoney(-view.liquidity.remainingAfterEssentials, baseCur)}` : 'Does not cover the remainder')}
               </div>
             </div>
           </div>

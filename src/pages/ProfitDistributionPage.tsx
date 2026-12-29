@@ -43,7 +43,7 @@ export const ProfitDistributionPage: React.FC<{
   const perms = user.permissions || [];
   const canManage = perms.includes('profit_distribution.manage');
   const canOwnerReport = perms.includes('owner_reports.view');
-  const [tab, setTab] = useState<'distributions' | 'withdrawals' | 'partners' | 'owner_report'>('distributions');
+  const [tab, setTab] = useState<'distributions' | 'withdrawals' | 'partners' | 'owner_report'>(canManage ? 'distributions' : 'owner_report');
   const [overview, setOverview] = useState<ProfitOverview | null>(null);
   const [distributions, setDistributions] = useState<Distribution[]>([]);
   const [withdrawals, setWithdrawals] = useState<Withdrawal[]>([]);
@@ -63,6 +63,7 @@ export const ProfitDistributionPage: React.FC<{
     setLoading(true);
     setError('');
     try {
+      if (!canManage) { setBlocked(!canOwnerReport); return; }
       const [ov, ds, ws, ps] = await Promise.all([fetchOverview(), fetchDistributions(), fetchWithdrawals(), fetchPartners()]);
       setOverview(ov);
       setDistributions(ds.distributions || []);
@@ -88,7 +89,7 @@ export const ProfitDistributionPage: React.FC<{
   const pageDists = paginate(sortedDists, distPager.page, perPage);
   const pageWithdrawals = paginate(sortedWithdrawals, wPager.page, perPage);
 
-  if (!canManage) return <BlockedState lang={lang} />;
+  if (!canManage && !canOwnerReport) return <BlockedState lang={lang} />;
   if (loading) return <div className="p-4 text-xs text-slate-500">{ar ? 'جاري التحميل…' : 'Loading…'}</div>;
   if (blocked) return <BlockedState lang={lang} />;
   if (error) return <LoadError lang={lang} message={error} onRetry={load} />;
@@ -110,17 +111,17 @@ export const ProfitDistributionPage: React.FC<{
       <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-2">
           <Calculator className="w-5 h-5 text-amber-500" />
-          <h2 className="text-lg font-extrabold">{ar ? 'توزيع الأرباح' : 'Profit Distribution'}</h2>
+          <h2 className="text-lg font-extrabold">{ar ? (canManage ? 'توزيع الأرباح' : 'تقرير المالك') : (canManage ? 'Profit Distribution' : 'Owner Report')}</h2>
           <span className="text-xs text-slate-500">{distributions.length} {ar ? 'توزيع' : 'distributions'}</span>
         </div>
-        <div className="flex gap-1.5 flex-wrap">
+        {canManage && <div className="flex gap-1.5 flex-wrap">
           <button onClick={() => setWithdrawOpen(true)} className={btnGreen + ' flex items-center gap-1'}>
             <Banknote className="w-3.5 h-3.5" /> {ar ? 'سحب شريك' : 'Partner withdrawal'}
           </button>
           <button onClick={() => setCreateOpen(true)} className={btnGold + ' flex items-center gap-1'}>
             <Plus className="w-3.5 h-3.5" /> {ar ? 'توزيع جديد' : 'New distribution'}
           </button>
-        </div>
+        </div>}
       </div>
       {msg && <div className="shrink-0 px-3 py-1.5 rounded-lg bg-amber-50 dark:bg-amber-900/30 text-amber-800 dark:text-amber-200 text-xs font-semibold">{msg}</div>}
       <p className="text-[11px] text-slate-500 shrink-0">
@@ -129,7 +130,7 @@ export const ProfitDistributionPage: React.FC<{
           : 'Distributions come only from a closed period’s profit (3102 → 2305) and never move cash — cash leaves only through an approved withdrawal from the partner’s payable balance. Every distribution and withdrawal passes the Approvals Center (hotel manager, one level, separation of duties).'}
       </p>
 
-      <div className="grid grid-cols-3 gap-2 shrink-0 text-center">
+      {canManage && <div className="grid grid-cols-3 gap-2 shrink-0 text-center">
         <div className="rounded-xl border bg-white dark:bg-slate-900 px-2 py-1.5">
           <div className="text-[11px] font-bold text-slate-500">{ar ? 'مستحق للشركاء (2305)' : 'Payable to partners (2305)'}</div>
           <div className="text-base font-black text-amber-700">{fmtMoney(overview?.payable2305 ?? 0, cur)}</div>
@@ -142,14 +143,16 @@ export const ProfitDistributionPage: React.FC<{
           <div className="text-[11px] font-bold text-slate-500">{ar ? 'مجموع نسب الشركاء' : 'Partners’ shares total'}</div>
           <div className={`text-base font-black ${sharesOk ? '' : 'text-rose-600'}`}>{sharesSum}٪ {sharesOk ? '✓' : (ar ? '— يجب أن يساوي 100٪' : '— must equal 100%')}</div>
         </div>
-      </div>
+      </div>}
 
       <div className="flex gap-1.5 shrink-0 text-xs">
         {(
           [
-            ['distributions', ar ? 'التوزيعات' : 'Distributions'],
-            ['withdrawals', ar ? 'السحوبات' : 'Withdrawals'],
-            ['partners', ar ? 'الشركاء' : 'Partners'],
+            ...(canManage ? [
+              ['distributions', ar ? 'التوزيعات' : 'Distributions'],
+              ['withdrawals', ar ? 'السحوبات' : 'Withdrawals'],
+              ['partners', ar ? 'الشركاء' : 'Partners']
+            ] as const : []),
             ...(canOwnerReport ? [['owner_report', ar ? 'تقرير مالك/شريك' : 'Owner/Partner Report']] as const : [])
           ] as const
         ).map(([k, lbl]) => (

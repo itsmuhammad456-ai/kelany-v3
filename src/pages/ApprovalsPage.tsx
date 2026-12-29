@@ -293,7 +293,7 @@ export const ApprovalsPage: React.FC<{
   const [detailDecision, setDetailDecision] = useState<'APPROVED' | 'REJECTED' | undefined>(undefined);
 
   // filter bar (§7.3) — server-side, sent to GET /api/approvals
-  const [fStatus, setFStatus] = useState<'ALL' | 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED' | 'REVERSED'>('ALL');
+  const [fStatus, setFStatus] = useState<'ALL' | 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED' | 'REVERSED'>('PENDING_APPROVAL');
   const [fDirection, setFDirection] = useState<'ALL' | 'INBOUND' | 'OUTBOUND'>('ALL');
   const [fMethod, setFMethod] = useState<string>('ALL');
   const [fSource, setFSource] = useState<string>('ALL');

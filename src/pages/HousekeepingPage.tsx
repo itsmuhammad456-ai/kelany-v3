@@ -190,6 +190,8 @@ export const HousekeepingPage: React.FC<{ lang: Lang; refreshSignal: number; onN
   const [ticketFilter, setTicketFilter] = useState('OPEN_ALL');
   const [rooms, setRooms] = useState<RoomOpt[]>([]);
   const [msg, setMsg] = useState('');
+  const [taskError, setTaskError] = useState<{ id: number; text: string } | null>(null);
+  const [faultRoomId, setFaultRoomId] = useState<number | null>(null);
   const [workDate] = useState(() => cairoToday());
 
   // Today-board filters
@@ -258,6 +260,9 @@ export const HousekeepingPage: React.FC<{ lang: Lang; refreshSignal: number; onN
   };
 
   useEffect(() => { load(); }, [refreshSignal, workDate]);
+  // A cleaner with no program experience lands on her own rooms only,
+  // never on the supervisor's KPI/filter board.
+  useEffect(() => { if (isCleaner) setTab('mine'); }, [isCleaner]);
   useEffect(() => { loadLeader(leaderPeriod); }, [leaderPeriod, refreshSignal, workDate]);
 
   const filtered = useMemo(() => {
@@ -298,20 +303,24 @@ export const HousekeepingPage: React.FC<{ lang: Lang; refreshSignal: number; onN
   // Users with no employee link: their points never reach the ranking.
   const unlinked = team.filter((m) => m.user_id !== null && m.employee_id === null);
 
-  const act = async (fn: () => Promise<unknown>, okMsg?: string) => {
+  const act = async (fn: () => Promise<unknown>, okMsg?: string, taskId?: number) => {
     setMsg('');
+    if (taskId) setTaskError(null);
     try {
       await fn();
       if (okMsg) setMsg(okMsg);
       await load();
       await loadLeader(leaderPeriod);
     } catch (e) {
-      setMsg(errMessage(e));
+      // The error sits beside the button that failed, in plain words —
+      // a cleaner must not hunt the top of the screen for it.
+      if (taskId) setTaskError({ id: taskId, text: errMessage(e) });
+      else setMsg(errMessage(e));
     }
   };
 
   const transition = (task: HkTask, status: string, extra?: Record<string, unknown>) =>
-    act(() => apiFetch(`/api/housekeeping/tasks/${task.id}`, { method: 'PATCH', body: JSON.stringify({ status, ...(extra || {}) }) }), ar ? 'تم تحديث المهمة' : 'Task updated');
+    act(() => apiFetch(`/api/housekeeping/tasks/${task.id}`, { method: 'PATCH', body: JSON.stringify({ status, ...(extra || {}) }) }), ar ? 'تمام، اتسجلت' : 'Saved', task.id);
 
   const toggleChecklist = async (task: HkTask, itemId: string) => {
     const items = task.checklist.map((it) => (it.id === itemId ? { ...it, done: !it.done } : it));
@@ -322,7 +331,7 @@ export const HousekeepingPage: React.FC<{ lang: Lang; refreshSignal: number; onN
   };
 
   const k = board?.kpis;
-  const tabs: Array<{ key: TabKey; label: string; icon: React.ReactNode }> = [
+  const allTabs: Array<{ key: TabKey; label: string; icon: React.ReactNode }> = [
     { key: 'today', label: ar ? 'لوحة اليوم' : 'Today Board', icon: <ClipboardList className="w-4 h-4" /> },
     { key: 'team', label: ar ? 'الفريق والنقاط' : 'Team & Points', icon: <Trophy className="w-4 h-4" /> },
     { key: 'points', label: ar ? 'ترتيب النقاط' : 'Points Ranking', icon: <Trophy className="w-4 h-4" /> },
@@ -330,25 +339,62 @@ export const HousekeepingPage: React.FC<{ lang: Lang; refreshSignal: number; onN
     { key: 'lost', label: ar ? 'المفقودات' : 'Lost & Found', icon: <Package className="w-4 h-4" /> },
     { key: 'maintenance', label: ar ? 'الصيانة' : 'Maintenance', icon: <Wrench className="w-4 h-4" /> }
   ];
+  const tabs = isCleaner
+    ? allTabs.filter((t) => ['mine', 'lost', 'maintenance'].includes(t.key)).map((t) => ({
+        ...t,
+        label: !ar ? t.label : t.key === 'mine' ? 'غرفي' : t.key === 'lost' ? 'لقيت حاجة' : 'عطل في غرفة'
+      }))
+    : allTabs;
 
   const primaryAction = (t: HkTask): { label: string; fn: () => void; cls: string } | null => {
-    if (t.status === 'PENDING') return { label: ar ? 'ابدأ التنظيف' : 'Start Cleaning', fn: () => transition(t, 'IN_PROGRESS'), cls: btnGold };
+    if (t.status === 'PENDING') return { label: ar ? (isCleaner ? 'ابدأ تنضيف الغرفة' : 'ابدأ التنظيف') : 'Start Cleaning', fn: () => transition(t, 'IN_PROGRESS'), cls: btnGold };
     if (t.status === 'IN_PROGRESS') {
       return {
-        label: ar ? 'إرسال للفحص' : 'Submit for Inspection',
+        label: ar ? (isCleaner ? 'خلصت — ابعت للمشرف' : 'إرسال للفحص') : 'Submit for Inspection',
         fn: () => (t.checklist_complete ? transition(t, 'SUBMITTED') : setDetailTask(t)),
         cls: btnNavy
       };
     }
     if (t.status === 'SUBMITTED' && canInspect) return { label: ar ? 'فحص الغرفة' : 'Inspect', fn: () => setInspectTask(t), cls: btnNavy };
     if (t.status === 'INSPECTED' && canInspect) return { label: ar ? 'اعتماد جاهزة' : 'Mark Ready', fn: () => transition(t, 'READY'), cls: btnGold };
-    if (t.status === 'NEEDS_RECLEAN') return { label: ar ? 'ابدأ إعادة التنظيف' : 'Start Re-clean', fn: () => transition(t, 'IN_PROGRESS'), cls: btnGold };
+    if (t.status === 'NEEDS_RECLEAN') return { label: ar ? (isCleaner ? 'نضّف الغرفة تاني' : 'ابدأ إعادة التنظيف') : 'Start Re-clean', fn: () => transition(t, 'IN_PROGRESS'), cls: btnGold };
     if (t.status === 'ON_HOLD') return { label: ar ? 'استئناف' : 'Resume', fn: () => transition(t, 'PENDING'), cls: btnGhost };
     return null;
   };
 
   const taskRow = (t: HkTask, big: boolean) => {
     const pa = primaryAction(t);
+    if (big && isCleaner) {
+      const simpleStatus = !ar ? t.status : t.status === 'PENDING' ? 'لسه ما بدأتش' : t.status === 'IN_PROGRESS' ? 'بتنضف دلوقتي' : t.status === 'SUBMITTED' ? 'مستنية المشرف يشوفها' : t.status === 'READY' ? 'جاهزة ✓' : t.status === 'NEEDS_RECLEAN' ? 'المشرف قال نضّف تاني' : 'متوقفة — اسأل المشرف';
+      return (
+        <div key={t.id} className="rounded-2xl border-2 bg-white dark:bg-slate-900 p-4 flex flex-col gap-3">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <BedDouble className="w-8 h-8 text-[#0d2a45] dark:text-amber-300" />
+              <span className="font-black text-3xl">{ar ? 'غرفة' : 'Room'} {t.room_number}</span>
+            </div>
+            <span className="px-3 py-1.5 rounded-full bg-amber-100 text-amber-900 text-sm font-extrabold">{simpleStatus}</span>
+          </div>
+          <div className="text-base font-bold text-slate-600 dark:text-slate-300">
+            {ar ? TASK_TYPE_AR[t.task_type] : t.task_type}
+            {t.due_at ? ` • ${ar ? 'قبل الساعة' : 'by'} ${t.due_at.slice(11)}` : ''}
+            {t.checklist_total > 0 ? ` • ${ar ? 'عملت' : 'done'} ${t.checklist_done} ${ar ? 'من' : 'of'} ${t.checklist_total}` : ''}
+          </div>
+          {taskError?.id === t.id && (
+            <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-800 text-base font-bold">{taskError.text}</div>
+          )}
+          {pa ? (
+            <button onClick={pa.fn} className="w-full min-h-16 rounded-2xl bg-[#c9a227] text-slate-950 text-xl font-black active:scale-[0.99]">{pa.label}</button>
+          ) : (
+            <div className="w-full min-h-16 rounded-2xl bg-emerald-50 border border-emerald-300 text-emerald-800 text-lg font-black flex items-center justify-center">{ar ? 'مفيش حاجة تعملها هنا دلوقتي' : 'Nothing to do here now'}</div>
+          )}
+          <div className="grid grid-cols-2 gap-2">
+            <button onClick={() => setDetailTask(t)} className="min-h-14 rounded-2xl border-2 text-base font-extrabold flex items-center justify-center gap-2"><Check className="w-5 h-5" />{ar ? 'شوف المطلوب' : 'Checklist'}</button>
+            <button onClick={() => { setFaultRoomId(t.room_id); setFaultOpen(true); }} className="min-h-14 rounded-2xl border-2 border-rose-300 text-rose-700 text-base font-extrabold flex items-center justify-center gap-2"><Wrench className="w-5 h-5" />{ar ? 'في عطل' : 'Fault'}</button>
+          </div>
+        </div>
+      );
+    }
     return (
       <div key={t.id} className="flex-1 min-h-0 flex items-center gap-2 px-3 rounded-xl border bg-white dark:bg-slate-900">
         {canAssign && (
@@ -391,7 +437,7 @@ export const HousekeepingPage: React.FC<{ lang: Lang; refreshSignal: number; onN
       <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-2">
           <Sparkles className="w-5 h-5 text-[#c9a227]" />
-          <h2 className="text-lg font-extrabold">{ar ? 'النظافة وتجهيز الغرف' : 'Housekeeping'}</h2>
+          <h2 className="text-lg font-extrabold">{ar ? (isCleaner ? 'غرفي النهاردة' : 'النظافة وتجهيز الغرف') : 'Housekeeping'}</h2>
           <HelpTip text={HELP.housekeeping} />
           <span className="text-xs text-slate-500">{workDate}</span>
           {isCleaner && <span className="px-2 py-0.5 rounded-full bg-sky-100 text-sky-800 text-[11px] font-bold">{ar ? 'عرض غرفي فقط' : 'My rooms only'}</span>}
@@ -399,7 +445,7 @@ export const HousekeepingPage: React.FC<{ lang: Lang; refreshSignal: number; onN
         <div className="flex gap-2 text-xs">
           {canAssign && <button onClick={async () => { await act(() => apiFetch('/api/housekeeping/tasks/day-board', { method: 'POST', body: JSON.stringify({ workDate }) }), ar ? 'تم تجهيز وردية اليوم' : 'Day board built'); }} className={btnGold}>{ar ? 'تجهيز وردية اليوم' : 'Build Day Board'}</button>}
           {canAssign && <button onClick={() => setAssignOpen(true)} className={btnNavy}>{ar ? 'توزيع اليوم' : 'Assign Day'}</button>}
-          <button onClick={() => setCreateOpen(true)} className={btnNavy + ' flex items-center gap-1'}><Plus className="w-3.5 h-3.5" />{ar ? 'مهمة جديدة' : 'New Task'}</button>
+          {!isCleaner && <button onClick={() => setCreateOpen(true)} className={btnNavy + ' flex items-center gap-1'}><Plus className="w-3.5 h-3.5" />{ar ? 'مهمة جديدة' : 'New Task'}</button>}
         </div>
       </div>
       {msg && <div className="shrink-0 px-3 py-1.5 rounded-lg bg-amber-50 dark:bg-amber-900/30 text-amber-800 dark:text-amber-200 text-xs font-semibold">{msg}</div>}
@@ -650,7 +696,7 @@ export const HousekeepingPage: React.FC<{ lang: Lang; refreshSignal: number; onN
           <div className="shrink-0 text-xs text-slate-500 font-bold">
             {me ? `${ar ? 'غرف' : 'Rooms of'} ${me.fullName} — ${mineTasks.length} ${ar ? 'مهمة اليوم' : 'tasks today'}` : ''}
           </div>
-          {minePageTasks.length === 0 && <div className="flex-1 flex items-center justify-center rounded-xl border bg-white dark:bg-slate-900 text-sm text-slate-500">{ar ? 'لا توجد غرف مسندة إليك اليوم' : 'No rooms assigned to you today'}</div>}
+          {minePageTasks.length === 0 && <div className="flex-1 flex items-center justify-center rounded-xl border bg-white dark:bg-slate-900 text-sm text-slate-500">{ar ? 'مفيش غرف عليك النهاردة — اسأل المشرف لو مستني شغل' : 'No rooms assigned to you today'}</div>}
           {minePageTasks.map((t) => taskRow(t, true))}
           {minePageTasks.length > 0 && minePageTasks.length < perPage && <div className="flex-1" />}
           <div className="shrink-0 flex items-center justify-center gap-1 text-xs">
@@ -828,9 +874,9 @@ export const HousekeepingPage: React.FC<{ lang: Lang; refreshSignal: number; onN
 
       {faultOpen && (
         <FaultReportModal
-          lang={lang} rooms={rooms} staff={maintStaff}
-          onClose={() => setFaultOpen(false)}
-          onDone={async () => { setFaultOpen(false); setMsg(ar ? 'تم تسجيل بلاغ العطل' : 'Fault reported'); await load(); }}
+          lang={lang} rooms={rooms} staff={maintStaff} simple={isCleaner} initialRoomId={faultRoomId}
+          onClose={() => { setFaultOpen(false); setFaultRoomId(null); }}
+          onDone={async () => { setFaultOpen(false); setFaultRoomId(null); setMsg(ar ? 'تمام، العطل اتبلغ للمشرف' : 'Fault reported'); await load(); }}
         />
       )}
       {faultHelpOpen && (
@@ -860,11 +906,11 @@ export const HousekeepingPage: React.FC<{ lang: Lang; refreshSignal: number; onN
 };
 
 // ===== Fault report popup (بلاغ عطل) =====
-function FaultReportModal({ lang, rooms, staff, onClose, onDone }: {
-  lang: Lang; rooms: RoomOpt[]; staff: MaintStaff[]; onClose: () => void; onDone: () => void;
+function FaultReportModal({ lang, rooms, staff, simple, initialRoomId, onClose, onDone }: {
+  lang: Lang; rooms: RoomOpt[]; staff: MaintStaff[]; simple?: boolean; initialRoomId?: number | null; onClose: () => void; onDone: () => void;
 }) {
   const ar = lang === 'ar';
-  const [roomId, setRoomId] = useState('');
+  const [roomId, setRoomId] = useState(initialRoomId ? String(initialRoomId) : '');
   const [category, setCategory] = useState('GENERAL');
   const [priority, setPriority] = useState('MEDIUM');
   const [title, setTitle] = useState('');
@@ -886,13 +932,13 @@ function FaultReportModal({ lang, rooms, staff, onClose, onDone }: {
     reader.readAsDataURL(f);
   };
 
-  const submit = async (confirmOutOfOrder: boolean) => {
+  const submit = async (confirmOutOfOrder: boolean, titleOverride?: string) => {
     setBusy(true); setErr('');
     try {
       await apiFetch('/api/maintenance/tickets', {
         method: 'POST',
         body: JSON.stringify({
-          roomId: roomId ? Number(roomId) : null, category, priority, title, description,
+          roomId: roomId ? Number(roomId) : null, category, priority, title: titleOverride || title, description,
           assignedEmployeeId: assignedEmployeeId ? Number(assignedEmployeeId) : null,
           stopSaleRoom: stopSale, confirmOutOfOrder,
           oooFrom: oooFrom || null, oooUntil: oooUntil || null,
@@ -912,6 +958,28 @@ function FaultReportModal({ lang, rooms, staff, onClose, onDone }: {
     } finally { setBusy(false); }
   };
 
+  if (simple) {
+    const room = rooms.find((r) => String(r.id) === roomId);
+    const cats: Array<[string, string]> = [['PLUMBING', 'سباكة / مياه'], ['ELECTRICAL', 'كهرباء / نور'], ['AC', 'تكييف'], ['GENERAL', 'حاجة تانية']];
+    return (
+      <ModalShell title={ar ? `عطل في غرفة ${room?.room_number || ''}` : 'Room fault'} onClose={onClose}>
+        <div className="space-y-3">
+          <div className="text-base font-extrabold">{ar ? 'إيه اللي بايظ؟ دوس على واحدة' : 'What is broken?'}</div>
+          <div className="grid grid-cols-2 gap-2">
+            {cats.map(([k, label]) => (
+              <button key={k} onClick={() => setCategory(k)} className={`min-h-16 rounded-2xl border-2 text-lg font-black ${category === k ? 'bg-[#0d2a45] text-white border-[#0d2a45]' : 'bg-white dark:bg-slate-800'}`}>{ar ? label : k}</button>
+            ))}
+          </div>
+          <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder={ar ? 'اكتب كلمتين لو تقدر (مش لازم)' : 'A few words (optional)'} className="w-full px-4 py-4 rounded-2xl border-2 text-base" />
+          {err && <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-800 text-base font-bold">{err}</div>}
+          <button disabled={busy} onClick={() => submit(false, title.trim() || FAULT_CATEGORY_AR[category] || 'عطل')} className="w-full min-h-16 rounded-2xl bg-rose-600 text-white text-xl font-black disabled:opacity-40">
+            {busy ? (ar ? 'بيتبعت…' : 'Sending…') : (ar ? 'ابعت العطل للمشرف' : 'Send fault')}
+          </button>
+          <button onClick={onClose} className="w-full min-h-12 rounded-2xl border text-base font-bold">{ar ? 'رجوع' : 'Back'}</button>
+        </div>
+      </ModalShell>
+    );
+  }
   return (
     <ModalShell title={ar ? 'الإبلاغ عن عطل' : 'Report a Fault'} onClose={onClose} wide>
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">

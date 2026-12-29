@@ -10,7 +10,10 @@
 export const MAX_OFFSET = 1_000_000;
 
 function clampInt(raw: unknown, def: number, min: number, max: number): number {
-  const n = typeof raw === 'number' ? raw : Number(String(raw ?? '').trim());
+  // Absent/empty means "use the default" — Number('') is 0, which used
+  // to clamp every no-limit list to a single row (employees 1/37).
+  if (raw === undefined || raw === null || (typeof raw === 'string' && raw.trim() === '')) return def;
+  const n = typeof raw === 'number' ? raw : Number(String(raw).trim());
   if (!Number.isFinite(n)) return def;
   return Math.min(max, Math.max(min, Math.floor(n)));
 }

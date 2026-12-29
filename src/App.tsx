@@ -207,7 +207,7 @@ export default function App() {
     guest_register: ['guests.manage'],
     ocr: ['ocr.scan'],
     approvals: ['approvals.view'],
-    profit_distribution: ['profit_distribution.manage'],
+    profit_distribution: ['profit_distribution.manage', 'profit_distribution.view', 'owner_reports.view'],
     fb: ['fb.view'],
     laundry: ['laundry.view'],
     tours: ['tours.view'],
