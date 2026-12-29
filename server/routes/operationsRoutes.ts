@@ -45,6 +45,7 @@ import { assertMenuItemStockLinked, createFbOrder, creditBalance, deductFbStock,
 import { createApprovalRequest } from '../services/approvalService.ts';
 import { createSpendTx, getGuestCreditBalance } from '../services/guestCreditService.ts';
 import { getTourControl, getTourOverview, getTourProfitReport, listTourSettlements, recordSupplierSettlement } from '../services/tourControlService.ts';
+import { collectMigratedTourDue, importKelany1Tours, TourMigrationError } from '../services/tourMigrationService.ts';
 import { canViewSalaries, createEmployee, stripSalaryFields } from '../services/hrService.ts';
 import { todayBoard } from '../services/attendanceService.ts';
 import { pointsLeaderboard } from '../services/payrollRunService.ts';
@@ -4941,7 +4942,7 @@ opsRouter.get('/tours/overview', requireAuth, requirePermission('tours.view'), a
     ...overview,
     kpis: { ...overview.kpis, periodProfit: null, periodMarginPct: null, periodCommission: null, openDue: null, openDueBookings: null, overdueDue: null, overdueBookings: null },
     suppliers: overview.suppliers.map((x) => ({ id: x.id, name: x.name, openDue: null })),
-    rows: overview.rows.map((r) => ({ ...r, totalCost: null, commissionAmount: null, settled: null, due: null, settlementStatus: null }))
+    rows: overview.rows.map((r) => ({ ...r, totalCost: null, commissionAmount: null, settled: null, due: null, settlementStatus: null, historicalSupplierPaid: null }))
   });
 });
 
@@ -4957,7 +4958,7 @@ opsRouter.get('/tours/bookings', requireAuth, requirePermission('tours.view'), a
     )
     .all(req.user!.propertyId) as Array<Record<string, unknown>>;
   const canProfit = req.user!.permissions.some((x:string)=>['tours.profit.view','tours.settle','accounting.view'].includes(x)) || isManagerRole(req.user!);
-  res.json({ bookings: canProfit ? bookings : bookings.map((t)=>{ const c={...t}; delete c.total_cost; delete c.commission_amount; return c; }) });
+  res.json({ bookings: canProfit ? bookings : bookings.map((t)=>{ const c={...t}; delete c.total_cost; delete c.commission_amount; delete c.historical_supplier_paid_amount; return c; }) });
 });
 
 opsRouter.post('/tours/bookings', requireAuth, requirePermission('tours.operate'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
@@ -5232,6 +5233,41 @@ opsRouter.get('/tours/settlements', requireAuth, requirePermission('tours.profit
       from: q.from || undefined,
       to: q.to || undefined
     })
+  });
+});
+
+// Kelany 1 tours migration (097): manager-only import of December rows.
+// Historical money creates no journal/container movement; re-running is
+// a no-op per source_ref. Rows arrive in the request body only — guest
+// names never enter the repo.
+opsRouter.post('/tours/import/kelany1', requireAuth, requirePermission('tours.manage'), async (req: AuthedRequest, res) => {
+  try {
+    const out = await importKelany1Tours(getDb(), req.user!.propertyId, (req.body || {}).rows, {
+      id: req.user!.id, username: req.user!.username
+    });
+    res.status(201).json({ ok: true, ...out });
+  } catch (err) {
+    if (err instanceof TourMigrationError) { res.status(err.statusCode).json({ error: err.code, message: err.message }); return; }
+    throw err;
+  }
+});
+
+// Collect the open guest due of a migrated tour inside Kelany 3 —
+// balanced journal + tours container, exactly once per amount.
+opsRouter.post('/tours/bookings/:id/collect-migrated-due', requireAuth, requirePermission('tours.operate'), requireBusinessDayOpen, async (req: AuthedRequest, res) => {
+  await runIdempotent(req, res, async (db: Db) => {
+    try {
+      const out = await collectMigratedTourDue(db, req.user!.propertyId, {
+        tourBookingId: Number(req.params.id),
+        amount: (req.body || {}).amount,
+        containerId: (req.body || {}).containerId ? Number((req.body || {}).containerId) : null,
+        userId: req.user!.id, username: req.user!.username
+      });
+      return { statusCode: 201, body: { ok: true, ...out } };
+    } catch (err) {
+      if (err instanceof TourMigrationError) throw new ReservationError(err.code, err.message, err.statusCode);
+      throw err;
+    }
   });
 });
 

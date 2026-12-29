@@ -52,7 +52,15 @@ export interface TourControlRow {
   /** Cash actually received for THIS booking (direct cash, or approved guest-credit spend). */
   collected: number;
   /** Why the collected figure is what it is (folio / pending credit / direct cash). */
-  collectedNote: 'DIRECT' | 'FOLIO' | 'CREDIT_APPROVED' | 'CREDIT_PENDING';
+  collectedNote: 'DIRECT' | 'FOLIO' | 'CREDIT_APPROVED' | 'CREDIT_PENDING' | 'MIGRATED';
+  /** Still owed by the guest (migrated rows: total − historical − later collections). */
+  guestDue: number;
+  /** Kelany 1 migration label + source snapshot; empty for native rows. */
+  sourceLabel: string;
+  sourceRoomNumber: string;
+  sourceEmployeeName: string;
+  historicalCollected: number;
+  historicalSupplierPaid: number;
   /** Guest-folio snapshot for ROOM_CHARGE bookings (booking currency). Null otherwise. */
   folio: { total: number; collected: number; due: number; currency: string } | null;
   settled: number;
@@ -76,6 +84,9 @@ export interface TourControlResult {
     settled: number;
     due: number;
     profit: number;
+    guestDue: number;
+    historicalCollected: number;
+    historicalSupplierPaid: number;
   };
 }
 
@@ -97,7 +108,29 @@ async function settledByBooking(db: Db, propertyId: number): Promise<Map<number,
        GROUP BY a.tour_booking_id`
     )
     .all(propertyId)) as Array<{ booking_id: number; settled: number }>;
-  return new Map(rows.map((r) => [r.booking_id, roundMoney(r.settled)]));
+  const map = new Map(rows.map((r) => [r.booking_id, roundMoney(r.settled)]));
+  // Kelany 1 migrated rows: supplier-paid history counts as settled for
+  // the open due, but it never posted a journal or container movement
+  // here (migration 097) — the GL cross-check reads allocations only.
+  const historical = (await db
+    .prepare(
+      `SELECT id AS booking_id, historical_supplier_paid_amount AS settled FROM tour_bookings
+       WHERE property_id = ? AND historical_supplier_paid_amount > 0`
+    )
+    .all(propertyId)) as Array<{ booking_id: number; settled: number }>;
+  for (const r of historical) map.set(r.booking_id, roundMoney((map.get(r.booking_id) || 0) + Number(r.settled || 0)));
+  return map;
+}
+
+/** Later Kelany-3 collections of migrated guest dues, per booking. */
+async function laterCollectedByBooking(db: Db, propertyId: number): Promise<Map<number, number>> {
+  const rows = (await db
+    .prepare(
+      `SELECT tour_booking_id AS booking_id, COALESCE(SUM(amount), 0) AS collected
+       FROM tour_guest_collections WHERE property_id = ? GROUP BY tour_booking_id`
+    )
+    .all(propertyId)) as Array<{ booking_id: number; collected: number }>;
+  return new Map(rows.map((r) => [r.booking_id, roundMoney(r.collected)]));
 }
 
 /** Approved guest-credit spend per tour booking (service_order_id = tour booking id). */
@@ -151,6 +184,7 @@ export async function getTourControl(
     .all(...params)) as Array<Record<string, unknown>>;
 
   const settledMap = await settledByBooking(db, propertyId);
+  const laterCollectedMap = await laterCollectedByBooking(db, propertyId);
   const creditMap = await creditSpendByBooking(db, propertyId);
 
   const out: TourControlRow[] = [];
@@ -164,7 +198,15 @@ export async function getTourControl(
     let collected = 0;
     let collectedNote: TourControlRow['collectedNote'] = 'FOLIO';
     let folio: TourControlRow['folio'] = null;
-    if (billingMode === 'DIRECT_PAYMENT') {
+    const isMigrated = String(r.source_system || '') === 'KELANY1';
+    const historicalCollected = roundMoney(Number(r.historical_collected_amount || 0));
+    const historicalSupplierPaid = roundMoney(Number(r.historical_supplier_paid_amount || 0));
+    let guestDue = 0;
+    if (isMigrated) {
+      collected = roundMoney(historicalCollected + (laterCollectedMap.get(id) || 0));
+      collectedNote = 'MIGRATED';
+      guestDue = roundMoney(Math.max(total - collected, 0));
+    } else if (billingMode === 'DIRECT_PAYMENT') {
       // Cash landed in the TOURS box at booking time (journal Dr cash).
       collected = total;
       collectedNote = 'DIRECT';
@@ -211,6 +253,12 @@ export async function getTourControl(
       commissionAmount: roundMoney(Number(r.commission_amount || 0)),
       collected,
       collectedNote,
+      guestDue,
+      sourceLabel: String(r.source_label || ''),
+      sourceRoomNumber: String(r.source_room_number || ''),
+      sourceEmployeeName: String(r.source_employee_name || ''),
+      historicalCollected,
+      historicalSupplierPaid,
       folio,
       settled,
       due,
@@ -236,12 +284,16 @@ export async function getTourControl(
                 JOIN tour_bookings tb2 ON tb2.id = a.tour_booking_id
                 JOIN tours t2 ON t2.id = tb2.tour_id
                 WHERE st.property_id = ? AND COALESCE(tb2.supplier_id, t2.supplier_id) = s.id
+              ), 0) + COALESCE((
+                SELECT SUM(tb4.historical_supplier_paid_amount) FROM tour_bookings tb4
+                JOIN tours t4 ON t4.id = tb4.tour_id
+                WHERE tb4.property_id = ? AND COALESCE(tb4.supplier_id, t4.supplier_id) = s.id AND tb4.status != 'CANCELLED'
               ), 0) AS settled
        FROM suppliers s
        WHERE s.property_id = ?
        GROUP BY s.id ORDER BY s.name`
     )
-    .all(propertyId, propertyId, propertyId)) as Array<{ id: number; name: string; cost: number; settled: number }>;
+    .all(propertyId, propertyId, propertyId, propertyId)) as Array<{ id: number; name: string; cost: number; settled: number }>;
   const suppliers = supplierRows.map((s) => ({
     id: s.id,
     name: s.name,
@@ -251,11 +303,14 @@ export async function getTourControl(
   const totals = {
     bookings: out.length,
     revenue: roundMoney(out.reduce((s, r) => s + r.totalAmount, 0)),
-    directCollected: roundMoney(out.reduce((s, r) => s + (r.collectedNote === 'DIRECT' || r.collectedNote === 'CREDIT_APPROVED' ? r.collected : 0), 0)),
+    directCollected: roundMoney(out.reduce((s, r) => s + (r.collectedNote === 'DIRECT' || r.collectedNote === 'CREDIT_APPROVED' || r.collectedNote === 'MIGRATED' ? r.collected : 0), 0)),
     onFolio: roundMoney(out.reduce((s, r) => s + (r.collectedNote === 'FOLIO' ? r.totalAmount : 0), 0)),
     cost: roundMoney(out.reduce((s, r) => s + r.totalCost, 0)),
     settled: roundMoney(out.reduce((s, r) => s + r.settled, 0)),
     due: roundMoney(out.reduce((s, r) => s + r.due, 0)),
+    guestDue: roundMoney(out.reduce((s, r) => s + r.guestDue, 0)),
+    historicalCollected: roundMoney(out.reduce((s, r) => s + r.historicalCollected, 0)),
+    historicalSupplierPaid: roundMoney(out.reduce((s, r) => s + r.historicalSupplierPaid, 0)),
     profit: 0
   };
   totals.profit = roundMoney(totals.revenue - totals.cost);
@@ -351,7 +406,7 @@ export async function getTourProfitReport(
                 SELECT SUM(a.amount) FROM tour_settlement_allocations a
                 JOIN tour_bookings tb2 ON tb2.id = a.tour_booking_id
                 WHERE tb2.tour_id = t.id AND tb2.property_id = ?
-              ), 0) AS settled
+              ), 0) + COALESCE(SUM(tb.historical_supplier_paid_amount), 0) AS settled
        FROM tour_bookings tb JOIN tours t ON t.id = tb.tour_id
        WHERE ${where}
        GROUP BY t.id ORDER BY revenue DESC`
@@ -371,7 +426,7 @@ export async function getTourProfitReport(
                 JOIN tour_bookings tb2 ON tb2.id = a.tour_booking_id
                 JOIN tours t2 ON t2.id = tb2.tour_id
                 WHERE st.property_id = ? AND COALESCE(tb2.supplier_id, t2.supplier_id) = COALESCE(tb.supplier_id, t.supplier_id)
-              ), 0) AS settled
+              ), 0) + COALESCE(SUM(tb.historical_supplier_paid_amount), 0) AS settled
        FROM tour_bookings tb JOIN tours t ON t.id = tb.tour_id
        LEFT JOIN suppliers s ON s.id = COALESCE(tb.supplier_id, t.supplier_id)
        WHERE ${where}
@@ -418,17 +473,27 @@ export async function getTourProfitReport(
       ).s || 0
     )
   );
+  // Migrated Kelany 1 revenue never journalled here; only the part
+  // collected later in Kelany 3 credits REV_TOURS, so the GL side is
+  // native booking revenue + later migrated collections.
   const revenueBookings = roundMoney(
     Number(
       (
         await db
           .prepare(
             `SELECT COALESCE(SUM(total_amount), 0) AS s FROM tour_bookings
-             WHERE property_id = ? AND status != 'CANCELLED'`
+             WHERE property_id = ? AND status != 'CANCELLED' AND source_system != 'KELANY1'`
           )
           .get(propertyId) as { s: number }
       ).s || 0
-    )
+    ) +
+      Number(
+        (
+          await db
+            .prepare('SELECT COALESCE(SUM(amount), 0) AS s FROM tour_guest_collections WHERE property_id = ?')
+            .get(propertyId) as { s: number }
+        ).s || 0
+      )
   );
   const settledJournal = roundMoney(
     Number(
@@ -607,7 +672,8 @@ export async function recordSupplierSettlement(
   const open = (await db
     .prepare(
       `SELECT tb.id AS id, tb.tour_booking_number AS num, tb.total_cost AS cost,
-              COALESCE((SELECT SUM(a.amount) FROM tour_settlement_allocations a WHERE a.tour_booking_id = tb.id), 0) AS settled
+              COALESCE((SELECT SUM(a.amount) FROM tour_settlement_allocations a WHERE a.tour_booking_id = tb.id), 0)
+              + COALESCE(tb.historical_supplier_paid_amount, 0) AS settled
        FROM tour_bookings tb JOIN tours t ON t.id = tb.tour_id
        WHERE tb.property_id = ? AND COALESCE(tb.supplier_id, t.supplier_id) = ? AND tb.status != 'CANCELLED'
        ORDER BY tb.tour_date ASC, tb.id ASC`
@@ -748,6 +814,7 @@ export interface TourOverview {
     periodProfit: number;
     periodMarginPct: number;
     periodCommission: number;
+    periodGuestDue: number;
     openDue: number;
     openDueBookings: number;
     overdueDue: number;
@@ -803,12 +870,13 @@ export async function getTourOverview(
       periodBookings: periodRows.length,
       periodRevenue: revenue,
       periodDirectCollected: sum(periodRows, (r) =>
-        r.collectedNote === 'DIRECT' || r.collectedNote === 'CREDIT_APPROVED' ? r.collected : 0
+        r.collectedNote === 'DIRECT' || r.collectedNote === 'CREDIT_APPROVED' || r.collectedNote === 'MIGRATED' ? r.collected : 0
       ),
       periodOnFolio: sum(periodRows, (r) => (r.collectedNote === 'FOLIO' ? r.totalAmount : 0)),
       periodProfit: profit,
       periodMarginPct: revenue > 0 ? roundMoney((profit / revenue) * 100) : 0,
       periodCommission: sum(periodRows, (r) => r.commissionAmount),
+      periodGuestDue: sum(periodRows, (r) => r.guestDue),
       openDue: sum(openRows, (r) => r.due),
       openDueBookings: openRows.length,
       overdueDue: sum(overdueRows, (r) => r.due),

@@ -51,7 +51,8 @@ interface TourRow {
   customerName: string; bookingNumber: string | null; billingMode: string;
   status: string; adults: number; children: number;
   totalAmount: number; totalCost: number | null; commissionAmount: number | null;
-  collected: number; collectedNote: 'DIRECT' | 'FOLIO' | 'CREDIT_APPROVED' | 'CREDIT_PENDING';
+  collected: number; collectedNote: 'DIRECT' | 'FOLIO' | 'CREDIT_APPROVED' | 'CREDIT_PENDING' | 'MIGRATED';
+  guestDue: number; sourceLabel: string; sourceRoomNumber: string; sourceEmployeeName: string;
   folio: { total: number; collected: number; due: number; currency: string } | null;
   settled: number | null; due: number | null;
   settlementStatus: 'UNPAID' | 'PARTIAL' | 'SETTLED' | 'NO_DUE' | null;
@@ -63,7 +64,7 @@ interface Overview {
   kpis: {
     todayBookings: number; todayPax: number; upcoming7Bookings: number; upcoming7Pax: number;
     periodBookings: number; periodRevenue: number; periodDirectCollected: number; periodOnFolio: number;
-    periodProfit: number | null; periodMarginPct: number | null; periodCommission: number | null;
+    periodProfit: number | null; periodMarginPct: number | null; periodCommission: number | null; periodGuestDue: number;
     openDue: number | null; openDueBookings: number | null; overdueDue: number | null; overdueBookings: number | null;
   };
   nextTours: Array<{ id: number; tourBookingNumber: string; tourNameAr: string; tourDate: string; customerName: string; pax: number; totalAmount: number }>;
@@ -304,6 +305,30 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
   const [settleNote, setSettleNote] = useState('');
   const [settling, setSettling] = useState(false);
   const settleContainers = containersForCurrency(containers, cur);
+  const [collectRow, setCollectRow] = useState<TourRow | null>(null);
+  const [collectAmount, setCollectAmount] = useState('');
+  const [collectContainer, setCollectContainer] = useState<number>(0);
+  const [collecting, setCollecting] = useState(false);
+  const openCollect = (row: TourRow) => {
+    setCollectRow(row);
+    setCollectAmount(String(row.guestDue ?? ''));
+    setErr('');
+    setCollectContainer([...settleContainers].sort((a, b) => (b.balance || 0) - (a.balance || 0))[0]?.id ?? 0);
+  };
+  const submitCollect = async () => {
+    if (!collectRow || collecting) return;
+    setCollecting(true);
+    setErr('');
+    try {
+      const r = await apiFetch<{ guestDueAfter: number }>(`/api/tours/bookings/${collectRow.id}/collect-migrated-due`, {
+        method: 'POST', idempotent: true,
+        body: JSON.stringify({ amount: Number(collectAmount), containerId: collectContainer || undefined })
+      });
+      setMsg(ar ? `تم تحصيل متبقي الرحلة المرحّلة — المتبقي بعدها ${fmtMoney(r.guestDueAfter, cur)}` : `Collected — due after ${fmtMoney(r.guestDueAfter, cur)}`);
+      setCollectRow(null);
+      await load();
+    } catch (e) { setErr(errMessage(e)); } finally { setCollecting(false); }
+  };
 
   const openSettle = (row: TourRow) => {
     setSettleRow(row);
@@ -424,6 +449,7 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
     { label: ar ? 'مبيعات الفترة' : 'Period sales', value: fmtMoney(k.periodRevenue, cur), sub: ar ? `${k.periodBookings} حجز` : `${k.periodBookings} bookings`, cls: 'text-slate-900 dark:text-white', icon: <TrendingUp className="w-4 h-4 text-emerald-500" /> },
     { label: ar ? 'محصّل مباشر' : 'Collected direct', value: fmtMoney(k.periodDirectCollected, cur), sub: ar ? 'نقدي + رصيد ضيف معتمد' : 'cash + approved credit', cls: 'text-emerald-600', icon: <Wallet className="w-4 h-4 text-emerald-500" /> },
     { label: ar ? 'على فواتير النزلاء' : 'On folios', value: fmtMoney(k.periodOnFolio, cur), sub: ar ? 'يُحصَّل مع فاتورة النزيل' : 'collected with the folio', cls: 'text-sky-600', icon: <Landmark className="w-4 h-4 text-sky-500" /> },
+    ...(k.periodGuestDue > 0 ? [{ label: ar ? 'متبقي على النزلاء' : 'Guest due', value: fmtMoney(k.periodGuestDue, cur), sub: ar ? 'من رحلات مرحّلة لم تُحصَّل بالكامل' : 'open migrated dues', cls: 'text-red-600', icon: <Wallet className="w-4 h-4 text-red-500" /> }] : []),
     ...(k.openDue !== null ? [{ label: ar ? 'مستحق شركات التنفيذ' : 'Due to companies', value: fmtMoney(k.openDue, cur), sub: ar ? `${k.openDueBookings} حجز غير مسدَّد بالكامل` : `${k.openDueBookings} open`, cls: k.openDue > 0 ? 'text-red-600' : 'text-emerald-600', icon: <AlertTriangle className="w-4 h-4 text-red-500" /> }] : []),
     ...(k.periodProfit !== null ? [{ label: ar ? 'ربح الفترة' : 'Period profit', value: fmtMoney(k.periodProfit, cur), sub: ar ? `هامش ${k.periodMarginPct}% — عمولة ${fmtMoney(k.periodCommission || 0, cur)}` : `margin ${k.periodMarginPct}%`, cls: 'text-emerald-700', icon: <TrendingUp className="w-4 h-4 text-emerald-600" /> }] : [])
   ] : [];
@@ -434,6 +460,9 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
         ? (ar ? `دُفع ${fmtMoney(r.payOriginalAmount, r.payCurrency)} بسعر ${r.payExchangeRate}` : `Paid ${fmtMoney(r.payOriginalAmount, r.payCurrency)} @ ${r.payExchangeRate}`)
         : (ar ? 'نقدي — خزنة الرحلات' : 'Cash — tours safe');
     }
+    if (r.collectedNote === 'MIGRATED') return r.guestDue > 0
+      ? (ar ? `مرحّلة من كيلاني 1 — متبقي على النزيل ${fmtMoney(r.guestDue, cur)}` : `Migrated — guest due ${fmtMoney(r.guestDue, cur)}`)
+      : (ar ? 'مرحّلة من كيلاني 1 — محصّلة بالكامل' : 'Migrated — fully collected');
     if (r.collectedNote === 'CREDIT_APPROVED') return ar ? 'من رصيد الضيف (معتمد)' : 'Guest credit (approved)';
     if (r.collectedNote === 'CREDIT_PENDING') return ar ? 'رصيد ضيف — بانتظار الاعتماد' : 'Guest credit — pending';
     return r.folio
@@ -582,8 +611,9 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
                     </div>
                     <div className="text-slate-500 font-semibold">
                       <span className="font-mono">{r.tourBookingNumber}</span> • {r.customerName}
-                      {r.bookingNumber ? ` • ${r.bookingNumber}` : ''} • {r.adults} {ar ? 'بالغ' : 'A'} + {r.children} {ar ? 'طفل' : 'C'}
+                      {r.bookingNumber ? ` • ${r.bookingNumber}` : ''}{r.sourceLabel ? '' : ` • ${r.adults} ${ar ? 'بالغ' : 'A'} + ${r.children} ${ar ? 'طفل' : 'C'}`}
                       {' • '}{r.supplierName}
+                      {r.sourceLabel && <span className="ms-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-sky-100 text-sky-700">{r.sourceLabel}{r.sourceRoomNumber ? ` • ${ar ? 'غرفة' : 'Room'} ${r.sourceRoomNumber}` : ''}{r.sourceEmployeeName ? ` • ${r.sourceEmployeeName}` : ''}</span>}
                     </div>
                   </div>
                   <div className="ms-auto text-end">
@@ -612,6 +642,11 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
                     </div>
                   )}
                   <div className="flex items-end justify-end">
+                    {r.sourceLabel && r.guestDue > 0 && (
+                      <button onClick={() => openCollect(r)} className="px-4 py-2 rounded-lg bg-emerald-600 text-white font-extrabold me-1.5">
+                        {ar ? `تحصيل المتبقي ${fmtMoney(r.guestDue, cur)}` : 'Collect due'}
+                      </button>
+                    )}
                     {canSettle && r.due !== null && r.due > 0 && r.supplierId !== null && (
                       <button onClick={() => openSettle(r)} className="px-4 py-2 rounded-lg bg-amber-500 text-slate-950 font-extrabold">
                         {ar ? 'سداد الشركة' : 'Settle'}
@@ -958,6 +993,38 @@ export const ToursPage: React.FC<{ lang: Lang; property: HotelProperty | null; r
               {settling ? (ar ? 'جاري السداد…' : 'Settling…') : (ar ? 'تأكيد السداد' : 'Confirm settlement')}
             </button>
             <button type="button" onClick={() => setSettleRow(null)} className="px-4 py-2.5 rounded-lg border font-bold">{ar ? 'تراجع' : 'Back'}</button>
+          </div>
+        </PopupModal>
+      )}
+
+      {/* ===== Collect migrated guest due ===== */}
+      {collectRow && (
+        <PopupModal title={ar ? 'تحصيل متبقي رحلة مرحّلة من كيلاني 1' : 'Collect migrated due'} onClose={() => setCollectRow(null)}>
+          <p className="text-slate-500 font-semibold">
+            {ar
+              ? `حجز ${collectRow.tourBookingNumber} — ${collectRow.tourNameAr}: المتبقي على النزيل ${fmtMoney(collectRow.guestDue, cur)}. التحصيل يدخل خزنة الرحلات بقيد متوازن مرة واحدة.`
+              : `Guest due ${fmtMoney(collectRow.guestDue, cur)}.`}
+          </p>
+          <label className="block">
+            <span className="font-extrabold">{ar ? 'المبلغ' : 'Amount'}</span>
+            <input type="number" min="0.01" step="0.01" value={collectAmount} onChange={(e) => setCollectAmount(e.target.value)} className={`${inputCls} mt-1`} />
+          </label>
+          <div>
+            <div className="font-extrabold mb-1">{ar ? 'حاوية التحصيل (خزنة الرحلات):' : 'Container:'}</div>
+            <div className="flex flex-wrap gap-1.5">
+              {settleContainers.map((c) => (
+                <button key={c.id} type="button" onClick={() => setCollectContainer(c.id)} className={chipCls(collectContainer === c.id)}>
+                  {containerChipLabel(c, ar)}
+                </button>
+              ))}
+            </div>
+          </div>
+          {err && <div className="p-2 rounded-lg bg-red-50 dark:bg-red-900/20 text-red-800 dark:text-red-200 font-semibold">{err}</div>}
+          <div className="flex gap-2">
+            <button onClick={submitCollect} disabled={collecting || !(Number(collectAmount) > 0)} className="flex-1 py-2.5 rounded-lg bg-emerald-600 text-white font-extrabold disabled:opacity-40">
+              {collecting ? (ar ? 'جاري التحصيل…' : 'Collecting…') : (ar ? 'تأكيد التحصيل' : 'Confirm collection')}
+            </button>
+            <button type="button" onClick={() => setCollectRow(null)} className="px-4 py-2.5 rounded-lg border font-bold">{ar ? 'تراجع' : 'Back'}</button>
           </div>
         </PopupModal>
       )}

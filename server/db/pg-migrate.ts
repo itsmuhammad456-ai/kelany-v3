@@ -343,6 +343,13 @@ const FILES: PgMigrationFile[] = [
     name: 'schema-as.sql',
     ids: ['096'],
   },
+  {
+    // Migration 097: Kelany 1 tours migration — historical amounts on
+    // the row, no journals; open dues only (schema-at.sql).
+    file: 'schema-at.sql',
+    name: 'schema-at.sql',
+    ids: ['097'],
+  },
 ];
 
 export async function runPgMigrations(): Promise<string[]> {
