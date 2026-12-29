@@ -12,7 +12,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$Version = '2026-12-29.3'
+$Version = '2026-12-29.4'
 $KelanyUrl = 'https://kelany-v3.vercel.app'
 $InstallDir = Join-Path $env:LOCALAPPDATA 'KelanyFingerprintSync'
 $EnvPath = Join-Path $InstallDir '.env'
@@ -54,6 +54,22 @@ $script:SyncRestartAfter = $null
 $script:LastTrayState = ''
 $script:LastGoodStatus = $null
 $script:OwnsMutex = $false
+$script:StatusState = $null
+$script:StatusLastSync = $null
+$script:StatusLastPunch = $null
+$script:StatusError = $null
+$script:SetupStepLabel = $null
+$script:SetupProgress = $null
+$script:SetupCodeLabel = $null
+$script:SetupCountdownLabel = $null
+$script:SetupHintLabel = $null
+$script:SetupErrorLabel = $null
+$script:SetupRetryButton = $null
+$script:DevicePanel = $null
+$script:DeviceIpBox = $null
+$script:DevicePassBox = $null
+$script:PairTimer = $null
+$script:AfterDeviceData = ''
 
 function New-ArabicFont([float]$Size, [bool]$Bold = $false) {
     $style = [System.Drawing.FontStyle]::Regular
@@ -64,6 +80,24 @@ function New-ArabicFont([float]$Size, [bool]$Bold = $false) {
 function Set-Rtl($Control) {
     try { $Control.RightToLeft = [System.Windows.Forms.RightToLeft]::Yes } catch { }
     try { $Control.RightToLeftLayout = $true } catch { }
+}
+
+# A UI label must never kill pairing/sync: on 2026-12-29 the setup form
+# set SetupCountdownLabel.Text before creating that label, and the null
+# object threw "The property 'Text' cannot be found on this object".
+# Every later script-level control write goes through this guard instead.
+function Set-ControlText($Control, [string]$Text) {
+    if (-not $Control) { return }
+    try {
+        if ($Control.PSObject.Properties['IsDisposed'] -and $Control.IsDisposed) { return }
+        if (-not $Control.PSObject.Properties['Text']) { return }
+        $Control.Text = $Text
+    } catch { }
+}
+
+function Get-ControlText($Control) {
+    if (-not $Control) { return '' }
+    try { return [string]$Control.Text } catch { return '' }
 }
 
 function Read-EnvFile([string]$Path) {
@@ -324,19 +358,19 @@ function Update-StatusForm {
         if ($script:NotifyIcon) {
             $tip = 'مزامنة بصمة كيلاني — ' + $stateText
             if ($tip.Length -gt 63) { $tip = $tip.Substring(0, 63) }
-            $script:NotifyIcon.Text = $tip
+            Set-ControlText $script:NotifyIcon ($tip)
         }
         return
     }
-    $script:StatusState.Text = 'الحالة: ' + $stateText
-    $script:StatusLastSync.Text = 'آخر مزامنة: ' + (Format-TimeAr $(if ($status) { $status.lastSyncAt } else { $null }))
-    $script:StatusLastPunch.Text = 'آخر بصمة: ' + (Format-TimeAr $(if ($status) { $status.lastPunchAt } else { $null }))
+    Set-ControlText $script:StatusState ('الحالة: ' + $stateText)
+    Set-ControlText $script:StatusLastSync ('آخر مزامنة: ' + (Format-TimeAr $(if ($status) { $status.lastSyncAt } else { $null })))
+    Set-ControlText $script:StatusLastPunch ('آخر بصمة: ' + (Format-TimeAr $(if ($status) { $status.lastPunchAt } else { $null })))
     $err = if ($status -and $status.lastErrorAr) { [string]$status.lastErrorAr } else { 'لا يوجد' }
-    $script:StatusError.Text = 'آخر خطأ: ' + $err
+    Set-ControlText $script:StatusError ('آخر خطأ: ' + $err)
     if ($script:NotifyIcon) {
         $tip = 'مزامنة بصمة كيلاني — ' + $stateText
         if ($tip.Length -gt 63) { $tip = $tip.Substring(0, 63) }
-        $script:NotifyIcon.Text = $tip
+        Set-ControlText $script:NotifyIcon ($tip)
     }
 }
 
@@ -427,7 +461,7 @@ function Start-Tray {
     if (-not $script:NotifyIcon) {
         $script:NotifyIcon = New-Object System.Windows.Forms.NotifyIcon
         $script:NotifyIcon.Icon = New-TrayIcon
-        $script:NotifyIcon.Text = 'مزامنة بصمة كيلاني'
+        Set-ControlText $script:NotifyIcon ('مزامنة بصمة كيلاني')
         $script:NotifyIcon.Visible = $true
         $menu = New-Object System.Windows.Forms.ContextMenuStrip
         Set-Rtl $menu
@@ -501,20 +535,20 @@ function Create-ShortcutsAndTask {
 
 # ---------- Setup window ----------
 function Set-SetupStep([int]$Step, [string]$Message) {
-    $script:SetupStepLabel.Text = 'خطوة ' + $Step + ' من 6: ' + $Message
-    $script:SetupProgress.Value = [Math]::Min(100, [Math]::Max(0, $Step * 16))
-    $script:SetupForm.Refresh()
+    Set-ControlText $script:SetupStepLabel ('خطوة ' + $Step + ' من 6: ' + $Message)
+    if ($script:SetupProgress) { try { $script:SetupProgress.Value = [Math]::Min(100, [Math]::Max(0, $Step * 16)) } catch { } }
+    if ($script:SetupForm -and -not $script:SetupForm.IsDisposed) { try { $script:SetupForm.Refresh() } catch { } }
 }
 
 function Set-SetupError([string]$Message, [bool]$ShowRetry = $true) {
-    $script:SetupErrorLabel.Text = $Message
-    $script:SetupRetryButton.Visible = $ShowRetry
-    $script:SetupForm.Refresh()
+    Set-ControlText $script:SetupErrorLabel ($Message)
+    if ($script:SetupRetryButton) { try { $script:SetupRetryButton.Visible = $ShowRetry } catch { } }
+    if ($script:SetupForm -and -not $script:SetupForm.IsDisposed) { try { $script:SetupForm.Refresh() } catch { } }
 }
 
 function Start-PairingProcess {
     if (-not (Test-IPv4 $script:DeviceIp) -or -not $script:DevicePass) {
-        $script:DevicePanel.Visible = $true
+        if ($script:DevicePanel) { $script:DevicePanel.Visible = $true }
         Set-SetupError 'اكتب عنوان جهاز البصمة وكلمة سره الأول.' $false
         return
     }
@@ -522,9 +556,9 @@ function Start-PairingProcess {
         try { Stop-Process -Id $script:PairProcess.Id -Force; $script:PairProcess.WaitForExit(5000) | Out-Null } catch { }
     }
     $script:PairStartedAt = Get-Date
-    $script:SetupErrorLabel.Text = ''
-    $script:SetupRetryButton.Visible = $false
-    $script:SetupCodeLabel.Text = '------'
+    Set-ControlText $script:SetupErrorLabel ('')
+    if ($script:SetupRetryButton) { $script:SetupRetryButton.Visible = $false }
+    Set-ControlText $script:SetupCodeLabel ('------')
     $script:PairTokenPath = Join-Path $InstallDir '.pairing-token.tmp'
     $script:PairOutputPath = Join-Path $InstallDir 'pairing-output.log'
     $script:PairErrorPath = Join-Path $InstallDir 'pairing-error.log'
@@ -540,18 +574,18 @@ function Start-PairingProcess {
     $script:PairProcess = Start-Process -FilePath $script:NodePath -ArgumentList $args `
         -WorkingDirectory $InstallDir -WindowStyle Hidden -PassThru `
         -RedirectStandardOutput $script:PairOutputPath -RedirectStandardError $script:PairErrorPath
-    $script:PairTimer.Start()
+    if ($script:PairTimer) { $script:PairTimer.Start() }
 }
 
 function Finish-SetupSuccess {
     Set-SetupStep 6 'بنشغّل أيقونة المزامنة في شريط المهام...'
-    try { Create-ShortcutsAndTask } catch { $script:SetupHintLabel.Text = 'المزامنة هتشتغل من الأيقونة، بس اختصار سطح المكتب أو مهمة التشغيل ما اتعملوش.' }
+    try { Create-ShortcutsAndTask } catch { Set-ControlText $script:SetupHintLabel 'المزامنة هتشتغل من الأيقونة، بس اختصار سطح المكتب أو مهمة التشغيل ما اتعملوش.' }
     Start-Tray
-    $script:SetupStepLabel.Text = 'خلصنا — المزامنة شغالة من أيقونة شريط المهام جنب الساعة.'
-    $script:SetupProgress.Value = 100
-    $script:SetupCodeLabel.Text = 'تم'
-    $script:SetupHintLabel.Text = 'بصم على الجهاز دلوقتي، وبصمتك المفروض تظهر في كيلاني بعد أقل من دقيقة. النافذة دي هتقفل لوحدها والأيقونة هتفضل شغالة.'
-    $script:SetupForm.Refresh()
+    Set-ControlText $script:SetupStepLabel ('خلصنا — المزامنة شغالة من أيقونة شريط المهام جنب الساعة.')
+    if ($script:SetupProgress) { try { $script:SetupProgress.Value = 100 } catch { } }
+    Set-ControlText $script:SetupCodeLabel ('تم')
+    Set-ControlText $script:SetupHintLabel ('بصم على الجهاز دلوقتي، وبصمتك المفروض تظهر في كيلاني بعد أقل من دقيقة. النافذة دي هتقفل لوحدها والأيقونة هتفضل شغالة.')
+    if ($script:SetupForm -and -not $script:SetupForm.IsDisposed) { try { $script:SetupForm.Refresh() } catch { } }
     $script:SetupCloseTimer = New-Object System.Windows.Forms.Timer
     $script:SetupCloseTimer.Interval = 5000
     $script:SetupCloseTimer.Add_Tick({
@@ -580,7 +614,7 @@ function Complete-Pairing {
     if ($verify.ExitCode -ne 0 -or $verify.Output -notmatch 'المصادقة ناجحة') {
         if ($script:PairAttempt -lt 1) {
             $script:PairAttempt += 1
-            $script:SetupHintLabel.Text = 'الرمز ما اتأكدش، هنعيد الربط مرة واحدة بكود جديد لوحدنا...'
+            Set-ControlText $script:SetupHintLabel ('الرمز ما اتأكدش، هنعيد الربط مرة واحدة بكود جديد لوحدنا...')
             Start-PairingProcess
             return
         }
@@ -597,9 +631,9 @@ function Test-DeviceAndFinish {
         return
     }
     if ($test.Output -match 'الجهاز رفض الدخول') {
-        $script:SetupHintLabel.Text = 'جهاز البصمة رفض كلمة السر المحفوظة. اكتبها مرة واحدة في الخانة اللي ظهرت ودوس متابعة.'
-        $script:DevicePanel.Visible = $true
-        $script:DevicePassBox.Text = ''
+        Set-ControlText $script:SetupHintLabel ('جهاز البصمة رفض كلمة السر المحفوظة. اكتبها مرة واحدة في الخانة اللي ظهرت ودوس متابعة.')
+        if ($script:DevicePanel) { $script:DevicePanel.Visible = $true }
+        Set-ControlText $script:DevicePassBox ('')
         $script:AfterDeviceData = 'retry-test'
         return
     }
@@ -609,7 +643,7 @@ function Test-DeviceAndFinish {
 function Poll-Pairing {
     if ($script:CodeExpiresAt) {
         $left = [int]([Math]::Max(0, ($script:CodeExpiresAt - (Get-Date)).TotalSeconds))
-        $script:SetupCountdownLabel.Text = 'الكود صالح ' + [Math]::Floor($left / 60) + ':' + ($left % 60).ToString('00') + ' دقيقة'
+        Set-ControlText $script:SetupCountdownLabel ('الكود صالح ' + [Math]::Floor($left / 60) + ':' + ($left % 60).ToString('00') + ' دقيقة')
     }
     if (Test-Path $script:PairOutputPath) {
         try {
@@ -633,15 +667,15 @@ function Poll-Pairing {
                 if ($line.StartsWith('@@EVENT@@ ')) {
                     try { $event = $line.Substring(10) | ConvertFrom-Json } catch { continue }
                     if ($event.type -eq 'code' -or $event.type -eq 'waiting') {
-                        if ($event.code) { $script:SetupCodeLabel.Text = [string]$event.code }
+                        if ($event.code) { Set-ControlText $script:SetupCodeLabel ([string]$event.code) }
                         if ($event.expiresInSeconds -and [string]$event.code -ne $script:PairCodeSeen) {
                             $script:PairCodeSeen = [string]$event.code
                             $script:CodeExpiresAt = (Get-Date).AddSeconds([int]$event.expiresInSeconds)
                         }
-                        $script:SetupForm.TopMost = $false
+                        if ($script:SetupForm) { try { $script:SetupForm.TopMost = $false } catch { } }
                         Set-SetupStep 5 'اكتب الكود الكبير ده في كيلاني: الحضور والانصراف، أجهزة الحضور، ربط بكود قصير.'
                     } elseif ($event.type -eq 'retry') {
-                        $script:SetupHintLabel.Text = [string]$event.messageAr
+                        Set-ControlText $script:SetupHintLabel ([string]$event.messageAr)
                     } elseif ($event.type -eq 'error') {
                         Set-SetupError ([string]$event.messageAr)
                     } elseif ($event.type -eq 'paired') {
@@ -653,12 +687,12 @@ function Poll-Pairing {
     }
     if ($script:PairProcess -and -not $script:PairProcess.HasExited -and $script:PairStartedAt -and ((Get-Date) - $script:PairStartedAt).TotalSeconds -gt 720) {
         try { Stop-Process -Id $script:PairProcess.Id -Force; $script:PairProcess.WaitForExit(5000) | Out-Null } catch { }
-        $script:PairTimer.Stop()
+        if ($script:PairTimer) { $script:PairTimer.Stop() }
         Set-SetupError 'الربط طول أكثر من اللازم ووقفناه بدل التعليق. دوس إعادة المحاولة، هيطلع كود جديد لوحده.'
         return
     }
     if ($script:PairProcess -and $script:PairProcess.HasExited) {
-        $script:PairTimer.Stop()
+        if ($script:PairTimer) { $script:PairTimer.Stop() }
         if ($script:PairProcess.ExitCode -eq 0) {
             Complete-Pairing
         } else {
@@ -666,7 +700,7 @@ function Poll-Pairing {
             if (Test-Path $script:PairErrorPath) {
                 $detail = ([System.IO.File]::ReadAllText($script:PairErrorPath, [System.Text.Encoding]::UTF8)).Trim()
             }
-            if (-not $script:SetupErrorLabel.Text) {
+            if (-not (Get-ControlText $script:SetupErrorLabel)) {
                 Set-SetupError ('الربط وقف بخطأ واضح: ' + $detail + ' دوس إعادة المحاولة، هيطلع كود جديد لوحده.')
             }
         }
@@ -697,11 +731,11 @@ function Begin-SetupWork {
             $script:DeviceIp = [string]$script:Candidate['DEVICE_IP']
             if ([string]$script:Candidate['DEVICE_USER']) { $script:DeviceUser = [string]$script:Candidate['DEVICE_USER'] }
             $script:DevicePass = [string]$script:Candidate['DEVICE_PASS']
-            $script:SetupHintLabel.Text = 'لقينا بيانات الجهاز (' + $script:DeviceIp + ')، هنكمل لوحدنا من غير أسئلة.'
+            Set-ControlText $script:SetupHintLabel ('لقينا بيانات الجهاز (' + $script:DeviceIp + ')، هنكمل لوحدنا من غير أسئلة.')
             Start-PairingProcess
         } else {
-            $script:SetupHintLabel.Text = 'اكتب بيانات جهاز البصمة مرة واحدة، وبعدها الربط هيبدأ لوحده.'
-            $script:DevicePanel.Visible = $true
+            Set-ControlText $script:SetupHintLabel ('اكتب بيانات جهاز البصمة مرة واحدة، وبعدها الربط هيبدأ لوحده.')
+            if ($script:DevicePanel) { $script:DevicePanel.Visible = $true }
             $script:AfterDeviceData = 'pair'
         }
     } catch {
@@ -734,7 +768,7 @@ function Show-SetupForm {
     $form.Controls.Add($version)
 
     $script:SetupStepLabel = New-Object System.Windows.Forms.Label
-    $script:SetupStepLabel.Text = 'خطوة 1 من 6: بنبدأ...'
+    Set-ControlText $script:SetupStepLabel ('خطوة 1 من 6: بنبدأ...')
     $script:SetupStepLabel.Font = New-ArabicFont 15 $true
     $script:SetupStepLabel.AutoSize = $false
     $script:SetupStepLabel.Size = New-Object System.Drawing.Size(580, 55)
@@ -757,11 +791,10 @@ function Show-SetupForm {
     $form.Controls.Add($codeTitle)
 
     $script:SetupCodeLabel = New-Object System.Windows.Forms.Label
-    $script:SetupCodeLabel.Text = '------'
+    Set-ControlText $script:SetupCodeLabel ('------')
     $script:PairLinesSeen = 0
     $script:PairCodeSeen = ''
     $script:CodeExpiresAt = $null
-    $script:SetupCountdownLabel.Text = ''
     $script:SetupCodeLabel.Font = New-Object System.Drawing.Font('Consolas', 44, [System.Drawing.FontStyle]::Bold)
     $script:SetupCodeLabel.AutoSize = $false
     $script:SetupCodeLabel.Size = New-Object System.Drawing.Size(580, 80)
@@ -771,13 +804,13 @@ function Show-SetupForm {
     $form.Controls.Add($script:SetupCodeLabel)
 
     $script:SetupCountdownLabel = New-Object System.Windows.Forms.Label
-    $script:SetupCountdownLabel.Text = ''
+    Set-ControlText $script:SetupCountdownLabel ('')
     $script:SetupCountdownLabel.AutoSize = $true
     $script:SetupCountdownLabel.Location = New-Object System.Drawing.Point(20, 312)
     $form.Controls.Add($script:SetupCountdownLabel)
 
     $script:SetupHintLabel = New-Object System.Windows.Forms.Label
-    $script:SetupHintLabel.Text = 'الربط هيبدأ لوحده، من غير Enter ومن غير أسئلة.'
+    Set-ControlText $script:SetupHintLabel ('الربط هيبدأ لوحده، من غير Enter ومن غير أسئلة.')
     $script:SetupHintLabel.AutoSize = $false
     $script:SetupHintLabel.Size = New-Object System.Drawing.Size(580, 65)
     $script:SetupHintLabel.Location = New-Object System.Drawing.Point(20, 342)
@@ -824,8 +857,8 @@ function Show-SetupForm {
         if (-not $pass) { Set-SetupError 'اكتب كلمة سر الجهاز مرة واحدة.' $false; return }
         $script:DeviceIp = $ip
         $script:DevicePass = $pass
-        $script:DevicePanel.Visible = $false
-        $script:SetupErrorLabel.Text = ''
+        if ($script:DevicePanel) { $script:DevicePanel.Visible = $false }
+        Set-ControlText $script:SetupErrorLabel ('')
         if ($script:AfterDeviceData -eq 'retry-test') {
             $envMap = Read-EnvFile $EnvPath
             Write-EnvFile ([string]$envMap['DEVICE_TOKEN'])
@@ -841,7 +874,7 @@ function Show-SetupForm {
     $form.Controls.Add($script:DevicePanel)
 
     $script:SetupErrorLabel = New-Object System.Windows.Forms.Label
-    $script:SetupErrorLabel.Text = ''
+    Set-ControlText $script:SetupErrorLabel ('')
     $script:SetupErrorLabel.ForeColor = [System.Drawing.Color]::DarkRed
     $script:SetupErrorLabel.AutoSize = $false
     $script:SetupErrorLabel.Size = New-Object System.Drawing.Size(580, 60)

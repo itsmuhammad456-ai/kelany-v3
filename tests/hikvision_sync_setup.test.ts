@@ -117,3 +117,27 @@ test('tray review regressions stay fixed', () => {
   assert.match(tray, /ClientSize/);
   assert.match(tray, /Add_FormClosing/);
 });
+
+test('no control Text is set before the control exists (live 2026-12-29 crash)', () => {
+  // Muhammad's PC crashed with: The property 'Text' cannot be found on
+  // this object — SetupCountdownLabel.Text was set lines before the
+  // label was created. Every script control must be created before its
+  // first property write, and later writes go through Set-ControlText.
+  assert.match(tray, /function Set-ControlText/);
+  assert.match(tray, /function Get-ControlText/);
+  const lines = tray.split(/\r?\n/);
+  const created = new Set<string>();
+  lines.forEach((line, i) => {
+    const create = line.match(/\$script:(\w+)\s*=\s*New-Object System\.Windows\.Forms/);
+    if (create) created.add(create[1]);
+    const write = line.match(/\$script:(\w+)\.(Text|Visible|Value)\s*=/);
+    if (write && !line.includes('if ($script:')) {
+      assert.ok(created.has(write[1]),
+        `line ${i + 1}: $script:${write[1]}.${write[2]} written before creation: ${line.trim()}`);
+    }
+  });
+  // countdown label specifically: creation precedes every guarded write
+  const createIdx = tray.indexOf('$script:SetupCountdownLabel = New-Object');
+  assert.ok(createIdx > 0);
+  assert.ok(!/\$script:SetupCountdownLabel\.Text\s*=/.test(tray.slice(0, createIdx)));
+});
