@@ -119,7 +119,7 @@ export function isValidDeviceToken(token) {
   return /^kdev_[A-Za-z0-9_-]{43}$/.test(String(token || '').trim());
 }
 
-export const SYNC_VERSION = '2026-12-30.1';
+export const SYNC_VERSION = '2026-12-30.2';
 export const DEFAULT_KELANY_URL = 'https://kelany-v3.vercel.app';
 
 export const DEFAULT_GRANTED_MINORS = [1, 38, 40, 43, 46, 54, 63, 66, 69, 72, 75, 77];
@@ -732,7 +732,10 @@ async function rawDeviceRequest(cfg, method, uri, bodyObj, options = {}) {
   const url = `${scheme}://${authority}${uri}`;
   const headers = { ...(options.headers || {}) };
   let body;
-  if (bodyObj !== undefined) {
+  if (options.rawBody !== undefined) {
+    headers['Content-Type'] = options.contentType || 'application/xml';
+    body = String(options.rawBody);
+  } else if (bodyObj !== undefined) {
     headers['Content-Type'] = 'application/json';
     body = JSON.stringify(bodyObj);
   }
@@ -793,12 +796,27 @@ export async function deviceRequest(cfg, method, uri, bodyObj, options = {}) {
   if (String(cfg.deviceTransport || '').toLowerCase() === 'sdk' && !options.fetchImpl) {
     return sdkDeviceRequest(cfg, method, uri, bodyObj, options);
   }
-  let out = await rawDeviceRequest(cfg, method, uri, bodyObj, options);
+  // The timeout is a budget for the whole authenticated request,
+  // not for each Digest leg. On hotel Wi-Fi the challenge can be
+  // fast while AcsEvent is slow (or the reverse); giving each leg a
+  // fresh full timeout made one poll look hung for minutes.
+  const budgetMs = Math.max(1, Number(options.timeoutMs || 20000));
+  const deadlineAt = Date.now() + budgetMs;
+  const remainingOptions = () => {
+    const remaining = deadlineAt - Date.now();
+    if (remaining <= 0) {
+      const err = new Error('انتهت مهلة طلب جهاز البصمة.');
+      err.code = 'ETIMEDOUT';
+      throw deviceNetworkError(err, uri);
+    }
+    return { ...options, timeoutMs: remaining };
+  };
+  let out = await rawDeviceRequest(cfg, method, uri, bodyObj, remainingOptions());
   for (let authAttempt = 0; authAttempt < 2 && out.res.status === 401; authAttempt += 1) {
     const challenge = out.res.headers.get('www-authenticate') || '';
     if (!/digest/i.test(challenge)) throw authErrorFromResponse(out, uri);
     out = await rawDeviceRequest(cfg, method, uri, bodyObj, {
-      ...options,
+      ...remainingOptions(),
       headers: {
         ...(options.headers || {}),
         Authorization: digestHeader(challenge, method, uri, cfg.deviceUser || 'admin', cfg.devicePass || '')
@@ -818,8 +836,199 @@ export async function deviceRequest(cfg, method, uri, bodyObj, options = {}) {
   return out;
 }
 
-async function deviceFetch(cfg, uri, bodyObj, timeoutMs = 15000, options = {}) {
-  const out = await deviceRequest(cfg, 'POST', uri, bodyObj, { ...options, timeoutMs });
+export const DEVICE_TIMEOUT_MIN_MS = 20000;
+export const DEVICE_TIMEOUT_MAX_MS = 60000;
+
+function clampDeviceTimeout(value, fallback = DEVICE_TIMEOUT_MIN_MS) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return Math.min(DEVICE_TIMEOUT_MAX_MS, Math.max(1000, Math.round(n)));
+}
+
+function deviceTransportCandidates(cfg, options = {}) {
+  if (Array.isArray(options.transports) && options.transports.length) {
+    return options.transports.map((t) => typeof t === 'string'
+      ? { transport: t, scheme: t, port: t === 'https' ? 443 : t === 'sdk' ? Number(cfg.sdkPort || 8000) : 80 }
+      : t);
+  }
+  const saved = deviceEndpoint(cfg);
+  const httpPort = splitDeviceAddress(cfg.deviceIp).httpPort || 80;
+  const all = [
+    { transport: 'http', scheme: 'http', port: saved.transport === 'http' ? saved.port : httpPort },
+    { transport: 'https', scheme: 'https', port: saved.transport === 'https' ? saved.port : 443 },
+    { transport: 'sdk', scheme: 'sdk', port: Number(cfg.sdkPort || 8000) }
+  ];
+  const first = all.find((c) => c.transport === saved.transport) || all[0];
+  return [first, ...all.filter((c) => c.transport !== first.transport)];
+}
+
+function persistDeviceTransport(cfg, candidate, timeoutMs, options = {}) {
+  cfg.deviceTransport = candidate.transport;
+  cfg.deviceScheme = candidate.transport === 'https' ? 'https' : 'http';
+  cfg.devicePort = Number(candidate.port || (candidate.transport === 'https' ? 443 : candidate.transport === 'sdk' ? 8000 : 80));
+  cfg.deviceTimeoutMs = clampDeviceTimeout(timeoutMs, cfg.deviceTimeoutMs || DEVICE_TIMEOUT_MIN_MS);
+  cfg._deviceTimeoutMs = cfg.deviceTimeoutMs;
+  const envPath = options.envPath || cfg.envPath || '';
+  if (envPath) {
+    updateEnvValues(envPath, {
+      DEVICE_TRANSPORT: cfg.deviceTransport,
+      DEVICE_SCHEME: cfg.deviceScheme,
+      DEVICE_PORT: cfg.devicePort,
+      DEVICE_TIMEOUT_MS: cfg.deviceTimeoutMs
+    });
+  }
+  if (typeof options.onTransportSuccess === 'function') {
+    try { options.onTransportSuccess({ ...candidate }, cfg.deviceTimeoutMs); } catch { /* persistence callback only */ }
+  }
+}
+
+function attemptKindAr(attempt) {
+  const name = attempt.transport === 'sdk' ? 'SDK 8000' : attempt.transport.toUpperCase();
+  if (attempt.kind === 'timeout') return `انتهت مهلة ${name}`;
+  if (attempt.kind === 'refused') return `رُفض اتصال ${name}`;
+  if (attempt.kind === 'auth') return `رفض الجهاز كلمة السر عبر ${name}`;
+  if (attempt.kind === 'locked') return `رفض الجهاز الدخول مؤقتًا عبر ${name}`;
+  if (attempt.kind === 'sdk-missing') return 'مكتبة SDK غير موجودة على الحاسوب';
+  if (attempt.kind === 'http') return `استجاب الجهاز بخطأ عبر ${name}`;
+  if (attempt.kind === 'reset') return `انقطع اتصال ${name} أثناء القراءة`;
+  return `تعذر الوصول عبر ${name}`;
+}
+
+/**
+ * Wi-Fi-first resilient device request (Muhammad, 2026-12-30:
+ * «لا صعب اني اعمل غير بالواي فاي بس» — no cable may be required).
+ * One poll cycle therefore absorbs a slow/intermittent terminal:
+ * saved transport with an adaptive long timeout, one longer retry
+ * after backoff, then the other web transport, then SDK 8000, all
+ * in the SAME cycle. An explicit password refusal/lock stops every
+ * fallback immediately so credentials are never sprayed. The first
+ * transport that actually answers is remembered in cfg and in .env.
+ */
+export async function deviceRequestResilient(cfg, method, uri, bodyObj, options = {}) {
+  const sleep = typeof options.sleepImpl === 'function'
+    ? options.sleepImpl
+    : (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const baseTimeoutMs = clampDeviceTimeout(
+    options.timeoutMs || cfg._deviceTimeoutMs || cfg.deviceTimeoutMs,
+    DEVICE_TIMEOUT_MIN_MS
+  );
+  const cycleBudgetMs = Math.max(1000, Number(options.cycleBudgetMs || 240000));
+  const startedAt = Date.now();
+  const attempts = [];
+  let lastError = null;
+  let delayIndex = 0;
+  const backoff = async () => {
+    const configured = options.retryDelayMs;
+    const delay = Array.isArray(configured)
+      ? Number(configured[Math.min(delayIndex, configured.length - 1)] || 0)
+      : configured !== undefined
+        ? Number(configured || 0)
+        : [1500, 3000, 6000][Math.min(delayIndex, 2)];
+    delayIndex += 1;
+    if (delay > 0) await sleep(delay);
+  };
+  const logAttempt = (attempt, messageAr) => {
+    const logPath = options.diagnosticLogPath || cfg.diagnosticLogPath || '';
+    if (!logPath) return;
+    appendDeviceDiagnostic(logPath, {
+      kind: attempt.kind,
+      ip: splitDeviceAddress(cfg.deviceIp).host,
+      transport: attempt.transport,
+      uri,
+      causeCode: attempt.causeCode || attempt.code || '',
+      attempts: attempts.map((a) => `${a.transport}:${a.kind}:${a.timeoutMs}ms`),
+      sdkErrorAr: attempt.transport === 'sdk' ? messageAr : '',
+      messageAr
+    });
+  };
+
+  for (const candidate of deviceTransportCandidates(cfg, options)) {
+    if (candidate.transport === 'sdk' && options.fetchImpl && typeof options.sdkBridgeImpl !== 'function') {
+      continue; // injected-fetch tests / no real bridge available
+    }
+    const firstTimeoutMs = candidate.transport === 'sdk'
+      ? clampDeviceTimeout(options.sdkTimeoutMs || Math.max(45000, baseTimeoutMs * 2), 45000)
+      : baseTimeoutMs;
+    const retryTimeoutMs = clampDeviceTimeout(
+      options.retryTimeoutMs || Math.ceil(firstTimeoutMs * 1.75),
+      firstTimeoutMs
+    );
+    for (let attemptNo = 0; attemptNo < 2; attemptNo += 1) {
+      if (attempts.length && Date.now() - startedAt > cycleBudgetMs) break;
+      const timeoutMs = attemptNo === 0 ? firstTimeoutMs : retryTimeoutMs;
+      const attemptStartedAt = Date.now();
+      const candidateCfg = {
+        ...cfg,
+        deviceTransport: candidate.transport,
+        deviceScheme: candidate.scheme,
+        devicePort: candidate.port
+      };
+      try {
+        const out = candidate.transport === 'sdk'
+          ? await sdkDeviceRequest(candidateCfg, method, uri, bodyObj, { ...options, timeoutMs })
+          : await deviceRequest(candidateCfg, method, uri, bodyObj, { ...options, timeoutMs });
+        const elapsedMs = Date.now() - attemptStartedAt;
+        // Adapt to this Wi-Fi: a near-timeout success earns a longer
+        // budget next cycle; fast answers decay back toward 20s.
+        const learnedTimeoutMs = elapsedMs > timeoutMs * 0.75
+          ? clampDeviceTimeout(timeoutMs * 1.5, timeoutMs)
+          : clampDeviceTimeout(Math.max(DEVICE_TIMEOUT_MIN_MS, timeoutMs * 0.85), timeoutMs);
+        const attempt = {
+          transport: candidate.transport, kind: 'ok', code: '', timeoutMs, elapsedMs
+        };
+        attempts.push(attempt);
+        persistDeviceTransport(cfg, candidate, learnedTimeoutMs, options);
+        logAttempt(attempt, `نجحت قراءة جهاز البصمة عبر ${candidate.transport === 'sdk' ? 'SDK 8000' : candidate.transport.toUpperCase()} خلال ${Math.round(elapsedMs / 1000)} ثانية؛ حُفظت هذه القناة للمحاولات التالية.`);
+        return { ...out, transport: candidate.transport, attempts };
+      } catch (err) {
+        const kind = err?.kind || classifyNetworkError(err);
+        const attempt = {
+          transport: candidate.transport,
+          kind,
+          code: String(err?.code || ''),
+          causeCode: String(err?.causeCode || err?.cause?.code || ''),
+          timeoutMs,
+          elapsedMs: Date.now() - attemptStartedAt
+        };
+        attempts.push(attempt);
+        lastError = err;
+        logAttempt(attempt, `${attemptKindAr(attempt)} بعد مهلة ${Math.round(timeoutMs / 1000)} ثانية؛ ${attemptNo === 0 && ['timeout', 'reset', 'unreachable', 'network'].includes(kind) ? 'ستُعاد المحاولة بمهلة أطول داخل الدورة نفسها.' : 'ستُجرّب قناة أخرى داخل الدورة نفسها إن بقيت قناة.'}`);
+        if (err?.code === 'DEVICE_AUTH' || err?.code === 'DEVICE_LOCKED' || kind === 'auth' || kind === 'locked') {
+          err.attempts = attempts;
+          err.transport = candidate.transport;
+          throw err;
+        }
+        if (kind === 'timeout') {
+          cfg._deviceTimeoutMs = retryTimeoutMs;
+          cfg.deviceTimeoutMs = retryTimeoutMs;
+        }
+        const retrySame = attemptNo === 0 && ['timeout', 'reset', 'unreachable', 'network'].includes(kind);
+        if (retrySame) {
+          await backoff();
+          continue;
+        }
+        break; // refused/http/sdk-missing: another transport, not a longer same-port wait
+      }
+    }
+    if (Date.now() - startedAt > cycleBudgetMs) break;
+    await backoff();
+  }
+
+  const summary = attempts.length
+    ? attempts.map(attemptKindAr).join('، ثم ')
+    : 'لم تُجرّب أي قناة لقراءة جهاز البصمة';
+  const err = new Error(`${summary}؛ لم تكتمل قراءة البصمات في هذه الدورة، وستُعاد المحاولة تلقائيًا من تقدّم المسح المحفوظ دون فقدان البصمات على الجهاز.`);
+  err.code = lastError?.code || 'DEVICE_UNREACHABLE';
+  err.kind = lastError?.kind || classifyNetworkError(lastError);
+  err.causeCode = lastError?.causeCode || lastError?.cause?.code || '';
+  err.uri = uri;
+  err.transport = attempts[attempts.length - 1]?.transport || String(cfg.deviceTransport || 'http');
+  err.attempts = attempts;
+  throw err;
+}
+
+async function deviceFetch(cfg, uri, bodyObj, timeoutMs = DEVICE_TIMEOUT_MIN_MS, options = {}) {
+  const out = await deviceRequestResilient(cfg, 'POST', uri, bodyObj, { ...options, timeoutMs });
   return out.parsed;
 }
 
@@ -869,7 +1078,7 @@ function acsProbeBody() {
 
 async function probeWebCandidate(cfg, scheme, port, options) {
   const candidate = { ...cfg, deviceTransport: scheme, deviceScheme: scheme, devicePort: port };
-  const timeoutMs = options.timeoutMs || 6000;
+  const timeoutMs = options.timeoutMs || 15000;
   let challengeOut;
   try {
     challengeOut = await rawDeviceRequest(candidate, 'GET', '/ISAPI/System/deviceInfo', undefined, {
@@ -941,6 +1150,7 @@ async function probeWebCandidate(cfg, scheme, port, options) {
 
 async function probeSdkCandidate(cfg, options) {
   const candidate = { ...cfg, deviceTransport: 'sdk' };
+  options = { ...options, timeoutMs: Math.max(45000, Number(options.timeoutMs || 0)) };
   try {
     const info = await sdkDeviceRequest(candidate, 'GET', '/ISAPI/System/deviceInfo', undefined, options);
     const model = (info.text.match(/<model>([^<]+)<\/model>/i) || [])[1] || '';
@@ -991,12 +1201,12 @@ async function probeSdkCandidate(cfg, options) {
  */
 export async function probeDevice(cfg, options = {}) {
   const { host } = splitDeviceAddress(cfg.deviceIp);
-  const timeoutMs = options.timeoutMs || 6000;
+  const timeoutMs = options.timeoutMs || 15000;
   const tcpProbeImpl = options.tcpProbeImpl || tcpProbe;
   const saved = deviceEndpoint(cfg);
   const portNumbers = [...new Set([80, 443, 8000, 8443, saved.port])];
   const ports = await Promise.all(
-    portNumbers.map((port) => tcpProbeImpl(host, port, Math.min(timeoutMs, 3000)))
+    portNumbers.map((port) => tcpProbeImpl(host, port, Math.min(timeoutMs, 5000)))
   );
   const base = { ip: host, httpPort: saved.port, ports, uri: '/ISAPI/System/deviceInfo' };
   const finish = (result) => {
@@ -1098,8 +1308,8 @@ export async function findDeviceOnLanDetailed(cfg, options = {}) {
     } catch { /* saved subnet only */ }
     hosts = [...hostSet];
   }
-  const concurrency = options.concurrency || 32;
-  const timeoutMs = options.timeoutMs || 900;
+  const concurrency = options.concurrency || 16;
+  const timeoutMs = options.timeoutMs || 2500;
   let index = 0;
   let found = '';
   let foundTransport = '';
@@ -1136,7 +1346,7 @@ export async function findDeviceOnLanDetailed(cfg, options = {}) {
           }
           try {
             await deviceRequest(probeCfg, 'POST', '/ISAPI/AccessControl/AcsEvent?format=json', acsProbeBody(), {
-              fetchImpl, timeoutMs: Math.max(timeoutMs, 4000)
+              fetchImpl, timeoutMs: Math.max(timeoutMs, 15000)
             });
             found = host;
             foundTransport = scheme;
@@ -1202,21 +1412,21 @@ export function assertAcsEventResponse(json) {
   return acs;
 }
 
-async function fetchDeviceEvents(cfg, fromDate, toDate) {
+async function fetchDeviceEvents(cfg, fromDate, toDate, options = {}) {
   const uri = '/ISAPI/AccessControl/AcsEvent?format=json';
   const searchID = crypto.randomUUID();
   const pageSize = 30; // capability max on DS-K1T-series terminals
   const all = [];
   let position = 0;
   let lastSignature = '';
-  const fetchDeadline = Date.now() + 90000;
+  const fetchDeadline = Date.now() + Math.max(240000, Number(options.cycleBudgetMs || 0) + 60000);
   for (let page = 0; page < 200; page += 1) {
     if (Date.now() > fetchDeadline) {
       const err = new Error('استغرقت قراءة بصمات الجهاز وقتًا أطول من المسموح به؛ ستُعاد المحاولة تلقائيًا.');
       err.code = 'DEVICE_UNREACHABLE';
       throw err;
     }
-    const out = await deviceRequest(cfg, 'POST', uri, {
+    const out = await deviceRequestResilient(cfg, 'POST', uri, {
       AcsEventCond: {
         searchID,
         searchResultPosition: position,
@@ -1226,7 +1436,7 @@ async function fetchDeviceEvents(cfg, fromDate, toDate) {
         startTime: localIso(fromDate),
         endTime: localIso(toDate)
       }
-    }, { timeoutMs: 15000 });
+    }, options);
     const acs = assertAcsEventResponse(out.parsed);
     const list = Array.isArray(acs.InfoList) ? acs.InfoList
       : (acs.InfoList && typeof acs.InfoList === 'object' ? [acs.InfoList] : []);
@@ -1259,6 +1469,867 @@ async function fetchDeviceEvents(cfg, fromDate, toDate) {
     }
   }
   return { AcsEvent: { InfoList: all } };
+}
+
+// ---------- immediate push: ISUP/EHome + HTTP Listening ----------
+// The terminal supports ISUP 5.0, but receiving ISUP requires
+// Hikvision's closed ISUP server SDK / Device Gateway / platform.
+// HCNetSDK.dll installed with SADP is only the client SDK for port
+// 8000. This package therefore (1) discovers any ISUP/EHome server
+// libraries already installed with iVMS/Device Gateway/HikCentral,
+// verifies their PE architecture/exports without redistributing
+// them, and supervises a bridge only when a verified API profile is
+// present; (2) never enables ISUP on the terminal before that
+// receiver reports listening, because enabling ISUP can disable
+// Hik-Connect/other platform access; and (3) always configures the
+// documented HTTP Listening push as the immediate Wi-Fi fallback,
+// with AcsEvent polling retained for backlog/reconciliation.
+
+export const PUSH_PATH = '/kelany-fingerprint-event';
+export const PUSH_PORT = 18080;
+
+function xmlEscape(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&apos;');
+}
+
+function xmlField(text, name) {
+  const match = String(text || '').match(new RegExp(`<${name}>([\\s\\S]*?)</${name}>`, 'i'));
+  return match ? match[1].trim()
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'").replace(/&amp;/g, '&') : '';
+}
+
+export function parsePushedAccessEvent(contentType, body, cfg = {}) {
+  const text = Buffer.isBuffer(body) ? body.toString('utf8') : String(body || '');
+  const infos = [];
+  const addInfo = (raw, fallbackTime = '') => {
+    if (!raw || typeof raw !== 'object') return;
+    infos.push({
+      major: Number(raw.majorEventType ?? raw.major ?? 5),
+      minor: Number(raw.subEventType ?? raw.minorEventType ?? raw.minor ?? 0),
+      employeeNoString: String(raw.employeeNoString ?? raw.employeeNo ?? raw.personId ?? ''),
+      time: String(raw.dateTime ?? raw.time ?? fallbackTime ?? ''),
+      currentVerifyMode: String(raw.currentVerifyMode ?? raw.verifyMode ?? ''),
+      serialNo: raw.serialNo ?? ''
+    });
+  };
+  const jsonStart = text.indexOf('{');
+  const jsonEnd = text.lastIndexOf('}');
+  if (jsonStart >= 0 && jsonEnd > jsonStart) {
+    try {
+      const json = JSON.parse(text.slice(jsonStart, jsonEnd + 1));
+      if (Array.isArray(json?.AcsEvent?.InfoList)) {
+        for (const info of json.AcsEvent.InfoList) addInfo(info);
+      } else if (json?.AccessControllerEvent) {
+        addInfo(json.AccessControllerEvent, json.dateTime || json.time || '');
+      } else if (json?.employeeNoString || json?.employeeNo) {
+        addInfo(json, json.dateTime || json.time || '');
+      }
+    } catch { /* XML/multipart below */ }
+  }
+  if (!infos.length && /AccessControllerEvent|EventNotificationAlert/i.test(text)) {
+    addInfo({
+      majorEventType: xmlField(text, 'majorEventType') || 5,
+      subEventType: xmlField(text, 'subEventType') || xmlField(text, 'minorEventType'),
+      employeeNoString: xmlField(text, 'employeeNoString') || xmlField(text, 'employeeNo'),
+      dateTime: xmlField(text, 'dateTime') || xmlField(text, 'time'),
+      currentVerifyMode: xmlField(text, 'currentVerifyMode') || xmlField(text, 'verifyMode'),
+      serialNo: xmlField(text, 'serialNo')
+    });
+  }
+  return parseAcsEvents(
+    { AcsEvent: { InfoList: infos } },
+    cfg.grantedMinors || DEFAULT_GRANTED_MINORS,
+    cfg.failedMinors || DEFAULT_FAILED_MINORS
+  );
+}
+
+export function localAddressForDevice(cfg = {}, interfaces = os.networkInterfaces()) {
+  const deviceHost = splitDeviceAddress(cfg.deviceIp).host;
+  const prefix = deviceHost.split('.').slice(0, 3).join('.') + '.';
+  const candidates = [];
+  for (const addrs of Object.values(interfaces || {})) {
+    for (const addr of addrs || []) {
+      if (addr.family === 'IPv4' && !addr.internal) candidates.push(addr.address);
+    }
+  }
+  return candidates.find((address) => address.startsWith(prefix)) || candidates[0] || '';
+}
+
+export function buildHttpHostNotificationXml({ id, host, port, path: urlPath = PUSH_PATH, username, password }) {
+  return '<HttpHostNotification version="2.0" xmlns="http://www.isapi.org/ver20/XMLSchema">' +
+    `<id>${Number(id)}</id>` +
+    `<url>${xmlEscape(urlPath)}</url>` +
+    '<protocolType>HTTP</protocolType>' +
+    '<parameterFormatType>JSON</parameterFormatType>' +
+    '<addressingFormatType>ipaddress</addressingFormatType>' +
+    `<ipAddress>${xmlEscape(host)}</ipAddress>` +
+    `<portNo>${Number(port)}</portNo>` +
+    '<httpAuthenticationMethod>basic</httpAuthenticationMethod>' +
+    `<userName>${xmlEscape(username)}</userName>` +
+    `<password>${xmlEscape(password)}</password>` +
+    '</HttpHostNotification>';
+}
+
+export async function configureHttpPush(cfg, options = {}) {
+  const receiverHost = options.receiverHost || cfg.pushHost || localAddressForDevice(cfg, options.interfaces);
+  const receiverPort = Number(options.receiverPort || cfg.pushPort || PUSH_PORT);
+  if (!receiverHost) {
+    return { ok: false, kind: 'no-local-address', messageAr: 'تعذر تحديد عنوان حاسوب الاستقبال على شبكة الواي فاي نفسها؛ ستستمر قراءة البصمات بالاستطلاع والمتأخرات.' };
+  }
+  if (!cfg.pushPassword) {
+    cfg.pushPassword = crypto.randomBytes(18).toString('base64url');
+    const envPath = options.envPath || cfg.envPath || '';
+    if (envPath) updateEnvValues(envPath, { DEVICE_PUSH_PASS: cfg.pushPassword, DEVICE_PUSH_PORT: receiverPort });
+  }
+  const username = cfg.pushUser || 'kelany';
+  try {
+    const current = await deviceRequestResilient(cfg, 'GET', '/ISAPI/Event/notification/httpHosts', undefined, options);
+    const blocks = String(current.text || '').match(/<HttpHostNotification[\s\S]*?<\/HttpHostNotification>/gi) || [];
+    let chosenId = 0;
+    const used = new Set();
+    for (const block of blocks) {
+      const id = Number(xmlField(block, 'id')) || 0;
+      if (id) used.add(id);
+      if (xmlField(block, 'url') === PUSH_PATH) chosenId = id;
+    }
+    if (!chosenId) {
+      for (let id = 1; id <= 10; id += 1) if (!used.has(id)) { chosenId = id; break; }
+    }
+    if (!chosenId) {
+      return { ok: false, kind: 'no-slot', messageAr: 'لا توجد خانة دفع HTTP حرة في جهاز البصمة؛ ستستمر قراءة البصمات بالاستطلاع والمتأخرات.' };
+    }
+    const xml = buildHttpHostNotificationXml({
+      id: chosenId, host: receiverHost, port: receiverPort,
+      username, password: cfg.pushPassword
+    });
+    await deviceRequestResilient(cfg, 'PUT', `/ISAPI/Event/notification/httpHosts/${chosenId}`, undefined, {
+      ...options, rawBody: xml, contentType: 'application/xml'
+    });
+    cfg.pushConfiguredHost = receiverHost;
+    cfg.pushConfiguredPort = receiverPort;
+    return {
+      ok: true, kind: 'configured', id: chosenId, receiverHost, receiverPort,
+      messageAr: 'ضُبط دفع أحداث البصمة فور حدوثها إلى حاسوب الاستقبال عبر الواي فاي؛ وتبقى قراءة المتأخرات عاملة للتحقق واستكمال أي حدث فائت.'
+    };
+  } catch (err) {
+    if (err?.code === 'DEVICE_AUTH' || err?.code === 'DEVICE_LOCKED') throw err;
+    return {
+      ok: false, kind: err?.kind || 'unreachable',
+      messageAr: `تعذر ضبط دفع أحداث البصمة الفوري (${arabicErrorMessage(err)}) ستستمر قراءة البصمات بالاستطلاع والمتأخرات وستُعاد محاولة الضبط تلقائيًا.`
+    };
+  }
+}
+
+export function startHttpPushReceiver(cfg, options = {}) {
+  const port = Number(options.port ?? cfg.pushPort ?? PUSH_PORT);
+  const pendingPath = options.pendingPath || cfg.pushPendingPath || '';
+  const statusPath = options.statusPath || '';
+  let retryTimer = null;
+  const readPending = () => {
+    if (!pendingPath) return [];
+    try {
+      return fs.readFileSync(pendingPath, 'utf8').split(/\r?\n/).filter(Boolean)
+        .map((line) => JSON.parse(line)).filter((event) => event?.personId && event?.timestamp);
+    } catch { return []; }
+  };
+  const writePending = (events) => {
+    if (!pendingPath) return;
+    try {
+      fs.mkdirSync(path.dirname(pendingPath), { recursive: true });
+      fs.writeFileSync(pendingPath, events.map((event) => JSON.stringify(event)).join('\n') + (events.length ? '\n' : ''));
+    } catch { /* AcsEvent backlog remains the safety net */ }
+  };
+  const deliver = async (events) => {
+    if (!events.length) return { received: 0, inserted: 0, duplicates: 0, unmapped: 0, failed: 0 };
+    if (typeof options.onEvents === 'function') return options.onEvents(events);
+    return pushToKelany(cfg, events, { ...deviceHealthOk(cfg), transport: 'http' });
+  };
+  const flushPending = async () => {
+    const pending = readPending();
+    if (!pending.length) return;
+    try {
+      await deliver(pending);
+      writePending([]);
+    } catch { /* retry timer / AcsEvent backlog */ }
+  };
+  const server = http.createServer((req, res) => {
+    const urlPath = String(req.url || '').split('?')[0];
+    if (req.method !== 'POST' || urlPath !== PUSH_PATH) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('غير موجود');
+      return;
+    }
+    if (cfg.pushPassword) {
+      const expected = 'Basic ' + Buffer.from(`${cfg.pushUser || 'kelany'}:${cfg.pushPassword}`).toString('base64');
+      const actual = String(req.headers.authorization || '');
+      const ok = actual.length === expected.length &&
+        crypto.timingSafeEqual(Buffer.from(actual), Buffer.from(expected));
+      if (!ok) {
+        res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="Kelany"', 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('غير مصرح');
+        return;
+      }
+    }
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > 2 * 1024 * 1024) req.destroy();
+      else chunks.push(chunk);
+    });
+    req.on('end', async () => {
+      const parsed = parsePushedAccessEvent(req.headers['content-type'], Buffer.concat(chunks), cfg);
+      // Acknowledge only after the event is durably queued or
+      // delivered, so a Wi-Fi/Kelany outage cannot silently eat it.
+      const queued = [...readPending(), ...parsed.events];
+      writePending(queued);
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('تم الاستلام');
+      if (parsed.events.length) {
+        writeSyncStatus(statusPath, {
+          state: 'running', lastPushAt: new Date().toISOString(),
+          lastPunchAt: parsed.events[parsed.events.length - 1].timestamp,
+          transport: 'http', lastErrorAr: ''
+        });
+        console.log(`وصل حدث بصمة فوري عبر الواي فاي: ${parsed.events.length} بصمة.`);
+      }
+      await flushPending();
+    });
+  });
+  server.on('error', (err) => {
+    console.error(`تعذر تشغيل مستقبل دفع البصمات الفوري: ${arabicErrorMessage(err)} ستستمر قراءة المتأخرات بالاستطلاع.`);
+  });
+  server.listen(port, '0.0.0.0', () => {
+    console.log(`يعمل مستقبل دفع البصمات الفوري على المنفذ ${port} عبر الواي فاي.`);
+    flushPending().catch(() => {});
+  });
+  retryTimer = setInterval(() => { flushPending().catch(() => {}); }, 30000);
+  retryTimer.unref?.();
+  server.on('close', () => { if (retryTimer) clearInterval(retryTimer); });
+  return server;
+}
+
+// ---------- ISUP/EHome receiver (installed Hikvision library) ----------
+
+export const ISUP_REGISTRATION_PORT = 7660;
+export const ISUP_ALARM_PORT = 7661;
+export const ISUP_CMS_LIBRARY_NAMES = ['HCEHomeCMS.dll', 'HCISUPCMS.dll'];
+export const ISUP_ALARM_LIBRARY_NAMES = ['HCEHomeAlarm.dll', 'HCISUPAlarm.dll'];
+const ISUP_CMS_EXPORTS = [
+  'NET_ECMS_StartListen', 'NET_ECMS_Init', 'NET_ECMS_GetLastError',
+  'NET_ECMS_SetSDKLocalCfg'
+];
+const ISUP_ALARM_EXPORTS = [
+  'NET_EALARM_StartListen', 'NET_EALARM_Init', 'NET_EALARM_GetLastError'
+];
+
+export function isupFirewallRules() {
+  return [
+    { name: 'Kelany Fingerprint ISUP Registration - TCP 7660', protocol: 'TCP', localPort: ISUP_REGISTRATION_PORT, remoteAddress: 'LocalSubnet', profile: 'Private' },
+    { name: 'Kelany Fingerprint ISUP Registration - UDP 7660', protocol: 'UDP', localPort: ISUP_REGISTRATION_PORT, remoteAddress: 'LocalSubnet', profile: 'Private' },
+    { name: 'Kelany Fingerprint ISUP Alarm - TCP 7661', protocol: 'TCP', localPort: ISUP_ALARM_PORT, remoteAddress: 'LocalSubnet', profile: 'Private' }
+  ];
+}
+
+function isupDefaultRoots(processEnv = process.env) {
+  const roots = [];
+  for (const base of [processEnv['ProgramFiles(x86)'], processEnv.ProgramFiles, processEnv.ProgramData]) {
+    if (!base) continue;
+    for (const name of [
+      'iVMS-4200', 'Hikvision', 'HikCentral', 'Device Gateway',
+      'Hikvision Device Gateway', 'SADP', 'HiLookVision', 'Guarding Vision'
+    ]) roots.push(path.join(base, name));
+  }
+  roots.push(
+    'C:\\Program Files (x86)\\iVMS-4200', 'C:\\Program Files\\iVMS-4200',
+    'C:\\Program Files (x86)\\Hikvision', 'C:\\Program Files\\Hikvision',
+    'C:\\Program Files (x86)\\Device Gateway', 'C:\\Program Files\\Device Gateway'
+  );
+  return [...new Set(roots)];
+}
+
+export function isupLibraryCandidates(cfg = {}, processEnv = process.env) {
+  const explicit = [cfg.isupCmsDll, cfg.isupAlarmDll].filter(Boolean).map(String);
+  const roots = Array.isArray(cfg.isupLibraryRoots) && cfg.isupLibraryRoots.length
+    ? cfg.isupLibraryRoots.map(String)
+    : isupDefaultRoots(processEnv);
+  const names = [...ISUP_CMS_LIBRARY_NAMES, ...ISUP_ALARM_LIBRARY_NAMES];
+  const direct = [];
+  for (const root of roots) {
+    for (const name of names) {
+      direct.push(path.join(root, name), path.join(root, 'iVMS-4200', name));
+    }
+  }
+  return { explicit, roots, names, direct: [...new Set([...explicit, ...direct])] };
+}
+
+/**
+ * Bounded discovery of already-installed Hikvision ISUP/EHome server
+ * libraries. No DLL is copied or redistributed. The scan stays in
+ * known Hikvision install roots, depth-limited, so it cannot wander
+ * the whole reception disk or delay polling.
+ */
+export function findIsupLibraries(cfg = {}, options = {}) {
+  const exists = options.existsSync || fs.existsSync;
+  const readdir = options.readdirSync || fs.readdirSync;
+  const { explicit, roots, names, direct } = isupLibraryCandidates(cfg, options.processEnv || process.env);
+  const wanted = new Map(names.map((name) => [name.toLowerCase(), name]));
+  const found = new Map();
+  const add = (filePath) => {
+    const base = path.basename(String(filePath));
+    const canonical = wanted.get(base.toLowerCase());
+    if (!canonical) return;
+    try { if (!exists(filePath)) return; } catch { return; }
+    if (!found.has(canonical)) found.set(canonical, String(filePath));
+  };
+  for (const candidate of direct) add(candidate);
+  for (const candidate of explicit) add(candidate);
+
+  const maxDepth = Math.max(0, Number(options.maxDepth ?? 4));
+  const maxDirs = Math.max(1, Number(options.maxDirs ?? 2000));
+  let visited = 0;
+  const queue = roots.map((root) => ({ dir: root, depth: 0 }));
+  while (queue.length && visited < maxDirs && found.size < names.length) {
+    const { dir, depth } = queue.shift();
+    visited += 1;
+    let entries = [];
+    try { entries = readdir(dir, { withFileTypes: true }); } catch { continue; }
+    for (const entry of entries || []) {
+      const name = String(entry?.name || '');
+      if (!name) continue;
+      const full = path.join(dir, name);
+      const isDir = typeof entry.isDirectory === 'function' ? entry.isDirectory() : false;
+      const isFile = typeof entry.isFile === 'function' ? entry.isFile() : !isDir;
+      if (isFile) add(full);
+      if (isDir && depth < maxDepth && !/^(node_modules|\.git|cache|temp|tmp)$/i.test(name)) {
+        queue.push({ dir: full, depth: depth + 1 });
+      }
+    }
+  }
+  const cmsPath = ISUP_CMS_LIBRARY_NAMES.map((name) => found.get(name)).find(Boolean) || '';
+  const alarmPath = ISUP_ALARM_LIBRARY_NAMES.map((name) => found.get(name)).find(Boolean) || '';
+  return {
+    cmsPath,
+    alarmPath,
+    found: [...found.entries()].map(([name, filePath]) => ({ name, path: filePath })),
+    searchedRoots: roots,
+    visitedDirs: visited
+  };
+}
+
+/** Parse a Windows PE export table without loading/executing the DLL. */
+export function parsePeExports(input) {
+  const buffer = Buffer.isBuffer(input) ? input : Buffer.from(input || []);
+  const fail = (reason) => ({ ok: false, reason, machine: 0, architecture: '', exports: [] });
+  if (buffer.length < 0x40 || buffer.toString('ascii', 0, 2) !== 'MZ') return fail('not-pe');
+  const peOffset = buffer.readUInt32LE(0x3c);
+  if (peOffset <= 0 || peOffset + 24 > buffer.length ||
+      buffer.toString('ascii', peOffset, peOffset + 4) !== 'PE\0\0') return fail('not-pe');
+  const machine = buffer.readUInt16LE(peOffset + 4);
+  const sectionCount = buffer.readUInt16LE(peOffset + 6);
+  const optionalSize = buffer.readUInt16LE(peOffset + 20);
+  const optionalOffset = peOffset + 24;
+  if (optionalOffset + optionalSize > buffer.length || optionalSize < 96) return fail('truncated-pe');
+  const magic = buffer.readUInt16LE(optionalOffset);
+  const dataDirOffset = optionalOffset + (magic === 0x20b ? 112 : magic === 0x10b ? 96 : -1);
+  if (dataDirOffset < optionalOffset || dataDirOffset + 8 > optionalOffset + optionalSize) {
+    return fail('unsupported-pe');
+  }
+  const exportRva = buffer.readUInt32LE(dataDirOffset);
+  const exportSize = buffer.readUInt32LE(dataDirOffset + 4);
+  const architecture = machine === 0x14c ? 'x86' : machine === 0x8664 ? 'x64' : `machine-${machine}`;
+  if (!exportRva || !exportSize) {
+    return { ok: true, reason: 'no-exports', machine, architecture, exports: [] };
+  }
+  const sections = [];
+  const sectionOffset = optionalOffset + optionalSize;
+  for (let i = 0; i < sectionCount; i += 1) {
+    const offset = sectionOffset + i * 40;
+    if (offset + 40 > buffer.length) return fail('truncated-sections');
+    sections.push({
+      virtualSize: buffer.readUInt32LE(offset + 8),
+      virtualAddress: buffer.readUInt32LE(offset + 12),
+      rawSize: buffer.readUInt32LE(offset + 16),
+      rawOffset: buffer.readUInt32LE(offset + 20)
+    });
+  }
+  const rvaToOffset = (rva) => {
+    for (const section of sections) {
+      const span = Math.max(section.virtualSize, section.rawSize);
+      if (rva >= section.virtualAddress && rva < section.virtualAddress + span) {
+        const offset = section.rawOffset + (rva - section.virtualAddress);
+        return offset >= 0 && offset < buffer.length ? offset : -1;
+      }
+    }
+    return rva < buffer.length ? rva : -1;
+  };
+  const exportOffset = rvaToOffset(exportRva);
+  if (exportOffset < 0 || exportOffset + 40 > buffer.length) return fail('bad-export-directory');
+  const nameCount = buffer.readUInt32LE(exportOffset + 24);
+  const namesRva = buffer.readUInt32LE(exportOffset + 32);
+  const namesOffset = rvaToOffset(namesRva);
+  if (nameCount > 10000 || namesOffset < 0 || namesOffset + nameCount * 4 > buffer.length) {
+    return fail('bad-export-names');
+  }
+  const exports = [];
+  for (let i = 0; i < nameCount; i += 1) {
+    const nameOffset = rvaToOffset(buffer.readUInt32LE(namesOffset + i * 4));
+    if (nameOffset < 0) continue;
+    let end = nameOffset;
+    while (end < buffer.length && buffer[end] !== 0 && end - nameOffset < 512) end += 1;
+    const name = buffer.toString('ascii', nameOffset, end);
+    if (/^[A-Za-z_][A-Za-z0-9_@]*$/.test(name)) exports.push(name);
+  }
+  return { ok: true, reason: '', machine, architecture, exports: [...new Set(exports)] };
+}
+
+export function inspectIsupLibraries(cfg = {}, options = {}) {
+  const discovered = options.discovered || findIsupLibraries(cfg, options);
+  const readFile = options.readFileSync || fs.readFileSync;
+  const inspectOne = (filePath, expectedExports) => {
+    if (!filePath) return { path: '', present: false, ok: false, architecture: '', exports: [], matchedExports: [] };
+    try {
+      const parsed = parsePeExports(readFile(filePath));
+      const matchedExports = expectedExports.filter((name) => parsed.exports.includes(name));
+      return {
+        path: filePath, present: true, ok: parsed.ok,
+        architecture: parsed.architecture, exports: parsed.exports,
+        matchedExports, reason: parsed.reason || ''
+      };
+    } catch {
+      return { path: filePath, present: true, ok: false, architecture: '', exports: [], matchedExports: [], reason: 'unreadable' };
+    }
+  };
+  const cms = inspectOne(discovered.cmsPath, ISUP_CMS_EXPORTS);
+  const alarm = inspectOne(discovered.alarmPath, ISUP_ALARM_EXPORTS);
+  const apiProfile = String(cfg.isupApiProfile || '').trim();
+  const exportsReady = cms.matchedExports.length > 0 && alarm.matchedExports.length > 0;
+  const verifiedProfile = apiProfile === 'verified-ehome-v1' && cfg.isupBridgeImplemented === true;
+  const status = !cms.present || !alarm.present
+    ? 'library-missing'
+    : !exportsReady
+      ? 'exports-missing'
+      : verifiedProfile
+        ? 'ready-to-start'
+        : 'library-found-api-unverified';
+  const messageAr = status === 'library-missing'
+    ? 'لم تُوجد مكتبتا خادم ISUP/EHome من هيكفيجن على حاسوب الاستقبال؛ لن يُفعّل ISUP على الجهاز ولن يُعطّل Hik-Connect، وسيعمل دفع HTTP الفوري مع قراءة المتأخرات.'
+    : status === 'exports-missing'
+      ? 'وُجدت مكتبة هيكفيجن، لكن دوال تسجيل ISUP أو استقبال الإنذار المطلوبة غير موجودة فيها؛ لن يُفعّل ISUP على الجهاز، وسيعمل دفع HTTP الفوري مع قراءة المتأخرات.'
+      : status === 'ready-to-start'
+        ? 'وُجدت مكتبتا خادم ISUP/EHome وسيبدأ مستقبل ISUP على حاسوب الاستقبال.'
+        : 'وُجدت مكتبتا ISUP/EHome، لكن توقيعات واجهتهما غير موثقة في هذه الحزمة؛ لن تُستدعى بتخمين ولن يُفعّل ISUP على الجهاز، وسيعمل دفع HTTP الفوري مع قراءة المتأخرات.';
+  return { ...discovered, cms, alarm, apiProfile, exportsReady, verifiedProfile, status, messageAr };
+}
+
+function randomAlphaNumeric(length, randomBytes = crypto.randomBytes) {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789';
+  const bytes = randomBytes(length);
+  return [...bytes].map((byte) => alphabet[byte % alphabet.length]).join('');
+}
+
+export function ensureIsupCredentials(cfg, options = {}) {
+  const randomBytes = options.randomBytes || crypto.randomBytes;
+  if (!/^[A-Za-z0-9]{1,32}$/.test(String(cfg.isupDeviceId || ''))) {
+    cfg.isupDeviceId = 'KELANY' + randomAlphaNumeric(12, randomBytes).toUpperCase();
+  }
+  if (!/^[A-Za-z0-9]{8,32}$/.test(String(cfg.isupKey || ''))) {
+    cfg.isupKey = randomAlphaNumeric(24, randomBytes);
+  }
+  cfg.isupRegistrationPort = Number(cfg.isupRegistrationPort || ISUP_REGISTRATION_PORT) || ISUP_REGISTRATION_PORT;
+  cfg.isupAlarmPort = Number(cfg.isupAlarmPort || ISUP_ALARM_PORT) || ISUP_ALARM_PORT;
+  const envPath = options.envPath || cfg.envPath || '';
+  if (envPath) {
+    updateEnvValues(envPath, {
+      DEVICE_ISUP_ID: cfg.isupDeviceId,
+      DEVICE_ISUP_KEY: cfg.isupKey,
+      DEVICE_ISUP_REGISTRATION_PORT: cfg.isupRegistrationPort,
+      DEVICE_ISUP_ALARM_PORT: cfg.isupAlarmPort
+    });
+  }
+  return {
+    deviceId: cfg.isupDeviceId,
+    registrationPort: cfg.isupRegistrationPort,
+    alarmPort: cfg.isupAlarmPort
+  };
+}
+
+function replaceXmlField(xml, aliases, value) {
+  for (const alias of aliases) {
+    const pattern = new RegExp(`(<${alias}(?:\\s[^>]*)?>)([\\s\\S]*?)(</${alias}>)`, 'i');
+    if (pattern.test(xml)) {
+      return {
+        xml: xml.replace(pattern, `$1${xmlEscape(value)}$3`),
+        field: alias
+      };
+    }
+  }
+  return { xml, field: '' };
+}
+
+/**
+ * Patch only fields the terminal itself returned from Ehome GET.
+ * Firmware field names vary; inventing a whole schema could disable
+ * platform access or be rejected. Essential fields must already be
+ * present, otherwise configuration stops before any PUT.
+ */
+export function buildIsupTerminalXml(existingXml, values) {
+  let xml = String(existingXml || '');
+  const changed = [];
+  const missing = [];
+  const patch = (label, aliases, value, essential = true) => {
+    const result = replaceXmlField(xml, aliases, value);
+    xml = result.xml;
+    if (result.field) changed.push(result.field);
+    else if (essential) missing.push(label);
+  };
+  patch('enabled', ['enabled', 'isEnable', 'enable'], 'true');
+  patch('serverAddress', ['serverAddress', 'ipAddress', 'address', 'hostName', 'domainName'], values.serverAddress);
+  patch('serverPort', ['serverPort', 'portNo', 'port'], values.registrationPort);
+  patch('deviceId', ['deviceID', 'deviceId', 'accountName', 'userName'], values.deviceId);
+  const versionField = ['protocolVersion', 'isupVersion', 'version']
+    .find((alias) => new RegExp(`<${alias}(?:\\s[^>]*)?>`, 'i').test(xml));
+  const existingVersion = versionField ? xmlField(xml, versionField) : '';
+  const versionValue = /v/i.test(existingVersion) ? 'V5.0' : '5.0';
+  patch('version', ['protocolVersion', 'isupVersion', 'version'], versionValue);
+  patch('key', ['encryptionKey', 'isupKey', 'secretKey', 'authenticationCode', 'key', 'password'], values.key);
+  patch('addressType', ['addressingFormatType', 'addressType', 'serverAddressType'], 'ipaddress', false);
+  patch('alarmAddress', ['alarmCenterAddress', 'alarmServerAddress', 'listeningAddress', 'alarmHostAddress'], values.serverAddress, false);
+  patch('alarmPort', ['alarmCenterPort', 'alarmServerPort', 'listeningPort', 'alarmHostPort'], values.alarmPort, false);
+  patch('alarmUrl', ['alarmCenterUrl', 'alarmServerUrl', 'listeningUrl'], '/', false);
+  return { xml, changed, missing, ok: missing.length === 0 && /<Ehome|<EHome|<ISUP/i.test(xml) };
+}
+
+function redactIsupXml(xml) {
+  return String(xml || '').replace(
+    /(<(?:encryptionKey|isupKey|secretKey|authenticationCode|key|password)(?:\s[^>]*)?>)[\s\S]*?(<\/(?:encryptionKey|isupKey|secretKey|authenticationCode|key|password)>)/gi,
+    '$1[محجوب]$2'
+  );
+}
+
+export async function configureIsupTerminal(cfg, options = {}) {
+  const credentials = ensureIsupCredentials(cfg, options);
+  const receiverHost = options.receiverHost || cfg.isupHost || cfg.pushHost || localAddressForDevice(cfg, options.interfaces);
+  if (!receiverHost) {
+    return { ok: false, kind: 'no-local-address', messageAr: 'تعذر تحديد عنوان حاسوب الاستقبال على شبكة الواي فاي نفسها؛ لن يُفعّل ISUP، وسيعمل دفع HTTP الفوري مع قراءة المتأخرات.' };
+  }
+  const endpoints = options.endpoints || [
+    '/ISAPI/System/Network/Ehome/1',
+    '/ISAPI/System/Network/EhomeList?centerID=1'
+  ];
+  let endpoint = '';
+  let existingXml = '';
+  let lastError = null;
+  for (const candidate of endpoints) {
+    try {
+      const current = await deviceRequestResilient(cfg, 'GET', candidate, undefined, options);
+      if (/<Ehome|<EHome|<ISUP/i.test(String(current.text || ''))) {
+        endpoint = candidate;
+        existingXml = String(current.text || '');
+        break;
+      }
+      lastError = new Error('استجاب الجهاز دون إعدادات EHome قابلة للقراءة.');
+      lastError.kind = 'http';
+    } catch (err) {
+      if (err?.code === 'DEVICE_AUTH' || err?.code === 'DEVICE_LOCKED') throw err;
+      lastError = err;
+    }
+  }
+  if (!endpoint) {
+    return {
+      ok: false, kind: lastError?.kind || 'unsupported',
+      messageAr: 'لم يعرض جهاز البصمة إعدادات ISUP/EHome عبر ISAPI؛ لن يُغيّر إعداد المنصة ولن يُعطّل Hik-Connect، وسيعمل دفع HTTP الفوري مع قراءة المتأخرات.'
+    };
+  }
+  const snapshotPath = options.snapshotPath || cfg.isupSnapshotPath || '';
+  let snapshotSaved = false;
+  if (snapshotPath) {
+    try {
+      fs.mkdirSync(path.dirname(snapshotPath), { recursive: true });
+      fs.writeFileSync(snapshotPath, JSON.stringify({
+        savedAt: new Date().toISOString(), endpoint, xml: existingXml
+      }, null, 2), { encoding: 'utf8', mode: 0o600 });
+      snapshotSaved = true;
+    } catch { /* configuration still stops unless receiver is ready */ }
+  }
+  const receiverReady = options.receiverReady ?? cfg.isupReceiverReady ?? false;
+  if (!receiverReady) {
+    return {
+      ok: false, kind: 'receiver-unavailable', endpoint, snapshotSaved,
+      messageAr: 'حُفظ إعداد ISUP السابق للتراجع، لكن مستقبل ISUP لا يستمع بعد؛ لن يُفعّل ISUP على الجهاز ولن يُعطّل Hik-Connect، وسيعمل دفع HTTP الفوري مع قراءة المتأخرات.'
+    };
+  }
+  const built = buildIsupTerminalXml(existingXml, {
+    serverAddress: receiverHost,
+    registrationPort: credentials.registrationPort,
+    alarmPort: credentials.alarmPort,
+    deviceId: credentials.deviceId,
+    key: cfg.isupKey
+  });
+  if (!built.ok) {
+    return {
+      ok: false, kind: 'schema-incomplete', endpoint, snapshotSaved, missing: built.missing,
+      messageAr: 'إعدادات ISUP التي عرضها الجهاز ناقصة الحقول الأساسية؛ لن يُرسل ضبط مخمّن ولن يُعطّل Hik-Connect، وسيعمل دفع HTTP الفوري مع قراءة المتأخرات.'
+    };
+  }
+  try {
+    await deviceRequestResilient(cfg, 'PUT', endpoint, undefined, {
+      ...options, rawBody: built.xml, contentType: 'application/xml'
+    });
+    const verify = await deviceRequestResilient(cfg, 'GET', endpoint, undefined, options);
+    const verifyXml = String(verify.text || '');
+    const verified = verifyXml.includes(receiverHost) &&
+      verifyXml.includes(String(credentials.registrationPort)) &&
+      verifyXml.includes(credentials.deviceId);
+    if (!verified) throw new Error('لم يظهر ضبط ISUP الجديد عند إعادة قراءته من الجهاز.');
+    cfg.isupConfiguredHost = receiverHost;
+    return {
+      ok: true, kind: 'configured', endpoint, snapshotSaved, receiverHost,
+      registrationPort: credentials.registrationPort, alarmPort: credentials.alarmPort,
+      messageAr: 'ضُبط ISUP 5.0 على جهاز البصمة ليرسل إلى مستقبل حاسوب الاستقبال عبر الواي فاي، وحُفظ الإعداد السابق للتراجع. قد يتوقف Hik-Connect لأن تفعيل ISUP يعطّل الوصول إلى المنصات الأخرى، وتبقى قراءة المتأخرات عاملة.'
+    };
+  } catch (err) {
+    if (err?.code === 'DEVICE_AUTH' || err?.code === 'DEVICE_LOCKED') throw err;
+    let rolledBack = false;
+    try {
+      await deviceRequestResilient(cfg, 'PUT', endpoint, undefined, {
+        ...options, rawBody: existingXml, contentType: 'application/xml'
+      });
+      rolledBack = true;
+    } catch { /* original error is reported; backlog remains */ }
+    return {
+      ok: false, kind: err?.kind || 'configure-failed', endpoint, snapshotSaved, rolledBack,
+      messageAr: `تعذر إتمام ضبط ISUP والتحقق منه (${arabicErrorMessage(err)}) ${rolledBack ? 'أُعيد الإعداد السابق إلى الجهاز.' : 'تعذرت إعادة الإعداد السابق تلقائيًا.'} سيعمل دفع HTTP الفوري مع قراءة المتأخرات.`
+    };
+  }
+}
+
+export function parseIsupBridgeMessage(input, cfg = {}) {
+  let message = input;
+  if (typeof input === 'string') {
+    try { message = JSON.parse(input); } catch {
+      return { type: 'invalid', ok: false, messageAr: 'وصلت رسالة غير مفهومة من جسر ISUP؛ ستستمر قراءة المتأخرات.' };
+    }
+  }
+  if (!message || typeof message !== 'object') {
+    return { type: 'invalid', ok: false, messageAr: 'وصلت رسالة غير مفهومة من جسر ISUP؛ ستستمر قراءة المتأخرات.' };
+  }
+  const type = String(message.type || '').trim().toLowerCase();
+  const deviceId = String(message.deviceId || message.deviceID || '').trim();
+  if (deviceId && cfg.isupDeviceId && deviceId !== cfg.isupDeviceId) {
+    return { type: 'auth-rejected', ok: false, reason: 'device-id', messageAr: 'رفض مستقبل ISUP تسجيل جهاز لا يطابق معرّف الربط المحفوظ.' };
+  }
+  if (type === 'auth' || type === 'auth-rejected') {
+    const accepted = message.accepted === true && message.keyMatches === true;
+    return accepted
+      ? { type: 'auth-ok', ok: true, deviceId, messageAr: 'قبل مستقبل ISUP مفتاح ربط جهاز البصمة.' }
+      : { type: 'auth-rejected', ok: false, reason: 'key', messageAr: 'رفض مستقبل ISUP تسجيل جهاز البصمة لأن مفتاح الربط غير مطابق.' };
+  }
+  if (type === 'event') {
+    const parsed = message.event && typeof message.event === 'object'
+      ? parsePushedAccessEvent('application/json', JSON.stringify(message.event), cfg)
+      : parsePushedAccessEvent(message.contentType || '', message.body || '', cfg);
+    return {
+      type: 'event', ok: true, deviceId, events: parsed.events,
+      ignored: parsed.ignored, messageAr: 'وصل حدث بصمة عبر ISUP.'
+    };
+  }
+  const known = {
+    ready: 'بدأ مستقبل ISUP في الاستماع على حاسوب الاستقبال.',
+    registered: 'سجّل جهاز البصمة نفسه في مستقبل ISUP.',
+    disconnected: 'انقطع اتصال جهاز البصمة بمستقبل ISUP؛ ستجري إعادة الاتصال وستستمر قراءة المتأخرات.',
+    heartbeat: 'مستقبل ISUP يعمل.',
+    unavailable: 'مستقبل ISUP غير متاح؛ سيعمل دفع HTTP الفوري مع قراءة المتأخرات.',
+    error: 'حدث خطأ في مستقبل ISUP؛ ستجري إعادة تشغيله وستستمر قراءة المتأخرات.'
+  };
+  if (known[type]) {
+    return {
+      type, ok: !['unavailable', 'error'].includes(type), deviceId,
+      reason: String(message.reason || ''), messageAr: known[type]
+    };
+  }
+  return { type: 'invalid', ok: false, messageAr: 'وصلت رسالة غير معروفة من جسر ISUP؛ ستستمر قراءة المتأخرات.' };
+}
+
+function readPendingEvents(pendingPath) {
+  if (!pendingPath) return [];
+  try {
+    return fs.readFileSync(pendingPath, 'utf8').split(/\r?\n/).filter(Boolean)
+      .map((line) => JSON.parse(line)).filter((event) => event?.personId && event?.timestamp);
+  } catch { return []; }
+}
+
+function writePendingEvents(pendingPath, events) {
+  if (!pendingPath) return false;
+  try {
+    fs.mkdirSync(path.dirname(pendingPath), { recursive: true });
+    fs.writeFileSync(pendingPath, events.map((event) => JSON.stringify(event)).join('\n') + (events.length ? '\n' : ''));
+    return true;
+  } catch { return false; }
+}
+
+/**
+ * Supervise the native ISUP bridge. In production it starts only
+ * with a verified API profile; a simulated spawnImpl is accepted in
+ * tests. Events are queued durably before delivery, exactly like
+ * HTTP push, and bridge death restarts with backoff while polling
+ * and HTTP push continue independently.
+ */
+export function startIsupReceiver(cfg, options = {}) {
+  ensureIsupCredentials(cfg, options);
+  const inspection = options.inspection || inspectIsupLibraries(cfg, options);
+  const statusPath = options.statusPath || '';
+  const pendingPath = options.pendingPath || cfg.isupPendingPath || cfg.pushPendingPath || '';
+  const controller = {
+    ready: false,
+    registered: false,
+    status: inspection.status,
+    inspection,
+    restarts: 0,
+    rejectedAuth: 0,
+    stop() { this.stopped = true; try { this.child?.kill(); } catch { /* already gone */ } },
+    child: null,
+    stopped: false
+  };
+  const report = (patch, messageAr) => {
+    Object.assign(controller, patch);
+    writeSyncStatus(statusPath, {
+      isupState: controller.status,
+      isupReady: controller.ready,
+      isupRegistered: controller.registered,
+      isupMessageAr: messageAr || ''
+    });
+    if (typeof options.onStatus === 'function') {
+      try { options.onStatus({ ...controller, messageAr }); } catch { /* observer only */ }
+    }
+    const logPath = options.diagnosticLogPath || cfg.diagnosticLogPath || '';
+    if (logPath && messageAr) {
+      appendDeviceDiagnostic(logPath, {
+        kind: `isup-${controller.status}`, ip: splitDeviceAddress(cfg.deviceIp).host,
+        transport: 'isup', messageAr
+      });
+    }
+  };
+  const deliver = async (events) => {
+    if (!events.length) return;
+    if (typeof options.onEvents === 'function') return options.onEvents(events);
+    return pushToKelany(cfg, events, { ...deviceHealthOk(cfg), transport: 'isup' });
+  };
+  const flushPending = async () => {
+    const pending = readPendingEvents(pendingPath);
+    if (!pending.length) return;
+    try {
+      await deliver(pending);
+      writePendingEvents(pendingPath, []);
+    } catch { /* next event/restart/backlog retries */ }
+  };
+  const handleMessage = async (line) => {
+    const parsed = parseIsupBridgeMessage(line, cfg);
+    if (parsed.type === 'ready') {
+      cfg.isupReceiverReady = true;
+      report({ ready: true, status: 'listening' }, parsed.messageAr);
+      if (typeof options.onReady === 'function') {
+        try { options.onReady(controller); } catch { /* configuration retries in main loop */ }
+      }
+    } else if (parsed.type === 'registered' || parsed.type === 'auth-ok') {
+      report({ registered: true, status: 'registered' }, parsed.messageAr);
+    } else if (parsed.type === 'auth-rejected') {
+      controller.rejectedAuth += 1;
+      report({ registered: false, status: 'auth-rejected' }, parsed.messageAr);
+    } else if (parsed.type === 'disconnected') {
+      report({ registered: false, status: 'disconnected' }, parsed.messageAr);
+    } else if (parsed.type === 'event') {
+      const queued = [...readPendingEvents(pendingPath), ...parsed.events];
+      writePendingEvents(pendingPath, queued);
+      if (parsed.events.length) {
+        writeSyncStatus(statusPath, {
+          state: 'running', lastPushAt: new Date().toISOString(),
+          lastPunchAt: parsed.events[parsed.events.length - 1].timestamp,
+          transport: 'isup', lastErrorAr: ''
+        });
+        console.log(`وصل حدث بصمة فوري عبر ISUP: ${parsed.events.length} بصمة.`);
+      }
+      await flushPending();
+    } else if (parsed.type === 'unavailable' || parsed.type === 'error') {
+      cfg.isupReceiverReady = false;
+      report({ ready: false, registered: false, status: parsed.type }, parsed.messageAr);
+    }
+    return parsed;
+  };
+  controller.handleMessage = handleMessage;
+
+  const simulated = typeof options.spawnImpl === 'function' || typeof options.bridgeImpl === 'function';
+  if (!simulated && inspection.status !== 'ready-to-start') {
+    cfg.isupReceiverReady = false;
+    report({ ready: false, registered: false, status: inspection.status }, inspection.messageAr);
+    console.log(inspection.messageAr);
+    return controller;
+  }
+
+  const maxRestarts = Number(options.maxRestarts ?? 20);
+  const restartDelayMs = Number(options.restartDelayMs ?? 5000);
+  const spawnBridge = () => {
+    if (controller.stopped) return;
+    let child;
+    if (typeof options.bridgeImpl === 'function') {
+      child = options.bridgeImpl(cfg, inspection);
+    } else if (typeof options.spawnImpl === 'function') {
+      child = options.spawnImpl(cfg, inspection);
+    } else {
+      const here = path.dirname(fileURLToPath(import.meta.url));
+      const bridgePath = cfg.isupBridgePath || path.join(here, 'isup-bridge.ps1');
+      const systemRoot = process.env.SystemRoot || 'C:\\Windows';
+      const ps32 = path.join(systemRoot, 'SysWOW64', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+      const powershell = fs.existsSync(ps32) ? ps32 : 'powershell.exe';
+      child = spawn(powershell, [
+        '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', bridgePath
+      ], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+      child.stdin.end(JSON.stringify({
+        cmsDll: inspection.cms.path,
+        alarmDll: inspection.alarm.path,
+        apiProfile: cfg.isupApiProfile || '',
+        deviceId: cfg.isupDeviceId,
+        key: cfg.isupKey,
+        registrationPort: cfg.isupRegistrationPort,
+        alarmPort: cfg.isupAlarmPort
+      }));
+    }
+    controller.child = child;
+    let buffer = '';
+    child.stdout?.on('data', (chunk) => {
+      buffer += chunk.toString('utf8');
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() || '';
+      for (const line of lines.filter(Boolean)) handleMessage(line).catch(() => {});
+    });
+    child.stderr?.on('data', () => { /* never echo native stderr/secrets */ });
+    let exited = false;
+    const onExit = () => {
+      if (exited || controller.stopped) return;
+      exited = true;
+      cfg.isupReceiverReady = false;
+      report(
+        { ready: false, registered: false, status: 'restarting' },
+        'توقف جسر ISUP؛ ستجري إعادة تشغيله تلقائيًا وستستمر قراءة المتأخرات ودفع HTTP.'
+      );
+      if (controller.restarts < maxRestarts) {
+        controller.restarts += 1;
+        const delay = Math.min(60000, restartDelayMs * 2 ** Math.min(controller.restarts - 1, 4));
+        const timer = setTimeout(spawnBridge, delay);
+        timer.unref?.();
+      }
+    };
+    child.on?.('close', onExit);
+    child.on?.('error', onExit);
+    flushPending().catch(() => {});
+  };
+  report({ status: simulated ? 'simulated-starting' : 'starting' },
+    simulated ? 'بدأت محاكاة مستقبل ISUP للاختبار.' : 'يجري بدء مستقبل ISUP على حاسوب الاستقبال.');
+  spawnBridge();
+  return controller;
 }
 
 // ---------- Kelany client ----------
@@ -1315,9 +2386,27 @@ export function deviceHealthOk(cfg) {
 export function deviceHealthError(cfg, err) {
   return {
     deviceOk: false,
-    transport: String(cfg.deviceTransport || deviceEndpoint(cfg).scheme),
+    transport: String(err?.transport || cfg.deviceTransport || deviceEndpoint(cfg).scheme),
     errorCode: String(err?.code || 'DEVICE_UNREACHABLE'),
     errorAr: arabicErrorMessage(err),
+    agentVersion: SYNC_VERSION
+  };
+}
+
+/**
+ * One or two failed Wi-Fi cycles must not flip a terminal that read
+ * successfully minutes ago to «لا يقرأ». deviceOk:null is a neutral
+ * agent heartbeat: Kelany updates agentLastSeenAt/transport/version
+ * and preserves the last successful read and error. Only the third
+ * consecutive failed cycle (or an explicit auth refusal) is reported
+ * as deviceOk:false.
+ */
+export function deviceHealthTransient(cfg, err, failureCount = 1) {
+  return {
+    deviceOk: null,
+    transport: String(err?.transport || cfg.deviceTransport || deviceEndpoint(cfg).scheme),
+    errorCode: 'DEVICE_TRANSIENT',
+    errorAr: `تعثرت قراءة جهاز البصمة مؤقتًا في المحاولة ${failureCount}؛ تجري إعادة المحاولة تلقائيًا عبر القنوات البديلة، ولم تُفقد البصمات المحفوظة على الجهاز.`,
     agentVersion: SYNC_VERSION
   };
 }
@@ -1435,9 +2524,13 @@ export async function syncOnce(cfg, statePath, statusPath = '', options = {}) {
       const fetchEnd = windowEnd < now
         ? new Date(Math.max(windowStart.getTime(), windowEnd.getTime() - 1000))
         : windowEnd;
-      raw = await fetchDeviceEvents(cfg, windowStart, fetchEnd);
+      raw = await fetchDeviceEvents(cfg, windowStart, fetchEnd, options);
     } catch (err) {
-      const noSplit = ['DEVICE_AUTH', 'DEVICE_LOCKED', 'DEVICE_SDK_MISSING', 'DEVICE_UNAUTHORIZED'];
+      // A Wi-Fi timeout/refusal is not a window-size problem:
+      // splitting would repeat the whole HTTP/HTTPS/SDK fallback
+      // for every half and bury the backlog. Resume this exact
+      // window next cycle from persisted scan progress instead.
+      const noSplit = ['DEVICE_AUTH', 'DEVICE_LOCKED', 'DEVICE_SDK_MISSING', 'DEVICE_UNAUTHORIZED', 'DEVICE_TIMEOUT', 'DEVICE_HTTP_CLOSED', 'DEVICE_UNREACHABLE'];
       if (windowEnd.getTime() - windowStart.getTime() > 3600000 && !noSplit.includes(err?.code)) {
         const mid = new Date(windowStart.getTime() + Math.floor((windowEnd.getTime() - windowStart.getTime()) / 2));
         await processWindow(windowStart, mid);
@@ -1804,6 +2897,25 @@ async function main() {
     devicePort: Number(env.DEVICE_PORT || 0) || 0,
     sdkPort: Number(env.DEVICE_SDK_PORT || 8000) || 8000,
     sdkDllPath: String(env.DEVICE_SDK_DLL || '').trim(),
+    deviceTimeoutMs: Number(env.DEVICE_TIMEOUT_MS || 0) || 0,
+    envPath: path.join(configDir, '.env'),
+    diagnosticLogPath: path.join(configDir, 'device-diagnostics.log'),
+    pushPort: Number(env.DEVICE_PUSH_PORT || PUSH_PORT) || PUSH_PORT,
+    pushHost: String(env.DEVICE_PUSH_HOST || '').trim(),
+    pushUser: 'kelany',
+    pushPassword: String(env.DEVICE_PUSH_PASS || '').trim(),
+    pushPendingPath: path.join(configDir, 'push-pending.jsonl'),
+    isupDeviceId: String(env.DEVICE_ISUP_ID || '').trim(),
+    isupKey: String(env.DEVICE_ISUP_KEY || '').trim(),
+    isupRegistrationPort: Number(env.DEVICE_ISUP_REGISTRATION_PORT || ISUP_REGISTRATION_PORT) || ISUP_REGISTRATION_PORT,
+    isupAlarmPort: Number(env.DEVICE_ISUP_ALARM_PORT || ISUP_ALARM_PORT) || ISUP_ALARM_PORT,
+    isupHost: String(env.DEVICE_ISUP_HOST || '').trim(),
+    isupCmsDll: String(env.DEVICE_ISUP_CMS_DLL || '').trim(),
+    isupAlarmDll: String(env.DEVICE_ISUP_ALARM_DLL || '').trim(),
+    isupApiProfile: String(env.DEVICE_ISUP_API_PROFILE || '').trim(),
+    isupBridgeImplemented: false,
+    isupPendingPath: path.join(configDir, 'push-pending.jsonl'),
+    isupSnapshotPath: path.join(configDir, 'isup-previous-config.json'),
     grantedMinors: parseMinorList(env.GRANTED_MINORS, DEFAULT_GRANTED_MINORS),
     failedMinors: parseMinorList(env.FAILED_MINORS, DEFAULT_FAILED_MINORS)
   };
@@ -1896,7 +3008,7 @@ async function main() {
       } catch (err) { return { ok: false, status: 0, kind: classifyNetworkError(err), messageAr: arabicErrorMessage(err) }; }
     })();
     const ports = {};
-    for (const port of [80, 443, 8000]) ports[String(port)] = await tcpProbe(cfg.deviceIp, port, 3000);
+    for (const port of [80, 443, 8000]) ports[String(port)] = await tcpProbe(cfg.deviceIp, port, 5000);
     const result = { version: SYNC_VERSION, kelany, deviceIp: cfg.deviceIp, ports, elapsedMs: Date.now() - started };
     console.log('@@DIAGNOSE@@ ' + JSON.stringify(result));
     console.log(kelany.ok ? 'يستجيب كيلاني لحاسوب الاستقبال.' : `لم يستجب كيلاني لحاسوب الاستقبال: ${kelany.messageAr || ('الرمز ' + kelany.status)}`);
@@ -1916,42 +3028,58 @@ async function main() {
     }
   }
   writeSyncStatus(statusPath, { state: 'running', pollSeconds: cfg.pollSeconds, lastErrorAr: '' });
+  if (!once) startHttpPushReceiver(cfg, { statusPath });
+  const isupReceiver = !once ? startIsupReceiver(cfg, { statusPath }) : null;
+  let pushConfiguredForIp = '';
+  let pushConfigurePromise = null;
+  let lastPushConfigureAt = 0;
+  let isupConfiguredForIp = '';
+  let isupConfigurePromise = null;
+  let lastIsupConfigureAt = 0;
   console.log(`بدأ برنامج مزامنة جهاز البصمة؛ يفحص كل ${cfg.pollSeconds} ثانية. للإيقاف اضغط Ctrl+C.`);
   let unreachableCount = 0;
   let deviceAuthCount = 0;
   let kelanyAuthCount = 0;
   let lastLanScanAt = 0;
-  let lastTransportHealAt = 0;
+  let transientFailureCount = 0;
   for (;;) {
     try {
       await syncOnce(cfg, statePath, statusPath);
       unreachableCount = 0;
       deviceAuthCount = 0;
       kelanyAuthCount = 0;
+      transientFailureCount = 0;
+      if (!once && pushConfiguredForIp !== cfg.deviceIp && !pushConfigurePromise &&
+          Date.now() - lastPushConfigureAt > 600000) {
+        lastPushConfigureAt = Date.now();
+        pushConfigurePromise = configureHttpPush(cfg)
+          .then((result) => {
+            console.log(result.messageAr);
+            if (result.ok) pushConfiguredForIp = cfg.deviceIp;
+          })
+          .catch((err) => console.error(`تعذر ضبط دفع البصمات الفوري: ${arabicErrorMessage(err)} ستستمر قراءة المتأخرات.`))
+          .finally(() => { pushConfigurePromise = null; });
+      }
+      if (!once && isupReceiver?.ready && isupConfiguredForIp !== cfg.deviceIp &&
+          !isupConfigurePromise && Date.now() - lastIsupConfigureAt > 600000) {
+        lastIsupConfigureAt = Date.now();
+        isupConfigurePromise = configureIsupTerminal(cfg, { receiverReady: true })
+          .then((result) => {
+            console.log(result.messageAr);
+            if (result.ok) isupConfiguredForIp = cfg.deviceIp;
+          })
+          .catch((err) => console.error(`تعذر ضبط ISUP: ${arabicErrorMessage(err)} ستستمر قراءة المتأخرات ودفع HTTP.`))
+          .finally(() => { isupConfigurePromise = null; });
+      }
     } catch (err) {
       const deviceErrorCodes = ['DEVICE_UNREACHABLE','DEVICE_TIMEOUT','DEVICE_HTTP_CLOSED','DEVICE_HTTP','DEVICE_SDK','DEVICE_SDK_MISSING','DEVICE_AUTH','DEVICE_LOCKED'];
-      if (!once && deviceErrorCodes.includes(err?.code) && err?.code !== 'DEVICE_AUTH' && err?.code !== 'DEVICE_LOCKED' && Date.now() - lastTransportHealAt > 300000) {
-        lastTransportHealAt = Date.now();
-        // Self-heal transport changes without Muhammad: HTTP may
-        // have been disabled while HTTPS/SDK still work, or the
-        // reverse after a firmware/settings change.
-        try {
-          const probe = await probeDevice(cfg, { logPath: diagnosticLogPath });
-          if (probe.ok) {
-            persistTransport(probe);
-            console.log(`تغيرت قناة قراءة جهاز البصمة؛ ستستمر القراءة عبر ${probe.transport === 'sdk' ? 'SDK 8000' : probe.transport.toUpperCase()} تلقائيًا.`);
-            unreachableCount = 0;
-            deviceAuthCount = 0;
-            continue;
-          }
-          if (probe.kind === 'auth' || probe.kind === 'locked') {
-            persistTransport(probe);
-            err = Object.assign(new Error(probe.messageAr), { code: probe.kind === 'locked' ? 'DEVICE_LOCKED' : 'DEVICE_AUTH', kind: probe.kind });
-          }
-        } catch { /* report original error below */ }
-      }
       if (deviceErrorCodes.includes(err?.code) && isValidDeviceToken(cfg.deviceToken)) {
-        try { await reportDeviceHealth(cfg, deviceHealthError(cfg, err)); } catch { /* next poll retries */ }
+        const explicitRefusal = err?.code === 'DEVICE_AUTH' || err?.code === 'DEVICE_LOCKED';
+        if (!explicitRefusal) transientFailureCount += 1;
+        const health = explicitRefusal || transientFailureCount >= 3
+          ? deviceHealthError(cfg, err)
+          : deviceHealthTransient(cfg, err, transientFailureCount);
+        try { await reportDeviceHealth(cfg, health); } catch { /* next poll retries */ }
       }
       if (!once && ['DEVICE_UNREACHABLE','DEVICE_TIMEOUT','DEVICE_HTTP_CLOSED'].includes(err?.code)) {
         unreachableCount += 1;

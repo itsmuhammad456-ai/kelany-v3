@@ -13,7 +13,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$script:AppVersion = '2026-12-30.1'
+$script:AppVersion = '2026-12-30.2'
 $KelanyUrl = 'https://kelany-v3.vercel.app'
 $InstallBase = $env:LOCALAPPDATA
 if (-not $InstallBase) { $InstallBase = $env:USERPROFILE }
@@ -628,11 +628,11 @@ function Install-FixedCopy {
     if (-not (Ensure-InstallDirWritable)) {
         throw 'تعذرت الكتابة في مجلد التثبيت. تأكد من توفر مساحة على القرص ومن أن برنامج الحماية لا يمنع البرنامج.'
     }
-    foreach ($file in @('sync.mjs', 'sdk-bridge.ps1', 'setup.ps1', 'setup.bat', 'tray.ps1', 'README.md', '.env.example')) {
+    foreach ($file in @('sync.mjs', 'sdk-bridge.ps1', 'isup-bridge.ps1', 'setup.ps1', 'setup.bat', 'tray.ps1', 'README.md', '.env.example')) {
         $from = Join-Path $SourceDir $file
         $to = Join-Path $InstallDir $file
         if (-not (Test-Path $from)) {
-            if ($file -in @('sync.mjs', 'sdk-bridge.ps1', 'tray.ps1')) {
+            if ($file -in @('sync.mjs', 'sdk-bridge.ps1', 'isup-bridge.ps1', 'tray.ps1')) {
                 throw 'ملفات البرنامج ناقصة؛ فقد يكون برنامج الحماية قد حجز ملفًا أو لم يكتمل فك الحزمة. نزّل الحزمة من جديد وفكها كاملة.'
             }
             continue
@@ -1112,6 +1112,34 @@ function Repair-ReceptionPc {
             } catch {
                 [void]$notes.Add('رفض جدار حماية نظام التشغيل إضافة سماح لبرنامج المزامنة من دون صلاحية مسؤول')
             }
+            if ($program -eq $script:NodePath) {
+                try {
+                    $pushRuleName = 'Kelany Fingerprint Push - TCP 18080'
+                    $existingPush = Get-NetFirewallRule -DisplayName $pushRuleName -ErrorAction SilentlyContinue
+                    if (-not $existingPush) {
+                        New-NetFirewallRule -DisplayName $pushRuleName -Direction Inbound -Action Allow -Program $program -Protocol TCP -LocalPort 18080 -RemoteAddress LocalSubnet -Profile Private -ErrorAction Stop | Out-Null
+                        [void]$notes.Add('أُضيف سماح وارد مقيد بالشبكة المحلية لمستقبل دفع البصمات الفوري')
+                    }
+                } catch {
+                    [void]$notes.Add('رفض جدار حماية نظام التشغيل إضافة سماح وارد لمستقبل دفع البصمات من دون صلاحية مسؤول؛ ستستمر قراءة المتأخرات')
+                }
+                try {
+                    $isupRules = @(
+                        @{ Name = 'Kelany Fingerprint ISUP Registration - TCP 7660'; Protocol = 'TCP'; Port = 7660 },
+                        @{ Name = 'Kelany Fingerprint ISUP Registration - UDP 7660'; Protocol = 'UDP'; Port = 7660 },
+                        @{ Name = 'Kelany Fingerprint ISUP Alarm - TCP 7661'; Protocol = 'TCP'; Port = 7661 }
+                    )
+                    foreach ($isupRule in $isupRules) {
+                        $existingIsup = Get-NetFirewallRule -DisplayName $isupRule.Name -ErrorAction SilentlyContinue
+                        if (-not $existingIsup) {
+                            New-NetFirewallRule -DisplayName $isupRule.Name -Direction Inbound -Action Allow -Program $program -Protocol $isupRule.Protocol -LocalPort $isupRule.Port -RemoteAddress LocalSubnet -Profile Private -ErrorAction Stop | Out-Null
+                        }
+                    }
+                    [void]$notes.Add('أُضيف سماح وارد مقيد بالشبكة المحلية لمنافذ مستقبل ISUP')
+                } catch {
+                    [void]$notes.Add('رفض جدار حماية نظام التشغيل إضافة سماح وارد لمنافذ ISUP من دون صلاحية مسؤول؛ سيعمل دفع HTTP وقراءة المتأخرات')
+                }
+            }
             try {
                 $blocks = @(Get-NetFirewallRule -Direction Outbound -Action Block -Enabled True -ErrorAction SilentlyContinue |
                     Where-Object { $_.DisplayName -match '(?i)node|powershell|kelany|hikvision' })
@@ -1454,7 +1482,7 @@ function Finish-SetupSuccess {
     Set-ControlText $script:SetupStepLabel ('اكتمل التثبيت — تعمل المزامنة من أيقونة شريط المهام بجوار الساعة.')
     Set-ProgressValueSafely $script:SetupProgress 100
     Set-ControlText $script:SetupCodeLabel ('تم')
-    Set-ControlText $script:SetupHintLabel ('سجّل بصمتك على الجهاز الآن، وينبغي أن تظهر في كيلاني خلال أقل من دقيقة. ستُغلق هذه النافذة تلقائيًا وستبقى الأيقونة عاملة.')
+    Set-ControlText $script:SetupHintLabel ('سجّل بصمتك على الجهاز الآن، وينبغي أن تظهر في كيلاني خلال أقل من دقيقة. يعمل البرنامج على الواي فاي دون كابل؛ ولثبات العنوان احجز عنوان الجهاز الحالي لعنوانه الفيزيائي MAC من إعدادات DHCP في الموجه مرة واحدة، وإن تغيّر العنوان فسيبحث البرنامج عنه تلقائيًا.')
     Refresh-ControlSafely $script:SetupForm
     Stop-ScriptTimer 'SetupCloseTimer' $true
     $localCloseTimer = New-Object System.Windows.Forms.Timer
@@ -1589,7 +1617,7 @@ function Show-HttpEnableGuidance([string]$Detail) {
 
 function Test-DeviceAndFinish {
     Set-SetupStep 6 'جارٍ التحقق من المصادقة ومن عمل جهاز البصمة...'
-    $probe = Invoke-NodeMode '--test-device' 60
+    $probe = Invoke-NodeMode '--test-device' 180
     $device = Get-DeviceMarker ([string]$probe.Output) '@@DEVICE@@'
     if ($device -and $device.kind -eq 'ok') {
         $okIp = ''
@@ -1601,7 +1629,7 @@ function Test-DeviceAndFinish {
         } elseif (Test-IPv4 $script:DeviceIp) {
             Set-ControlText $script:DeviceIpBox $script:DeviceIp
         }
-        $test = Invoke-NodeMode '--once' 180
+        $test = Invoke-NodeMode '--once' 300
         if ($test.Output -match 'كيلاني: جديد') {
             Finish-SetupSuccess
             return
@@ -1624,7 +1652,7 @@ function Test-DeviceAndFinish {
         }
         Write-TechnicalDiagnostic 'مزامنة الاختبار بعد نجاح الجهاز' ([string]$test.Output)
         [void](Ensure-DaemonRescue $true)
-        Set-SetupError 'يعمل جهاز البصمة وكلمة السر، لكن لم تكتمل مزامنة الاختبار. لم تُوقف الخدمة؛ فهي تعمل وستحاول كل 30 ثانية وسترسل البصمات المحفوظة على الجهاز فور عودة الاتصال.'
+        Set-SetupError 'يعمل جهاز البصمة وكلمة السر، لكن لم تكتمل مزامنة الاختبار بسبب تقطع الواي فاي. لم تُوقف الخدمة؛ فهي تعيد المحاولة بمهلات أطول وعبر HTTPS وSDK 8000، وسترسل البصمات المحفوظة على الجهاز فور عودة الاتصال دون حاجة إلى كابل.'
         return
     }
     # Any authentication response proves the terminal is reachable.
@@ -1837,7 +1865,7 @@ function Begin-SetupWork {
                 $preflight = $null
                 if (-not $freshDaemon) {
                     $sourceSync = Join-Path $SourceDir 'sync.mjs'
-                    $preflight = Invoke-NodeMode '--once' 180 $sourceSync
+                    $preflight = Invoke-NodeMode '--once' 300 $sourceSync
                 }
                 if ($freshDaemon -or ($preflight -and $preflight.Output -match 'كيلاني: جديد')) {
                     $script:ExistingHealthy = $true

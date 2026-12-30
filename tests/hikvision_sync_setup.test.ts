@@ -21,6 +21,8 @@ const bat = fs.readFileSync(path.join(syncDir, 'setup.bat'), 'utf8');
 const sync = fs.readFileSync(path.join(syncDir, 'sync.mjs'), 'utf8');
 const sdkBridgeBytes = fs.readFileSync(path.join(syncDir, 'sdk-bridge.ps1'));
 const sdkBridge = sdkBridgeBytes.toString('utf8');
+const isupBridgeBytes = fs.readFileSync(path.join(syncDir, 'isup-bridge.ps1'));
+const isupBridge = isupBridgeBytes.toString('utf8');
 
 function assertBomCrlf(bytes: Buffer, text: string) {
   assert.deepEqual([...bytes.subarray(0, 3)], [0xef, 0xbb, 0xbf]);
@@ -32,6 +34,7 @@ test('PowerShell files are UTF-8 BOM + CRLF so Arabic survives PS 5.1', () => {
   assertBomCrlf(setupPs1Bytes, setupPs1);
   assertBomCrlf(trayBytes, tray);
   assertBomCrlf(sdkBridgeBytes, sdkBridge);
+  assertBomCrlf(isupBridgeBytes, isupBridge);
   assert.ok(tray.includes('تثبيت مزامنة بصمة كيلاني'));
   assert.ok(tray.includes('RightToLeft'));
 });
@@ -170,7 +173,7 @@ test('successful pairing is not read as failure (live 2026-12-29 step 6)', () =>
 test('version label does not overwrite the version string (case-insensitive vars)', () => {
   // PowerShell variables are case-insensitive: $version label assigned
   // before 'إصدار ' + $Version printed the Label object itself.
-  assert.match(tray, /\$script:AppVersion = '2026-12-30\.1'/);
+  assert.match(tray, /\$script:AppVersion = '2026-12-30\.2'/);
   assert.doesNotMatch(tray, /\$version\s*=/);
   assert.doesNotMatch(tray, /\+\s*\$Version\b/);
   assert.match(tray, /\$versionLabel\.Text = 'إصدار ' \+ \$script:AppVersion/);
@@ -178,7 +181,7 @@ test('version label does not overwrite the version string (case-insensitive vars
 
 
 test('setup never kills a healthy pairing or leaves reception dead (live 2026-12-29 20:29)', () => {
-  const preflight = tray.indexOf("Invoke-NodeMode '--once' 180 $sourceSync");
+  const preflight = tray.indexOf("Invoke-NodeMode '--once' 300 $sourceSync");
   const kill = tray.indexOf('$remaining = Stop-OldCopies');
   assert.ok(preflight > 0 && kill > preflight, 'health preflight must run before killing old copies');
   assert.match(tray, /ExistingHealthy/);
@@ -192,4 +195,17 @@ test('setup never kills a healthy pairing or leaves reception dead (live 2026-12
   assert.match(tray, /@@AUTH@@/);
   assert.match(sync, /Only a real 401 means the saved pairing is dead/);
   assert.match(tray, /قُبل الرمز واستُخدم/);
+});
+
+
+test('ISUP bridge is packaged, firewall is local-only, and no DLL is redistributed', () => {
+  assert.match(tray, /'isup-bridge\.ps1'/);
+  assert.match(tray, /Kelany Fingerprint ISUP Registration - TCP 7660/);
+  assert.match(tray, /Kelany Fingerprint ISUP Registration - UDP 7660/);
+  assert.match(tray, /Kelany Fingerprint ISUP Alarm - TCP 7661/);
+  assert.match(tray, /-RemoteAddress LocalSubnet -Profile Private/);
+  assert.match(isupBridge, /NET_ECMS|NET_EALARM/);
+  assert.match(isupBridge, /api-unverified/);
+  const dlls = fs.readdirSync(syncDir).filter((name) => /\.dll$/i.test(name));
+  assert.deepEqual(dlls, []);
 });

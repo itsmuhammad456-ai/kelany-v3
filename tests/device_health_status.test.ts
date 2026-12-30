@@ -95,6 +95,33 @@ test('device health: agent heartbeat never masquerades as terminal reading', asy
     list = await api('/api/hr/attendance-devices', { token: mgr });
     assert.equal(list.json.devices[0].lastPunchAt, punchAt);
     assert.equal(list.json.devices[0].deviceReading, true);
+
+    // One transient Wi-Fi timeout is a neutral agent heartbeat:
+    // agentLastSeenAt moves, but the last successful terminal read
+    // and empty error are preserved instead of flipping to لا يقرأ.
+    device = list.json.devices[0];
+    const readAtBefore = device.deviceLastReadAt;
+    const seenAtBefore = device.agentLastSeenAt;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    pushed = await api('/api/devices/attendance/events', {
+      method: 'POST', token,
+      body: {
+        events: [],
+        health: {
+          deviceOk: null, transport: 'https', errorCode: 'DEVICE_TRANSIENT',
+          errorAr: 'تعثرت قراءة جهاز البصمة مؤقتًا؛ تجري إعادة المحاولة تلقائيًا.',
+          agentVersion: '2026-12-30.2'
+        }
+      }
+    });
+    assert.equal(pushed.status, 200, JSON.stringify(pushed.json));
+    list = await api('/api/hr/attendance-devices', { token: mgr });
+    device = list.json.devices[0];
+    assert.equal(device.deviceReading, true);
+    assert.equal(device.deviceStatus, 'reading');
+    assert.equal(device.deviceLastReadAt, readAtBefore);
+    assert.equal(device.lastDeviceErrorAr, '');
+    assert.ok(Date.parse(device.agentLastSeenAt) >= Date.parse(seenAtBefore));
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     closeDatabase();
