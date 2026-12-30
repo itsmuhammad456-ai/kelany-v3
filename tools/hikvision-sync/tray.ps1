@@ -13,7 +13,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$script:AppVersion = '2026-12-30.3'
+$script:AppVersion = '2026-12-30.4'
 $KelanyUrl = 'https://kelany-v3.vercel.app'
 $InstallBase = $env:LOCALAPPDATA
 if (-not $InstallBase) { $InstallBase = $env:USERPROFILE }
@@ -276,7 +276,12 @@ function Get-ArabicDisplayText([string]$Text, [string]$Fallback) {
     $clean = (($cleanLines -join ' ') -replace '\s+', ' ').Trim()
     if (-not $clean) { return $Fallback }
     if ($clean -notmatch '[\u0600-\u06FF]') { return $Fallback }
-    $latinProbe = $clean -replace '(?i)\b(HTTP|HTTPS|ISAPI|ISUP|SDK|Node|PowerShell|MAC|DHCP|Wi-Fi|setup\.bat|sync\.mjs|tray\.ps1|isup-bridge\.ps1|sdk-bridge\.ps1|KelanyFingerprintSync|KFP-[A-Z]+-[0-9A-F]{4})\b', ''
+    # Arabic conjunctions attach directly to technical names in
+    # Fusha (for example وSDK and وHTTP), so a leading \b never
+    # matches there and used to erase the whole specific reason
+    # (live KFP-UI-9379, 2026-12-30). Strip approved names with an
+    # optional attached و/ف, while still rejecting raw English.
+    $latinProbe = $clean -replace '(?i)(?<![A-Za-z])[وف]?(Hik-Connect|iVMS-4200|HCNetSDK\.dll|HTTP|HTTPS|ISAPI|ISUP|EHome|SDK|SADP|Node|PowerShell|MAC|DHCP|Wi-Fi|setup\.bat|sync\.mjs|tray\.ps1|isup-bridge\.ps1|sdk-bridge\.ps1|KelanyFingerprintSync|KFP-[A-Z]+-[0-9A-F]{4})(?![A-Za-z])', ''
     if ($latinProbe -match '[A-Za-z]') { return $Fallback }
     if ($clean -match '(^|\s)(مش|لسه|دلوقتي|عشان|لوحدنا|لوحده|لوحدها|دوس|ابعت|اتأكد|لقينا|شغالة|واقفة|خلاص|مفيش|عايز|كده|ده|دي|بس|هنعمل|هنعيد|هنشغل|هنطلع|هنفتح|هنحاول|هنقول|هنبطل|هنولد|هنكمل|بنعمل|بنتأكد|بندور|بنطلب|بنشغل|بنفحص|بنوقف|بنثبت|بنجرب|بنبدأ|ما\s+\w+ش)(\s|$|[،.؛:])') {
         return $Fallback
@@ -358,6 +363,52 @@ function ConvertTo-ArabicErrorMessage($ErrorValue, [string]$Fallback = 'حدث �
     }
     if ($probe -match '(?i)OutOfMemory|insufficient memory') {
         return 'لا توجد ذاكرة كافية لإكمال هذه الخطوة.'
+    }
+    # A classified Arabic reason from sync/setup must survive even
+    # if the display filter rejects a technical name or a word it
+    # mistakes for dialect. Classify by meaning; never fall through
+    # to a description-less message.
+    if ($message -match 'قفل|مقفل|قافل الدخول') {
+        return 'قفل جهاز البصمة الدخول مؤقتًا بعد محاولات غير ناجحة؛ توقف عن إدخال كلمة السر وانتظر فك القفل ثم اضغط «إعادة المحاولة».'
+    }
+    if ($message -match 'كلمة السر|المصادقة|رمز الجهاز|رفض الدخول|غير صحيحة') {
+        return 'رفض جهاز البصمة أو كيلاني بيانات المصادقة؛ تحقق من كلمة سر الجهاز أو أنشئ ربطًا جديدًا إذا كان رمز الجهاز مرفوضًا.'
+    }
+    if ($message -match 'ISUP|EHome|Hik-Connect') {
+        return 'لم يكتمل ضبط مستقبل ISUP على حاسوب الاستقبال؛ سيعمل دفع HTTP الفوري مع قراءة المتأخرات وستُعاد المحاولة تلقائيًا.'
+    }
+    if ($message -match 'SDK|منفذ هيكفيجن 8000|منفذ 8000') {
+        return 'لم تكتمل قراءة جهاز البصمة عبر منفذ SDK 8000؛ ستستمر المحاولة عبر HTTPS وHTTP وقراءة المتأخرات دون إيقاف الخدمة.'
+    }
+    if ($message -match 'دفع|مستقبل البصمات|منفذ.*مشغول') {
+        return 'لم يكتمل ضبط مستقبل دفع البصمات الفوري على حاسوب الاستقبال؛ ستستمر قراءة المتأخرات وستُعاد محاولة الضبط تلقائيًا.'
+    }
+    if ($message -match 'جدار الحماية|مضاد الفيروسات') {
+        return 'منع جدار الحماية أو مضاد الفيروسات برنامج المزامنة من الاتصال أو من فتح منفذ الاستقبال؛ ستستمر المحاولة تلقائيًا، واسمح لبرنامج المزامنة في إعدادات الأمان ثم اضغط «إعادة المحاولة».'
+    }
+    if ($message -match 'شهادة|الاتصال الآمن') {
+        return 'تعذر التحقق من شهادة الاتصال الآمن بجهاز البصمة؛ ستستمر المحاولة عبر الطرق البديلة وقراءة المتأخرات.'
+    }
+    if ($message -match 'بيانات غير مفهومة|غير مفهومة|JSON') {
+        return 'وصلت بيانات غير مفهومة من الجهاز أو من كيلاني؛ ستُعاد المحاولة تلقائيًا دون فقدان البصمات المحفوظة.'
+    }
+    if ($message -match 'ملف|مجلد|ناقصة|غير موجود') {
+        return 'تعذر إكمال الخطوة لأن ملفًا أو مجلدًا لازمًا غير موجود أو ناقص من حزمة المزامنة.'
+    }
+    if ($message -match 'إذن|صلاحية|رفض نظام التشغيل') {
+        return 'رفض نظام التشغيل منح الإذن اللازم لإكمال هذه الخطوة؛ قد يكون مضاد الفيروسات أو إعدادات الأمان مانعًا للبرنامج.'
+    }
+    if ($message -match 'مساحة|القرص') {
+        return 'لا توجد مساحة كافية على القرص لإكمال هذه الخطوة.'
+    }
+    if ($message -match 'مزامنة الاختبار|الواي فاي|مهلة|الشبكة|الاتصال|لم يستجب|لا تستجيب|انقطع|تقطع|تعذر الوصول') {
+        return 'يعمل جهاز البصمة وكلمة السر، لكن لم تكتمل مزامنة الاختبار بسبب تقطع الواي فاي أو انتهاء مهلة الاتصال. لم تُوقف الخدمة؛ فهي تعيد المحاولة بمهلات أطول وعبر HTTPS وSDK 8000، وسترسل البصمات المحفوظة على الجهاز فور عودة الاتصال دون حاجة إلى كابل.'
+    }
+    if ($message -match 'الربط|الرمز') {
+        return 'لم يكتمل الربط مع كيلاني في هذه المحاولة؛ لم يُلغَ أي ربط مقبول، وستتم إعادة المحاولة تلقائيًا.'
+    }
+    if ($message -match 'جهاز البصمة|البصمات') {
+        return 'لم تكتمل قراءة جهاز البصمة في هذه المحاولة؛ لم تُوقف الخدمة وستعيد المحاولة تلقائيًا وترسل البصمات المحفوظة فور استجابة الجهاز.'
     }
     return Get-ArabicDisplayText $message $Fallback
 }
@@ -1015,7 +1066,7 @@ function Update-StatusForm {
     Set-ControlText $script:StatusLastSync ('آخر مزامنة: ' + (Format-TimeAr $(if ($status) { $status.lastSyncAt } else { $null })))
     Set-ControlText $script:StatusLastPunch ('آخر بصمة: ' + (Format-TimeAr $(if ($status) { $status.lastPunchAt } else { $null })))
     $err = if ($status -and $status.lastErrorAr) {
-        Get-ArabicDisplayText ([string]$status.lastErrorAr) 'حدث خطأ في المزامنة، وستعيد الخدمة المحاولة تلقائيًا.'
+        Resolve-SetupDisplayMessage ([string]$status.lastErrorAr) 'مزامنة جهاز البصمة'
     } else { 'لا يوجد' }
     Set-ControlText $script:StatusError ('آخر خطأ: ' + $err)
     if (Test-ControlAlive $script:NotifyIcon) {
@@ -1451,6 +1502,23 @@ function Get-DiagnosticCode([string]$Message, [string]$Context = '') {
     return 'KFP-' + $kind + '-' + ([BitConverter]::ToString($hash, 0, 2).Replace('-', ''))
 }
 
+function Resolve-SetupDisplayMessage([string]$Message, [string]$Context = 'التثبيت') {
+    $display = Get-ArabicDisplayText $Message ''
+    if ($display) { return $display }
+    $stepText = ''
+    try { $stepText = Get-ControlText $script:SetupStepLabel } catch { }
+    $fallback = if ($Context -match 'جهاز|مزامنة|الخطوة 6' -or $stepText -match 'الخطوة 6|جهاز البصمة|المصادقة') {
+        'لم يصل رد مفهوم من اختبار جهاز البصمة ومزامنة الاختبار؛ لم تُوقف الخدمة، وستعيد المحاولة تلقائيًا وترسل البصمات المحفوظة فور استجابة الجهاز. اضغط «إعادة المحاولة».'
+    } elseif ($Context -match 'ربط') {
+        'لم يصل رد مفهوم من عملية الربط مع كيلاني؛ لم يُلغَ أي ربط مقبول، وستتم إعادة المحاولة تلقائيًا. اضغط «إعادة المحاولة».'
+    } else {
+        'توقفت خطوة التثبيت الحالية قبل اكتمالها؛ لم تُوقف خدمة المزامنة إن كانت عاملة، وسيُستأنف العمل من الخطوة الحالية عند الضغط على «إعادة المحاولة».'
+    }
+    $classified = ConvertTo-ArabicErrorMessage $Message $fallback
+    if ($classified) { return $classified }
+    return $fallback
+}
+
 function Set-SetupError([string]$Message, [bool]$ShowRetry = $true, [string]$Context = 'التثبيت') {
     if ($script:PairSucceeded -or $script:EnvCommitted -or $script:SetupSucceeded) {
         # Accepted pairing / committed address: rescue only. An
@@ -1460,7 +1528,7 @@ function Set-SetupError([string]$Message, [bool]$ShowRetry = $true, [string]$Con
         Restore-EnvBackup
         [void](Ensure-DaemonRescue $true)
     }
-    $displayMessage = Get-ArabicDisplayText $Message 'تعذر إكمال خطوة التثبيت الحالية لسبب لم يصل وصفه إلى الواجهة؛ حُفظ الأصل في سجل التشخيص. اضغط «إعادة المحاولة».'
+    $displayMessage = Resolve-SetupDisplayMessage $Message $Context
     $diagnosticCode = Get-DiagnosticCode $displayMessage $Context
     Write-TechnicalDiagnostic ($Context + ' [' + $diagnosticCode + ']') $Message
     Set-ControlText $script:SetupErrorLabel ($displayMessage + ' (رمز التشخيص: ' + $diagnosticCode + ')')
@@ -1842,7 +1910,7 @@ function Poll-Pairing {
                         Set-ControlText $script:SetupHintLabel (Get-ArabicDisplayText ([string]$event.messageAr) 'تعذر إتمام الربط في هذه المحاولة؛ ستتم إعادة المحاولة تلقائيًا.')
                     } elseif ($event.type -eq 'error') {
                         Write-TechnicalDiagnostic 'خطأ أثناء الربط' ([string]$event.messageAr)
-                        Set-SetupError (Get-ArabicDisplayText ([string]$event.messageAr) 'حدث خطأ أثناء الربط. اضغط «إعادة المحاولة».')
+                        Set-SetupError ([string]$event.messageAr) $true 'الربط'
                     } elseif ($event.type -eq 'paired') {
                         $script:PairSucceeded = $true
                         Set-ControlText $script:SetupCodeLabel ('تم')

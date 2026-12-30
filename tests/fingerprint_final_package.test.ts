@@ -89,7 +89,7 @@ test('device moved/unavailable/multiple saved data: candidates tried, LAN scan a
   assert.match(tray, /--find-device/);
   assert.match(tray, /DEVICE_FOUND=/);
   assert.match(sync, /findDeviceOnLan/);
-  assert.match(sync, /unreachableCount >= 3/);
+  assert.match(sync, /unreachableCount >= 1 && Date\.now\(\) - lastLanScanAt > 120000/);
   assert.match(sync, /updateEnvIp/);
   const hosts = subnetHosts('192.168.1.162');
   assert.equal(hosts.length, 253);

@@ -174,7 +174,7 @@ export function isValidDeviceToken(token) {
   return /^kdev_[A-Za-z0-9_-]{43}$/.test(String(token || '').trim());
 }
 
-export const SYNC_VERSION = '2026-12-30.3';
+export const SYNC_VERSION = '2026-12-30.4';
 export const DEFAULT_KELANY_URL = 'https://kelany-v3.vercel.app';
 
 export const DEFAULT_GRANTED_MINORS = [1, 38, 40, 43, 46, 54, 63, 66, 69, 72, 75, 77];
@@ -1270,6 +1270,23 @@ export async function probeDevice(cfg, options = {}) {
     return full;
   };
   const sdkOpen = ports.some((p) => p.port === 8000 && p.open);
+  // DHCP incident 2026-12-30: the terminal moved .162 -> .147 ->
+  // .53 while sync kept timing out on the saved address. If every
+  // probed port at that address is silent, do not spend another
+  // HTTP+HTTPS+SDK timeout ladder there: return at once so setup
+  // runs the LAN discovery scan and adopts the verified new IP.
+  if (!ports.some((p) => p.open)) {
+    const timedOut = ports.some((p) => p.kind === 'timeout');
+    return finish({
+      ok: false,
+      kind: timedOut ? 'timeout' : 'unreachable',
+      transport: saved.transport || 'http',
+      scheme: saved.scheme || 'http',
+      port: saved.port || 80,
+      attempts: ports.map((p) => `${p.port}:${p.kind}`),
+      messageAr: `لم يستجب أي منفذ لجهاز البصمة على العنوان المحفوظ ${host}؛ قد يكون عنوانه تغيّر على الشبكة، وسيبحث المثبّت عنه تلقائيًا ويستبدل العنوان القديم بالعنوان الذي تتحقق منه كلمة السر.`
+    });
+  }
   const webCandidates = [];
   const addWeb = (scheme, port) => {
     if (!webCandidates.some((c) => c.scheme === scheme && c.port === port)) webCandidates.push({ scheme, port });
@@ -3138,7 +3155,10 @@ async function main() {
       }
       if (!once && ['DEVICE_UNREACHABLE','DEVICE_TIMEOUT','DEVICE_HTTP_CLOSED'].includes(err?.code)) {
         unreachableCount += 1;
-        if (unreachableCount >= 3 && Date.now() - lastLanScanAt > 600000) {
+        // A moved DHCP address must not wait through three long
+        // timeout cycles: scan after the first unreachable cycle,
+        // then at most every two minutes while it stays missing.
+        if (unreachableCount >= 1 && Date.now() - lastLanScanAt > 120000) {
           lastLanScanAt = Date.now();
           try {
             const scan = await findDeviceOnLanDetailed(cfg, { logPath: diagnosticLogPath });

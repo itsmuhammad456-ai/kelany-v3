@@ -127,8 +127,8 @@ test('diagnostic log is Arabic and carries no password or token', () => {
 });
 
 test('tray prompts password on auth marker before any LAN scan', () => {
-  assert.match(tray, /2026-12-30\.3/);
-  assert.match(sync, /2026-12-30\.3/);
+  assert.match(tray, /2026-12-30\.4/);
+  assert.match(sync, /2026-12-30\.4/);
   assert.match(tray, /--test-device/);
   assert.match(tray, /@@DEVICE@@/);
   assert.match(tray, /DEVICE_AUTH_HOST=/);
@@ -201,4 +201,46 @@ test('tray installs SDK bridge and auto-retries after one HTTP-enable step', () 
   assert.match(tray, /DeviceAutoRetryTimer[\s\S]{0,300}15000|15000[\s\S]{0,300}DeviceAutoRetryTimer/);
   assert.match(sync, /deviceHealthError/);
   assert.match(sync, /PAIRING_ONLY/);
+});
+
+test('moved DHCP address: silent saved IP returns at once for LAN discovery', async () => {
+  let fetchCalls = 0;
+  const fetchImpl = async () => {
+    fetchCalls += 1;
+    throw Object.assign(new Error('fetch failed'), { cause: { code: 'ETIMEDOUT' } });
+  };
+  const silentPorts = async (_host: string, port: number) => ({
+    host: _host, port, open: false, kind: 'timeout', code: 'ETIMEDOUT'
+  });
+  const result = await probeDevice(
+    { ...cfg, deviceIp: '192.168.1.147' },
+    { fetchImpl, tcpProbeImpl: silentPorts, timeoutMs: 1000 }
+  );
+  assert.equal(result.kind, 'timeout');
+  assert.equal(fetchCalls, 0, 'no HTTP/HTTPS timeout ladder on a silent old address');
+  assert.match(result.messageAr, /192\.168\.1\.147/);
+  assert.match(result.messageAr, /سيبحث المثبّت عنه تلقائيًا/);
+  assert.match(result.messageAr, /يستبدل العنوان القديم/);
+});
+
+test('LAN discovery adopts the verified new address after DHCP move', async () => {
+  const fetchImpl = async (url: string, init: any = {}) => {
+    if (!url.includes('192.168.1.53')) {
+      throw Object.assign(new Error('refused'), { cause: { code: 'ECONNREFUSED' } });
+    }
+    if (!init.headers?.Authorization) return response(401, '<userCheck/>', digest);
+    return response(200, JSON.stringify({ AcsEvent: { InfoList: [] } }));
+  };
+  const result = await findDeviceOnLanDetailed(
+    { ...cfg, deviceIp: '192.168.1.147', devicePass: 'saved-pass' },
+    { hosts: ['192.168.1.147', '192.168.1.53'], fetchImpl, concurrency: 1, timeoutMs: 100 }
+  );
+  assert.equal(result.found, '192.168.1.53');
+  assert.equal(result.authHost, '');
+});
+
+test('daemon scans after first unreachable cycle, not after three long cycles', () => {
+  assert.match(sync, /unreachableCount >= 1 && Date\.now\(\) - lastLanScanAt > 120000/);
+  assert.doesNotMatch(sync, /unreachableCount >= 3 && Date\.now\(\) - lastLanScanAt > 600000/);
+  assert.match(sync, /cfg\.deviceIp = found;\s+updateEnvIp\(path\.join\(configDir, '\.env'\), found\)/);
 });
