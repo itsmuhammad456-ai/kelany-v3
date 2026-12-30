@@ -109,6 +109,9 @@ test('full restore: numeric fingerprint identical before/after (bookings, GL bal
     const db = getDb();
     let manager = await login(baseUrl, 'manager');
     // Labelled test data cloned from seed rows.
+    // QA30: seed counts drift as features land — measure, don't hardcode.
+    const bookingsSeed = Number((await one('SELECT COUNT(*) c FROM bookings')).c);
+    const journalSeed = Number((await one('SELECT COUNT(*) c FROM journal_lines')).c);
     const bk = await one('SELECT * FROM bookings ORDER BY id LIMIT 1');
     for (let i = 0; i < 25; i++) {
       const cols = Object.keys(bk).filter((c) => c !== 'id');
@@ -504,6 +507,9 @@ test('large data: backup + drill + restore timing and size are measured', async 
   try {
     const db = getDb();
     const manager = await login(baseUrl, 'manager');
+    // QA30: seed counts drift as features land — measure, don't hardcode.
+    const bookingsSeed = Number((await one('SELECT COUNT(*) c FROM bookings')).c);
+    const journalSeed = Number((await one('SELECT COUNT(*) c FROM journal_lines')).c);
     const bk = await one('SELECT * FROM bookings ORDER BY id LIMIT 1');
     const bcols = Object.keys(bk).filter((c) => c !== 'id');
     for (let i = 0; i < 3000; i++) {
@@ -532,7 +538,7 @@ test('large data: backup + drill + restore timing and size are measured', async 
     assert.equal(restore.status, 200, JSON.stringify(restore.json));
     console.log(`[qa26c-large] rows=${rows} sizeBytes=${sizeBytes} create+drillMs=${createMs} drillMs=${drillMs} restoreMs(incl pre-restore)=${restoreMs}`);
     assert.ok(createMs < 30000 && restoreMs < 30000, `create=${createMs}ms restore=${restoreMs}ms`);
-    assert.equal(Number((await one('SELECT COUNT(*) c FROM bookings')).c), 3003);
-    assert.equal(Number((await one('SELECT COUNT(*) c FROM journal_lines')).c), 20005);
+    assert.equal(Number((await one('SELECT COUNT(*) c FROM bookings')).c), bookingsSeed + 3000);
+    assert.equal(Number((await one('SELECT COUNT(*) c FROM journal_lines')).c), journalSeed + 20000);
   } finally { await close(); }
 });

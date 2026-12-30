@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import QRCode from 'qrcode';
 import type { Db } from '../db/database.ts';
+import { isPostgres } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { getAuthUserById, writeArabicAuditLog } from '../middleware/auth.ts';
 import { AccountingError, getAccountIdByRole, getCostCenterIdByCode, nextSequenceNumber, postJournalEntry, propertyToday } from './accountingService.ts';
@@ -398,7 +399,11 @@ function nowIso(): string {
 
 function cleanText(v: unknown, max = 500): string {
   if (typeof v !== 'string') return '';
-  return neutralizeUrls(scrubSensitiveText(stripInvisibleControls(v))).trim().slice(0, max);
+  // QA30: guest text is data, never markup — angle brackets are
+  // stripped at the choke point so a stored <script>/<img onerror>
+  // can never ride into any staff surface that renders HTML.
+  return neutralizeUrls(scrubSensitiveText(stripInvisibleControls(v)))
+    .replace(/[<>]/g, '').trim().slice(0, max);
 }
 
 /* ------------------------------------------------------------------ */
@@ -869,6 +874,13 @@ export async function createPortalRequest(
   }
 ) {
   const ctx = await resolvePortalToken(db, token);
+  // QA30: serialize request creation per stay on Postgres so the
+  // open-cap / duplicate / SOS checks below cannot race two inserts
+  // past the limit (SQLite write transactions already serialize).
+  if (isPostgres()) {
+    await db.prepare('SELECT pg_advisory_xact_lock(727030, hashtext(?))')
+      .get(`guest-portal-stay:${ctx.stay.id}`);
+  }
   const type = typeof input.type === 'string' ? input.type.trim().toUpperCase() : '';
 
   // DND off closes the open DND row instead of creating a new task.
@@ -926,10 +938,43 @@ export async function createPortalRequest(
     if (Number.isNaN(d.getTime())) {
       throw portalError('PORTAL_SCHEDULE_INVALID', 'الوقت المختار غير صالح — اختر وقتًا صحيحًا', 400);
     }
+    // QA30: a wake-up yesterday or a taxi in year 2999 is garbage
+    // that pollutes the staff board forever — bound the schedule to
+    // a sane window around now (12h grace for same-day late asks).
+    if (d.getTime() < Date.now() - 12 * 3600_000 || d.getTime() > Date.now() + 60 * 86_400_000) {
+      throw portalError('PORTAL_SCHEDULE_INVALID', 'الوقت المختار بعيد زيادة أو عدى — اختر وقتًا قريبًا صحيحًا', 400);
+    }
     scheduledAt = d.toISOString();
   }
   if (def.needsTime && !scheduledAt) {
     throw portalError('PORTAL_SCHEDULE_REQUIRED', 'اختر الوقت الأول عشان نسجل الطلب', 400);
+  }
+
+  // QA30: SOS cap enforced in the SERVICE, not only the route —
+  // the route bucket keyed on type='SOS', so sending the SOS
+  // serviceId with no type flooded 20 SOS/10min past the intended
+  // 3. Count this stay's SOS rows in the last 10 minutes however
+  // they were addressed (type or serviceId).
+  if (def.kind === 'SOS') {
+    const recentSos = (await db
+      .prepare(
+        `SELECT created_at FROM guest_service_requests
+         WHERE stay_id = ? AND type = 'SOS' ORDER BY id DESC LIMIT 10`
+      )
+      .all(ctx.stay.id)) as Array<{ created_at: string }>;
+    const cutoff = Date.now() - 10 * 60_000;
+    const inWindow = recentSos.filter((r) => {
+      const ms = new Date(String(r.created_at).replace(' ', 'T')
+        + (String(r.created_at).includes('T') ? '' : 'Z')).getTime();
+      return Number.isFinite(ms) && ms >= cutoff;
+    }).length;
+    if (inWindow >= 3) {
+      throw portalError(
+        'PORTAL_SOS_RATE_LIMITED',
+        'وصلنا بلاغ الطوارئ بتاعك وبيتابع دلوقتي — لو في خطر فوري كلم الاستقبال تليفونيًا',
+        429
+      );
+    }
   }
 
   // Anti-flood: open cap + same-type duplicate guard (SOS exempt
@@ -966,16 +1011,28 @@ export async function createPortalRequest(
 
   if (def.kind === 'BUFFET_MENU') {
     const items = Array.isArray(input.items) ? input.items : [];
+    // QA30: giant carts, garbage ids silently dropped, and merged
+    // lines silently capped at 20 (guest charged for less than he
+    // tapped, kitchen sees a different order) — all refused loudly.
+    if (items.length > 50) {
+      throw portalError('PORTAL_ITEMS_TOO_MANY', 'أصناف كتير في طلب واحد — قسّم الطلب أو كلم الاستقبال', 400);
+    }
     const merged = new Map<number, number>();
     for (const it of items) {
       const o = (it || {}) as Record<string, unknown>;
       const menuItemId = Number(o.menuItemId);
       const quantity = Number(o.quantity);
-      if (!Number.isInteger(menuItemId) || menuItemId <= 0) continue;
+      if (!Number.isInteger(menuItemId) || menuItemId <= 0) {
+        throw portalError('PORTAL_ITEM_INVALID', 'في صنف غير صالح في الطلب — حدّث الصفحة واختر من القائمة', 400);
+      }
       if (!Number.isInteger(quantity) || quantity < 1 || quantity > 20) {
         throw portalError('PORTAL_QUANTITY_INVALID', 'كمية كل صنف لازم تكون رقمًا صحيحًا من 1 إلى 20', 400);
       }
-      merged.set(menuItemId, Math.min(20, (merged.get(menuItemId) || 0) + quantity));
+      const total = (merged.get(menuItemId) || 0) + quantity;
+      if (total > 20) {
+        throw portalError('PORTAL_QUANTITY_INVALID', 'كمية كل صنف لازم تكون رقمًا صحيحًا من 1 إلى 20', 400);
+      }
+      merged.set(menuItemId, total);
     }
     const lines = [...merged.entries()].map(([menuItemId, quantity]) => ({ menuItemId, quantity }));
     if (lines.length === 0) {
@@ -1183,9 +1240,18 @@ export async function cancelPortalRequest(db: Db, token: unknown, requestId: num
   if (!OPEN_STATUSES.includes(row.status)) {
     throw portalError('PORTAL_REQUEST_CLOSED', 'الطلب ده اتقفل بالفعل ومش قابل للإلغاء', 409);
   }
-  await db
-    .prepare(`UPDATE guest_service_requests SET status = 'CANCELLED', updated_at = ? WHERE id = ?`)
+  // QA30: conditional close — a staff DONE landing in the same
+  // instant must win over the guest cancel (and vice versa), never
+  // both succeed with the last writer silently overwriting.
+  const res = await db
+    .prepare(
+      `UPDATE guest_service_requests SET status = 'CANCELLED', updated_at = ?
+       WHERE id = ? AND status IN ('NEW','RECEIVED','IN_PROGRESS')`
+    )
     .run(nowIso(), requestId);
+  if (Number((res as { changes?: number }).changes ?? 0) === 0) {
+    throw portalError('PORTAL_REQUEST_CLOSED', 'الطلب ده اتقفل بالفعل ومش قابل للإلغاء', 409);
+  }
   return { cancelled: true, requestId };
 }
 
@@ -1365,14 +1431,35 @@ export async function updatePortalRequestStatus(
     throw portalError('PORTAL_REQUEST_CLOSED', 'الطلب ده اتقفل بالفعل', 409);
   }
   const staffNote = cleanText(note, 300);
-  await db
+  // QA30: forward-only transitions, claimed once. RECEIVED (claim)
+  // only from NEW — a second claim used to silently overwrite
+  // handled_by; IN_PROGRESS never goes back to RECEIVED; DONE /
+  // REJECTED close exactly once. The conditional UPDATE makes the
+  // same guarantees under concurrent staff on Postgres.
+  const allowedFrom: Record<string, string[]> = {
+    RECEIVED: ['NEW'],
+    IN_PROGRESS: ['NEW', 'RECEIVED'],
+    DONE: ['NEW', 'RECEIVED', 'IN_PROGRESS'],
+    REJECTED: ['NEW', 'RECEIVED', 'IN_PROGRESS']
+  };
+  const from = allowedFrom[next];
+  const upd = await db
     .prepare(
       `UPDATE guest_service_requests
        SET status = ?, staff_note = CASE WHEN ? != '' THEN ? ELSE staff_note END,
            handled_by = ?, handled_at = ?, updated_at = ?
-       WHERE id = ?`
+       WHERE id = ? AND status IN (${from.map(() => '?').join(',')})`
     )
-    .run(next, staffNote, staffNote, user.id, nowIso(), nowIso(), requestId);
+    .run(next, staffNote, staffNote, user.id, nowIso(), nowIso(), requestId, ...from);
+  if (Number((upd as { changes?: number }).changes ?? 0) === 0) {
+    throw portalError(
+      'PORTAL_REQUEST_CLOSED',
+      next === 'RECEIVED'
+        ? 'زميل استلم الطلب ده قبلك خلاص — تابع حالته في اللوحة'
+        : 'حالة الطلب اتغيرت أو اتقفل بالفعل — حدّث اللوحة وشوف آخر حالة',
+      409
+    );
+  }
   await writeArabicAuditLog(db, {
     propertyId: user.propertyId,
     userId: user.id,

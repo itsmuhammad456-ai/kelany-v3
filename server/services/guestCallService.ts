@@ -1,4 +1,5 @@
 import type { Db } from '../db/database.ts';
+import { isPostgres } from '../db/database.ts';
 import type { AuthUser } from '../middleware/auth.ts';
 import { writeArabicAuditLog } from '../middleware/auth.ts';
 import { AccountingError } from './accountingService.ts';
@@ -189,6 +190,12 @@ function publicCall(call: CallRow) {
 
 export async function startGuestCall(db: Db, token: unknown) {
   const ctx = await resolvePortalToken(db, token);
+  // QA30: serialize call starts per property on Postgres so the
+  // one-per-stay and max-concurrent checks cannot race.
+  if (isPostgres()) {
+    await db.prepare('SELECT pg_advisory_xact_lock(727031, hashtext(?))')
+      .get(`guest-call-property:${ctx.propertyId}`);
+  }
   await settleStaleCalls(db, ctx.propertyId);
 
   const mine = (await db
@@ -269,6 +276,12 @@ export async function startGuestCall(db: Db, token: unknown) {
 
 async function guestCallContext(db: Db, token: unknown, callId: number): Promise<CallRow> {
   const ctx = await resolvePortalToken(db, token);
+  // QA30: serialize call starts per property on Postgres so the
+  // one-per-stay and max-concurrent checks cannot race.
+  if (isPostgres()) {
+    await db.prepare('SELECT pg_advisory_xact_lock(727031, hashtext(?))')
+      .get(`guest-call-property:${ctx.propertyId}`);
+  }
   await settleStaleCalls(db, ctx.propertyId);
   const call = await loadCall(db, callId);
   if (!call || call.stay_id !== ctx.stay.id) {
@@ -412,8 +425,18 @@ export async function staffCallState(db: Db, user: AuthUser, callId: number, aft
 
 export async function staffCallSignal(db: Db, user: AuthUser, callId: number, kind: unknown, payload: unknown) {
   const call = await staffCallContext(db, user, callId);
-  if (call.status === 'ACTIVE' && call.answered_by !== user.id) {
-    throw callError('CALL_ALREADY_ANSWERED', 'المكالمة دي بيرد عليها زميل تاني', 409);
+  // QA30: only the staff member who actually answered may signal,
+  // and only once ACTIVE — before this, any front-desk account
+  // could inject an ANSWER/ICE into a still-ringing call (or a
+  // colleague's call) and hijack the guest's peer connection.
+  if (call.status !== 'ACTIVE' || call.answered_by !== user.id) {
+    throw callError(
+      'CALL_ALREADY_ANSWERED',
+      call.status === 'ACTIVE'
+        ? 'المكالمة دي بيرد عليها زميل تاني'
+        : 'لازم ترد على المكالمة الأول قبل ما تبعت إشاراتها',
+      409
+    );
   }
   await insertSignal(db, call, 'STAFF', kind, payload);
   return { sent: true };
@@ -434,7 +457,11 @@ async function insertSignal(
     throw callError('CALL_ENDED', 'المكالمة خلصت', 409);
   }
   const k = typeof kind === 'string' ? kind.toUpperCase() : '';
-  if (!['OFFER', 'ANSWER', 'ICE'].includes(k)) {
+  // QA30: each side has its own kinds — the guest offers, staff
+  // answers, both trickle ICE. A guest ANSWER (or staff OFFER)
+  // is a signalling forgery, refused before it reaches the peer.
+  const allowedKinds = fromSide === 'GUEST' ? ['OFFER', 'ICE'] : ['ANSWER', 'ICE'];
+  if (!allowedKinds.includes(k)) {
     throw callError('CALL_SIGNAL_INVALID', 'إشارة مكالمة غير صالحة', 400);
   }
   if (payload === null || typeof payload !== 'object') {

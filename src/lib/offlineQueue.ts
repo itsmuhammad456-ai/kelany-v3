@@ -126,6 +126,12 @@ const isIsoDate = (v: unknown): v is string => {
  * The server re-validates everything; this is the honest early «لا».
  */
 export function validateOfflineBody(kind: OfflineOpKind, path: string, bodyJson: string): string | null {
+  // QA30: a giant body (pasted blob / tampered storage) must not
+  // sit in the queue eating the weak device's storage — real
+  // booking/payment bodies are a few KB.
+  if (typeof bodyJson !== 'string' || bodyJson.length > 131_072) {
+    return 'بيانات العملية كبيرة زيادة — لن تُحفظ دون اتصال';
+  }
   let b: Record<string, unknown>;
   try {
     const parsed = JSON.parse(bodyJson) as unknown;
@@ -418,6 +424,11 @@ export function clearPendingIdempotencyKey(storage: PendingKeyStorage, key: stri
 
 export interface SyncSummary { synced: number; conflicts: number; failed: number; remaining: number; stoppedForRetry: boolean }
 
+/** QA30: hard queue ceiling — a flooded/tampered queue must refuse
+ *  loudly instead of growing until device storage dies. Far above
+ *  any real offline day at one desk (600-op timing test included). */
+export const MAX_QUEUE_OPS = 2000;
+
 export type OfflineSender = (op: OfflineOp) => Promise<unknown>;
 
 /** Error shape the sender throws (ApiError-compatible, duck-typed). */
@@ -463,6 +474,23 @@ export class OfflineQueue {
   }
 
   /**
+   * QA30: if persisting a mutation fails (quota/blocked storage),
+   * roll the in-memory list back to the pre-mutation snapshot.
+   * Before this, enqueue threw «لم تُحفظ» yet the op stayed in
+   * memory (and rode the NEXT successful save to disk), and a
+   * failed remove made an op vanish from the UI while it was
+   * still stored — both silent money lies.
+   */
+  private async persistOrRollback(prev: OfflineOp[] | null): Promise<void> {
+    try {
+      await this.persist();
+    } catch (e) {
+      this.ops = prev;
+      throw e;
+    }
+  }
+
+  /**
    * Queue an op. Same id + same body = the same operation (returns the
    * existing one, never a duplicate). Same id + different body is a
    * programming error and throws — mirroring the server's 409 rule.
@@ -493,13 +521,17 @@ export class OfflineQueue {
       if (twin) {
         throw new Error('نفس العملية محفوظة بالفعل على الجهاز ومستنية المزامنة — لم تُحفظ مرة ثانية حتى لا يتكرر المال. لو دي عملية ثانية فعلًا، غيّر الملاحظة أو المبلغ أو استنى مزامنة الأولى');
       }
+      if (ops.length >= MAX_QUEUE_OPS) {
+        throw new Error('طابور عدم الاتصال مليان على الجهاز — زامِن أو راجع العمليات المحفوظة الأول، العملية دي لم تُحفظ');
+      }
       const op: OfflineOp = {
         id, kind: input.kind, method: input.method.toUpperCase(), path: input.path,
         body: input.body, labelAr: offlineLabelAr(input.kind, input.body),
         createdAt: input.now ?? Date.now(), attempts: 0, status: 'queued'
       };
+      const prev = this.ops;
       this.ops = [...ops, op];
-      await this.persist();
+      await this.persistOrRollback(prev);
       return op;
     });
   }
@@ -507,8 +539,9 @@ export class OfflineQueue {
   remove(id: string): Promise<void> {
     return this.withLock(async () => {
       const ops = await this.list();
+      const prev = this.ops;
       this.ops = ops.filter((o) => o.id !== id);
-      await this.persist();
+      await this.persistOrRollback(prev);
     });
   }
 
@@ -516,18 +549,31 @@ export class OfflineQueue {
   requeue(id: string): Promise<void> {
     return this.withLock(async () => {
       const ops = await this.list();
+      // QA30: requeue must honour the same twin rule as enqueue —
+      // a conflicted copy of an operation that is ALSO waiting
+      // queued under another key would double-pay at sync.
+      const target = ops.find((o) => o.id === id);
+      if (target && target.status !== 'queued') {
+        const twin = ops.find((o) => o.id !== id && o.status === 'queued'
+          && o.path === target.path && o.body === target.body);
+        if (twin) {
+          throw new Error('نفس العملية محفوظة بالفعل ومستنية المزامنة بمفتاح تاني — لم تُعد إرسال دي حتى لا يتكرر المال. احذف واحدة منهم بعد ما تتأكد');
+        }
+      }
+      const prev = this.ops;
       this.ops = ops.map((o) => o.id === id
         ? { ...o, status: 'queued' as const, attempts: 0, errorAr: undefined, errorCode: undefined, nextRetryAt: undefined }
         : o);
-      await this.persist();
+      await this.persistOrRollback(prev);
     });
   }
 
   private async updateOp(id: string, patch: (o: OfflineOp) => OfflineOp): Promise<void> {
     await this.withLock(async () => {
       const ops = await this.list();
+      const prev = this.ops;
       this.ops = ops.map((o) => (o.id === id ? patch(o) : o));
-      await this.persist();
+      await this.persistOrRollback(prev);
     });
   }
 

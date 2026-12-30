@@ -439,7 +439,11 @@ test('server: offline chaos — replay x3, conflicts, inverted order, ancient, m
     await db.prepare(
       `INSERT INTO exchange_rates (property_id, currency_from, currency_to, rate, source, fetched_at)
        VALUES (1, 'USD', 'EGP', 50, 'qa26-test', datetime('now'))`).run();
-    const fxPayload = { bookingId: bookingA, parts: [{ currency: 'USD', originalAmount: 10, paymentMethod: 'CASH', containerId, exchangeRate: 50 }] };
+    // QA30: stale expectation after the 2026-12-29 payment hierarchy —
+    // USD cash must enter the USD cash container, not the EGP one.
+    const usdContainerId = Number(((await db.prepare(
+      "SELECT id FROM cash_containers WHERE code = 'CNT-USD-CASH'").get()) as any).id);
+    const fxPayload = { bookingId: bookingA, parts: [{ currency: 'USD', originalAmount: 10, paymentMethod: 'CASH', containerId: usdContainerId, exchangeRate: 50 }] };
     const fx1 = await call(manager, 'POST', '/api/payments/split', fxPayload, { 'Idempotency-Key': 'qa26-fx-1' });
     assert.equal(fx1.status, 201, JSON.stringify(fx1.json));
     const payFx0 = await cnt('payments');

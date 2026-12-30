@@ -79,7 +79,15 @@ export const BACKUP_EXCLUDED_TABLES = [
   'restore_gate',
   // Short-code device pairing rows carry an encrypted device token
   // for minutes — never snapshot them.
-  'device_pairing_codes'
+  'device_pairing_codes',
+  // QA30: transient queues/ledgers of in-flight work. Restoring
+  // them resurrects already-delivered effects: idempotency_keys
+  // replays a stored payment response for money the restored
+  // ledger never received (and carries response payloads in the
+  // file), whatsapp_queue/push_outbox re-send messages guests and
+  // staff already got, and call signals carry SDP/IP of dead calls.
+  'idempotency_keys', 'whatsapp_queue', 'push_outbox',
+  'guest_portal_call_signals'
 ] as const;
 
 /** Tables whose PRESENCE in a snapshot proves tampering (they were

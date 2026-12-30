@@ -390,6 +390,22 @@ const OFFLINE_DUPLICATE_BODY = {
 };
 
 /**
+ * The only paths a device offline-queue can replay under a
+ * DIFFERENT user after a shift change on the shared reception
+ * device (mirrors QUEUEABLE in src/lib/offlineQueue.ts). Cross-user
+ * replay is restricted to these (QA 2026-12-26): everywhere else
+ * the same key from another user is an independent operation —
+ * a two-level approval decided at level 1 with key K, then level 2
+ * presented with the same K by the second approver, used to replay
+ * the level-1 response and silently never execute level 2.
+ */
+const CROSS_USER_REPLAY_PATHS = new Set([
+  '/api/reservations/bookings',
+  '/api/payments',
+  '/api/payments/split'
+]);
+
+/**
  * Replay check BEFORE route validation (QA 2026-12-26): payment and
  * booking routes resolve FX before runIdempotent, so a retry of an
  * already-recorded operation could die on FX_RATE_STALE / a revoked
@@ -403,13 +419,27 @@ export async function tryIdempotentReplay(req: AuthedRequest, res: Response): Pr
   const idemKey = (req.headers['idempotency-key'] as string | undefined)?.trim();
   if (!idemKey) return false;
   const db = getDb();
+  // QA30: cross-user replay is ONLY for the offline-queue paths
+  // (shift change on the shared device). This pre-check used to
+  // replay ANY user's stored response on every route that calls
+  // it (FB pay/refund, laundry) — a second identical operation by
+  // another staff member under the same key was silently answered
+  // with the first one's response and never executed.
+  const routePath = req.baseUrl + req.path;
+  const crossUser = CROSS_USER_REPLAY_PATHS.has(routePath);
   const existing = await db
     .prepare(
-      `SELECT request_hash, status_code, response_json FROM idempotency_keys
-       WHERE property_id = ? AND idem_key = ? AND method = ? AND path = ?
-       ORDER BY id ASC LIMIT 1`
+      crossUser
+        ? `SELECT request_hash, status_code, response_json FROM idempotency_keys
+           WHERE property_id = ? AND idem_key = ? AND method = ? AND path = ?
+           ORDER BY id ASC LIMIT 1`
+        : `SELECT request_hash, status_code, response_json FROM idempotency_keys
+           WHERE property_id = ? AND user_id = ? AND idem_key = ? AND method = ? AND path = ?
+           ORDER BY id ASC LIMIT 1`
     )
-    .get(user.propertyId, idemKey, req.method.toUpperCase(), req.baseUrl + req.path) as
+    .get(...(crossUser
+      ? [user.propertyId, idemKey, req.method.toUpperCase(), routePath]
+      : [user.propertyId, user.id, idemKey, req.method.toUpperCase(), routePath])) as
     | { request_hash: string; status_code: number; response_json: string }
     | undefined;
   if (!existing) return false;
@@ -459,22 +489,6 @@ function requestHashes(body: unknown): { canonical: string; legacy: string } {
 function hashMatches(stored: string, hashes: { canonical: string; legacy: string }): boolean {
   return stored === hashes.canonical || stored === hashes.legacy;
 }
-
-/**
- * The only paths a device offline-queue can replay under a
- * DIFFERENT user after a shift change on the shared reception
- * device (mirrors QUEUEABLE in src/lib/offlineQueue.ts). Cross-user
- * replay is restricted to these (QA 2026-12-26): everywhere else
- * the same key from another user is an independent operation —
- * a two-level approval decided at level 1 with key K, then level 2
- * presented with the same K by the second approver, used to replay
- * the level-1 response and silently never execute level 2.
- */
-const CROSS_USER_REPLAY_PATHS = new Set([
-  '/api/reservations/bookings',
-  '/api/payments',
-  '/api/payments/split'
-]);
 
 /**
  * Ensures idempotent execution for critical writes when Idempotency-Key header is sent.
