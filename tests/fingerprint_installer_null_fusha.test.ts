@@ -16,8 +16,8 @@ const setup = fs.readFileSync(path.join(syncDir, 'setup.ps1'), 'utf8');
 const sdk = fs.readFileSync(path.join(syncDir, 'sdk-bridge.ps1'), 'utf8');
 
 test('live 2026-12-30: stale retry timer cannot call Stop on null after pairing', () => {
-  assert.match(tray, /2026-12-30\.2/);
-  assert.match(sync, /2026-12-30\.2/);
+  assert.match(tray, /2026-12-30\.3/);
+  assert.match(sync, /2026-12-30\.3/);
   assert.doesNotMatch(tray.slice(tray.indexOf('function New-ArabicFont')), /\$script:\w*Timer\s*=\s*\$null/);
   assert.doesNotMatch(tray, /\$script:\w*Timer\.(Stop|Start|Dispose)\(/);
   assert.match(tray, /function Stop-ScriptTimer/);

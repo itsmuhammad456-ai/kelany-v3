@@ -127,8 +127,8 @@ test('diagnostic log is Arabic and carries no password or token', () => {
 });
 
 test('tray prompts password on auth marker before any LAN scan', () => {
-  assert.match(tray, /2026-12-30\.2/);
-  assert.match(sync, /2026-12-30\.2/);
+  assert.match(tray, /2026-12-30\.3/);
+  assert.match(sync, /2026-12-30\.3/);
   assert.match(tray, /--test-device/);
   assert.match(tray, /@@DEVICE@@/);
   assert.match(tray, /DEVICE_AUTH_HOST=/);

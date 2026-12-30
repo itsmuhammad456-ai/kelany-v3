@@ -73,6 +73,34 @@ export function arabicErrorMessage(err) {
   if (/CERT_|UNABLE_TO_VERIFY|SELF_SIGNED|ERR_TLS/i.test(hay)) {
     return 'تعذر التحقق من شهادة الاتصال الآمن؛ ستُعاد المحاولة تلقائيًا، وإذا استمرت المشكلة فراجع إعدادات الجهاز.';
   }
+
+  if (/EADDRINUSE|address already in use/i.test(hay)) {
+    return 'المنفذ اللازم لمستقبل البصمات مشغول ببرنامج آخر؛ ستستمر قراءة المتأخرات، وأغلق البرنامج الذي يستخدم المنفذ ثم أعد تشغيل المزامنة.';
+  }
+  if (/EADDRNOTAVAIL/i.test(hay)) {
+    return 'عنوان الشبكة المطلوب لمستقبل البصمات غير متاح على هذا الحاسوب؛ ستستمر قراءة المتأخرات وستُعاد المحاولة تلقائيًا.';
+  }
+  if (/EBUSY|sharing violation|file.*locked/i.test(hay)) {
+    return 'تعذر حفظ بيانات المزامنة لأن ملفًا لازمًا قيد الاستخدام في عملية أخرى؛ ستُعاد المحاولة تلقائيًا.';
+  }
+  if (/EROFS|read-only file system/i.test(hay)) {
+    return 'تعذر حفظ بيانات المزامنة لأن مجلد التثبيت للقراءة فقط؛ أعد تشغيل setup.bat من مجلد مفكوك كامل.';
+  }
+  if (/EMFILE|ENFILE/i.test(hay)) {
+    return 'بلغ برنامج المزامنة حد الملفات أو الاتصالات المفتوحة؛ ستجري إعادة تشغيله تلقائيًا وستستمر قراءة المتأخرات.';
+  }
+  if (/firewall|antivirus|defender|blocked by.*security/i.test(hay)) {
+    return 'منع جدار الحماية أو مضاد الفيروسات برنامج المزامنة من الاتصال أو من فتح منفذ الاستقبال؛ اسمح لبرنامج المزامنة في إعدادات الأمان.';
+  }
+  if (/executionpolicy|running scripts is disabled|not digitally signed/i.test(hay)) {
+    return 'منعت سياسة تنفيذ PowerShell تشغيل جسر المزامنة؛ ستستمر قراءة المتأخرات عبر الطرق البديلة.';
+  }
+  if (/DEVICE_SDK_MISSING|hcnetSDK.*not found|dll.*not found/i.test(hay)) {
+    return 'لم تُعثر على مكتبة SDK الخاصة بهيكفيجن على هذا الحاسوب؛ ستستمر المحاولة عبر HTTPS وHTTP وقراءة المتأخرات.';
+  }
+  if (/ISUP.*(missing|not found|unavailable|library)|HCEHome|HCISUP/i.test(hay)) {
+    return 'مكتبة مستقبل ISUP غير مثبتة أو غير جاهزة على هذا الحاسوب؛ سيعمل دفع HTTP الفوري مع قراءة المتأخرات.';
+  }
   if (/EACCES|EPERM/i.test(hay)) {
     return 'رفض نظام التشغيل منح الإذن اللازم؛ قد يكون مضاد الفيروسات أو إعدادات الأمان مانعًا للبرنامج.';
   }
@@ -109,6 +137,33 @@ export function arabicErrorMessage(err) {
   return 'حدث خطأ غير متوقع أثناء المزامنة؛ ستُعاد المحاولة تلقائيًا دون فقدان البصمات المحفوظة على الجهاز.';
 }
 
+export function diagnosticCode(err, context = '') {
+  const message = arabicErrorMessage(err);
+  const probe = `${context} ${message} ${err?.code || ''}`;
+  let kind = 'GEN';
+  if (/EBUSY/.test(probe)) kind = 'LOCK';
+  else if (/ENOENT|ENOTDIR/.test(probe)) kind = 'FILE';
+  else if (/ENOSPC/.test(probe)) kind = 'DISK';
+  else if (/EACCES|EPERM/.test(probe)) kind = 'PERM';
+  else if (/EADDRINUSE/.test(probe)) kind = 'PORT';
+  else if (/جدار الحماية|مضاد الفيروسات/.test(probe)) kind = 'FIRE';
+  else if (/منفذ/.test(probe)) kind = 'PORT';
+  else if (/PowerShell/.test(probe)) kind = 'PS';
+  else if (/ISUP/.test(probe)) kind = 'ISUP';
+  else if (/دفع|مستقبل البصمات/.test(probe)) kind = 'PUSH';
+  else if (/SDK/.test(probe)) kind = 'SDK';
+  else if (/كلمة السر|المصادقة|قفل|رمز الجهاز|401|403/.test(probe)) kind = 'AUTH';
+  else if (/ملف|مجلد|غير موجود|ناقصة/.test(probe)) kind = 'FILE';
+  else if (/إذن|صلاحية/.test(probe)) kind = 'PERM';
+  else if (/قيد الاستخدام/.test(probe)) kind = 'LOCK';
+  else if (/مساحة|القرص/.test(probe)) kind = 'DISK';
+  else if (/شهادة|HTTPS/.test(probe)) kind = 'CERT';
+  else if (/بيانات غير مفهومة/.test(probe)) kind = 'DATA';
+  else if (/شبكة|اتصال|مهلة|كيلاني|الجهاز/.test(probe)) kind = 'NET';
+  const hash = crypto.createHash('sha256').update(probe).digest('hex').slice(0, 4).toUpperCase();
+  return `KFP-${kind}-${hash}`;
+}
+
 /**
  * Kelany device tokens are exactly `kdev_` + 43 base64url chars
  * (48 total). A shorter value is a truncated paste into the setup
@@ -119,7 +174,7 @@ export function isValidDeviceToken(token) {
   return /^kdev_[A-Za-z0-9_-]{43}$/.test(String(token || '').trim());
 }
 
-export const SYNC_VERSION = '2026-12-30.2';
+export const SYNC_VERSION = '2026-12-30.3';
 export const DEFAULT_KELANY_URL = 'https://kelany-v3.vercel.app';
 
 export const DEFAULT_GRANTED_MINORS = [1, 38, 40, 43, 46, 54, 63, 66, 69, 72, 75, 77];
@@ -1700,7 +1755,7 @@ export function startHttpPushReceiver(cfg, options = {}) {
     });
   });
   server.on('error', (err) => {
-    console.error(`تعذر تشغيل مستقبل دفع البصمات الفوري: ${arabicErrorMessage(err)} ستستمر قراءة المتأخرات بالاستطلاع.`);
+    console.error(`تعذر تشغيل مستقبل دفع البصمات الفوري: ${arabicErrorMessage(err)} (رمز التشخيص: ${diagnosticCode(err, 'دفع HTTP')}) ستستمر قراءة المتأخرات بالاستطلاع.`);
   });
   server.listen(port, '0.0.0.0', () => {
     console.log(`يعمل مستقبل دفع البصمات الفوري على المنفذ ${port} عبر الواي فاي.`);

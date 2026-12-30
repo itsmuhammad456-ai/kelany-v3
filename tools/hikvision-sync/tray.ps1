@@ -13,7 +13,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$script:AppVersion = '2026-12-30.2'
+$script:AppVersion = '2026-12-30.3'
 $KelanyUrl = 'https://kelany-v3.vercel.app'
 $InstallBase = $env:LOCALAPPDATA
 if (-not $InstallBase) { $InstallBase = $env:USERPROFILE }
@@ -276,7 +276,8 @@ function Get-ArabicDisplayText([string]$Text, [string]$Fallback) {
     $clean = (($cleanLines -join ' ') -replace '\s+', ' ').Trim()
     if (-not $clean) { return $Fallback }
     if ($clean -notmatch '[\u0600-\u06FF]') { return $Fallback }
-    if ($clean -match '[A-Za-z]') { return $Fallback }
+    $latinProbe = $clean -replace '(?i)\b(HTTP|HTTPS|ISAPI|ISUP|SDK|Node|PowerShell|MAC|DHCP|Wi-Fi|setup\.bat|sync\.mjs|tray\.ps1|isup-bridge\.ps1|sdk-bridge\.ps1|KelanyFingerprintSync|KFP-[A-Z]+-[0-9A-F]{4})\b', ''
+    if ($latinProbe -match '[A-Za-z]') { return $Fallback }
     if ($clean -match '(^|\s)(مش|لسه|دلوقتي|عشان|لوحدنا|لوحده|لوحدها|دوس|ابعت|اتأكد|لقينا|شغالة|واقفة|خلاص|مفيش|عايز|كده|ده|دي|بس|هنعمل|هنعيد|هنشغل|هنطلع|هنفتح|هنحاول|هنقول|هنبطل|هنولد|هنكمل|بنعمل|بنتأكد|بندور|بنطلب|بنشغل|بنفحص|بنوقف|بنثبت|بنجرب|بنبدأ|ما\s+\w+ش)(\s|$|[،.؛:])') {
         return $Fallback
     }
@@ -302,6 +303,40 @@ function ConvertTo-ArabicErrorMessage($ErrorValue, [string]$Fallback = 'حدث �
     }
     if ($probe -match '(?i)cross-thread|thread.*not.*valid|InvokeRequired') {
         return 'تعذر تحديث الواجهة من مسار التنفيذ الحالي، لكن خدمة المزامنة لم تتوقف.'
+    }
+
+    if ($probe -match '(?i)EADDRINUSE|address already in use|port.*in use|only one usage of each socket') {
+        return 'المنفذ اللازم لمستقبل البصمات مشغول ببرنامج آخر؛ ستستمر قراءة المتأخرات، وأغلق البرنامج الذي يستخدم المنفذ ثم اضغط «إعادة المحاولة».'
+    }
+    if ($probe -match '(?i)firewall|netfirewall|blocked by.*security|antivirus|defender') {
+        return 'منع جدار الحماية أو مضاد الفيروسات برنامج المزامنة من الاتصال أو من فتح منفذ الاستقبال؛ ستستمر المحاولة تلقائيًا، واسمح لبرنامج المزامنة في إعدادات الأمان ثم اضغط «إعادة المحاولة».'
+    }
+    if ($probe -match '(?i)executionpolicy|running scripts is disabled|not digitally signed|powershell.*blocked') {
+        return 'منعت سياسة تنفيذ PowerShell تشغيل ملف التثبيت؛ أعد تنزيل الحزمة كاملة وفك ضغطها ثم شغّل setup.bat من المجلد المفكوك.'
+    }
+    if ($probe -match '(?i)node.*not recognized|node.*not found|cannot find.*node|unsupported.*node|node.*version') {
+        return 'برنامج تشغيل المزامنة Node غير مثبت أو نسخته قديمة؛ ثبّت الإصدار 18 أو أحدث ثم اضغط «إعادة المحاولة».'
+    }
+    if ($probe -match '(?i)DEVICE_SDK_MISSING|sdk.*missing|hcnetSDK.*not found|dll.*not found') {
+        return 'لم تُعثر على مكتبة SDK الخاصة بهيكفيجن على هذا الحاسوب؛ ستستمر المحاولة عبر HTTPS وHTTP وقراءة المتأخرات.'
+    }
+    if ($probe -match '(?i)ISUP.*(missing|not found|unavailable|library)|HCEHome|HCISUP') {
+        return 'مكتبة مستقبل ISUP غير مثبتة أو غير جاهزة على هذا الحاسوب؛ سيعمل دفع HTTP الفوري مع قراءة المتأخرات.'
+    }
+    if ($probe -match '(?i)DEVICE_LOCKED|account.*locked|locked.*account|قفل.*الحساب|الحساب.*مقفل') {
+        return 'قفل جهاز البصمة الدخول مؤقتًا بعد محاولات غير ناجحة؛ توقف عن إدخال كلمة السر وانتظر فك القفل ثم اضغط «إعادة المحاولة».'
+    }
+    if ($probe -match '(?i)DEVICE_AUTH|401|403|unauthorized|authentication failed|password.*reject|كلمة السر.*مرفوض') {
+        return 'رفض جهاز البصمة أو كيلاني بيانات المصادقة؛ تحقق من كلمة سر الجهاز أو أنشئ ربطًا جديدًا إذا كان رمز الجهاز مرفوضًا.'
+    }
+    if ($probe -match '(?i)certificate|CERT_|SELF_SIGNED|TLS|SSL') {
+        return 'تعذر التحقق من شهادة الاتصال الآمن بجهاز البصمة؛ ستستمر المحاولة عبر الطرق البديلة وقراءة المتأخرات.'
+    }
+    if ($probe -match '(?i)SyntaxError|JSON|unexpected token|invalid.*response|بيانات غير مفهومة') {
+        return 'وصلت بيانات غير مفهومة من الجهاز أو من كيلاني؛ ستُعاد المحاولة تلقائيًا دون فقدان البصمات المحفوظة.'
+    }
+    if ($probe -match '(?i)scheduled task|Register-ScheduledTask|shortcut|WScript\\.Shell') {
+        return 'تعذر إنشاء اختصار بدء التشغيل أو مهمة المراقبة؛ تعمل خدمة المزامنة الآن، لكن أعد المحاولة لضمان عودتها بعد إعادة تشغيل الحاسوب.'
     }
     if ($probe -match '(?i)UnauthorizedAccess|access.*denied|permission denied|not authorized') {
         return 'رفض نظام التشغيل منح الإذن اللازم لإكمال هذه الخطوة.'
@@ -781,10 +816,21 @@ function Save-DiscoveredDeviceAddress([string]$Ip, [bool]$StartRescue = $true) {
 function Invoke-NodeMode([string]$Mode, [int]$TimeoutSeconds = 45, [string]$SyncFile = '') {
     $outPath = Join-Path $InstallDir ('node-' + $Mode.Trim('-') + '-' + $PID + '.log')
     $errPath = Join-Path $InstallDir ('node-' + $Mode.Trim('-') + '-' + $PID + '.err.log')
-    $proc = Start-Process -FilePath $script:NodePath `
-        -ArgumentList @(('"' + (Join-Path $InstallDir 'sync.mjs') + '"'), $Mode) `
-        -WorkingDirectory $InstallDir -WindowStyle Hidden -PassThru `
-        -RedirectStandardOutput $outPath -RedirectStandardError $errPath
+    if (-not $script:NodePath -or -not (Test-Path $script:NodePath)) {
+        return @{ Output = 'برنامج تشغيل المزامنة Node غير مثبت أو نسخته قديمة؛ ثبّت الإصدار 18 أو أحدث ثم اضغط «إعادة المحاولة».'; ExitCode = 127 }
+    }
+    if (-not (Test-Path (Join-Path $InstallDir 'sync.mjs'))) {
+        return @{ Output = 'ملف المزامنة sync.mjs غير موجود في مجلد التثبيت؛ الحزمة ناقصة، فأعد تنزيلها وفك ضغطها كاملة ثم شغّل setup.bat.'; ExitCode = 127 }
+    }
+    try {
+        $proc = Start-Process -FilePath $script:NodePath `
+            -ArgumentList @(('"' + (Join-Path $InstallDir 'sync.mjs') + '"'), $Mode) `
+            -WorkingDirectory $InstallDir -WindowStyle Hidden -PassThru `
+            -RedirectStandardOutput $outPath -RedirectStandardError $errPath -ErrorAction Stop
+    } catch {
+        Write-TechnicalDiagnostic ('بدء عملية المزامنة ' + $Mode) $_.Exception
+        return @{ Output = (ConvertTo-ArabicErrorMessage $_.Exception 'تعذر بدء عملية المزامنة على هذا الحاسوب.'); ExitCode = 126 }
+    }
     if (-not $proc.WaitForExit($TimeoutSeconds * 1000)) {
         try { Stop-Process -Id $proc.Id -Force; $proc.WaitForExit(5000) | Out-Null } catch { }
         return @{ Output = 'انتهت مهلة الاختبار؛ لم يصل رد من الجهاز أو من كيلاني.'; ExitCode = 124 }
@@ -1379,7 +1425,33 @@ function Set-SetupStep([int]$Step, [string]$Message) {
     Refresh-ControlSafely $script:SetupForm
 }
 
-function Set-SetupError([string]$Message, [bool]$ShowRetry = $true) {
+function Get-DiagnosticCode([string]$Message, [string]$Context = '') {
+    $probe = $Context + ' ' + $Message
+    $kind = 'GEN'
+    if ($probe -match 'منفذ|EADDRINUSE') { $kind = 'PORT' }
+    elseif ($probe -match 'جدار الحماية|مضاد الفيروسات|firewall') { $kind = 'FIRE' }
+    elseif ($probe -match 'PowerShell|سياسة تنفيذ') { $kind = 'PS' }
+    elseif ($probe -match 'Node|برنامج تشغيل المزامنة') { $kind = 'NODE' }
+    elseif ($probe -match 'ISUP') { $kind = 'ISUP' }
+    elseif ($probe -match 'دفع|مستقبل البصمات') { $kind = 'PUSH' }
+    elseif ($probe -match 'SDK') { $kind = 'SDK' }
+    elseif ($probe -match 'كلمة السر|المصادقة|قفل|رمز الجهاز|401|403') { $kind = 'AUTH' }
+    elseif ($probe -match 'ملف|مجلد|غير موجود|ناقصة') { $kind = 'FILE' }
+    elseif ($probe -match 'إذن|صلاحية|رفض نظام التشغيل') { $kind = 'PERM' }
+    elseif ($probe -match 'قيد الاستخدام|عملية أخرى|مفتوحة') { $kind = 'LOCK' }
+    elseif ($probe -match 'مساحة|القرص') { $kind = 'DISK' }
+    elseif ($probe -match 'شهادة|HTTPS') { $kind = 'CERT' }
+    elseif ($probe -match 'بيانات غير مفهومة|JSON') { $kind = 'DATA' }
+    elseif ($probe -match 'مهمة المراقبة|اختصار') { $kind = 'TASK' }
+    elseif ($probe -match 'عنصر|الواجهة|نافذة') { $kind = 'UI' }
+    elseif ($probe -match 'شبكة|اتصال|مهلة|الواي فاي|كيلاني|الجهاز') { $kind = 'NET' }
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($probe)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $hash = $sha.ComputeHash($bytes) } finally { $sha.Dispose() }
+    return 'KFP-' + $kind + '-' + ([BitConverter]::ToString($hash, 0, 2).Replace('-', ''))
+}
+
+function Set-SetupError([string]$Message, [bool]$ShowRetry = $true, [string]$Context = 'التثبيت') {
     if ($script:PairSucceeded -or $script:EnvCommitted -or $script:SetupSucceeded) {
         # Accepted pairing / committed address: rescue only. An
         # older env backup must never invalidate either one.
@@ -1388,8 +1460,10 @@ function Set-SetupError([string]$Message, [bool]$ShowRetry = $true) {
         Restore-EnvBackup
         [void](Ensure-DaemonRescue $true)
     }
-    $displayMessage = Get-ArabicDisplayText $Message 'حدث خطأ أثناء التثبيت. اضغط «إعادة المحاولة».'
-    Set-ControlText $script:SetupErrorLabel ($displayMessage)
+    $displayMessage = Get-ArabicDisplayText $Message 'تعذر إكمال خطوة التثبيت الحالية لسبب لم يصل وصفه إلى الواجهة؛ حُفظ الأصل في سجل التشخيص. اضغط «إعادة المحاولة».'
+    $diagnosticCode = Get-DiagnosticCode $displayMessage $Context
+    Write-TechnicalDiagnostic ($Context + ' [' + $diagnosticCode + ']') $Message
+    Set-ControlText $script:SetupErrorLabel ($displayMessage + ' (رمز التشخيص: ' + $diagnosticCode + ')')
     Set-ControlVisible $script:SetupRetryButton $ShowRetry
     Refresh-ControlSafely $script:SetupForm
 }
