@@ -761,7 +761,10 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), async (req
   for (const ids of chunks(bookingIds)) {
     const rows = await db
       .prepare(
-        `SELECT po.* FROM pos_orders po
+        `SELECT po.id, po.booking_id, po.order_number, po.order_type, po.subtotal,
+                po.discount_amount, po.tax_amount, po.total_amount, po.payment_status,
+                po.is_archived, po.archived_at, po.created_at
+         FROM pos_orders po
          WHERE po.booking_id IN (${ph(ids)}) AND po.property_id = ? AND po.payment_status != 'VOIDED'
          ORDER BY po.id ASC`
       )
@@ -816,7 +819,8 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), async (req
   for (const ids of chunks(allOrders.map((o) => Number(o.id)))) {
     const rows = await db
       .prepare(
-        `SELECT pol.*, mi.name_ar, mi.name_en FROM pos_order_lines pol
+        `SELECT pol.pos_order_id, pol.menu_item_id, pol.quantity, pol.unit_price, pol.line_total,
+                mi.name_ar, mi.name_en FROM pos_order_lines pol
          JOIN menu_items mi ON mi.id = pol.menu_item_id WHERE pol.pos_order_id IN (${ph(ids)})
          ORDER BY pol.id`
       )
@@ -916,7 +920,9 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), async (req
 
   const walkInOrders = await db
     .prepare(
-      `SELECT * FROM pos_orders WHERE property_id = ? AND order_type = 'WALK_IN' AND credit_customer_id IS NULL AND payment_status != 'VOIDED'
+      `SELECT id, order_number, order_type, customer_name, subtotal, discount_amount, tax_amount,
+              total_amount, payment_status, is_archived, archived_at, created_at
+       FROM pos_orders WHERE property_id = ? AND order_type = 'WALK_IN' AND credit_customer_id IS NULL AND payment_status != 'VOIDED'
        ORDER BY id DESC LIMIT 50`
     )
     .all(pid) as Array<{ id: number }>;
@@ -924,7 +930,8 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), async (req
   if (walkInOrders.length > 0) {
     const rows = await db
       .prepare(
-        `SELECT pol.*, mi.name_ar, mi.name_en FROM pos_order_lines pol
+        `SELECT pol.pos_order_id, pol.menu_item_id, pol.quantity, pol.unit_price, pol.line_total,
+                mi.name_ar, mi.name_en FROM pos_order_lines pol
          JOIN menu_items mi ON mi.id = pol.menu_item_id WHERE pol.pos_order_id IN (${ph(walkInOrders)})
          ORDER BY pol.id`
       )
@@ -1002,7 +1009,8 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), async (req
   for (const ids of chunks(creditOrderIds)) {
     const rows = await db
       .prepare(
-        `SELECT pol.*, mi.name_ar, mi.name_en FROM pos_order_lines pol
+        `SELECT pol.pos_order_id, pol.menu_item_id, pol.quantity, pol.unit_price, pol.line_total,
+                mi.name_ar, mi.name_en FROM pos_order_lines pol
          JOIN menu_items mi ON mi.id = pol.menu_item_id WHERE pol.pos_order_id IN (${ph(ids)})
          ORDER BY pol.id`
       )
@@ -4977,7 +4985,13 @@ opsRouter.get('/tours/bookings', requireAuth, requirePermission('tours.view'), a
   const db = getDb();
   const bookings = await db
     .prepare(
-      `SELECT tb.*, t.name_ar AS tour_name_ar, t.name_en AS tour_name_en, t.guide_name, t.transport_info, bk.booking_number
+      `SELECT tb.id, tb.tour_booking_number, tb.tour_id, tb.tour_date, tb.booking_id, tb.stay_id,
+              tb.guest_id, tb.customer_name, tb.adults, tb.children, tb.total_amount, tb.total_cost,
+              tb.commission_amount, tb.billing_mode, tb.status, tb.supplier_id, tb.created_at,
+              tb.source_system, tb.source_label, tb.source_room_number, tb.source_employee_name,
+              tb.historical_collected_amount, tb.historical_supplier_paid_amount,
+              tb.pay_currency, tb.pay_original_amount, tb.pay_exchange_rate,
+              t.name_ar AS tour_name_ar, t.name_en AS tour_name_en, t.guide_name, t.transport_info, bk.booking_number
        FROM tour_bookings tb
        JOIN tours t ON t.id = tb.tour_id
        LEFT JOIN bookings bk ON bk.id = tb.booking_id

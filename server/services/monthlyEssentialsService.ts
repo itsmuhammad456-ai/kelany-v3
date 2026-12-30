@@ -274,8 +274,16 @@ export async function ensureMonthEntries(db: Db, propertyId: number, month: stri
   const items = (await db
     .prepare('SELECT * FROM monthly_essential_items WHERE property_id = ? AND is_active = true ORDER BY sort_order ASC, id ASC')
     .all(propertyId)) as EssentialItemRow[];
+  // QA30 (perf): opening an already-open month used to fire one
+  // INSERT ... ON CONFLICT per item on every GET. Check what exists
+  // first — steady state is one SELECT, inserts only for the missing.
+  const existing = (await db
+    .prepare('SELECT item_id FROM monthly_essential_entries WHERE property_id = ? AND month = ?')
+    .all(propertyId, month)) as Array<{ item_id: number }>;
+  const existingIds = new Set(existing.map((r) => Number(r.item_id)));
   let created = 0;
   for (const item of items) {
+    if (existingIds.has(Number(item.id))) continue;
     const ins = await db
       .prepare(
         `INSERT INTO monthly_essential_entries
@@ -374,7 +382,7 @@ export function entryStatus(dueAmount: number, paidAmount: number, dueDate: stri
 }
 
 /** Full month view: entries + derived paid/remaining/status + totals. */
-export async function getMonthView(db: Db, propertyId: number, month: string, today = formatDateISO()) {
+export async function getMonthView(db: Db, propertyId: number, month: string, today = formatDateISO(), opts: { includeLiquidity?: boolean } = {}) {
   if (!isValidMonth(month)) {
     throw new AccountingError('VALIDATION_ERROR', 'الشهر غير صحيح — الصيغة YYYY-MM', 400);
   }
@@ -399,6 +407,35 @@ export async function getMonthView(db: Db, propertyId: number, month: string, to
   const payroll = await payrollForMonth(db, propertyId, month);
   const entries: EssentialEntryView[] = [];
 
+  // QA30 (perf): payments were one query PER entry (N+1 — the month
+  // GET fired ~126 statements at 40 items, the year report ~999).
+  // One grouped pass for the whole month, same rows, same order.
+  type PayRow = {
+    id: number; entry_id: number; expense_id: number; amount: number; container_id: number;
+    status: string; created_at: string; voucher_number: string; expense_status: string;
+    container_name_ar: string;
+  };
+  const paymentsByEntry = new Map<number, PayRow[]>();
+  if (rows.length > 0) {
+    const ph = rows.map(() => '?').join(',');
+    const allPayRows = (await db
+      .prepare(
+        `SELECT p.id, p.entry_id, p.expense_id, p.amount, p.container_id, p.status, p.created_at,
+                ex.voucher_number, ex.status AS expense_status, cc.name_ar AS container_name_ar
+         FROM monthly_essential_payments p
+         JOIN expenses ex ON ex.id = p.expense_id
+         JOIN cash_containers cc ON cc.id = p.container_id
+         WHERE p.property_id = ? AND p.entry_id IN (${ph})
+         ORDER BY p.id ASC`
+      )
+      .all(propertyId, ...rows.map((r) => r.id))) as PayRow[];
+    for (const p of allPayRows) {
+      const list = paymentsByEntry.get(Number(p.entry_id)) ?? [];
+      list.push(p);
+      paymentsByEntry.set(Number(p.entry_id), list);
+    }
+  }
+
   for (const row of rows) {
     const dueDate = dateOnly(row.due_date);
     const expected = roundMoney(row.expected_amount);
@@ -406,20 +443,7 @@ export async function getMonthView(db: Db, propertyId: number, month: string, to
     const isPayroll = row.kind === 'PAYROLL';
     const link = isPayroll ? payroll : null;
 
-    const payRows = (await db
-      .prepare(
-        `SELECT p.id, p.expense_id, p.amount, p.container_id, p.status, p.created_at,
-                ex.voucher_number, ex.status AS expense_status, cc.name_ar AS container_name_ar
-         FROM monthly_essential_payments p
-         JOIN expenses ex ON ex.id = p.expense_id
-         JOIN cash_containers cc ON cc.id = p.container_id
-         WHERE p.property_id = ? AND p.entry_id = ?
-         ORDER BY p.id ASC`
-      )
-      .all(propertyId, row.id)) as Array<{
-      id: number; expense_id: number; amount: number; container_id: number; status: string;
-      created_at: string; voucher_number: string; expense_status: string; container_name_ar: string;
-    }>;
+    const payRows = paymentsByEntry.get(Number(row.id)) ?? [];
 
     // Paid is derived from the linked expense: APPROVED only.
     // Pending approvals show separately; rejected/reversed vanish.
@@ -498,7 +522,10 @@ export async function getMonthView(db: Db, propertyId: number, month: string, to
 
   // Confirmed liquidity comparison (manager-only surface): the same
   // container-portion total the Cash page uses — no second formula.
-  const liquidity = await getLiquidityDistribution(db, propertyId);
+  // The year report only needs totals — skip the liquidity walk there.
+  const liquidity = opts.includeLiquidity === false
+    ? { grandTotalBase: 0, fxUnconvertedCurrencies: [] as string[] }
+    : await getLiquidityDistribution(db, propertyId);
   const confirmedLiquidity = liquidity.grandTotalBase;
 
   return {
@@ -570,7 +597,7 @@ export async function getReport(db: Db, propertyId: number, year: number) {
       .prepare('SELECT COUNT(*) AS n FROM monthly_essential_entries WHERE property_id = ? AND month = ?')
       .get(propertyId, month) as { n: number };
     if (Number(exists.n) === 0) continue;
-    const view = await getMonthView(db, propertyId, month);
+    const view = await getMonthView(db, propertyId, month, formatDateISO(), { includeLiquidity: false });
     months.push({
       month,
       totalDue: view.totals.totalDue,

@@ -71,7 +71,13 @@ export default defineConfig({
           '**/HrEmployeesPage-*.js',
           '**/HrPayrollPage-*.js',
           '**/HrAdvancesPage-*.js',
-          '**/OperationsAdminPages-*.js'
+          '**/OperationsAdminPages-*.js',
+          // QA30 (perf): manager/treasurer pages reception does not
+          // open on the weak device — runtime-cached on first visit
+          // like the pages above (~278 KiB off the first install).
+          '**/ApprovalsPage-*.js',
+          '**/ExpensesPage-*.js',
+          '**/CashPage-*.js'
         ],
         // Code-splitting (route-based React.lazy in App.tsx + the vendor
         // chunk below) keeps the initial bundle small; the Workbox

@@ -1093,25 +1093,41 @@ export async function getCashDrift(db: Db, propertyId: number): Promise<{
     is_shared: number;
   }>;
 
-  const glBalanceOf = async (accountId: number): Promise<number> => {
-    const row = await db
-      .prepare(
-        `SELECT COALESCE(SUM(jl.debit - jl.credit), 0) AS net FROM journal_lines jl
-         JOIN journal_entries je ON je.id = jl.journal_entry_id
-         WHERE jl.account_id = ? AND je.property_id = ? AND je.status IN ('POSTED','REVERSED')`
-      )
-      .get(accountId, propertyId) as { net: number };
-    return roundMoney(row.net);
-  };
+  // QA30 (perf): this used to fire 2+ queries PER container (GL sum +
+  // portion sum, plus one default-container lookup per box and one
+  // stored-rate lookup per foreign container) — ~30 statements on
+  // every essentials month view / cash page. Same sums, grouped:
+  // one GL pass over all accounts, one portion pass, one box-default
+  // pass, one rate per distinct currency. Values identical.
+  const glRows = await db
+    .prepare(
+      `SELECT jl.account_id AS account_id, COALESCE(SUM(jl.debit - jl.credit), 0) AS net
+       FROM journal_lines jl
+       JOIN journal_entries je ON je.id = jl.journal_entry_id
+       WHERE je.property_id = ? AND je.status IN ('POSTED','REVERSED')
+       GROUP BY jl.account_id`
+    )
+    .all(propertyId) as Array<{ account_id: number; net: number }>;
+  const glByAccount = new Map(glRows.map((r) => [Number(r.account_id), roundMoney(r.net)]));
+  const glBalanceOf = async (accountId: number): Promise<number> => glByAccount.get(Number(accountId)) ?? 0;
+  const portionRows = await db
+    .prepare(
+      `SELECT container_id, COALESCE(SUM(balance), 0) AS total, COUNT(*) AS cnt
+       FROM cash_box_containers WHERE property_id = ? GROUP BY container_id`
+    )
+    .all(propertyId) as Array<{ container_id: number; total: number; cnt: number }>;
+  const portionByContainer = new Map(portionRows.map((r) => [Number(r.container_id), r]));
+  const containerById = new Map(containers.map((c) => [Number(c.id), c as typeof c & { current_balance?: number }]));
   const containerTotal = async (containerId: number): Promise<number> => {
-    const row = await db
-      .prepare('SELECT COALESCE(SUM(balance), 0) AS total, COUNT(*) AS cnt FROM cash_box_containers WHERE property_id = ? AND container_id = ?')
-      .get(propertyId, containerId) as { total: number; cnt: number };
-    if (row.cnt > 0) return roundMoney(row.total);
-    const c = await db.prepare('SELECT current_balance FROM cash_containers WHERE id = ? AND property_id = ?').get(containerId, propertyId) as
-      | { current_balance: number }
-      | undefined;
-    return roundMoney(c?.current_balance ?? 0);
+    const row = portionByContainer.get(Number(containerId));
+    if (row && Number(row.cnt) > 0) return roundMoney(row.total);
+    return roundMoney(containerById.get(Number(containerId))?.current_balance ?? 0);
+  };
+  const rateByCurrency = new Map<string, Awaited<ReturnType<typeof getStoredRate>>>();
+  const storedRate = async (currency: string) => {
+    const key = String(currency).toUpperCase();
+    if (!rateByCurrency.has(key)) rateByCurrency.set(key, await getStoredRate(db, propertyId, currency, base));
+    return rateByCurrency.get(key) ?? null;
   };
 
   const rows: CashDriftRow[] = [];
@@ -1135,16 +1151,20 @@ export async function getCashDrift(db: Db, propertyId: number): Promise<{
   const boxes = await db
     .prepare('SELECT id, code, name_ar, currency, account_id FROM cash_boxes WHERE property_id = ? AND is_active = true')
     .all(propertyId) as Array<{ id: number; code: string; name_ar: string; currency: string; account_id: number }>;
+  const defRows = await db
+    .prepare(
+      `SELECT cbc.cash_box_id AS box_id, cc.id AS id, cc.account_id AS account_id, cc.code AS code,
+              cc.currency AS currency, COALESCE(cbc.balance, 0) AS portion_balance
+       FROM cash_containers cc
+       JOIN cash_box_containers cbc ON cbc.container_id = cc.id
+       WHERE cbc.property_id = ? AND cc.is_active = true AND cc.kind = 'CASH'
+       ORDER BY COALESCE(cbc.balance, 0) DESC, cc.id ASC`
+    )
+    .all(propertyId) as Array<{ box_id: number; id: number; account_id: number; code: string; currency: string; portion_balance: number }>;
   for (const box of boxes) {
-    const defContainer = await db
-      .prepare(
-        `SELECT cc.* FROM cash_containers cc
-         JOIN cash_box_containers cbc ON cbc.container_id = cc.id
-         WHERE cbc.property_id = ? AND cbc.cash_box_id = ? AND cc.is_active = true
-           AND UPPER(cc.currency) = ? AND cc.kind = 'CASH'
-         ORDER BY COALESCE(cbc.balance, 0) DESC, cc.id ASC LIMIT 1`
-      )
-      .get(propertyId, box.id, String(box.currency || '').toUpperCase()) as { id: number; account_id: number; code: string } | undefined;
+    const defContainer = defRows.find(
+      (r) => Number(r.box_id) === Number(box.id) && String(r.currency || '').toUpperCase() === String(box.currency || '').toUpperCase()
+    );
     if (!defContainer) continue;
     if (box.account_id === defContainer.account_id) continue;
     if (countedAccounts.has(box.account_id)) continue;
@@ -1172,7 +1192,7 @@ export async function getCashDrift(db: Db, propertyId: number): Promise<{
     let totalBase = totalNative;
     let fxUnconverted = false;
     if (String(c.currency).toUpperCase() !== base.toUpperCase()) {
-      const stored = await getStoredRate(db, propertyId, c.currency, base);
+      const stored = await storedRate(c.currency);
       if (stored) totalBase = roundMoney(totalNative * stored.rate);
       else {
         fxUnconverted = true;

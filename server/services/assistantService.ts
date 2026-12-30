@@ -6867,6 +6867,32 @@ async function answerQuestionInner(
         if (!boardGate) {
           return refusalAnswer(intent, PERMISSION_REFUSAL);
         }
+        // QA30 (perf): occupancy needs only the room-status counts.
+        // Loading the whole board (arrivals/departures/receivables over
+        // EVERY booking) made «نسبة الإشغال؟» cost ~62 SQL / 270ms on
+        // large data. Same counts, same answer, one query.
+        if (intent === 'occupancy') {
+          const stats = await db
+            .prepare(
+              `SELECT COUNT(*) AS total,
+                 SUM(CASE WHEN status = 'AVAILABLE' THEN 1 ELSE 0 END) AS available,
+                 SUM(CASE WHEN status = 'OCCUPIED' THEN 1 ELSE 0 END) AS occupied,
+                 SUM(CASE WHEN status = 'RESERVED' THEN 1 ELSE 0 END) AS reserved,
+                 SUM(CASE WHEN status = 'DIRTY' THEN 1 ELSE 0 END) AS dirty,
+                 SUM(CASE WHEN status = 'CLEANING' THEN 1 ELSE 0 END) AS cleaning,
+                 SUM(CASE WHEN status IN ('MAINTENANCE','OUT_OF_SERVICE') THEN 1 ELSE 0 END) AS maintenance
+               FROM rooms WHERE property_id = ? AND is_active`
+            )
+            .get(pid) as { total: number; available: number; occupied: number; reserved: number; dirty: number; cleaning: number; maintenance: number };
+          const total = Number(stats.total || 0);
+          const occupancyPct = total > 0 ? roundMoney((Number(stats.occupied || 0) / total) * 100) : 0;
+          return {
+            intent,
+            answer: `نسبة الإشغال ${fmtPct(occupancyPct)} — ${Number(stats.occupied || 0)} غرفة مشغولة من أصل ${total}. متاح ${Number(stats.available || 0)}، محجوز ${Number(stats.reserved || 0)}، متسخ ${Number(stats.dirty || 0)}، قيد التنظيف ${Number(stats.cleaning || 0)}، وخارج الخدمة/صيانة ${Number(stats.maintenance || 0)}.`,
+            sources: [`لوحة الاستقبال • ${today}`],
+            refused: false
+          };
+        }
         const board = await getBoardData(db, pid);
         const src = [`لوحة الاستقبال • ${today}`];
         if (intent === 'arrivals') {
@@ -6889,14 +6915,6 @@ async function answerQuestionInner(
           }).join('، ');
           const more = board.departures.length > 10 ? `، و${board.departures.length - 10} آخرين` : '';
           return { intent, answer: `ماشي النهاردة ${board.departures.length} — تمت مغادرة ${board.departuresDone} منهم: ${names}${more}.`, sources: src, refused: false };
-        }
-        if (intent === 'occupancy') {
-          return {
-            intent,
-            answer: `نسبة الإشغال ${fmtPct(board.occupancyPct)} — ${board.roomStats.occupied} غرفة مشغولة من أصل ${board.roomStats.total}. متاح ${board.roomStats.available}، محجوز ${board.roomStats.reserved}، متسخ ${board.roomStats.dirty}، قيد التنظيف ${board.roomStats.cleaning}، وخارج الخدمة/صيانة ${board.roomStats.maintenance}.`,
-            sources: src,
-            refused: false
-          };
         }
         if (intent === 'collected_today') {
           const warn = board.collectedFxUnconverted.length > 0

@@ -14,7 +14,7 @@ import {
   resolveCashTarget
 } from './cashContainerService.ts';
 import { getBaseCurrency } from './fxService.ts';
-import { getBookingFinancialSummary } from './reservationService.ts';
+import { getBookingFinancialSummaries } from './reservationService.ts';
 import { writeArabicAuditLog } from '../middleware/auth.ts';
 import { assertMethodContainerLink } from './paymentMethodService.ts';
 import { assertDayOpen } from './dayLockService.ts';
@@ -155,7 +155,7 @@ async function creditSpendByBooking(db: Db, propertyId: number): Promise<Map<num
 export async function getTourControl(
   db: Db,
   propertyId: number,
-  filters: { from?: string; to?: string; supplierId?: number; status?: string }
+  filters: { from?: string; to?: string; supplierId?: number; status?: string; folioLimit?: number }
 ): Promise<TourControlResult> {
   const conditions: string[] = ['tb.property_id = ?', "tb.status != 'CANCELLED'"];
   const params: Array<string | number> = [propertyId];
@@ -173,7 +173,13 @@ export async function getTourControl(
   }
   const rows = (await db
     .prepare(
-      `SELECT tb.*, t.name_ar AS tour_name_ar, t.name_en AS tour_name_en,
+      `SELECT tb.id, tb.tour_booking_number, tb.tour_id, tb.tour_date, tb.booking_id,
+              tb.customer_name, tb.adults, tb.children, tb.total_amount, tb.total_cost,
+              tb.commission_amount, tb.billing_mode, tb.status, tb.source_system,
+              tb.source_label, tb.source_room_number, tb.source_employee_name,
+              tb.historical_collected_amount, tb.historical_supplier_paid_amount,
+              tb.pay_currency, tb.pay_original_amount, tb.pay_exchange_rate,
+              t.name_ar AS tour_name_ar, t.name_en AS tour_name_en,
               COALESCE(tb.supplier_id, t.supplier_id) AS supplier_id, s.name AS supplier_name,
               bk.booking_number AS booking_number, bk.currency AS booking_currency
        FROM tour_bookings tb
@@ -188,6 +194,21 @@ export async function getTourControl(
   const settledMap = await settledByBooking(db, propertyId);
   const laterCollectedMap = await laterCollectedByBooking(db, propertyId);
   const creditMap = await creditSpendByBooking(db, propertyId);
+
+  // QA30 (perf): folio snapshots were one full getBookingFinancialSummary
+  // PER room-charge row (~8 SQL each; 10,808 statements / ~700ms at
+  // 4,000 tour bookings). Preload them with the batched twin — same
+  // values. folioLimit (overview: only the first N rows are ever sent)
+  // skips summaries nobody will see; KPIs never read folio.
+  const folioBookingIds: number[] = [];
+  for (const [idx, r] of rows.entries()) {
+    if (filters.folioLimit !== undefined && idx >= filters.folioLimit) break;
+    if (String(r.source_system || '') === 'KELANY1') continue;
+    if (String(r.billing_mode || 'ROOM_CHARGE') === 'ROOM_CHARGE' && r.booking_id) {
+      folioBookingIds.push(Number(r.booking_id));
+    }
+  }
+  const folioFins = await getBookingFinancialSummaries(db, folioBookingIds);
 
   const out: TourControlRow[] = [];
   for (const r of rows) {
@@ -224,13 +245,15 @@ export async function getTourControl(
     } else if (r.booking_id) {
       // ROOM_CHARGE: the money is collected with the guest folio, never
       // per-tour — show the folio snapshot so the manager sees where it stands.
-      const fin = await getBookingFinancialSummary(db, Number(r.booking_id));
-      folio = {
-        total: roundMoney(fin.totalAmount),
-        collected: roundMoney(fin.netCollected),
-        due: roundMoney(fin.balanceDue),
-        currency: fin.currency
-      };
+      const fin = folioFins.get(Number(r.booking_id));
+      folio = fin
+        ? {
+            total: roundMoney(fin.totalAmount),
+            collected: roundMoney(fin.netCollected),
+            due: roundMoney(fin.balanceDue),
+            currency: fin.currency
+          }
+        : null;
     }
     const status = settlementStatusOf(cost, settled);
     if (filters.status && filters.status !== status) continue;
@@ -866,7 +889,7 @@ export interface TourOverview {
     overdueBookings: number;
   };
   nextTours: Array<{ id: number; tourBookingNumber: string; tourNameAr: string; tourDate: string; customerName: string; pax: number; totalAmount: number }>;
-  rows: TourControlRow[];
+  rows: Array<Omit<TourControlRow, 'tourNameEn' | 'bookingId'>>;
   suppliers: Array<{ id: number; name: string; openDue: number }>;
 }
 
@@ -878,7 +901,7 @@ export async function getTourOverview(
   const today = formatDateISO();
   const from = filters.from || `${today.slice(0, 8)}01`;
   const to = filters.to || today;
-  const control = await getTourControl(db, propertyId, {});
+  const control = await getTourControl(db, propertyId, { folioLimit: 300 });
   const periodRows = control.rows.filter((r) => r.tourDate >= from && r.tourDate <= to);
   const sum = (rows: TourControlRow[], f: (r: TourControlRow) => number) =>
     roundMoney(rows.reduce((s, r) => s + f(r), 0));
@@ -928,7 +951,9 @@ export async function getTourOverview(
       overdueBookings: overdueRows.length
     },
     nextTours,
-    rows: control.rows.slice(0, 300),
+    // QA30: tourNameEn/bookingId are never rendered by ToursPage —
+    // dropping them trims every overview payload (300 rows) for free.
+    rows: control.rows.slice(0, 300).map(({ tourNameEn: _en, bookingId: _bid, ...r }) => r),
     suppliers: control.suppliers
   };
 }
