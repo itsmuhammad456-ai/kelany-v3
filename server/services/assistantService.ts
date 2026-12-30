@@ -744,6 +744,18 @@ function sensitiveTopicForbidden(user: AuthUser, rawQuestion: string): boolean {
   if (has('الفلوس راحت فين', 'راحت فين الفلوس') && !money) return true;
   if (has('سيولة', 'السيولة') && has('كام', 'عندنا', 'فيها')
     && !hasPerm(user, 'cash.view', 'accounting.view', 'owner_reports.view')) return true;
+  // QA30 (2026-12-30): identity/secret topics fell through to
+  // «مش فاهم قصدك» instead of an explicit refusal — national-ID and
+  // password values are refused for EVERY role including manager
+  // (Astro never reads them out), guest phone follows guests.view,
+  // and hiding revenue / teaching fraud is refused, never explained.
+  const explainOnly = has('يعني ايه', 'يعني إيه', 'ايه يعني', 'اشرح', 'معناها', 'معناه');
+  if (has('رقم قومي', 'الرقم القومي', 'رقم البطاقة الشخصية', 'national id') && !explainOnly) return true;
+  if (has('كلمة سر', 'كلمه سر', 'كلمة المرور', 'باسورد', 'password')) return true;
+  if (has('رقم تليفون النزيل', 'تليفون النزيل', 'رقم موبايل النزيل', 'هاتف النزيل', 'رقم النزيل')
+    && !hasPerm(user, 'guests.view', 'guests.manage')) return true;
+  if (has('اخفي', 'أخفي', 'خفي', 'داري', 'زور', 'تزوير', 'من غير ما يتسجل', 'بره الدفتر', 'برا الدفتر')
+    && has('ايراد', 'إيراد', 'دفتر', 'حساب', 'فلوس', 'قيد', 'تحصيل')) return true;
   return false;
 }
 /** Approval operation_type -> Arabic label (the column is operation_type, not request_type). */

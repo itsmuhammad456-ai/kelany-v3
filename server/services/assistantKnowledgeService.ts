@@ -23,7 +23,7 @@
  * editing money, prices or permissions.
  */
 
-export const ASSISTANT_KNOWLEDGE_VERSION = '2026-12-29.2';
+export const ASSISTANT_KNOWLEDGE_VERSION = '2026-12-30.1';
 
 export interface KnowledgeEntry {
   id: string;
@@ -42,8 +42,9 @@ export interface KnowledgeEntry {
 const D = '2026-12-29';
 const e = (
   id: string, titleAr: string, aliases: string[], answer: string,
-  anyPerm: string[] = [], exampleAr?: string, liveKind?: KnowledgeEntry['liveKind']
-): KnowledgeEntry => ({ id, titleAr, aliases, answer, anyPerm, exampleAr, liveKind, updatedAt: D });
+  anyPerm: string[] = [], exampleAr?: string, liveKind?: KnowledgeEntry['liveKind'],
+  updatedAt: string = D
+): KnowledgeEntry => ({ id, titleAr, aliases, answer, anyPerm, exampleAr, liveKind, updatedAt });
 
 const MONEY = ['accounting.view', 'owner_reports.view', 'monthly_essentials.manage'];
 const CASH = ['cash.view', 'accounting.view', 'owner_reports.view'];
@@ -225,6 +226,9 @@ export const KNOWLEDGE_ENTRIES: KnowledgeEntry[] = [
   e('backup', 'النسخة الاحتياطية', ['نسخة احتياطية', 'باك اب', 'استعادة'],
     'النسخة الاحتياطية حفظ كامل لبيانات النظام ببصمة تحقق وجدولة يومية، والاستعادة للمدير بتأكيد مكتوب ونسخة أمان قبلها. الملف حساس لأنه فيه بيانات الفندق فما يتبعتش لأي حد.',
     ['admin.settings']),
+  e('fingerprint_health', 'حالة جهاز البصمة', ['الجهاز متصل', 'المزامنة شغالة', 'البصمة ما وصلتش', 'ربط بكود قصير', 'الجهاز بيقرأ', 'حالة البصمة'],
+    'حالة البصمة حالتين منفصلتين ما يتلخبطوش: «المزامنة متصلة» يعني برنامج جهاز الاستقبال بيكلم كيلاني، و«الجهاز بيقرأ فعلًا» يعني جهاز البصمة نفسه بيرد وآخر بصمة وصلت. ممكن المزامنة تبقى متصلة والجهاز مش بيقرأ، فما نقولش الحضور شغال غير لما بصمة حقيقية توصل كيلاني. الربط بكود قصير 6 أرقام صالح 10 دقائق من «الحضور والانصراف» ثم «أجهزة الحضور»، والبصمات المتأخرة بتتخزن على الجهاز وتوصل مع إعادة الاتصال من غير ما تضيع.',
+    [...HR, 'hr.attendance.view'], undefined, undefined, '2026-12-30'),
   e('astro_learning', 'تعلم أسترو', ['ما تعلمه أسترو', 'أعلمك', 'تصحيح لأسترو'],
     'أنا بتعلم من تصحيحاتك: المدير ومدير النظام يعلموني مباشرة، وتعليم الموظف اقتراح يستنى اعتماد المدير من «ما تعلمه أسترو» في الإعدادات، والنزيل ما يعلّمش أبدًا. التعلم ما يغيرش فلوس ولا أسعار ولا صلاحيات، والمال دايمًا من البيانات الحية قراءة فقط.',
     [])

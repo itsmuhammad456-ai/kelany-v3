@@ -85,7 +85,7 @@ test('Containers page: hierarchy, method+currency link, stop, no share-all', () 
 });
 
 test('Astro knowledge: hierarchy in colloquial, permission boundary per role', () => {
-  assert.equal(ASSISTANT_KNOWLEDGE_VERSION, '2026-12-29.2');
+  assert.equal(ASSISTANT_KNOWLEDGE_VERSION, '2026-12-30.1');
   for (const id of ['main_treasury', 'treasury_hierarchy', 'portion', 'extra_choice', 'bank_wallet_number', 'treasury_admin']) {
     assert.ok(findKnowledge(id), id);
   }
