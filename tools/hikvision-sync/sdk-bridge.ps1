@@ -18,7 +18,7 @@ try {
     $inputData = $raw | ConvertFrom-Json
     $dllPath = [string]$inputData.dllPath
     if (-not $dllPath -or -not (Test-Path -LiteralPath $dllPath)) {
-        Write-Result @{ ok = $false; stage = 'dll'; errorCode = 0; statusText = 'HCNetSDK.dll not found' }
+        Write-Result @{ ok = $false; stage = 'dll'; errorCode = 0; statusText = 'لم يُعثر على مكتبة HCNetSDK.dll على هذا الحاسوب.' }
         exit 0
     }
     $dllDir = Split-Path -Parent $dllPath
@@ -147,7 +147,7 @@ public static class KelanyHikSdk {
     Add-Type -TypeDefinition $code -Language CSharp
     [void][KelanyHikSdk]::SetDllDirectory($dllDir)
     if (-not [KelanyHikSdk]::NET_DVR_Init()) {
-        Write-Result @{ ok = $false; stage = 'init'; errorCode = [int][KelanyHikSdk]::NET_DVR_GetLastError(); statusText = 'SDK init failed' }
+        Write-Result @{ ok = $false; stage = 'init'; errorCode = [int][KelanyHikSdk]::NET_DVR_GetLastError(); statusText = 'تعذر تهيئة مكتبة SDK.' }
         exit 0
     }
     try {
@@ -164,7 +164,7 @@ public static class KelanyHikSdk {
             Write-Result @{
                 ok = $false; stage = 'login'
                 errorCode = [int][KelanyHikSdk]::NET_DVR_GetLastError()
-                statusText = 'SDK login failed'
+                statusText = 'تعذر تسجيل الدخول إلى جهاز البصمة عبر SDK.'
             }
             exit 0
         }
@@ -200,6 +200,16 @@ public static class KelanyHikSdk {
         [void][KelanyHikSdk]::NET_DVR_Cleanup()
     }
 } catch {
-    # Never echo the exception verbatim: it must not carry credentials.
-    Write-Result @{ ok = $false; stage = 'bridge'; errorCode = 0; statusText = 'SDK bridge failed' }
+    # Never echo the exception verbatim: it must not carry credentials
+    # and is often English. Classify it to a specific Arabic reason;
+    # sync.mjs records only the stage/code, never this raw text.
+    $reasonAr = 'حدث خطأ أثناء تشغيل جسر SDK.'
+    try {
+        $exType = $_.Exception.GetType().FullName
+        if ($exType -match 'DllNotFound|BadImageFormat') { $reasonAr = 'مكتبة SDK غير متوافقة مع هذا الحاسوب أو ناقصة منه.' }
+        elseif ($exType -match 'UnauthorizedAccess') { $reasonAr = 'رفض نظام التشغيل منح الإذن اللازم لتشغيل جسر SDK.' }
+        elseif ($exType -match 'FileNotFound|DirectoryNotFound') { $reasonAr = 'لم يُعثر على ملف مطلوب لتشغيل جسر SDK.' }
+        elseif ($exType -match 'Argument|Format|Json') { $reasonAr = 'وصلت بيانات غير سليمة إلى جسر SDK.' }
+    } catch { }
+    Write-Result @{ ok = $false; stage = 'bridge'; errorCode = 0; statusText = $reasonAr }
 }

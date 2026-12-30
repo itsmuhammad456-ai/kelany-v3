@@ -35,28 +35,78 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-/** Common network failures in plain Arabic (never raw English). */
+/** Error codes whose Arabic message was authored here (Modern Standard
+ * Arabic, specific) and may pass through verbatim. Any other error —
+ * a raw OS/network exception or a server-supplied message — is never
+ * shown as-is: it is translated below to a specific Arabic reason,
+ * and its original code is kept only in status/diagnostic logs. */
+const OWN_ARABIC_ERROR_CODES = new Set([
+  'DEVICE_AUTH', 'DEVICE_LOCKED', 'DEVICE_HTTP', 'DEVICE_HTTP_CLOSED',
+  'DEVICE_TIMEOUT', 'DEVICE_UNREACHABLE', 'DEVICE_SDK', 'DEVICE_SDK_MISSING',
+  'DEVICE_UNAUTHORIZED', 'KELANY_TIMEOUT', 'KELANY_HTTP', 'PAIR_VERIFY_FAILED',
+  'PAIRING'
+]);
+
 export function arabicErrorMessage(err) {
-  const raw = String(err?.cause?.code || err?.code || err?.name || err?.message || err || '');
   const msg = String(err?.message || '');
-  if (/TimeoutError|AbortError|timed out/i.test(raw + msg)) {
-    return 'انتهت مهلة الاتصال — الجهاز أو كيلاني ما ردش في الوقت المحدد، هحاول تاني.';
+  if (/[\u0600-\u06FF]/.test(msg) && OWN_ARABIC_ERROR_CODES.has(String(err?.code || ''))) {
+    return msg;
   }
-  if (/ECONNREFUSED/i.test(raw + msg)) {
-    return 'الاتصال اترفض — اتأكد إن الجهاز شغال وإن عنوانه صح وإن الكمبيوتر والجهاز على نفس الشبكة.';
+  const raw = String(err?.cause?.code || err?.causeCode || err?.code || err?.name || '');
+  const hay = raw + ' ' + msg;
+  const status = Number(err?.status) || 0;
+  if (/TimeoutError|AbortError|ETIMEDOUT|timed out/i.test(hay)) {
+    return 'انتهت مهلة الاتصال؛ لم يستجب الجهاز أو كيلاني في الوقت المحدد، وستُعاد المحاولة تلقائيًا.';
   }
-  if (/ENOTFOUND|EAI_AGAIN/i.test(raw + msg)) {
-    return 'مش قادر أوصل للعنوان — اتأكد إن النت شغال وإن عنوان كيلاني صح.';
+  if (/ECONNREFUSED/i.test(hay)) {
+    return 'رُفض الاتصال؛ تأكد من أن الجهاز يعمل، وأن عنوانه صحيح، وأن الحاسوب والجهاز على الشبكة نفسها.';
   }
-  if (/EHOSTUNREACH|ENETUNREACH|ECONNRESET|EPIPE/i.test(raw + msg)) {
-    return 'الشبكة قطعت أثناء الاتصال — اتأكد من الشبكة والنت، هحاول تاني.';
+  if (/ENOTFOUND|EAI_AGAIN/i.test(hay)) {
+    return 'تعذر العثور على العنوان المطلوب؛ تأكد من عمل الإنترنت ومن صحة عنوان كيلاني.';
+  }
+  if (/EHOSTUNREACH|ENETUNREACH/i.test(hay)) {
+    return 'تعذر الوصول إلى الشبكة المطلوبة؛ تأكد من اتصال الحاسوب بالشبكة والإنترنت، وستُعاد المحاولة تلقائيًا.';
+  }
+  if (/ECONNRESET|EPIPE|UND_ERR_SOCKET|socket hang up/i.test(hay)) {
+    return 'انقطع الاتصال أثناء تبادل البيانات؛ تأكد من الشبكة والإنترنت، وستُعاد المحاولة تلقائيًا.';
+  }
+  if (/CERT_|UNABLE_TO_VERIFY|SELF_SIGNED|ERR_TLS/i.test(hay)) {
+    return 'تعذر التحقق من شهادة الاتصال الآمن؛ ستُعاد المحاولة تلقائيًا، وإذا استمرت المشكلة فراجع إعدادات الجهاز.';
+  }
+  if (/EACCES|EPERM/i.test(hay)) {
+    return 'رفض نظام التشغيل منح الإذن اللازم؛ قد يكون مضاد الفيروسات أو إعدادات الأمان مانعًا للبرنامج.';
+  }
+  if (/ENOSPC/i.test(hay)) {
+    return 'لا توجد مساحة كافية على القرص لحفظ بيانات المزامنة؛ حرّر مساحة ثم أعد تشغيل البرنامج.';
+  }
+  if (/ENOENT|ENOTDIR/i.test(hay)) {
+    return 'لم يُعثر على ملف مطلوب لتشغيل المزامنة؛ قد تكون الحزمة ناقصة، فأعد تنزيلها وفكّ ضغطها كاملة.';
+  }
+  if (/EISDIR/i.test(hay)) {
+    return 'تعذر حفظ بيانات المزامنة لأن المسار المطلوب مجلد وليس ملفًا؛ أعد تشغيل setup.bat لإصلاح الإعدادات.';
+  }
+  if (/SyntaxError|Unexpected token|not valid JSON/i.test(hay)) {
+    return 'وصلت بيانات غير مفهومة أثناء المزامنة؛ ستُعاد المحاولة تلقائيًا دون فقدان البصمات المحفوظة على الجهاز.';
+  }
+  if (status === 401 || status === 403) {
+    return 'رفض كيلاني رمز الجهاز؛ يلزم إنشاء ربط جديد بكود قصير.';
+  }
+  if (status === 404) {
+    return 'لم يعثر كيلاني على الخدمة المطلوبة؛ ستُعاد المحاولة تلقائيًا.';
+  }
+  if (status === 429) {
+    return 'كيلاني مشغول مؤقتًا بسبب كثرة الطلبات؛ ستُعاد المحاولة تلقائيًا بعد قليل.';
+  }
+  if (status >= 500) {
+    return 'حدث خطأ مؤقت في خدمة كيلاني؛ ستُعاد المحاولة تلقائيًا دون فقدان البصمات المحفوظة على الجهاز.';
+  }
+  if (status > 0) {
+    return `رفض كيلاني الطلب (الرمز ${status})؛ ستُعاد المحاولة تلقائيًا.`;
   }
   if (/fetch failed/i.test(msg)) {
-    return 'فشل الاتصال — اتأكد إن الجهاز شغال، وإن الكمبيوتر والجهاز على نفس الشبكة، وإن النت شغال.';
+    return 'فشل الاتصال؛ تأكد من أن الجهاز يعمل، وأن الحاسوب والجهاز على الشبكة نفسها، وأن الإنترنت يعمل.';
   }
-  // Our own Arabic messages pass through; anything else stays generic.
-  if (/[\u0600-\u06FF]/.test(msg)) return msg;
-  return 'حصل خطأ غير متوقع أثناء المزامنة — هحاول تاني.';
+  return 'حدث خطأ غير متوقع أثناء المزامنة؛ ستُعاد المحاولة تلقائيًا دون فقدان البصمات المحفوظة على الجهاز.';
 }
 
 /**
@@ -69,7 +119,7 @@ export function isValidDeviceToken(token) {
   return /^kdev_[A-Za-z0-9_-]{43}$/.test(String(token || '').trim());
 }
 
-export const SYNC_VERSION = '2026-12-29.9';
+export const SYNC_VERSION = '2026-12-30.1';
 export const DEFAULT_KELANY_URL = 'https://kelany-v3.vercel.app';
 
 export const DEFAULT_GRANTED_MINORS = [1, 38, 40, 43, 46, 54, 63, 66, 69, 72, 75, 77];
@@ -104,18 +154,28 @@ function authTypeOf(info) {
 export function parseAcsEvents(json, grantedMinors = DEFAULT_GRANTED_MINORS, failedMinors = DEFAULT_FAILED_MINORS) {
   const granted = new Set(grantedMinors.map(Number));
   const failed = new Set(failedMinors.map(Number));
-  const list = json?.AcsEvent?.InfoList;
+  const rawList = json?.AcsEvent?.InfoList;
+  // Some firmware serialises a single match as an object, not a list.
+  const list = Array.isArray(rawList) ? rawList : (rawList && typeof rawList === 'object' ? [rawList] : null);
   const events = [];
   const ignoredMinors = {};
   let ignored = 0;
-  if (!Array.isArray(list)) return { events, ignored, ignoredMinors };
+  if (!list) return { events, ignored, ignoredMinors };
   for (const info of list) {
     const major = Number(info?.major);
     const minor = Number(info?.minor);
-    const personId = String(info?.employeeNoString ?? '').trim();
-    const time = String(info?.time ?? '').trim();
-    const isGranted = major === 5 && granted.has(minor);
+    const personId = String(info?.employeeNoString ?? info?.employeeNo ?? info?.personId ?? '').trim();
+    // Device clocks variously emit ISO with offset, naive ISO, or a
+    // space separator; normalise the separator before parsing.
+    const time = String(info?.time ?? '').trim().replace(/^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2})/, '$1T$2');
+    const verifyMode = authTypeOf(info);
     const isFailed = major === 5 && failed.has(minor);
+    // Firmware minor codes vary; a person event whose own verify
+    // mode is fingerprint/face/card/pin is a granted punch even if
+    // its minor is not in the known list. Door/alarm events carry
+    // no person verify mode and stay ignored.
+    const isGranted = major === 5 && !isFailed
+      && (granted.has(minor) || ['fingerprint', 'face', 'card', 'pin'].includes(verifyMode));
     if ((!isGranted && !isFailed) || !personId || !time || Number.isNaN(Date.parse(time))) {
       ignored += 1;
       const key = `${major}/${minor}`;
@@ -298,7 +358,7 @@ export async function requestJsonWithDeadline(fetchImpl, url, options = {}, time
   const deadline = new Promise((_, reject) => {
     timer = setTimeout(() => {
       try { controller.abort(); } catch { /* already settled */ }
-      const err = new Error(`انتهت مهلة ${labelAr} — كيلاني ما ردش خلال ${Math.round(timeoutMs / 1000)} ثواني.`);
+      const err = new Error(`انتهت مهلة ${labelAr}؛ لم يستجب كيلاني خلال ${Math.round(timeoutMs / 1000)} ثانية.`);
       err.code = 'KELANY_TIMEOUT';
       reject(err);
     }, timeoutMs);
@@ -437,14 +497,14 @@ export async function runSdkBridge(cfg, requests, options = {}) {
   const dllPath = options.sdkDllPath || findSdkDll(cfg);
   if (!dllPath) {
     throw sdkBridgeError(
-      'خدمة HTTP/HTTPS مش بترد، ومكتبة هيكفيجن SDK مش موجودة على الجهاز ده. ثبّت SADP الرسمي مرة واحدة وسيب المثبت يكمل لوحده.',
+      'لا تستجيب خدمتا HTTP وHTTPS، ومكتبة هيكفيجن SDK غير موجودة على هذا الحاسوب. ثبّت برنامج SADP الرسمي مرة واحدة، وسيكمل المثبّت تلقائيًا.',
       'DEVICE_SDK_MISSING', 0, 'sdk-missing'
     );
   }
   const here = path.dirname(fileURLToPath(import.meta.url));
   const bridgePath = cfg.sdkBridgePath || path.join(here, 'sdk-bridge.ps1');
   if (!fs.existsSync(bridgePath)) {
-    throw sdkBridgeError('ملف جسر SDK ناقص من حزمة المزامنة.', 'DEVICE_SDK_MISSING', 0, 'sdk-missing');
+    throw sdkBridgeError('ملف جسر SDK مفقود من حزمة المزامنة؛ أعد تنزيل الحزمة وفكّ ضغطها كاملة.', 'DEVICE_SDK_MISSING', 0, 'sdk-missing');
   }
   const systemRoot = process.env.SystemRoot || 'C:\\Windows';
   const ps32 = path.join(systemRoot, 'SysWOW64', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
@@ -471,7 +531,7 @@ export async function runSdkBridge(cfg, requests, options = {}) {
       if (settled) return;
       settled = true;
       try { child.kill(); } catch { /* already gone */ }
-      reject(sdkBridgeError('انتهت مهلة قراءة جهاز البصمة عبر منفذ SDK 8000.', 'DEVICE_TIMEOUT', 0, 'timeout'));
+      reject(sdkBridgeError('انتهت مهلة قراءة جهاز البصمة عبر منفذ SDK 8000؛ ستُعاد المحاولة تلقائيًا.', 'DEVICE_TIMEOUT', 0, 'timeout'));
     }, timeoutMs);
     child.stdout.on('data', (chunk) => {
       stdout += chunk.toString('utf8');
@@ -484,8 +544,11 @@ export async function runSdkBridge(cfg, requests, options = {}) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      const spawnCode = String(err?.code || '');
       reject(sdkBridgeError(
-        'مش قادرين نشغّل جسر SDK على ويندوز — غالبًا مضاد الفيروسات أو سياسة الجهاز مانعاه.',
+        spawnCode === 'ENOENT'
+          ? 'لم يُعثر على مشغّل جسر SDK في نظام ويندوز؛ قد تكون ملفات النظام أو حزمة المزامنة ناقصة.'
+          : 'تعذر تشغيل جسر SDK في نظام ويندوز؛ قد يكون مضاد الفيروسات أو إعدادات الأمان مانعًا له.',
         'DEVICE_SDK', 0, 'sdk'
       ));
     });
@@ -504,7 +567,7 @@ export async function runSdkBridge(cfg, requests, options = {}) {
         } catch { /* keep looking for the JSON line */ }
       }
       reject(sdkBridgeError(
-        'جسر SDK ما رجعش نتيجة مفهومة من جهاز البصمة.',
+        'لم يُرجع جسر SDK نتيجة مفهومة من جهاز البصمة؛ قد يكون مضاد الفيروسات قد أوقفه أو أن مكتبة SDK غير متوافقة.',
         'DEVICE_SDK', 0, 'sdk'
       ));
     });
@@ -518,20 +581,20 @@ export async function sdkDeviceRequest(cfg, method, uri, bodyObj, options = {}) 
   if (!out?.ok) {
     const sdkCode = Number(out?.errorCode) || 0;
     const statusText = String(out?.statusText || out?.message || '');
-    if (out?.stage === 'login' && (sdkCode === 1 || /password|user.*name|invalid user/i.test(statusText))) {
+    if (out?.stage === 'login' && (sdkCode === 1 || /password|user.*name|invalid user|كلمة السر/i.test(statusText))) {
       throw sdkBridgeError(
-        'جهاز البصمة بيرد على منفذ SDK 8000، بس كلمة السر المحفوظة مرفوضة. اكتب كلمة السر الجديدة مرة واحدة.',
+        'الجهاز رفض الدخول عبر منفذ SDK 8000 لأن كلمة السر المحفوظة غير صحيحة؛ أدخل كلمة السر الجديدة مرة واحدة.',
         'DEVICE_AUTH', sdkCode, 'auth'
       );
     }
-    if (/lock/i.test(statusText) || sdkCode === 153 || sdkCode === 154) {
+    if (/lock|مغلق|قفل/i.test(statusText) || sdkCode === 153 || sdkCode === 154) {
       throw sdkBridgeError(
-        'جهاز البصمة قافل الدخول مؤقتًا بعد محاولات غلط — استنى شوية وبعدين اكتب كلمة السر الجديدة.',
+        'الجهاز رفض الدخول مؤقتًا عبر منفذ SDK 8000 بعد محاولات غير صحيحة متكررة؛ انتظر قليلًا ثم أدخل كلمة السر الجديدة.',
         'DEVICE_LOCKED', sdkCode, 'locked'
       );
     }
     throw sdkBridgeError(
-      `جهاز البصمة ما كملش قراءة البصمات عبر منفذ SDK 8000${sdkCode ? ` (رمز هيكفيجن ${sdkCode})` : ''}.`,
+      `لم يكمل جهاز البصمة قراءة البصمات عبر منفذ SDK 8000${sdkCode ? ` (رمز هيكفيجن ${sdkCode})` : ''}؛ ستُعاد المحاولة تلقائيًا.`,
       out?.stage === 'login' ? 'DEVICE_UNREACHABLE' : 'DEVICE_SDK',
       sdkCode,
       out?.stage === 'login' ? 'unreachable' : 'sdk'
@@ -588,12 +651,17 @@ export function tcpProbe(host, port, timeoutMs = 2500, connectImpl = net.connect
 
 function deviceNetworkError(err, uri) {
   const kind = classifyNetworkError(err);
+  const rawCode = String(err?.cause?.code || err?.code || '');
   const wrapped = new Error(
-    kind === 'timeout'
-      ? 'انتهت مهلة اتصال جهاز البصمة — الجهاز ما ردش على خدمة الويب/ISAPI في الوقت المحدد.'
-      : kind === 'refused'
-        ? 'جهاز البصمة رفض اتصال الويب/ISAPI — الخدمة مقفولة أو المنفذ مش مفتوح، وده غير رفض كلمة السر.'
-        : 'مش قادرين نوصل لجهاز البصمة على الشبكة — اتأكد إن الكمبيوتر والجهاز على نفس الشبكة.'
+    rawCode === 'DEVICE_HTTP'
+      ? 'أرسل جهاز البصمة ردًا أكبر من الحد المسموح به؛ ستُعاد المحاولة تلقائيًا.'
+      : /CERT_|UNABLE_TO_VERIFY|SELF_SIGNED|ERR_TLS/i.test(rawCode)
+        ? 'تعذر التحقق من شهادة الاتصال الآمن بجهاز البصمة؛ ستُعاد المحاولة تلقائيًا.'
+        : kind === 'timeout'
+          ? 'انتهت مهلة اتصال جهاز البصمة؛ لم يستجب الجهاز لخدمة الويب ISAPI في الوقت المحدد.'
+          : kind === 'refused'
+            ? 'رفض جهاز البصمة اتصال الويب ISAPI؛ الخدمة مغلقة أو المنفذ غير مفتوح، وليس هذا رفضًا لكلمة السر.'
+            : 'تعذر الوصول إلى جهاز البصمة على الشبكة؛ تأكد من أن الحاسوب والجهاز على الشبكة نفسها.'
   );
   wrapped.code = kind === 'timeout' ? 'DEVICE_TIMEOUT' : kind === 'refused' ? 'DEVICE_HTTP_CLOSED' : 'DEVICE_UNREACHABLE';
   wrapped.kind = kind;
@@ -627,7 +695,7 @@ function nativeDeviceRequest(cfg, method, uri, bodyText, headers, timeoutMs) {
       res.on('data', (chunk) => {
         size += chunk.length;
         if (size > 4 * 1024 * 1024) {
-          req.destroy(Object.assign(new Error('device response too large'), { code: 'DEVICE_HTTP' }));
+          req.destroy(Object.assign(new Error('أرسل جهاز البصمة ردًا أكبر من الحد المسموح به.'), { code: 'DEVICE_HTTP' }));
           return;
         }
         chunks.push(chunk);
@@ -648,7 +716,7 @@ function nativeDeviceRequest(cfg, method, uri, bodyText, headers, timeoutMs) {
       });
     });
     req.setTimeout(timeoutMs, () => {
-      req.destroy(Object.assign(new Error('device request timeout'), { code: 'ETIMEDOUT' }));
+      req.destroy(Object.assign(new Error('انتهت مهلة طلب جهاز البصمة.'), { code: 'ETIMEDOUT' }));
     });
     req.on('error', reject);
     if (bodyText !== undefined) req.write(bodyText);
@@ -676,7 +744,7 @@ async function rawDeviceRequest(cfg, method, uri, bodyObj, options = {}) {
       const deadline = new Promise((_, reject) => {
         timer = setTimeout(() => {
           try { controller.abort(); } catch { /* settled */ }
-          reject(Object.assign(new Error('device request timeout'), { code: 'ETIMEDOUT' }));
+          reject(Object.assign(new Error('انتهت مهلة طلب جهاز البصمة.'), { code: 'ETIMEDOUT' }));
         }, timeoutMs);
       });
       try {
@@ -706,8 +774,8 @@ function authErrorFromResponse(out, uri) {
   const locked = /<lockStatus>\s*locked\s*<\/lockStatus>|"lockStatus"\s*:\s*"locked"/i.test(out.text || '');
   const unlockMatch = String(out.text || '').match(/<unlockTime>\s*(\d+)\s*<\/unlockTime>|"unlockTime"\s*:\s*(\d+)/i);
   const err = new Error(locked
-    ? `جهاز البصمة قافل الدخول مؤقتًا بعد محاولات غلط${unlockMatch ? `، استنى ${unlockMatch[1] || unlockMatch[2]} ثانية` : ''} وبعدين اكتب كلمة السر الجديدة.`
-    : 'الجهاز رفض الدخول — راجع اسم المستخدم وكلمة السر');
+    ? `الجهاز رفض الدخول مؤقتًا بعد محاولات غير صحيحة متكررة${unlockMatch ? `؛ انتظر ${unlockMatch[1] || unlockMatch[2]} ثانية` : '؛ انتظر قليلًا'} ثم أدخل كلمة السر الجديدة.`
+    : 'الجهاز رفض الدخول؛ راجع اسم المستخدم وكلمة السر.');
   err.code = locked ? 'DEVICE_LOCKED' : 'DEVICE_AUTH';
   err.kind = locked ? 'locked' : 'auth';
   err.status = out.res.status;
@@ -740,7 +808,7 @@ export async function deviceRequest(cfg, method, uri, bodyObj, options = {}) {
   }
   if (out.res.status === 401 || out.res.status === 403) throw authErrorFromResponse(out, uri);
   if (!out.res.ok) {
-    const err = new Error(`الجهاز رد بخطأ HTTP ${out.res.status} على ${uri} — دي مش مشكلة كلمة سر ولا غياب شبكة.`);
+    const err = new Error(`استجاب الجهاز بخطأ HTTP ${out.res.status} على مسار قراءة البصمات؛ ليست هذه مشكلة في كلمة السر ولا في الشبكة.`);
     err.code = 'DEVICE_HTTP';
     err.kind = 'http';
     err.status = out.res.status;
@@ -777,6 +845,7 @@ export function appendDeviceDiagnostic(logPath, result) {
       `رمز_الشبكة=${result.causeCode || ''}`,
       `القناة=${result.transport || ''}`,
       `المحاولات=${(result.attempts || []).join(',')}`,
+      `رمز_SDK=${result.sdkErrorCode || ''}`,
       `خطأ_SDK=${String(result.sdkErrorAr || '').replace(/\s+/g, ' ')}`,
       `الرسالة=${String(result.messageAr || '').replace(/\s+/g, ' ')}`
     ].join(' | ') + '\n';
@@ -817,16 +886,17 @@ async function probeWebCandidate(cfg, scheme, port, options) {
       fetchImpl: options.fetchImpl, timeoutMs
     });
     const model = (info.text.match(/<model>([^<]+)<\/model>/i) || [])[1] || '';
-    await deviceRequest(candidate, 'POST', '/ISAPI/AccessControl/AcsEvent?format=json', acsProbeBody(), {
+    const acsOut = await deviceRequest(candidate, 'POST', '/ISAPI/AccessControl/AcsEvent?format=json', acsProbeBody(), {
       fetchImpl: options.fetchImpl, timeoutMs
     });
+    assertAcsEventResponse(acsOut.parsed);
     return {
       ok: true, kind: 'ok', transport: scheme, scheme, port, httpStatus: 200,
       recognized, digestChallenge, model,
       uri: '/ISAPI/AccessControl/AcsEvent?format=json',
       messageAr: scheme === 'https'
-        ? 'جهاز البصمة رد على HTTPS وكلمة السر ومسار قراءة البصمات شغالين، حتى لو HTTP مقفولة.'
-        : 'جهاز البصمة رد على HTTP/ISAPI وكلمة السر ومسار قراءة البصمات شغالين.'
+        ? 'استجاب جهاز البصمة عبر HTTPS، وكلمة السر ومسار قراءة البصمات يعملان، حتى إن كانت خدمة HTTP مغلقة.'
+        : 'استجاب جهاز البصمة عبر HTTP وISAPI، وكلمة السر ومسار قراءة البصمات يعملان.'
     };
   } catch (err) {
     if (err.code === 'DEVICE_AUTH' || err.code === 'DEVICE_LOCKED') {
@@ -834,26 +904,27 @@ async function probeWebCandidate(cfg, scheme, port, options) {
         ok: false, kind: err.kind || 'auth', transport: scheme, scheme, port,
         httpStatus: err.status || challengeStatus, recognized, digestChallenge,
         uri: err.uri || '/ISAPI/System/deviceInfo',
-        messageAr: 'جهاز البصمة بيرد على الشبكة وطلب مصادقة، بس كلمة السر المحفوظة مرفوضة. اكتب كلمة السر الجديدة مرة واحدة.'
+        messageAr: 'الجهاز رفض الدخول: يستجيب على الشبكة وطلب المصادقة، لكن كلمة السر المحفوظة مرفوضة. أدخل كلمة السر الجديدة مرة واحدة.'
       };
     }
     if (err.code === 'DEVICE_HTTP') {
       try {
-        await deviceRequest(candidate, 'POST', '/ISAPI/AccessControl/AcsEvent?format=json', acsProbeBody(), {
+        const acsRetry = await deviceRequest(candidate, 'POST', '/ISAPI/AccessControl/AcsEvent?format=json', acsProbeBody(), {
           fetchImpl: options.fetchImpl, timeoutMs
         });
+        assertAcsEventResponse(acsRetry.parsed);
         return {
           ok: true, kind: 'ok', transport: scheme, scheme, port, httpStatus: 200,
           recognized, digestChallenge,
           uri: '/ISAPI/AccessControl/AcsEvent?format=json',
-          messageAr: 'مسار قراءة البصمات شغال رغم رفض مسار بيانات الجهاز.'
+          messageAr: 'مسار قراءة البصمات يعمل رغم رفض مسار بيانات الجهاز.'
         };
       } catch (acsErr) {
         if (acsErr.code === 'DEVICE_AUTH' || acsErr.code === 'DEVICE_LOCKED') {
           return {
             ok: false, kind: acsErr.kind || 'auth', transport: scheme, scheme, port,
             httpStatus: acsErr.status || 401, recognized, digestChallenge, uri: acsErr.uri,
-            messageAr: 'جهاز البصمة بيرد وطلب مصادقة، بس كلمة السر المحفوظة مرفوضة. اكتب كلمة السر الجديدة مرة واحدة.'
+            messageAr: 'الجهاز رفض الدخول: يستجيب وطلب المصادقة، لكن كلمة السر المحفوظة مرفوضة. أدخل كلمة السر الجديدة مرة واحدة.'
           };
         }
         err = acsErr;
@@ -873,24 +944,26 @@ async function probeSdkCandidate(cfg, options) {
   try {
     const info = await sdkDeviceRequest(candidate, 'GET', '/ISAPI/System/deviceInfo', undefined, options);
     const model = (info.text.match(/<model>([^<]+)<\/model>/i) || [])[1] || '';
-    await sdkDeviceRequest(candidate, 'POST', '/ISAPI/AccessControl/AcsEvent?format=json', acsProbeBody(), options);
+    const sdkAcs = await sdkDeviceRequest(candidate, 'POST', '/ISAPI/AccessControl/AcsEvent?format=json', acsProbeBody(), options);
+    assertAcsEventResponse(sdkAcs.parsed);
     return {
       ok: true, kind: 'ok', transport: 'sdk', scheme: 'sdk', port: 8000,
       httpStatus: 200, recognized: true, model,
       uri: '/ISAPI/AccessControl/AcsEvent?format=json',
-      messageAr: 'جهاز البصمة بيقرأ البصمات عبر منفذ SDK 8000، حتى لو HTTP/HTTPS مقفولين.'
+      messageAr: 'يقرأ جهاز البصمة البصمات عبر منفذ SDK 8000، حتى إن كانت خدمتا HTTP وHTTPS مغلقتين.'
     };
   } catch (err) {
     // Some firmware may reject deviceInfo over STDXMLConfig while
     // AcsEvent works; prove the real polling path before failing.
     if (!['DEVICE_AUTH', 'DEVICE_LOCKED', 'DEVICE_SDK_MISSING'].includes(err.code)) {
       try {
-        await sdkDeviceRequest(candidate, 'POST', '/ISAPI/AccessControl/AcsEvent?format=json', acsProbeBody(), options);
+        const sdkRetry = await sdkDeviceRequest(candidate, 'POST', '/ISAPI/AccessControl/AcsEvent?format=json', acsProbeBody(), options);
+        assertAcsEventResponse(sdkRetry.parsed);
         return {
           ok: true, kind: 'ok', transport: 'sdk', scheme: 'sdk', port: 8000,
           httpStatus: 200, recognized: true,
           uri: '/ISAPI/AccessControl/AcsEvent?format=json',
-          messageAr: 'جهاز البصمة بيقرأ البصمات عبر منفذ SDK 8000.'
+          messageAr: 'يقرأ جهاز البصمة البصمات عبر منفذ SDK 8000.'
         };
       } catch (acsErr) {
         err = acsErr;
@@ -979,7 +1052,7 @@ export async function probeDevice(cfg, options = {}) {
       ok: false, kind: 'http-closed', transport: 'sdk', scheme: 'sdk', port: 8000,
       attempts: attempts.map((a) => `${a.transport}:${a.kind}`),
       sdkErrorAr: sdkResult?.messageAr || '',
-      messageAr: 'جهاز البصمة موجود على الشبكة ومنفذ هيكفيجن 8000 مفتوح، بس HTTP وHTTPS مش بيردوا. دي مش كلمة سر غلط. جرّبنا SDK 8000 كمان وما كملش، فالمثبت هيوريك خطوة تفعيل HTTP واحدة ويعيد الاختبار لوحده.'
+      messageAr: 'جهاز البصمة موجود على الشبكة ومنفذ هيكفيجن 8000 مفتوح، لكن خدمتي HTTP وHTTPS لا تستجيبان، وليست هذه كلمة سر غير صحيحة. جُرّب منفذ SDK 8000 أيضًا ولم تكتمل القراءة؛ سيعرض المثبّت خطوة واحدة لتفعيل HTTP ثم يعيد الاختبار تلقائيًا.'
     });
   }
   const firstNetwork = attempts.find((a) => a.networkError) || attempts[0] || {};
@@ -993,8 +1066,8 @@ export async function probeDevice(cfg, options = {}) {
     attempts: attempts.map((a) => `${a.transport}:${a.kind}`),
     sdkErrorAr: sdkResult?.messageAr || '',
     messageAr: sdkOpen
-      ? 'جهاز البصمة موجود ومنفذ 8000 مفتوح، بس HTTP وHTTPS وSDK ما كملوش قراءة البصمات. دي مش كلمة سر غلط.'
-      : (firstNetwork.messageAr || 'مش قادرين نوصل لجهاز البصمة على الشبكة.')
+      ? 'جهاز البصمة موجود ومنفذ 8000 مفتوح، لكن HTTP وHTTPS وSDK لم تكمل قراءة البصمات، وليست هذه كلمة سر غير صحيحة.'
+      : (firstNetwork.messageAr || 'تعذر الوصول إلى جهاز البصمة على الشبكة.')
   });
 }
 
@@ -1087,7 +1160,7 @@ export async function findDeviceOnLanDetailed(cfg, options = {}) {
     appendDeviceDiagnostic(options.logPath, {
       kind: found ? 'scan-found' : authHost ? 'scan-auth' : 'scan-none',
       ip: found || authHost || splitDeviceAddress(cfg.deviceIp).host,
-      messageAr: `بحث الشبكة: فحصنا ${diagnostics.scanned} عنوان، رد ويب ${diagnostics.httpResponses}، تحديات مصادقة ${diagnostics.digestChallenges}، أجهزة هيكفيجن معروفة ${diagnostics.recognized}.`
+      messageAr: `بحث الشبكة: جرى فحص ${diagnostics.scanned} عنوانًا، ووردت ${diagnostics.httpResponses} استجابة ويب، و${diagnostics.digestChallenges} طلب مصادقة، وعُرفت ${diagnostics.recognized} أجهزة هيكفيجن.`
     });
   }
   return result;
@@ -1111,20 +1184,39 @@ function localIso(d) {
   );
 }
 
+/** A 200 reply without an AcsEvent object is an ISAPI error body
+ * (range/parameter rejected), NOT an empty result. Treating it as
+ * zero events made sync report healthy reading forever while no
+ * punch ever arrived (live 2026-12-30). The device's own status
+ * string is kept only as causeCode for logs/status, never shown. */
+export function assertAcsEventResponse(json) {
+  const acs = json?.AcsEvent;
+  const total = Number(acs?.totalMatches ?? acs?.totalMatch ?? 0) || 0;
+  if (!acs || typeof acs !== 'object' || (total > 0 && acs.InfoList === undefined)) {
+    const err = new Error('رفض جهاز البصمة طلب قراءة البصمات ولم يرسل قائمة أحداث؛ ستُعاد المحاولة تلقائيًا بنافذة أصغر.');
+    err.code = 'DEVICE_HTTP';
+    err.kind = 'http';
+    err.causeCode = String(json?.subStatusCode || json?.statusString || acs?.responseStatusStrg || '');
+    throw err;
+  }
+  return acs;
+}
+
 async function fetchDeviceEvents(cfg, fromDate, toDate) {
   const uri = '/ISAPI/AccessControl/AcsEvent?format=json';
   const searchID = crypto.randomUUID();
   const pageSize = 30; // capability max on DS-K1T-series terminals
   const all = [];
   let position = 0;
+  let lastSignature = '';
   const fetchDeadline = Date.now() + 90000;
   for (let page = 0; page < 200; page += 1) {
     if (Date.now() > fetchDeadline) {
-      const err = new Error('قراءة بصمات الجهاز طولت أكثر من اللازم — هنحاول تاني لوحدنا.');
+      const err = new Error('استغرقت قراءة بصمات الجهاز وقتًا أطول من المسموح به؛ ستُعاد المحاولة تلقائيًا.');
       err.code = 'DEVICE_UNREACHABLE';
       throw err;
     }
-    const json = await devicePost(cfg, uri, {
+    const out = await deviceRequest(cfg, 'POST', uri, {
       AcsEventCond: {
         searchID,
         searchResultPosition: position,
@@ -1134,15 +1226,34 @@ async function fetchDeviceEvents(cfg, fromDate, toDate) {
         startTime: localIso(fromDate),
         endTime: localIso(toDate)
       }
-    });
-    const acs = json?.AcsEvent || {};
-    const list = Array.isArray(acs.InfoList) ? acs.InfoList : [];
+    }, { timeoutMs: 15000 });
+    const acs = assertAcsEventResponse(out.parsed);
+    const list = Array.isArray(acs.InfoList) ? acs.InfoList
+      : (acs.InfoList && typeof acs.InfoList === 'object' ? [acs.InfoList] : []);
+    const totalMatches = Number(acs.totalMatches ?? acs.totalMatch ?? 0) || 0;
+    const more = String(acs.responseStatusStrg || '').toUpperCase() === 'MORE'
+      || (totalMatches > 0 && position + list.length < totalMatches);
+    if (more && list.length === 0) {
+      const err = new Error('أعلن جهاز البصمة وجود نتائج إضافية ثم أرسل صفحة فارغة؛ ستُعاد المحاولة تلقائيًا بنافذة أصغر.');
+      err.code = 'DEVICE_HTTP';
+      err.kind = 'http';
+      throw err;
+    }
+    // Firmware that ignores searchResultPosition repeats page one
+    // forever; detect it instead of pushing duplicates for minutes.
+    const signature = list.map((e) => `${e?.serialNo ?? ''}|${e?.time ?? ''}|${e?.employeeNoString ?? ''}|${e?.minor ?? ''}`).join(';');
+    if (more && signature && signature === lastSignature) {
+      const err = new Error('كرر جهاز البصمة صفحة نتائج البصمات نفسها؛ ستُعاد المحاولة تلقائيًا بنافذة أصغر.');
+      err.code = 'DEVICE_HTTP';
+      err.kind = 'http';
+      throw err;
+    }
+    lastSignature = signature;
     all.push(...list);
     position += list.length;
-    const more = String(acs.responseStatusStrg || '').toUpperCase() === 'MORE';
-    if (!more || list.length === 0) break;
+    if (!more) break;
     if (page === 199) {
-      const err = new Error('بصمات الجهاز كتير جدًا في الفترة دي — هنقسمها ونحاول تاني لوحدنا.');
+      const err = new Error('عدد بصمات الجهاز في هذه الفترة كبير جدًا؛ ستُقسّم القراءة وتُعاد المحاولة تلقائيًا.');
       err.code = 'DEVICE_UNREACHABLE';
       throw err;
     }
@@ -1164,14 +1275,23 @@ async function pushToKelany(cfg, events, health = null, attempts = 4) {
           Authorization: `Bearer ${cfg.deviceToken}`
         },
         body: JSON.stringify(health ? { events, health } : { events })
-      }, 20000, 'إرسال البصمات لكيلاني');
+      }, 20000, 'إرسال البصمات إلى كيلاني');
       if (res.status === 401) {
-        const err = new Error('كيلاني رفض رمز الجهاز (401) — هنفتح الربط بكود قصير جديد لوحدنا');
+        const err = new Error('كيلاني رفض رمز الجهاز (401)؛ سيُفتح الربط بكود قصير جديد تلقائيًا.');
         err.status = 401;
         err.code = 'DEVICE_UNAUTHORIZED';
         throw err;
       }
-      if (!res.ok) throw new Error(`كيلاني رد بخطأ (رمز ${res.status}) — هحاول تاني`);
+      if (!res.ok) {
+        const httpErr = new Error(res.status === 429
+          ? 'كيلاني مشغول مؤقتًا بسبب كثرة الطلبات؛ ستُعاد المحاولة تلقائيًا.'
+          : res.status >= 500
+            ? 'حدث خطأ مؤقت في خدمة كيلاني؛ ستُعاد المحاولة تلقائيًا.'
+            : `رفض كيلاني إرسال البصمات (الرمز ${res.status})؛ ستُعاد المحاولة تلقائيًا.`);
+        httpErr.status = res.status;
+        httpErr.code = 'KELANY_HTTP';
+        throw httpErr;
+      }
       return body;
     } catch (err) {
       lastErr = err;
@@ -1208,71 +1328,178 @@ async function reportDeviceHealth(cfg, health) {
   await pushToKelany(cfg, [], health, 1);
 }
 
-async function syncChunk(cfg, from, to, statusPath) {
-  const raw = await fetchDeviceEvents(cfg, from, to);
-  const { events, ignored, ignoredMinors } = parseAcsEvents(raw, cfg.grantedMinors, cfg.failedMinors);
-  let counts = { received: 0, inserted: 0, duplicates: 0, unmapped: 0, failed: 0 };
-  if (!events.length) await pushToKelany(cfg, [], deviceHealthOk(cfg));
-  for (let i = 0; i < events.length; i += 100) {
-    const part = await pushToKelany(cfg, events.slice(i, i + 100), deviceHealthOk(cfg));
-    for (const k of Object.keys(counts)) counts[k] += Number(part[k] || 0);
-  }
-  return { events, ignored, ignoredMinors, counts };
+export const BACKLOG_FIRST_RUN_DAYS = 14;
+const SYNC_OVERLAP_MS = 5 * 60000;
+
+/** Long backlogs scan a day at a time; the steady state an hour at
+ * a time. Live 2026-12-30: after a week without a delivered punch
+ * every poll rescanned ~168 hourly windows from the last punch,
+ * pushing a Kelany health heartbeat for EACH empty hour, so Kelany
+ * showed connected/reading with a fresh heartbeat while the scan
+ * restarted on any transient failure long before reaching today —
+ * and the new punch never arrived. Daily windows + persisted scan
+ * progress + one heartbeat make the backlog finish in seconds and
+ * resume where it stopped. */
+export function syncChunkMs(rangeMs) {
+  return rangeMs > 48 * 3600000 ? 24 * 3600000 : 3600000;
 }
 
-export async function syncOnce(cfg, statePath, statusPath = '') {
-  let watermark = null;
+/** Where this poll starts scanning. Anchor is the later of the last
+ * delivered punch and the last fully scanned window, minus the
+ * 5-minute overlap (server dedup makes the overlap harmless). A
+ * future anchor (device clock ahead, future-dated punch) must never
+ * park the scan in the future while real punches arrive: rescan
+ * the last two hours instead. First run reaches back
+ * BACKLOG_FIRST_RUN_DAYS so a punch from before the outage is
+ * delivered, not just today's. */
+export function syncWindowStart(state, now) {
+  const anchors = [state?.lastEventTime, state?.scannedThrough]
+    .map((v) => Date.parse(String(v || '')))
+    .filter((v) => !Number.isNaN(v));
+  if (!anchors.length) return new Date(now.getTime() - BACKLOG_FIRST_RUN_DAYS * 24 * 3600000);
+  const anchor = Math.max(...anchors);
+  if (anchor > now.getTime() + SYNC_OVERLAP_MS) return new Date(now.getTime() - 2 * 3600000);
+  return new Date(anchor - SYNC_OVERLAP_MS);
+}
+
+function readSyncState(statePath) {
+  let state = {};
   for (const candidatePath of [statePath, statePath + '.bak']) {
     try {
-      const state = JSON.parse(fs.readFileSync(candidatePath, 'utf8'));
-      if (state.lastEventTime && !Number.isNaN(Date.parse(state.lastEventTime))) {
-        watermark = new Date(state.lastEventTime);
-        break;
-      }
+      const parsed = JSON.parse(fs.readFileSync(candidatePath, 'utf8'));
+      if (parsed && typeof parsed === 'object') { state = parsed; break; }
     } catch { /* first run / corrupt state: try backup */ }
   }
-  const now = new Date();
-  const from = watermark
-    ? new Date(watermark.getTime() - 5 * 60000)
-    : new Date(now.getTime() - 7 * 24 * 3600000);
-  // Hourly chunks: a long outage advances the watermark piece by
-  // piece instead of failing forever on one giant window.
+  // Scan progress lives in its own file: state.json (the delivered-
+  // punch watermark) is written only after Kelany accepts events,
+  // while empty-window progress may advance during an outage.
+  try {
+    const scan = JSON.parse(fs.readFileSync(statePath + '.scan.json', 'utf8'));
+    if (scan?.scannedThrough) state = { ...state, scannedThrough: scan.scannedThrough };
+  } catch { /* no scan progress yet */ }
+  return state;
+}
+
+function writeJsonAtomic(filePath, value) {
+  const text = JSON.stringify(value, null, 2);
+  const tmp = filePath + '.tmp-' + process.pid;
+  try {
+    fs.writeFileSync(tmp, text);
+    fs.renameSync(tmp, filePath);
+    return true;
+  } catch {
+    try { fs.writeFileSync(filePath, text); return true; } catch { return false; }
+  }
+}
+
+export async function syncOnce(cfg, statePath, statusPath = '', options = {}) {
+  const state = readSyncState(statePath);
+  const now = options.now ? new Date(options.now) : new Date();
+  const from = syncWindowStart(state, now);
+  const chunkMs = syncChunkMs(now.getTime() - from.getTime());
+  let lastEventTime = String(state.lastEventTime || '');
+  if (lastEventTime && Date.parse(lastEventTime) > now.getTime()) {
+    lastEventTime = now.toISOString();
+  }
   let totalEvents = 0;
   let totalIgnored = 0;
+  const totalIgnoredMinors = {};
   let lastPunchAt = '';
+  let stateWriteFailed = false;
   const totalCounts = { received: 0, inserted: 0, duplicates: 0, unmapped: 0, failed: 0 };
-  for (let chunkStart = from; chunkStart < now; chunkStart = new Date(chunkStart.getTime() + 3600000)) {
-    const chunkEnd = new Date(Math.min(now.getTime(), chunkStart.getTime() + 3600000));
-    const { events, ignored, counts } = await syncChunk(cfg, chunkStart, chunkEnd, statusPath);
-    totalEvents += events.length;
-    totalIgnored += ignored;
-    for (const k of Object.keys(totalCounts)) totalCounts[k] += counts[k];
-    if (events.length) {
-      lastPunchAt = events[events.length - 1].timestamp;
-      const stateText = JSON.stringify({ lastEventTime: lastPunchAt }, null, 2);
-      const stateTmp = statePath + '.tmp-' + process.pid;
-      try {
-        fs.writeFileSync(stateTmp, stateText);
-        fs.renameSync(stateTmp, statePath);
-        fs.copyFileSync(statePath, statePath + '.bak');
-      } catch {
-        try { fs.writeFileSync(statePath, stateText); } catch { /* dedup covers retry */ }
+
+  // Progress is persisted after every window that was proven empty
+  // or whose events Kelany accepted. lastEventTime NEVER advances
+  // before a successful push; scannedThrough only covers windows
+  // with nothing left to send, so a transient failure or restart
+  // resumes instead of rescanning the whole backlog.
+  const persistProgress = (scannedThrough, deliveredEvents) => {
+    if (!writeJsonAtomic(statePath + '.scan.json', { scannedThrough })) {
+      stateWriteFailed = true; /* dedup covers the rescan */
+    }
+    if (deliveredEvents) {
+      if (writeJsonAtomic(statePath, { lastEventTime, scannedThrough })) {
+        try { fs.copyFileSync(statePath, statePath + '.bak'); } catch { /* backup only */ }
+      } else {
+        stateWriteFailed = true;
       }
     }
+  };
+
+  const processWindow = async (windowStart, windowEnd) => {
+    let raw;
+    try {
+      // End-exclusive windows: an event exactly on a boundary
+      // belongs to the next window only (device times are whole
+      // seconds), so it is not pushed twice as a duplicate.
+      const fetchEnd = windowEnd < now
+        ? new Date(Math.max(windowStart.getTime(), windowEnd.getTime() - 1000))
+        : windowEnd;
+      raw = await fetchDeviceEvents(cfg, windowStart, fetchEnd);
+    } catch (err) {
+      const noSplit = ['DEVICE_AUTH', 'DEVICE_LOCKED', 'DEVICE_SDK_MISSING', 'DEVICE_UNAUTHORIZED'];
+      if (windowEnd.getTime() - windowStart.getTime() > 3600000 && !noSplit.includes(err?.code)) {
+        const mid = new Date(windowStart.getTime() + Math.floor((windowEnd.getTime() - windowStart.getTime()) / 2));
+        await processWindow(windowStart, mid);
+        await processWindow(mid, windowEnd);
+        return;
+      }
+      throw err;
+    }
+    const { events, ignored, ignoredMinors } = parseAcsEvents(raw, cfg.grantedMinors, cfg.failedMinors);
+    // No Kelany call for an empty window: one heartbeat at the end
+    // of the poll, not one per empty hour of backlog.
+    for (let i = 0; i < events.length; i += 100) {
+      const part = await pushToKelany(cfg, events.slice(i, i + 100), deviceHealthOk(cfg));
+      for (const k of Object.keys(totalCounts)) totalCounts[k] += Number(part[k] || 0);
+    }
+    totalEvents += events.length;
+    totalIgnored += ignored;
+    for (const [k, v] of Object.entries(ignoredMinors)) {
+      totalIgnoredMinors[k] = (totalIgnoredMinors[k] || 0) + v;
+    }
+    if (events.length) {
+      lastPunchAt = events[events.length - 1].timestamp;
+      // Cap at now: a future-dated punch (device clock ahead) is
+      // quarantined by Kelany and must not park the watermark in
+      // the future, hiding every real punch until then.
+      const capped = new Date(Math.min(Date.parse(lastPunchAt), now.getTime())).toISOString();
+      if (!lastEventTime || Date.parse(capped) > Date.parse(lastEventTime)) lastEventTime = capped;
+    }
+    persistProgress(windowEnd.toISOString(), events.length > 0);
+  };
+
+  for (let chunkStart = from; chunkStart < now; chunkStart = new Date(chunkStart.getTime() + chunkMs)) {
+    const chunkEnd = new Date(Math.min(now.getTime(), chunkStart.getTime() + chunkMs));
+    await processWindow(chunkStart, chunkEnd);
   }
+  if (!totalEvents) await pushToKelany(cfg, [], deviceHealthOk(cfg));
+
+  const unmappedNote = totalCounts.unmapped > 0
+    ? `وصلت إلى كيلاني ${totalCounts.unmapped} بصمة غير مرتبطة بموظف؛ اربط رقم الشخص على الجهاز بموظف من صفحة الحضور، وستُحتسب البصمات المحفوظة.`
+    : '';
   writeSyncStatus(statusPath, {
     state: 'running',
     lastSyncAt: new Date().toISOString(),
     lastPunchAt: lastPunchAt || undefined,
     lastCounts: totalCounts,
+    ignoredMinors: totalIgnoredMinors,
+    scannedThrough: now.toISOString(),
     transport: String(cfg.deviceTransport || deviceEndpoint(cfg).scheme),
-    lastErrorAr: ''
+    lastErrorAr: unmappedNote || (stateWriteFailed
+      ? 'تعذر حفظ تقدّم المزامنة على القرص؛ ستُعاد قراءة النافذة الأخيرة ولن تتكرر البصمات في كيلاني.'
+      : ''),
+    lastErrorCode: ''
   });
   const stamp = now.toLocaleTimeString('en-GB');
+  const ignoredDetail = totalIgnored
+    ? ` | أنواع متجاهلة: ${Object.entries(totalIgnoredMinors).map(([k, v]) => `${k}×${v}`).join('، ')}`
+    : '';
   console.log(
     `[${stamp}] جهاز: ${totalEvents} بصمة (${totalIgnored} حدث غير حضور تم تجاهله) | كيلاني: جديد ${totalCounts.inserted}، ` +
-    `مكرر ${totalCounts.duplicates}، غير مرتبط ${totalCounts.unmapped}، فاشل ${totalCounts.failed}`
+    `مكرر ${totalCounts.duplicates}، غير مرتبط ${totalCounts.unmapped}، فاشل ${totalCounts.failed}${ignoredDetail}`
   );
+  return { totalEvents, totalIgnored, ignoredMinors: totalIgnoredMinors, counts: totalCounts, lastPunchAt, from: from.toISOString() };
 }
 
 /**
@@ -1332,7 +1559,7 @@ export function acquireSingleInstanceLock(lockPath, options = {}) {
         continue;
       }
       if (decision === 'blocked') {
-        console.log('المزامنة شغالة أصلًا في نسخة تانية — النسخة دي هتقفل عشان ما يحصلش تكرار.');
+        console.log('المزامنة تعمل بالفعل في نسخة أخرى؛ ستُغلق هذه النسخة منعًا للتكرار.');
         process.exit(0);
       }
       try { fs.unlinkSync(lockPath); } catch { /* raced */ }
@@ -1367,8 +1594,8 @@ export async function pairWithKelany(kelanyUrl, options = {}) {
   const ecdh = crypto.createECDH('prime256v1');
   const publicKey = ecdh.generateKeys();
 
-  emit('step', { step: 4, messageAr: 'بنطلب كود الربط من كيلاني...' });
-  log('خطوة 4 من 6: بنطلب كود الربط من كيلاني...');
+  emit('step', { step: 4, messageAr: 'جارٍ طلب كود الربط من كيلاني...' });
+  log('خطوة 4 من 6: جارٍ طلب كود الربط من كيلاني...');
   let start = null;
   let lastStartErr = null;
   for (let attempt = 1; attempt <= startAttempts && !start; attempt += 1) {
@@ -1379,8 +1606,13 @@ export async function pairWithKelany(kelanyUrl, options = {}) {
         body: JSON.stringify({ publicKey: publicKey.toString('base64url') })
       }, requestTimeoutMs, 'طلب كود الربط');
       if (!res.ok || !body.code || !body.pairingId || !body.pollSecret) {
-        const err = new Error(body.message || `كيلاني رفض بدء الربط (رمز ${res.status}) — جرّب تاني بعد شوية.`);
+        const err = new Error(res.status === 429
+          ? 'كيلاني مشغول مؤقتًا بسبب كثرة طلبات الربط؛ ستُعاد المحاولة تلقائيًا.'
+          : res.status >= 500
+            ? 'حدث خطأ مؤقت في خدمة كيلاني أثناء بدء الربط؛ ستُعاد المحاولة تلقائيًا.'
+            : `رفض كيلاني بدء الربط (الرمز ${res.status})؛ حاول مرة أخرى بعد قليل.`);
         err.status = res.status;
+        err.code = 'KELANY_HTTP';
         throw err;
       }
       start = body;
@@ -1390,7 +1622,7 @@ export async function pairWithKelany(kelanyUrl, options = {}) {
       const retryable = !status || status === 429 || status >= 500;
       if (!retryable) break;
       if (attempt < startAttempts) {
-        const messageAr = `محاولة ${attempt} ما وصلتش لكيلاني (${arabicErrorMessage(err)}) — بنعيد المحاولة لوحدنا...`;
+        const messageAr = `لم تصل المحاولة ${attempt} إلى كيلاني (${arabicErrorMessage(err)})؛ ستُعاد المحاولة تلقائيًا...`;
         emit('retry', { step: 4, attempt, messageAr });
         log(messageAr);
         await new Promise((r) => setTimeout(r, Math.min(2000 * attempt, options.retryDelayMs ?? 2000 * attempt)));
@@ -1400,28 +1632,28 @@ export async function pairWithKelany(kelanyUrl, options = {}) {
   if (!start) {
     const serverStatus = Number(lastStartErr?.status) || 0;
     const messageAr = serverStatus && serverStatus < 500 && serverStatus !== 429
-      ? `كيلاني رفض بدء الربط: ${arabicErrorMessage(lastStartErr)} شغّل setup.bat مرة واحدة عشان يطلع كود جديد.`
-      : `مش قادرين نوصل لكيلاني لطلب كود الربط بعد ${startAttempts} محاولات: ${arabicErrorMessage(lastStartErr)} اتأكد إن النت شغال على كمبيوتر الاستقبال، وبعدين شغّل setup.bat مرة واحدة.`;
+      ? `رفض كيلاني بدء الربط: ${arabicErrorMessage(lastStartErr)} شغّل setup.bat مرة واحدة لإصدار كود جديد.`
+      : `تعذر الوصول إلى كيلاني لطلب كود الربط بعد ${startAttempts} محاولات: ${arabicErrorMessage(lastStartErr)} تأكد من عمل الإنترنت على حاسوب الاستقبال، ثم شغّل setup.bat مرة واحدة.`;
     emit('error', { step: 4, messageAr });
-    throw new Error(messageAr);
+    throw Object.assign(new Error(messageAr), { code: 'PAIRING' });
   }
   const expiresInSeconds = Number(start.expiresInSeconds) || 600;
-  emit('code', { step: 5, code: String(start.code), expiresInSeconds, messageAr: 'اكتب الكود ده في كيلاني: الحضور والانصراف، أجهزة الحضور، ربط بكود قصير.' });
+  emit('code', { step: 5, code: String(start.code), expiresInSeconds, messageAr: 'أدخل هذا الكود في كيلاني: الحضور والانصراف، أجهزة الحضور، ربط بكود قصير.' });
   log('');
   log('==================================================');
   log(`   كود الربط:  ${start.code}`);
   log('==================================================');
   log('خطوة 5 من 6: افتح كيلاني، الحضور والانصراف، أجهزة الحضور،');
-  log('واضغط «ربط بكود قصير» جنب جهاز البصمة واكتب الكود ده.');
-  log(`الكود صالح ${Math.round(expiresInSeconds / 60)} دقائق — مستني الربط...`);
+  log('واضغط «ربط بكود قصير» بجانب جهاز البصمة وأدخل هذا الكود.');
+  log(`الكود صالح لمدة ${Math.round(expiresInSeconds / 60)} دقائق؛ في انتظار الربط...`);
   let deadline = Date.now() + expiresInSeconds * 1000;
   let lastWaitLog = Date.now();
   let transientPollErrors = 0;
   for (;;) {
     if (Date.now() > deadline) {
-      const messageAr = 'كود الربط انتهى قبل ما يتربط — شغّل setup.bat مرة واحدة عشان يطلع كود جديد.';
+      const messageAr = 'انتهت صلاحية كود الربط قبل إتمام الربط؛ شغّل setup.bat مرة واحدة لإصدار كود جديد.';
       emit('error', { step: 5, messageAr });
-      throw new Error(messageAr);
+      throw Object.assign(new Error(messageAr), { code: 'PAIRING' });
     }
     await new Promise((r) => setTimeout(r, pollMs));
     let res;
@@ -1433,15 +1665,18 @@ export async function pairWithKelany(kelanyUrl, options = {}) {
         body: JSON.stringify({ pairingId: start.pairingId, pollSecret: start.pollSecret })
       }, requestTimeoutMs, 'متابعة الربط'));
       if (!res.ok && (res.status === 429 || res.status >= 500)) {
-        const err = new Error(body.message || `كيلاني مشغول لحظة (رمز ${res.status})`);
+        const err = new Error(res.status === 429
+          ? 'كيلاني مشغول مؤقتًا بسبب كثرة الطلبات أثناء متابعة الربط.'
+          : 'حدث خطأ مؤقت في خدمة كيلاني أثناء متابعة الربط.');
         err.status = res.status;
+        err.code = 'KELANY_HTTP';
         throw err;
       }
       transientPollErrors = 0;
     } catch (err) {
       transientPollErrors += 1;
       if (transientPollErrors === 1 || transientPollErrors % 5 === 0) {
-        const messageAr = `النت قطع لحظة وإحنا مستنيين الربط (${arabicErrorMessage(err)}) — لسه بنحاول لوحدنا، ما تقفلش النافذة.`;
+        const messageAr = `انقطع الإنترنت مؤقتًا أثناء انتظار الربط (${arabicErrorMessage(err)})؛ ما تزال المحاولة مستمرة تلقائيًا، فلا تُغلق النافذة.`;
         emit('retry', { step: 5, attempt: transientPollErrors, messageAr });
         log(messageAr);
       }
@@ -1456,8 +1691,8 @@ export async function pairWithKelany(kelanyUrl, options = {}) {
       if (Date.now() - lastWaitLog >= 15000) {
         lastWaitLog = Date.now();
         const secondsLeft = Math.max(0, Math.round((deadline - Date.now()) / 1000));
-        emit('waiting', { step: 5, code: String(start.code), secondsLeft, messageAr: 'لسه مستنيين إدخال الكود في كيلاني...' });
-        log('لسه مستنيين إدخال الكود في كيلاني...');
+        emit('waiting', { step: 5, code: String(start.code), secondsLeft, messageAr: 'في انتظار إدخال الكود في كيلاني...' });
+        log('في انتظار إدخال الكود في كيلاني...');
       }
       continue;
     }
@@ -1474,24 +1709,24 @@ export async function pairWithKelany(kelanyUrl, options = {}) {
           decipher.final()
         ]).toString('utf8');
       } catch {
-        const messageAr = 'الربط وصل بس بياناته مش سليمة — شغّل setup.bat مرة واحدة عشان يطلع كود جديد.';
+        const messageAr = 'وصل الربط لكن بياناته غير سليمة؛ شغّل setup.bat مرة واحدة لإصدار كود جديد.';
         emit('error', { step: 6, messageAr });
-        throw new Error(messageAr);
+        throw Object.assign(new Error(messageAr), { code: 'PAIRING' });
       }
       if (!isValidDeviceToken(token)) {
-        const messageAr = 'الربط وصل بس الإعدادات مش سليمة — شغّل setup.bat مرة واحدة عشان يطلع كود جديد.';
+        const messageAr = 'وصل الربط لكن الإعدادات غير سليمة؛ شغّل setup.bat مرة واحدة لإصدار كود جديد.';
         emit('error', { step: 6, messageAr });
-        throw new Error(messageAr);
+        throw Object.assign(new Error(messageAr), { code: 'PAIRING' });
       }
-      emit('step', { step: 6, messageAr: 'وصل الربط، بنتأكد إن الرمز شغال فعلًا...' });
-      log('خطوة 6 من 6: وصل الربط، بنتأكد إن الرمز شغال فعلًا...');
+      emit('step', { step: 6, messageAr: 'وصل الربط؛ جارٍ التحقق من عمل الرمز فعليًا...' });
+      log('خطوة 6 من 6: وصل الربط؛ جارٍ التحقق من عمل الرمز فعليًا...');
       let verifyRes = null;
       for (let attempt = 1; attempt <= 2 && !verifyRes; attempt += 1) {
         try {
           const out = await requestJsonWithDeadline(fetchImpl, `${base}/api/devices/attendance/events`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-            body: JSON.stringify({ events: [], health: { deviceOk: false, transport: 'unknown', errorCode: 'PAIRING_ONLY', errorAr: 'برنامج المزامنة اتربط، ولسه ما اتأكدناش إن جهاز البصمة بيقرأ البصمات.', agentVersion: SYNC_VERSION } })
+            body: JSON.stringify({ events: [], health: { deviceOk: false, transport: 'unknown', errorCode: 'PAIRING_ONLY', errorAr: 'ارتبط برنامج المزامنة، ولم يُتحقق بعد من قراءة جهاز البصمة للبصمات.', agentVersion: SYNC_VERSION } })
           }, requestTimeoutMs, 'التأكد من الربط');
           verifyRes = out.res;
         } catch {
@@ -1499,17 +1734,19 @@ export async function pairWithKelany(kelanyUrl, options = {}) {
         }
       }
       if (!verifyRes || !verifyRes.ok) {
-        const err = new Error('الربط وصل بس كيلاني رفض الرمز — هنعيد الربط بكود جديد لوحدنا.');
+        const err = new Error('وصل الربط لكن كيلاني رفض الرمز؛ سيُعاد الربط بكود جديد تلقائيًا.');
         err.code = 'PAIR_VERIFY_FAILED';
         throw err;
       }
-      emit('paired', { step: 6, deviceName: body.deviceName || '', messageAr: 'تم الربط بنجاح والمصادقة شغالة.' });
-      log(`تم الربط بنجاح${body.deviceName ? ` مع «${body.deviceName}»` : ''} — الإعدادات وصلت واتأكدنا إنها شغالة.`);
+      emit('paired', { step: 6, deviceName: body.deviceName || '', messageAr: 'تم الربط بنجاح والمصادقة تعمل.' });
+      log(`تم الربط بنجاح${body.deviceName ? ` مع «${body.deviceName}»` : ''}؛ وصلت الإعدادات وتُحقق من عملها.`);
       return token;
     }
-    const messageAr = body.message || `الربط ما كملش (رد كيلاني ${res.status}) — شغّل setup.bat مرة واحدة عشان يطلع كود جديد.`;
+    const messageAr = res.status === 410
+      ? 'انتهت صلاحية كود الربط؛ شغّل setup.bat مرة واحدة لإصدار كود جديد.'
+      : `لم يكتمل الربط (رد كيلاني ${res.status})؛ شغّل setup.bat مرة واحدة لإصدار كود جديد.`;
     emit('error', { step: 5, messageAr });
-    throw new Error(messageAr);
+    throw Object.assign(new Error(messageAr), { code: 'PAIRING', status: res.status });
   }
 }
 
@@ -1526,7 +1763,7 @@ async function runPairingMode() {
   const tokenFileArg = process.argv.indexOf('--token-file');
   const tokenFile = tokenFileArg >= 0 ? process.argv[tokenFileArg + 1] : '';
   if (!tokenFile) {
-    console.error('وضع الربط محتاج --token-file من setup.bat — شغّل setup.bat بدل التشغيل اليدوي.');
+    console.error('يحتاج وضع الربط إلى خيار --token-file من setup.bat؛ شغّل setup.bat بدلًا من التشغيل اليدوي.');
     process.exit(1);
   }
   try {
@@ -1538,8 +1775,8 @@ async function runPairingMode() {
       // System-side hiccup, not the manager's steps: re-pair once
       // automatically with a fresh code instead of sending him
       // back through setup or long-token copying.
-      console.log('حصلت مشكلة في الربط من ناحية النظام — هنطلع كود ربط جديد، اكتبه في كيلاني زي اللي قبله بالضبط.');
-      if (onEvent) onEvent({ type: 'retry', step: 4, messageAr: 'هنطلع كود ربط جديد لوحدنا...' });
+      console.log('حدثت مشكلة في الربط من جهة النظام؛ سيُصدر كود ربط جديد، فأدخله في كيلاني كما أدخلت السابق تمامًا.');
+      if (onEvent) onEvent({ type: 'retry', step: 4, messageAr: 'سيُصدر كود ربط جديد تلقائيًا...' });
       token = await pairWithKelany(kelanyUrl, { onEvent });
     }
     fs.writeFileSync(tokenFile, token, { encoding: 'utf8', mode: 0o600 });
@@ -1572,7 +1809,7 @@ async function main() {
   };
   const findOnly = process.argv.includes('--find-device') || process.argv.includes('--test-device');
   if (cfg.deviceIp && !/^\d{1,3}(\.\d{1,3}){3}(:\d{1,5})?$/.test(cfg.deviceIp)) {
-    console.error('عنوان جهاز البصمة في الإعدادات مش مظبوط — شغّل setup.bat مرة واحدة وهيصلحه لوحده.');
+    console.error('عنوان جهاز البصمة في الإعدادات غير صحيح؛ شغّل setup.bat مرة واحدة وسيُصلح تلقائيًا.');
     process.exit(1);
   }
   const missing = [
@@ -1581,11 +1818,11 @@ async function main() {
     ...(findOnly ? [] : [['DEVICE_TOKEN', cfg.deviceToken]])
   ].filter(([, v]) => !v).map(([k]) => k);
   if (missing.length) {
-    console.error(`ناقص في ملف .env: ${missing.join('، ')} — انسخ .env.example إلى .env واملأه (شوف README.md)`);
+    console.error(`ينقص ملف الإعدادات: ${missing.join('، ')}؛ شغّل setup.bat مرة واحدة لإكمال الإعدادات تلقائيًا.`);
     process.exit(1);
   }
   if (!findOnly && !isValidDeviceToken(cfg.deviceToken)) {
-    console.error(`رمز الجهاز في .env ناقص أو مش مظبوط: وصل ${String(cfg.deviceToken).trim().length} حرف والمفروض 48 حرف بالضبط ويبدأ بـ kdev_ — غالبًا اللصق اتقص. شغّل setup.bat مرة واحدة وهيطلع كود ربط قصير جديد.`);
+    console.error(`رمز الجهاز في الإعدادات ناقص أو غير صحيح: وصل ${String(cfg.deviceToken).trim().length} حرفًا، والصحيح 48 حرفًا تمامًا ويبدأ بـ kdev_؛ غالبًا قُصّ عند اللصق. شغّل setup.bat مرة واحدة لإصدار كود ربط قصير جديد.`);
     process.exit(1);
   }
   const diagnosticLogPath = path.join(configDir, 'device-diagnostics.log');
@@ -1616,13 +1853,13 @@ async function main() {
       updateEnvIp(path.join(configDir, '.env'), result.found);
       if (result.foundTransport) persistTransport({ transport: result.foundTransport, port: result.foundTransport === 'https' ? 443 : 80 });
       console.log(`DEVICE_FOUND=${result.found}`);
-      console.log(`لقينا جهاز البصمة على العنوان ${result.found} وكلمة السر المحفوظة شغالة عليه.`);
+      console.log(`وُجد جهاز البصمة على العنوان ${result.found}، وكلمة السر المحفوظة تعمل عليه.`);
     } else if (result.authHost) {
       console.log(`DEVICE_AUTH_HOST=${result.authHost}`);
-      console.log(`لقينا جهاز بصمة بيرد وبيطلب مصادقة على العنوان ${result.authHost}، بس كلمة السر المحفوظة مرفوضة.`);
+      console.log(`الجهاز رفض الدخول: وُجد جهاز بصمة يستجيب ويطلب المصادقة على العنوان ${result.authHost}، لكن كلمة السر المحفوظة مرفوضة.`);
       process.exitCode = 4;
     } else {
-      console.log('ما لقيناش جهاز بصمة بيرد على HTTP أو HTTPS في الشبكة الحالية.');
+      console.log('لم يُعثر على جهاز بصمة يستجيب عبر HTTP أو HTTPS في الشبكة الحالية.');
       process.exitCode = 3;
     }
     return;
@@ -1631,11 +1868,11 @@ async function main() {
     try {
       await pushToKelany(cfg, [], {
         deviceOk: false, transport: 'unknown', errorCode: 'PAIRING_ONLY',
-        errorAr: 'برنامج المزامنة اتربط، ولسه ما اتأكدناش إن جهاز البصمة بيقرأ البصمات.',
+        errorAr: 'ارتبط برنامج المزامنة، ولم يُتحقق بعد من قراءة جهاز البصمة للبصمات.',
         agentVersion: SYNC_VERSION
       }, 2);
       console.log('@@AUTH@@ ' + JSON.stringify({ ok: true, kind: 'ok' }));
-      console.log('كيلاني: المصادقة ناجحة — رمز الجهاز شغال.');
+      console.log('كيلاني: المصادقة ناجحة؛ رمز الجهاز يعمل.');
     } catch (err) {
       // Only a real 401 means the saved pairing is dead. A timeout,
       // firewall block, DNS failure or Kelany 5xx on the reception
@@ -1644,8 +1881,8 @@ async function main() {
       const kind = isAuthError(err) ? 'auth' : classifyNetworkError(err);
       console.log('@@AUTH@@ ' + JSON.stringify({ ok: false, kind, status: Number(err?.status || 0), messageAr: arabicErrorMessage(err) }));
       console.error(isAuthError(err)
-        ? 'كيلاني رفض رمز الجهاز (401) — الربط المحفوظ ميت فعلًا.'
-        : `ما قدرناش نتأكد من الربط بسبب الشبكة، ومش هنبطل الربط المحفوظ: ${arabicErrorMessage(err)}`);
+        ? 'كيلاني رفض رمز الجهاز (401)؛ الربط المحفوظ لم يعد صالحًا فعلًا.'
+        : `تعذر التحقق من الربط بسبب الشبكة، ولن يُلغى الربط المحفوظ: ${arabicErrorMessage(err)}`);
       process.exitCode = isAuthError(err) ? 2 : 5;
     }
     return;
@@ -1662,8 +1899,8 @@ async function main() {
     for (const port of [80, 443, 8000]) ports[String(port)] = await tcpProbe(cfg.deviceIp, port, 3000);
     const result = { version: SYNC_VERSION, kelany, deviceIp: cfg.deviceIp, ports, elapsedMs: Date.now() - started };
     console.log('@@DIAGNOSE@@ ' + JSON.stringify(result));
-    console.log(kelany.ok ? 'كيلاني بيرد على كمبيوتر الاستقبال.' : `كيلاني ما ردش من كمبيوتر الاستقبال: ${kelany.messageAr || ('رمز ' + kelany.status)}`);
-    console.log(`منافذ جهاز البصمة: 80=${ports['80'].open ? 'مفتوح' : 'مقفول/مهلة'}، 443=${ports['443'].open ? 'مفتوح' : 'مقفول/مهلة'}، 8000=${ports['8000'].open ? 'مفتوح' : 'مقفول/مهلة'}.`);
+    console.log(kelany.ok ? 'يستجيب كيلاني لحاسوب الاستقبال.' : `لم يستجب كيلاني لحاسوب الاستقبال: ${kelany.messageAr || ('الرمز ' + kelany.status)}`);
+    console.log(`منافذ جهاز البصمة: 80=${ports['80'].open ? 'مفتوح' : 'مغلق أو انتهت المهلة'}، 443=${ports['443'].open ? 'مفتوح' : 'مغلق أو انتهت المهلة'}، 8000=${ports['8000'].open ? 'مفتوح' : 'مغلق أو انتهت المهلة'}.`);
     if (!kelany.ok) process.exitCode = 5;
     return;
   }
@@ -1674,12 +1911,12 @@ async function main() {
     const lockPath = globalLockPath(here);
     fs.mkdirSync(path.dirname(lockPath), { recursive: true });
     if (!acquireSingleInstanceLock(lockPath)) {
-      console.error('مش قادرين ناخد قفل المزامنة — الأيقونة هتحاول تاني لوحدها.');
+      console.error('تعذر الحصول على قفل المزامنة؛ ستعيد الأيقونة المحاولة تلقائيًا.');
       process.exit(1);
     }
   }
   writeSyncStatus(statusPath, { state: 'running', pollSeconds: cfg.pollSeconds, lastErrorAr: '' });
-  console.log(`وكيل مزامنة جهاز البصمة بدأ — كل ${cfg.pollSeconds} ثانية. للإيقاف: Ctrl+C`);
+  console.log(`بدأ برنامج مزامنة جهاز البصمة؛ يفحص كل ${cfg.pollSeconds} ثانية. للإيقاف اضغط Ctrl+C.`);
   let unreachableCount = 0;
   let deviceAuthCount = 0;
   let kelanyAuthCount = 0;
@@ -1702,7 +1939,7 @@ async function main() {
           const probe = await probeDevice(cfg, { logPath: diagnosticLogPath });
           if (probe.ok) {
             persistTransport(probe);
-            console.log(`قناة قراءة جهاز البصمة اتغيرت، هنكمل عبر ${probe.transport === 'sdk' ? 'SDK 8000' : probe.transport.toUpperCase()} لوحدنا.`);
+            console.log(`تغيرت قناة قراءة جهاز البصمة؛ ستستمر القراءة عبر ${probe.transport === 'sdk' ? 'SDK 8000' : probe.transport.toUpperCase()} تلقائيًا.`);
             unreachableCount = 0;
             deviceAuthCount = 0;
             continue;
@@ -1727,7 +1964,7 @@ async function main() {
               cfg.deviceIp = found;
               updateEnvIp(path.join(configDir, '.env'), found);
               if (scan.foundTransport) persistTransport({ transport: scan.foundTransport, port: scan.foundTransport === 'https' ? 443 : 80 });
-              console.log(`عنوان جهاز البصمة اتغير، لقيناه على ${found} وحدثنا الإعدادات لوحدنا.`);
+              console.log(`تغير عنوان جهاز البصمة؛ وُجد على ${found} وحُدّثت الإعدادات تلقائيًا.`);
               unreachableCount = 0;
             }
           } catch { /* keep retrying saved address */ }
@@ -1737,12 +1974,18 @@ async function main() {
       if (isAuthError(err)) kelanyAuthCount += 1;
       writeSyncStatus(statusPath, {
         state: isAuthError(err) ? 'auth-error' : (err?.code === 'DEVICE_AUTH' && deviceAuthCount >= 3 ? 'device-auth' : 'error'),
-        lastErrorAr: arabicErrorMessage(err)
+        lastErrorAr: arabicErrorMessage(err),
+        // Original technical code: record only, never shown as text.
+        lastErrorCode: String(err?.causeCode || err?.cause?.code || err?.code || err?.name || '')
       });
       if (!once && err?.code === 'DEVICE_AUTH' && deviceAuthCount >= 3) {
-        console.error('جهاز البصمة رفض كلمة السر 3 مرات — هنهدي المحاولات عشان ما يقفلش الحساب، والخدمة هتفضل حية والأيقونة هتفتح الإعداد لوحدها.');
+        console.error('رفض جهاز البصمة كلمة السر 3 مرات؛ ستتباطأ المحاولات حتى لا يُقفل الحساب، وستبقى الخدمة عاملة وستفتح الأيقونة الإعداد تلقائيًا.');
       }
-      console.error(`[${new Date().toLocaleTimeString('en-GB')}] خطأ: ${arabicErrorMessage(err)} — الخدمة لسه حية وهتحاول تاني لوحدها، والبصمات محفوظة على الجهاز لحد ما توصل.`);
+      console.error(`[${new Date().toLocaleTimeString('en-GB')}] خطأ: ${arabicErrorMessage(err)} ما تزال الخدمة عاملة وستعيد المحاولة تلقائيًا، والبصمات محفوظة على الجهاز حتى تصل.`);
+      if (!once && isAuthError(err)) {
+        console.error('توقفت المزامنة لأن كيلاني رفض رمز الجهاز؛ ستفتح الأيقونة الربط بكود قصير جديد.');
+        process.exit(2);
+      }
     }
     if (once) break;
     const authBackoffCount = Math.max(deviceAuthCount, kelanyAuthCount);
@@ -1754,11 +1997,11 @@ async function main() {
 }
 
 process.on('unhandledRejection', (err) => {
-  console.error(`خطأ غير متوقع: ${arabicErrorMessage(err)} — البرنامج هيقفل والأيقونة هتشغله تاني لوحدها.`);
+  console.error(`خطأ غير متوقع: ${arabicErrorMessage(err)} سيُغلق البرنامج وستعيد الأيقونة تشغيله تلقائيًا.`);
   process.exit(1);
 });
 process.on('uncaughtException', (err) => {
-  console.error(`خطأ غير متوقع: ${arabicErrorMessage(err)} — البرنامج هيقفل والأيقونة هتشغله تاني لوحدها.`);
+  console.error(`خطأ غير متوقع: ${arabicErrorMessage(err)} سيُغلق البرنامج وستعيد الأيقونة تشغيله تلقائيًا.`);
   process.exit(1);
 });
 
@@ -1776,7 +2019,7 @@ if (isMainModule()) {
   if (process.argv.includes('--pair')) runPairingMode();
   else {
     main().catch((err) => {
-      console.error(`خطأ: ${arabicErrorMessage(err)} — الأيقونة هتحاول تاني لوحدها.`);
+      console.error(`خطأ: ${arabicErrorMessage(err)} ستعيد الأيقونة المحاولة تلقائيًا.`);
       process.exit(1);
     });
   }

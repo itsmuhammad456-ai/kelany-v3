@@ -94,7 +94,7 @@ test('sync refuses a second copy and stays alive retrying on 401', () => {
   assert.match(sync, /globalLockPath/);
   assert.match(sync, /KelanyFingerprintSync/);
   assert.doesNotMatch(sync, /if \(isAuthError\(err\)\) process\.exit/);
-  assert.match(sync, /الخدمة لسه حية وهتحاول تاني لوحدها/);
+  assert.match(sync, /ما تزال الخدمة عاملة وستعيد المحاولة تلقائيًا/);
 });
 
 test('only kelany-v3 is targeted and no secret is printed', () => {
@@ -164,13 +164,13 @@ test('successful pairing is not read as failure (live 2026-12-29 step 6)', () =>
   assert.doesNotMatch(tray, /\$verify\.ExitCode -ne 0/);
   // leftover approved token is reused, no new code for the manager
   assert.match(tray, /leftoverToken = Join-Path \$InstallDir '\.pairing-token\.tmp'/);
-  assert.match(tray, /لقينا ربط سابق معتمد/);
+  assert.match(tray, /وُجد ربط سابق معتمد/);
 });
 
 test('version label does not overwrite the version string (case-insensitive vars)', () => {
   // PowerShell variables are case-insensitive: $version label assigned
   // before 'إصدار ' + $Version printed the Label object itself.
-  assert.match(tray, /\$script:AppVersion = '2026-12-29\.9'/);
+  assert.match(tray, /\$script:AppVersion = '2026-12-30\.1'/);
   assert.doesNotMatch(tray, /\$version\s*=/);
   assert.doesNotMatch(tray, /\+\s*\$Version\b/);
   assert.match(tray, /\$versionLabel\.Text = 'إصدار ' \+ \$script:AppVersion/);
@@ -182,7 +182,7 @@ test('setup never kills a healthy pairing or leaves reception dead (live 2026-12
   const kill = tray.indexOf('$remaining = Stop-OldCopies');
   assert.ok(preflight > 0 && kill > preflight, 'health preflight must run before killing old copies');
   assert.match(tray, /ExistingHealthy/);
-  assert.match(tray, /مش هنولد كود ولا نبطل الربط/);
+  assert.match(tray, /لن يُنشأ رمز جديد ولن يُبطل الربط/);
   assert.match(tray, /function Ensure-DaemonRescue/);
   assert.match(tray, /function Repair-ReceptionPc/);
   assert.match(tray, /Get-NetConnectionProfile/);
@@ -191,5 +191,5 @@ test('setup never kills a healthy pairing or leaves reception dead (live 2026-12
   assert.match(tray, /مراقبة.*كل دقيقة|RepetitionInterval \(New-TimeSpan -Minutes 1\)/);
   assert.match(tray, /@@AUTH@@/);
   assert.match(sync, /Only a real 401 means the saved pairing is dead/);
-  assert.match(tray, /الكود اتقبل واتستخدم خلاص/);
+  assert.match(tray, /قُبل الرمز واستُخدم/);
 });

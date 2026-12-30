@@ -13,7 +13,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$script:AppVersion = '2026-12-29.9'
+$script:AppVersion = '2026-12-30.1'
 $KelanyUrl = 'https://kelany-v3.vercel.app'
 $InstallBase = $env:LOCALAPPDATA
 if (-not $InstallBase) { $InstallBase = $env:USERPROFILE }
@@ -32,7 +32,7 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
-    [System.Windows.Forms.MessageBox]::Show('سياسة الويندوز على الجهاز ده مانعة تشغيل برنامج مزامنة بصمة كيلاني بالكامل. اسمح له في سياسة الويندوز أو مضاد الفيروسات وبعدين شغّل setup.bat مرة واحدة.', 'مزامنة بصمة كيلاني') | Out-Null
+    [System.Windows.Forms.MessageBox]::Show('تمنع سياسة نظام التشغيل على هذا الجهاز تشغيل برنامج مزامنة بصمة كيلاني تشغيلًا كاملًا. اسمح للبرنامج في سياسة نظام التشغيل أو في برنامج الحماية، ثم شغّل ملف بدء التثبيت مرة واحدة.', 'مزامنة بصمة كيلاني') | Out-Null
     exit 1
 }
 
@@ -98,6 +98,13 @@ $script:LastTip = ''
 $script:ExistingHealthy = $false
 $script:ReceptionRepairSummary = ''
 $script:RescueStarted = $false
+$script:TrayTimer = $null
+$script:Exiting = $false
+$script:EnvCommitted = $false
+$script:CommittedDeviceIp = ''
+$script:DaemonConfigStale = $false
+$script:WatcherEnsured = $false
+$script:UiErrorHandling = $false
 
 function New-ArabicFont([float]$Size, [bool]$Bold = $false) {
     $style = [System.Drawing.FontStyle]::Regular
@@ -126,6 +133,198 @@ function Set-ControlText($Control, [string]$Text) {
 function Get-ControlText($Control) {
     if (-not $Control) { return '' }
     try { return [string]$Control.Text } catch { return '' }
+}
+
+function Test-ControlAlive($Control) {
+    if (-not $Control) { return $false }
+    try {
+        if ($Control.PSObject.Properties['IsDisposed'] -and $Control.IsDisposed) { return $false }
+        return $true
+    } catch { return $false }
+}
+
+function Set-ControlVisible($Control, [bool]$Visible) {
+    if (-not (Test-ControlAlive $Control)) { return }
+    try {
+        if ($Control.PSObject.Properties['Visible']) { $Control.Visible = $Visible }
+    } catch { }
+}
+
+function Set-ControlEnabled($Control, [bool]$Enabled) {
+    if (-not (Test-ControlAlive $Control)) { return }
+    try {
+        if ($Control.PSObject.Properties['Enabled']) { $Control.Enabled = $Enabled }
+    } catch { }
+}
+
+function Show-ControlSafely($Control) {
+    if (-not (Test-ControlAlive $Control)) { return $false }
+    try {
+        if ($Control.PSObject.Properties['WindowState']) {
+            $Control.WindowState = [System.Windows.Forms.FormWindowState]::Normal
+        }
+        $Control.Show()
+        try { $Control.Activate() } catch { }
+        return $true
+    } catch { return $false }
+}
+
+function Hide-ControlSafely($Control) {
+    if (-not (Test-ControlAlive $Control)) { return }
+    try { $Control.Hide() } catch { }
+}
+
+function Refresh-ControlSafely($Control) {
+    if (-not (Test-ControlAlive $Control)) { return }
+    try { $Control.Refresh() } catch { }
+}
+
+function Focus-ControlSafely($Control) {
+    if (-not (Test-ControlAlive $Control)) { return }
+    try { [void]$Control.Focus() } catch { }
+}
+
+function Set-FormAcceptButtonSafely($Form, $Button) {
+    if (-not (Test-ControlAlive $Form)) { return }
+    try {
+        if ($Button -and -not (Test-ControlAlive $Button)) { return }
+        $Form.AcceptButton = $Button
+    } catch { }
+}
+
+function Set-ProgressValueSafely($Control, [int]$Value) {
+    if (-not (Test-ControlAlive $Control)) { return }
+    try { $Control.Value = [Math]::Min(100, [Math]::Max(0, $Value)) } catch { }
+}
+
+function Stop-TimerSafely($Timer, [bool]$Dispose = $true) {
+    # Always work through a local reference. A timer handler must
+    # never dereference a script variable that another path may
+    # already have cleared.
+    $localTimer = $Timer
+    if (-not $localTimer) { return }
+    try { $localTimer.Stop() } catch { }
+    if ($Dispose) {
+        try { $localTimer.Dispose() } catch { }
+    }
+}
+
+function Stop-ScriptTimer([string]$Name, [bool]$Dispose = $true) {
+    $localTimer = $null
+    try {
+        $variable = Get-Variable -Name $Name -Scope Script -ErrorAction SilentlyContinue
+        if ($variable) { $localTimer = $variable.Value }
+    } catch { }
+    # Stop and dispose BEFORE clearing the script reference, so no
+    # queued tick can later run against a null-valued expression.
+    Stop-TimerSafely $localTimer $Dispose
+    try { Set-Variable -Name $Name -Scope Script -Value $null } catch { }
+}
+
+function Complete-OneShotTimer($Sender, [string]$Name) {
+    $localTimer = $Sender
+    Stop-TimerSafely $localTimer $true
+    try {
+        $variable = Get-Variable -Name $Name -Scope Script -ErrorAction SilentlyContinue
+        if ($variable -and [object]::ReferenceEquals($variable.Value, $localTimer)) {
+            Set-Variable -Name $Name -Scope Script -Value $null
+        }
+    } catch { }
+}
+
+function Start-TimerSafely($Timer) {
+    $localTimer = $Timer
+    if (-not $localTimer) { return $false }
+    try {
+        if ($localTimer.PSObject.Properties['IsDisposed'] -and $localTimer.IsDisposed) { return $false }
+        $localTimer.Start()
+        return $true
+    } catch { return $false }
+}
+
+function Write-TechnicalDiagnostic([string]$Context, $Detail) {
+    # Original technical text belongs in the log only. Secrets are
+    # redacted even there; the visible UI receives Arabic text.
+    try {
+        if (-not (Test-Path $InstallDir)) {
+            New-Item -ItemType Directory -Path $InstallDir -Force -ErrorAction SilentlyContinue | Out-Null
+        }
+        $text = ''
+        if ($Detail -is [System.Exception]) {
+            $text = $Detail.GetType().FullName + ': ' + $Detail.Message
+            if ($Detail.StackTrace) { $text += "`r`n" + $Detail.StackTrace }
+        } elseif ($Detail) {
+            $text = [string]$Detail
+        }
+        $text = $text -replace 'kdev_[A-Za-z0-9_-]+', '[محذوف من السجل]'
+        $text = $text -replace '(?i)(DEVICE_PASS|DEVICE_TOKEN|password|token)\s*=\s*\S+', '$1=[محذوف من السجل]'
+        $path = Join-Path $InstallDir 'reception-diagnostics.log'
+        $line = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' [' + $Context + '] ' + $text + "`r`n"
+        [System.IO.File]::AppendAllText($path, $line, [System.Text.Encoding]::UTF8)
+    } catch { }
+}
+
+function Get-ArabicDisplayText([string]$Text, [string]$Fallback) {
+    if (-not $Text) { return $Fallback }
+    $cleanLines = @()
+    foreach ($line in @($Text -split "`r?`n")) {
+        $trimmed = $line.Trim()
+        if (-not $trimmed) { continue }
+        if ($trimmed -match '^@@[A-Z_]+@@') { continue }
+        $cleanLines += $trimmed
+    }
+    $clean = (($cleanLines -join ' ') -replace '\s+', ' ').Trim()
+    if (-not $clean) { return $Fallback }
+    if ($clean -notmatch '[\u0600-\u06FF]') { return $Fallback }
+    if ($clean -match '[A-Za-z]') { return $Fallback }
+    if ($clean -match '(^|\s)(مش|لسه|دلوقتي|عشان|لوحدنا|لوحده|لوحدها|دوس|ابعت|اتأكد|لقينا|شغالة|واقفة|خلاص|مفيش|عايز|كده|ده|دي|بس|هنعمل|هنعيد|هنشغل|هنطلع|هنفتح|هنحاول|هنقول|هنبطل|هنولد|هنكمل|بنعمل|بنتأكد|بندور|بنطلب|بنشغل|بنفحص|بنوقف|بنثبت|بنجرب|بنبدأ|ما\s+\w+ش)(\s|$|[،.؛:])') {
+        return $Fallback
+    }
+    if ($clean.Length -gt 500) { $clean = $clean.Substring(0, 500).Trim() + '...' }
+    return $clean
+}
+
+function ConvertTo-ArabicErrorMessage($ErrorValue, [string]$Fallback = 'حدث خطأ غير متوقع أثناء تنفيذ هذه الخطوة.') {
+    $message = ''
+    $typeName = ''
+    if ($ErrorValue -is [System.Exception]) {
+        $message = [string]$ErrorValue.Message
+        $typeName = $ErrorValue.GetType().FullName
+    } elseif ($ErrorValue) {
+        $message = [string]$ErrorValue
+    }
+    $probe = $typeName + ' ' + $message
+    if ($probe -match '(?i)null-valued|object reference not set|property .Text. cannot be found|cannot find property|method.*null') {
+        return 'تعذر تحديث عنصر في نافذة التثبيت لأن العنصر لم يكن جاهزًا عند محاولة استخدامه.'
+    }
+    if ($probe -match '(?i)ObjectDisposed|disposed object|cannot access a disposed') {
+        return 'تعذر تحديث عنصر في الواجهة لأن العنصر أُغلق قبل اكتمال العملية.'
+    }
+    if ($probe -match '(?i)cross-thread|thread.*not.*valid|InvokeRequired') {
+        return 'تعذر تحديث الواجهة من مسار التنفيذ الحالي، لكن خدمة المزامنة لم تتوقف.'
+    }
+    if ($probe -match '(?i)UnauthorizedAccess|access.*denied|permission denied|not authorized') {
+        return 'رفض نظام التشغيل منح الإذن اللازم لإكمال هذه الخطوة.'
+    }
+    if ($probe -match '(?i)being used by another process|sharing violation|file.*locked|process cannot access the file') {
+        return 'تعذر إكمال الخطوة لأن ملفًا لازمًا قيد الاستخدام في عملية أخرى.'
+    }
+    if ($probe -match '(?i)FileNotFound|DirectoryNotFound|could not find file|could not find a part of the path|path.*not found') {
+        return 'تعذر إكمال الخطوة لأن ملفًا أو مجلدًا لازمًا غير موجود.'
+    }
+    if ($probe -match '(?i)not enough space|disk.*full|no space left') {
+        return 'لا توجد مساحة كافية على القرص لإكمال هذه الخطوة.'
+    }
+    if ($probe -match '(?i)timed out|timeout|operation.*expired') {
+        return 'انتهت مهلة الانتظار قبل وصول رد من الجهاز أو من كيلاني.'
+    }
+    if ($probe -match '(?i)network|host.*unreachable|connection.*refused|connection.*closed|name resolution|remote name could not be resolved') {
+        return 'تعذر الاتصال بالجهاز أو بكيلاني بسبب مشكلة في الشبكة.'
+    }
+    if ($probe -match '(?i)OutOfMemory|insufficient memory') {
+        return 'لا توجد ذاكرة كافية لإكمال هذه الخطوة.'
+    }
+    return Get-ArabicDisplayText $message $Fallback
 }
 
 function Read-EnvFile([string]$Path) {
@@ -419,7 +618,7 @@ function Install-FixedCopy {
             if ($installedText -match "AppVersion = '([0-9.]+)'") {
                 $installedVersion = $Matches[1]
                 if ([string]::Compare($installedVersion, $script:AppVersion) -gt 0) {
-                    throw ('في نسخة أحدث مثبتة أصلًا (' + $installedVersion + ')، فمش هنرجع لنسخة أقدم. شغّل اختصار مزامنة بصمة كيلاني من سطح المكتب.')
+                    throw ('توجد نسخة أحدث مثبتة بالفعل (' + $installedVersion + ')، ولن تتم العودة إلى نسخة أقدم. شغّل اختصار مزامنة بصمة كيلاني من سطح المكتب.')
                 }
             }
         } catch {
@@ -427,14 +626,14 @@ function Install-FixedCopy {
         }
     }
     if (-not (Ensure-InstallDirWritable)) {
-        throw 'مش قادرين نكتب في مجلد التثبيت. اتأكد إن في مساحة على القرص وإن مضاد الفيروسات مش مانع البرنامج.'
+        throw 'تعذرت الكتابة في مجلد التثبيت. تأكد من توفر مساحة على القرص ومن أن برنامج الحماية لا يمنع البرنامج.'
     }
     foreach ($file in @('sync.mjs', 'sdk-bridge.ps1', 'setup.ps1', 'setup.bat', 'tray.ps1', 'README.md', '.env.example')) {
         $from = Join-Path $SourceDir $file
         $to = Join-Path $InstallDir $file
         if (-not (Test-Path $from)) {
             if ($file -in @('sync.mjs', 'sdk-bridge.ps1', 'tray.ps1')) {
-                throw 'ملفات البرنامج ناقصة، غالبًا مضاد الفيروسات حجز ملفًا أو الفك ما كملش. نزّل الحزمة من جديد وفكها كاملة.'
+                throw 'ملفات البرنامج ناقصة؛ فقد يكون برنامج الحماية قد حجز ملفًا أو لم يكتمل فك الحزمة. نزّل الحزمة من جديد وفكها كاملة.'
             }
             continue
         }
@@ -456,12 +655,12 @@ function Install-FixedCopy {
                 }
                 $srcHash = (Get-FileHash $from -Algorithm SHA256).Hash
                 $dstHash = (Get-FileHash $to -Algorithm SHA256).Hash
-                if ($srcHash -ne $dstHash) { throw 'hash mismatch' }
+                if ($srcHash -ne $dstHash) { throw 'لم تتطابق نسخة ملف البرنامج بعد التثبيت مع النسخة الأصلية.' }
                 try { Unblock-File -Path $to -ErrorAction SilentlyContinue } catch { }
                 $done = $true
             } catch {
                 if ($attempt -eq 5) {
-                    throw 'مش قادرين نثبت ملفات البرنامج، غالبًا ملف مقفول أو مضاد الفيروسات مانع. اقفل أي برنامج حماية لحظة أو دوس إعادة المحاولة.'
+                    throw 'تعذر تثبيت ملفات البرنامج؛ فقد يكون ملف قيد الاستخدام أو يكون برنامج الحماية مانعًا للتثبيت. اضغط «إعادة المحاولة».'
                 }
                 Start-Sleep -Milliseconds (400 * $attempt)
                 [void](Stop-OldCopies)
@@ -481,8 +680,15 @@ function Backup-EnvFile {
 
 function Restore-EnvBackup {
     try {
-        if ($script:EnvBackupPath -and (Test-Path $script:EnvBackupPath) -and -not $script:SetupSucceeded) {
+        # Once a pairing code has been accepted, or a discovered
+        # device address has been committed, an older backup must
+        # never replace the valid token/address now in use.
+        if ($script:SetupSucceeded -or $script:PairSucceeded -or $script:EnvCommitted) { return }
+        if ($script:EnvBackupPath -and (Test-Path $script:EnvBackupPath)) {
             Copy-Item $script:EnvBackupPath $EnvPath -Force -ErrorAction SilentlyContinue
+            try {
+                if ($script:SyncProcess -and -not $script:SyncProcess.HasExited) { $script:DaemonConfigStale = $true }
+            } catch { }
         }
     } catch { }
 }
@@ -498,10 +704,11 @@ function Protect-SecretFile([string]$Path) {
 }
 
 function Write-EnvFile([string]$Token) {
+    $previousEnv = Read-EnvFile $EnvPath
     $userB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes([string]$script:DeviceUser))
     $passB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes([string]$script:DevicePass))
     $lines = @(
-        '# مزامنة بصمة كيلاني - فيه أسرار: ما تبعتوش لحد.',
+        '# مزامنة بصمة كيلاني: يحتوي هذا الملف على أسرار؛ لا ترسله إلى أي شخص.',
         ('DEVICE_IP=' + $script:DeviceIp),
         ('DEVICE_USER_B64=' + $userB64),
         ('DEVICE_PASS_B64=' + $passB64),
@@ -512,7 +719,7 @@ function Write-EnvFile([string]$Token) {
     if ($script:Candidate -and [string]$script:Candidate['GRANTED_MINORS']) { $lines += ('GRANTED_MINORS=' + [string]$script:Candidate['GRANTED_MINORS']) }
     if ($script:Candidate -and [string]$script:Candidate['FAILED_MINORS']) { $lines += ('FAILED_MINORS=' + [string]$script:Candidate['FAILED_MINORS']) }
     if ($script:Candidate -and [string]$script:Candidate['DEVICE_SERIAL']) { $lines += ('DEVICE_SERIAL=' + [string]$script:Candidate['DEVICE_SERIAL']) }
-    $existingEnv = Read-EnvFile $EnvPath
+    $existingEnv = $previousEnv
     foreach ($key in @('DEVICE_TRANSPORT', 'DEVICE_SCHEME', 'DEVICE_PORT', 'DEVICE_SDK_PORT', 'DEVICE_SDK_DLL')) {
         $value = [string]$existingEnv[$key]
         if (-not $value -and $script:Candidate) { $value = [string]$script:Candidate[$key] }
@@ -527,12 +734,48 @@ function Write-EnvFile([string]$Token) {
             try { Move-Item $tmp $EnvPath -Force -ErrorAction Stop }
             catch { [System.IO.File]::WriteAllText($EnvPath, $text, $utf8NoBom) }
             Protect-SecretFile $EnvPath
+            if ($Token -match '^kdev_[A-Za-z0-9_-]{43}$' -and ($script:PairSucceeded -or $script:EnvCommitted)) {
+                $script:EnvCommitted = $true
+                if (Test-IPv4 $script:DeviceIp) { $script:CommittedDeviceIp = $script:DeviceIp }
+            }
+            try {
+                if ($script:SyncProcess -and -not $script:SyncProcess.HasExited) {
+                    if ([string]$previousEnv['DEVICE_IP'] -ne [string]$script:DeviceIp -or
+                        [string]$previousEnv['DEVICE_TOKEN'] -ne [string]$Token -or
+                        [string]$previousEnv['DEVICE_PASS'] -ne [string]$script:DevicePass) {
+                        # The running child still holds the old
+                        # address/token/password. Rescue will restart
+                        # only this stale-config child, once.
+                        $script:DaemonConfigStale = $true
+                    }
+                }
+            } catch { }
             return
         } catch {
-            if ($attempt -eq 5) { throw 'مش قادرين نحفظ إعدادات المزامنة. اتأكد من مساحة القرص ومضاد الفيروسات ودوس إعادة المحاولة.' }
+            if ($attempt -eq 5) { throw 'تعذر حفظ إعدادات المزامنة. تأكد من مساحة القرص ومن برنامج الحماية، ثم اضغط «إعادة المحاولة».' }
             Start-Sleep -Milliseconds (400 * $attempt)
         }
     }
+}
+
+function Save-DiscoveredDeviceAddress([string]$Ip, [bool]$StartRescue = $true) {
+    if (-not (Test-IPv4 $Ip)) { return $false }
+    $script:DeviceIp = $Ip
+    Set-ControlText $script:DeviceIpBox $Ip
+    $envMap = Read-EnvFile $EnvPath
+    $token = [string]$envMap['DEVICE_TOKEN']
+    if ($token -match '^kdev_[A-Za-z0-9_-]{43}$') {
+        # Commit before any further verification or UI work: from
+        # here on, no error path may restore an older env backup,
+        # request a new code, or discard this address.
+        $script:EnvCommitted = $true
+        $script:CommittedDeviceIp = $Ip
+        Write-EnvFile $token
+        Set-ControlText $script:DeviceIpBox $Ip
+        if ($StartRescue) { [void](Ensure-DaemonRescue $true) }
+        return $true
+    }
+    return $false
 }
 
 function Invoke-NodeMode([string]$Mode, [int]$TimeoutSeconds = 45, [string]$SyncFile = '') {
@@ -544,7 +787,7 @@ function Invoke-NodeMode([string]$Mode, [int]$TimeoutSeconds = 45, [string]$Sync
         -RedirectStandardOutput $outPath -RedirectStandardError $errPath
     if (-not $proc.WaitForExit($TimeoutSeconds * 1000)) {
         try { Stop-Process -Id $proc.Id -Force; $proc.WaitForExit(5000) | Out-Null } catch { }
-        return @{ Output = 'انتهت مهلة التجربة — الجهاز أو كيلاني ما ردش.'; ExitCode = 124 }
+        return @{ Output = 'انتهت مهلة الاختبار؛ لم يصل رد من الجهاز أو من كيلاني.'; ExitCode = 124 }
     }
     # .NET: with redirected output, ExitCode can stay $null until the
     # no-arg WaitForExit() flushes the async handlers — on 2026-12-29
@@ -596,12 +839,15 @@ function Read-SyncStatus {
 }
 
 function Format-TimeAr($Value) {
-    if (-not $Value) { return 'لسه ما حصلش' }
-    try { return ([DateTime]::Parse([string]$Value)).ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss') } catch { return [string]$Value }
+    if (-not $Value) { return 'لم يحدث بعد' }
+    try { return ([DateTime]::Parse([string]$Value)).ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss') } catch { return 'غير معروف' }
 }
 
 function Start-SyncChild {
-    if ($script:SyncProcess -and -not $script:SyncProcess.HasExited) { return $true }
+    try {
+        if ($script:SyncProcess -and -not $script:SyncProcess.HasExited) { return $true }
+    } catch { $script:SyncProcess = $null }
+    if (-not $script:NodePath -or -not (Test-Path $script:NodePath)) { return $false }
     try {
         $lockPath = Join-Path $InstallDir 'sync.lock'
         if (Test-Path $lockPath) {
@@ -621,17 +867,27 @@ function Start-SyncChild {
     $stamp = (Get-Date -Format 'yyyyMMddHHmmss') + '-' + $PID + '-' + (Get-Random -Maximum 99999)
     $logPath = Join-Path $InstallDir ('sync-' + $stamp + '.log')
     $errPath = Join-Path $InstallDir ('sync-' + $stamp + '.err.log')
-    $script:SyncProcess = Start-Process -FilePath $script:NodePath `
-        -ArgumentList @(('"' + (Join-Path $InstallDir 'sync.mjs') + '"')) `
-        -WorkingDirectory $InstallDir -WindowStyle Hidden -PassThru `
-        -RedirectStandardOutput $logPath -RedirectStandardError $errPath
-    return $true
+    try {
+        $script:SyncProcess = Start-Process -FilePath $script:NodePath `
+            -ArgumentList @(('"' + (Join-Path $InstallDir 'sync.mjs') + '"')) `
+            -WorkingDirectory $InstallDir -WindowStyle Hidden -PassThru `
+            -RedirectStandardOutput $logPath -RedirectStandardError $errPath
+        $script:DaemonConfigStale = $false
+        return $true
+    } catch {
+        Write-TechnicalDiagnostic 'بدء عملية المزامنة' $_.Exception
+        $script:SyncProcess = $null
+        return $false
+    }
 }
 
 function Stop-SyncChild {
-    if ($script:SyncProcess -and -not $script:SyncProcess.HasExited) {
-        try { Stop-Process -Id $script:SyncProcess.Id -Force } catch { }
-    }
+    $localProcess = $script:SyncProcess
+    try {
+        if ($localProcess -and -not $localProcess.HasExited) {
+            try { Stop-Process -Id $localProcess.Id -Force -ErrorAction SilentlyContinue } catch { }
+        }
+    } catch { }
     $script:SyncProcess = $null
 }
 
@@ -647,12 +903,21 @@ function Update-StatusForm {
         # short code, at most once per 30 minutes, instead of dying.
         if (-not $script:AutoRepairAt -or ((Get-Date) - $script:AutoRepairAt).TotalMinutes -ge 30) {
             $script:AutoRepairAt = Get-Date
-            if (-not $script:SetupForm -or $script:SetupForm.IsDisposed -or -not $script:SetupForm.Visible) {
+            $setupVisible = $false
+            try { $setupVisible = (Test-ControlAlive $script:SetupForm) -and [bool]$script:SetupForm.Visible } catch { }
+            if (-not $setupVisible) {
+                if ([string]$status.state -eq 'auth-error') {
+                    # Kelany itself rejected the saved token, so a
+                    # fresh pairing is genuinely required here.
+                    $script:PairSucceeded = $false
+                    $script:EnvCommitted = $false
+                    $script:CommittedDeviceIp = ''
+                }
                 Show-SetupForm
             }
         }
     }
-    if ($script:SyncWanted -and -not $running -and $script:NotifyIcon -and (Test-Path $EnvPath) -and -not $script:Exiting -and -not ($status -and $status.state -in @('auth-error','device-auth'))) {
+    if ($script:SyncWanted -and -not $running -and (Test-Path $EnvPath) -and -not $script:Exiting -and -not ($status -and $status.state -in @('auth-error','device-auth'))) {
         if (-not $script:SyncRestartAfter -or (Get-Date) -ge $script:SyncRestartAfter) {
             $script:SyncRestartCount += 1
             $script:SyncRestartAfter = (Get-Date).AddSeconds([Math]::Min(300, 5 * $script:SyncRestartCount))
@@ -677,23 +942,23 @@ function Update-StatusForm {
             $running = $script:SyncProcess -and -not $script:SyncProcess.HasExited
         }
     }
-    $stateText = 'واقفة'
+    $stateText = 'متوقفة'
     $iconState = 'stopped'
-    if ($running -and $status -and $status.state -eq 'running' -and -not $stale) { $stateText = 'شغالة — بتقرأ البصمات كل 30 ثانية'; $iconState = 'ok' }
+    if ($running -and $status -and $status.state -eq 'running' -and -not $stale) { $stateText = 'تعمل — تقرأ البصمات كل 30 ثانية'; $iconState = 'ok' }
     elseif ($running -and $stale) { $stateText = 'متأخرة — آخر مزامنة من أكثر من دقيقتين'; $iconState = 'error' }
-    elseif ($running) { $stateText = 'شغالة — مستنية أول مزامنة'; $iconState = 'ok' }
-    elseif ($status -and $status.state -eq 'auth-error') { $stateText = 'واقفة — الربط محتاج يتجدد، هنفتح الربط لوحدنا'; $iconState = 'error' }
-    elseif ($status -and $status.state -eq 'device-auth') { $stateText = 'واقفة — جهاز البصمة رفض كلمة السر'; $iconState = 'error' }
-    elseif ($status -and $status.state -eq 'error') { $stateText = 'في خطأ — هنحاول تاني لوحدنا'; $iconState = 'error' }
-    if ($script:NotifyIcon -and $script:LastTrayState -ne $iconState) {
+    elseif ($running) { $stateText = 'تعمل — في انتظار أول مزامنة'; $iconState = 'ok' }
+    elseif ($status -and $status.state -eq 'auth-error') { $stateText = 'متوقفة — يحتاج الربط إلى تجديد، وسيُفتح الربط تلقائيًا'; $iconState = 'error' }
+    elseif ($status -and $status.state -eq 'device-auth') { $stateText = 'متوقفة — رفض جهاز البصمة كلمة السر'; $iconState = 'error' }
+    elseif ($status -and $status.state -eq 'error') { $stateText = 'يوجد خطأ — ستتم إعادة المحاولة تلقائيًا'; $iconState = 'error' }
+    if ((Test-ControlAlive $script:NotifyIcon) -and $script:LastTrayState -ne $iconState) {
         $script:LastTrayState = $iconState
         try { $script:NotifyIcon.Icon = New-TrayIcon $iconState } catch { }
         if ($iconState -eq 'error') {
             try { $script:NotifyIcon.ShowBalloonTip(5000, 'مزامنة بصمة كيلاني', $stateText, [System.Windows.Forms.ToolTipIcon]::Warning) } catch { }
         }
     }
-    if (-not $script:StatusForm -or $script:StatusForm.IsDisposed) {
-        if ($script:NotifyIcon) {
+    if (-not (Test-ControlAlive $script:StatusForm)) {
+        if (Test-ControlAlive $script:NotifyIcon) {
             $tip = 'مزامنة بصمة كيلاني — ' + $stateText
             if ($tip.Length -gt 63) { $tip = $tip.Substring(0, 60) + '...' }
             if ($tip -ne $script:LastTip) { $script:LastTip = $tip; Set-ControlText $script:NotifyIcon ($tip) }
@@ -703,9 +968,11 @@ function Update-StatusForm {
     Set-ControlText $script:StatusState ('الحالة: ' + $stateText)
     Set-ControlText $script:StatusLastSync ('آخر مزامنة: ' + (Format-TimeAr $(if ($status) { $status.lastSyncAt } else { $null })))
     Set-ControlText $script:StatusLastPunch ('آخر بصمة: ' + (Format-TimeAr $(if ($status) { $status.lastPunchAt } else { $null })))
-    $err = if ($status -and $status.lastErrorAr) { [string]$status.lastErrorAr } else { 'لا يوجد' }
+    $err = if ($status -and $status.lastErrorAr) {
+        Get-ArabicDisplayText ([string]$status.lastErrorAr) 'حدث خطأ في المزامنة، وستعيد الخدمة المحاولة تلقائيًا.'
+    } else { 'لا يوجد' }
     Set-ControlText $script:StatusError ('آخر خطأ: ' + $err)
-    if ($script:NotifyIcon) {
+    if (Test-ControlAlive $script:NotifyIcon) {
         $tip = 'مزامنة بصمة كيلاني — ' + $stateText
         if ($tip.Length -gt 63) { $tip = $tip.Substring(0, 63) }
         Set-ControlText $script:NotifyIcon ($tip)
@@ -713,13 +980,12 @@ function Update-StatusForm {
 }
 
 function Show-StatusForm {
-    if ($script:StatusForm -and -not $script:StatusForm.IsDisposed) {
-        Update-StatusForm
-        $script:StatusForm.Show()
-        $script:StatusForm.WindowState = [System.Windows.Forms.FormWindowState]::Normal
-        $script:StatusForm.Activate()
+    if (Test-ControlAlive $script:StatusForm) {
+        try { Update-StatusForm } catch { Write-TechnicalDiagnostic 'تحديث نافذة الحالة' $_.Exception }
+        [void](Show-ControlSafely $script:StatusForm)
         return
     }
+    try {
     $form = New-Object System.Windows.Forms.Form
     $form.Text = 'مزامنة بصمة كيلاني'
     $form.ClientSize = New-Object System.Drawing.Size(520, 390)
@@ -767,32 +1033,41 @@ function Show-StatusForm {
     $startButton.Text = 'تشغيل المزامنة'
     $startButton.Size = New-Object System.Drawing.Size(140, 42)
     $startButton.Location = New-Object System.Drawing.Point(20, 285)
-    $startButton.Add_Click({ $script:SyncWanted = $true; [void](Start-SyncChild); Update-StatusForm })
+    $startButton.Add_Click({ param($sender, $eventArgs); try { $script:SyncWanted = $true; [void](Start-SyncChild); Update-StatusForm } catch { Write-TechnicalDiagnostic 'زر تشغيل المزامنة' $_.Exception; [void](Ensure-DaemonRescue $true) } })
     $form.Controls.Add($startButton)
 
     $stopButton = New-Object System.Windows.Forms.Button
     $stopButton.Text = 'إيقاف المزامنة'
     $stopButton.Size = New-Object System.Drawing.Size(140, 42)
     $stopButton.Location = New-Object System.Drawing.Point(175, 285)
-    $stopButton.Add_Click({ $script:SyncWanted = $false; Stop-SyncChild; Update-StatusForm })
+    $stopButton.Add_Click({ param($sender, $eventArgs); try { $script:SyncWanted = $false; Stop-SyncChild; Update-StatusForm } catch { Write-TechnicalDiagnostic 'زر إيقاف المزامنة' $_.Exception } })
     $form.Controls.Add($stopButton)
 
     $closeButton = New-Object System.Windows.Forms.Button
     $closeButton.Text = 'إغلاق النافذة'
     $closeButton.Size = New-Object System.Drawing.Size(140, 42)
     $closeButton.Location = New-Object System.Drawing.Point(330, 285)
-    $closeButton.Add_Click({ $script:StatusForm.Hide() })
+    $closeButton.Add_Click({ param($sender, $eventArgs); Hide-ControlSafely $script:StatusForm })
     $form.Controls.Add($closeButton)
 
     $form.Add_FormClosing({
         param($sender, $e)
-        if (-not $script:Exiting) { $e.Cancel = $true; $script:StatusForm.Hide() }
+        if (-not $script:Exiting) { $e.Cancel = $true; Hide-ControlSafely $sender }
     })
 
     $script:StatusForm = $form
-    Update-StatusForm
-    $form.Show()
-    $form.Activate()
+    try { Update-StatusForm } catch { Write-TechnicalDiagnostic 'تحديث نافذة الحالة' $_.Exception }
+    [void](Show-ControlSafely $form)
+    } catch {
+        # A display failure must never stop the daemon.
+        Write-TechnicalDiagnostic 'إنشاء نافذة الحالة' $_.Exception
+        [void](Ensure-DaemonRescue $true)
+        try {
+            if (Test-ControlAlive $script:NotifyIcon) {
+                $script:NotifyIcon.ShowBalloonTip(5000, 'مزامنة بصمة كيلاني', (ConvertTo-ArabicErrorMessage $_.Exception 'تعذر فتح نافذة الحالة، لكن خدمة المزامنة مستمرة.'), [System.Windows.Forms.ToolTipIcon]::Warning)
+            }
+        } catch { }
+    }
 }
 
 
@@ -816,9 +1091,9 @@ function Repair-ReceptionPc {
             if ([string]$profile.NetworkCategory -eq 'Public') {
                 try {
                     Set-NetConnectionProfile -InterfaceIndex $profile.InterfaceIndex -NetworkCategory Private -ErrorAction Stop
-                    [void]$notes.Add('حوّلنا شبكة الاستقبال من عامة لخاصة')
+                    [void]$notes.Add('حُوّلت شبكة الاستقبال من عامة إلى خاصة')
                 } catch {
-                    [void]$notes.Add('شبكة الاستقبال مصنفة عامة وويندوز رفض تحويلها لخاصة من غير مسؤول')
+                    [void]$notes.Add('شبكة الاستقبال مصنفة عامة، ورفض نظام التشغيل تحويلها إلى خاصة من دون صلاحية مسؤول')
                 }
             }
         }
@@ -832,15 +1107,15 @@ function Repair-ReceptionPc {
                 $existing = Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue
                 if (-not $existing) {
                     New-NetFirewallRule -DisplayName $ruleName -Direction Outbound -Action Allow -Program $program -Profile Any -ErrorAction Stop | Out-Null
-                    [void]$notes.Add('أضفنا سماح جدار حماية لبرنامج المزامنة')
+                    [void]$notes.Add('أُضيف سماح في جدار الحماية لبرنامج المزامنة')
                 }
             } catch {
-                [void]$notes.Add('جدار حماية ويندوز رفض إضافة سماح لبرنامج المزامنة من غير مسؤول')
+                [void]$notes.Add('رفض جدار حماية نظام التشغيل إضافة سماح لبرنامج المزامنة من دون صلاحية مسؤول')
             }
             try {
                 $blocks = @(Get-NetFirewallRule -Direction Outbound -Action Block -Enabled True -ErrorAction SilentlyContinue |
                     Where-Object { $_.DisplayName -match '(?i)node|powershell|kelany|hikvision' })
-                if ($blocks.Count -gt 0) { [void]$notes.Add('لقينا قاعدة حجب صادرة في جدار الحماية باسم Node/PowerShell/كيلاني') }
+                if ($blocks.Count -gt 0) { [void]$notes.Add('وُجدت قاعدة حجب صادرة في جدار الحماية قد تمنع برنامج المزامنة') }
             } catch { }
         }
     } catch { }
@@ -852,7 +1127,7 @@ function Repair-ReceptionPc {
             & $powercfg /setacvalueindex SCHEME_CURRENT SUB_SLEEP RTCWAKE 1 2>$null | Out-Null
             & $powercfg /setacvalueindex SCHEME_CURRENT SUB_USB USBSELECTIVESUSPEND 0 2>$null | Out-Null
             & $powercfg /setactive SCHEME_CURRENT 2>$null | Out-Null
-            [void]$notes.Add('منعنا نوم كمبيوتر الاستقبال وهو على الكهرباء')
+            [void]$notes.Add('مُنع دخول حاسوب الاستقبال في وضع السكون أثناء اتصاله بالكهرباء')
         }
     } catch { }
     try {
@@ -863,7 +1138,7 @@ function Repair-ReceptionPc {
     try {
         $defender = Get-MpComputerStatus -ErrorAction SilentlyContinue
         if ($defender -and -not $defender.RealTimeProtectionEnabled) {
-            [void]$notes.Add('حماية ويندوز الفورية مقفولة على الاستقبال')
+            [void]$notes.Add('الحماية الفورية في نظام التشغيل متوقفة على حاسوب الاستقبال')
         }
     } catch { }
     $script:ReceptionRepairSummary = (@($notes | Select-Object -Unique) -join '؛ ')
@@ -887,79 +1162,133 @@ function Start-DaemonAndVerify([int]$Seconds = 45) {
             } catch { }
         }
         Start-Sleep -Milliseconds 500
-        if ($script:SetupForm -and -not $script:SetupForm.IsDisposed) { try { $script:SetupForm.Refresh() } catch { } }
+        Refresh-ControlSafely $script:SetupForm
     }
     return $false
 }
 
-function Ensure-DaemonRescue {
-    # Setup must never leave reception with no service. If a valid
-    # saved/new token exists, tray + 30-second daemon + watchdog
-    # task are (re)created and started even when verification just
-    # failed; the daemon retries and sends the device backlog.
+function Ensure-DaemonRescue([bool]$Force = $false) {
+    # Setup must never leave reception with no service. With a
+    # valid saved/new token, the watcher task, tray icon and
+    # 30-second daemon are ensured idempotently: a healthy daemon
+    # is left running, and only a child still holding stale
+    # address/token/password settings is restarted, once.
     try {
-        if ($script:RescueStarted -and $script:NotifyIcon) { return $true }
         if (-not (Test-Path $EnvPath)) { return $false }
         $envMap = Read-EnvFile $EnvPath
         if ([string]$envMap['DEVICE_TOKEN'] -notmatch '^kdev_[A-Za-z0-9_-]{43}$') { return $false }
-        if (-not $script:NodePath) { $script:NodePath = Find-NodePath }
+        if (-not $script:NodePath -or -not (Test-Path $script:NodePath)) { $script:NodePath = Find-NodePath }
         if (-not $script:NodePath) { return $false }
-        try { Create-ShortcutsAndTask } catch { }
+        if ($Force -or -not $script:WatcherEnsured) {
+            try { Create-ShortcutsAndTask; $script:WatcherEnsured = $true } catch {
+                Write-TechnicalDiagnostic 'إنشاء مهمة المراقبة' $_.Exception
+            }
+        }
         $script:SyncWanted = $true
+        if ($script:DaemonConfigStale) {
+            Stop-SyncChild
+        }
         Start-Tray
         $script:RescueStarted = $true
-        Write-ReceptionDiagnostic 'شغلنا خدمة المزامنة والمراقب رغم خطأ الإعداد عشان ما تقفش بصمات.'
+        Write-ReceptionDiagnostic 'جرى التأكد من عمل خدمة المزامنة والأيقونة والمراقب حتى لا تتوقف البصمات.'
         return $true
-    } catch { return $false }
+    } catch {
+        Write-TechnicalDiagnostic 'خدمة إنقاذ المزامنة' $_.Exception
+        return $false
+    }
 }
 
 function Start-Tray {
     try { [System.IO.File]::WriteAllText((Join-Path $InstallDir 'ready.flag'), (Get-Date).ToString('o')) } catch { }
-    if (Test-Path $ShowFlagPath) { try { Remove-Item $ShowFlagPath -Force } catch { } }
-    if (-not $script:NotifyIcon) {
-        $script:NotifyIcon = New-Object System.Windows.Forms.NotifyIcon
-        $script:NotifyIcon.Icon = New-TrayIcon
-        Set-ControlText $script:NotifyIcon ('مزامنة بصمة كيلاني')
-        $script:NotifyIcon.Visible = $true
-        $menu = New-Object System.Windows.Forms.ContextMenuStrip
-        Set-Rtl $menu
-        $openItem = $menu.Items.Add('فتح الحالة')
-        $openItem.Add_Click({ Show-StatusForm })
-        $startItem = $menu.Items.Add('تشغيل المزامنة')
-        $startItem.Add_Click({ $script:SyncWanted = $true; [void](Start-SyncChild); Update-StatusForm })
-        $stopItem = $menu.Items.Add('إيقاف المزامنة')
-        $stopItem.Add_Click({ $script:SyncWanted = $false; Stop-SyncChild; Update-StatusForm })
-        $exitItem = $menu.Items.Add('خروج')
-        $exitItem.Add_Click({
-            $answer = [System.Windows.Forms.MessageBox]::Show('الخروج هيوقف مزامنة البصمات لحد ما تفتح اختصار مزامنة بصمة كيلاني أو تسجل دخول الويندوز تاني. متأكد؟', 'مزامنة بصمة كيلاني', [System.Windows.Forms.MessageBoxButtons]::YesNo)
-            if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
-            $script:Exiting = $true
-            Stop-SyncChild
-            if ($script:NotifyIcon) { $script:NotifyIcon.Visible = $false; $script:NotifyIcon.Dispose() }
-            [System.Windows.Forms.Application]::Exit()
-        })
-        $script:NotifyIcon.ContextMenuStrip = $menu
-        $script:NotifyIcon.Add_DoubleClick({ Show-StatusForm })
-
-        $timer = New-Object System.Windows.Forms.Timer
-        $timer.Interval = 2000
-        $timer.Add_Tick({
-            if (Test-Path $ShowFlagPath) {
-                $flagTime = $null
-                try { $flagTime = (Get-Item $ShowFlagPath).LastWriteTime } catch { }
-                try { Remove-Item $ShowFlagPath -Force -ErrorAction Stop } catch { }
-                if (-not $script:LastShowFlagTime -or $flagTime -ne $script:LastShowFlagTime) {
-                    $script:LastShowFlagTime = $flagTime
-                    Show-StatusForm
+    if (Test-Path $ShowFlagPath) { try { Remove-Item $ShowFlagPath -Force -ErrorAction SilentlyContinue } catch { } }
+    # Icon/menu creation is display work only: if it fails, the
+    # daemon below must still start.
+    try {
+        if (-not (Test-ControlAlive $script:NotifyIcon)) {
+            $localIcon = New-Object System.Windows.Forms.NotifyIcon
+            try { $localIcon.Icon = New-TrayIcon } catch { Write-TechnicalDiagnostic 'رسم أيقونة المزامنة' $_.Exception }
+            Set-ControlText $localIcon ('مزامنة بصمة كيلاني')
+            $menu = New-Object System.Windows.Forms.ContextMenuStrip
+            Set-Rtl $menu
+            $openItem = $menu.Items.Add('فتح الحالة')
+            $openItem.Add_Click({ param($sender, $eventArgs); Show-StatusForm })
+            $startItem = $menu.Items.Add('تشغيل المزامنة')
+            $startItem.Add_Click({ param($sender, $eventArgs); try { $script:SyncWanted = $true; [void](Start-SyncChild); Update-StatusForm } catch { Write-TechnicalDiagnostic 'تشغيل المزامنة من الأيقونة' $_.Exception; [void](Ensure-DaemonRescue $true) } })
+            $stopItem = $menu.Items.Add('إيقاف المزامنة')
+            $stopItem.Add_Click({ param($sender, $eventArgs); try { $script:SyncWanted = $false; Stop-SyncChild; Update-StatusForm } catch { Write-TechnicalDiagnostic 'إيقاف المزامنة من الأيقونة' $_.Exception } })
+            $exitItem = $menu.Items.Add('خروج')
+            $exitItem.Add_Click({
+                param($sender, $eventArgs)
+                try {
+                    $answer = [System.Windows.Forms.MessageBox]::Show('سيؤدي الخروج إلى إيقاف مزامنة البصمات حتى يُفتح اختصار مزامنة بصمة كيلاني أو يُسجَّل الدخول إلى نظام التشغيل من جديد. هل أنت متأكد؟', 'مزامنة بصمة كيلاني', [System.Windows.Forms.MessageBoxButtons]::YesNo)
+                    if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+                    $script:Exiting = $true
+                    Stop-ScriptTimer 'TrayTimer' $true
+                    Stop-ScriptTimer 'PairTimer' $true
+                    Stop-ScriptTimer 'DeviceAutoRetryTimer' $true
+                    Stop-ScriptTimer 'SetupStartTimer' $true
+                    Stop-ScriptTimer 'SetupCloseTimer' $true
+                    Stop-SyncChild
+                    $localNotifyIcon = $script:NotifyIcon
+                    $script:NotifyIcon = $null
+                    if ($localNotifyIcon) {
+                        Set-ControlVisible $localNotifyIcon $false
+                        try { $localNotifyIcon.Dispose() } catch { }
+                    }
+                    [System.Windows.Forms.Application]::Exit()
+                } catch { Write-TechnicalDiagnostic 'الخروج من الأيقونة' $_.Exception }
+            })
+            $localIcon.ContextMenuStrip = $menu
+            $localIcon.Add_DoubleClick({ param($sender, $eventArgs); Show-StatusForm })
+            $script:NotifyIcon = $localIcon
+            Set-ControlVisible $script:NotifyIcon $true
+        } else {
+            Set-ControlVisible $script:NotifyIcon $true
+        }
+    } catch {
+        Write-TechnicalDiagnostic 'إنشاء أيقونة المزامنة' $_.Exception
+        $script:NotifyIcon = $null
+    }
+    # The watchdog timer runs even if the icon could not be shown.
+    try {
+        $existingTimer = $script:TrayTimer
+        $timerAlive = $false
+        try { $timerAlive = $existingTimer -and -not $existingTimer.IsDisposed } catch { }
+        if (-not $timerAlive) {
+            Stop-ScriptTimer 'TrayTimer' $true
+            $localTimer = New-Object System.Windows.Forms.Timer
+            $localTimer.Interval = 2000
+            $localTimer.Add_Tick({
+                param($sender, $eventArgs)
+                $localSender = $sender
+                if (-not $localSender) { return }
+                try {
+                    if (Test-Path $ShowFlagPath) {
+                        $flagTime = $null
+                        try { $flagTime = (Get-Item $ShowFlagPath).LastWriteTime } catch { }
+                        try { Remove-Item $ShowFlagPath -Force -ErrorAction Stop } catch { }
+                        if (-not $script:LastShowFlagTime -or $flagTime -ne $script:LastShowFlagTime) {
+                            $script:LastShowFlagTime = $flagTime
+                            Show-StatusForm
+                        }
+                    }
+                    Update-StatusForm
+                } catch {
+                    Write-TechnicalDiagnostic 'مؤقت أيقونة المزامنة' $_.Exception
+                    try {
+                        if ($script:SyncWanted -and -not $script:Exiting) { [void](Start-SyncChild) }
+                    } catch { }
                 }
-            }
-            Update-StatusForm
-        })
-        $timer.Start()
-        $script:TrayTimer = $timer
+            })
+            $script:TrayTimer = $localTimer
+            [void](Start-TimerSafely $localTimer)
+        }
+    } catch {
+        Write-TechnicalDiagnostic 'إنشاء مؤقت الأيقونة' $_.Exception
+        Stop-ScriptTimer 'TrayTimer' $true
     }
     [void](Start-SyncChild)
-    Update-StatusForm
+    try { Update-StatusForm } catch { Write-TechnicalDiagnostic 'تحديث حالة المزامنة' $_.Exception }
 }
 
 function Create-ShortcutsAndTask {
@@ -999,41 +1328,75 @@ function Create-ShortcutsAndTask {
         $principal = New-ScheduledTaskPrincipal -UserId $currentUser `
             -LogonType Interactive -RunLevel Limited
         Register-ScheduledTask -TaskName $TaskName `
-            -Description 'مزامنة بصمات جهاز الحضور مع كيلاني - أيقونة في شريط المهام' `
+            -Description 'مزامنة بصمات جهاز الحضور مع كيلاني — أيقونة في شريط المهام' `
             -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
         $verifyTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop
-        if (-not $verifyTask) { throw 'task missing after register' }
+        if (-not $verifyTask) { throw 'لم توجد مهمة المراقبة بعد إنشائها.' }
         # Independent watchdog: every minute, start tray if it died.
         # The tray mutex makes the duplicate exit harmlessly.
         $watchdogName = $TaskName + ' - مراقبة'
         $watchdogTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Days 3650)
         Register-ScheduledTask -TaskName $watchdogName `
-            -Description 'مراقبة مزامنة بصمة كيلاني كل دقيقة وإعادة تشغيلها لو وقفت' `
+            -Description 'مراقبة مزامنة بصمة كيلاني كل دقيقة وإعادة تشغيلها إذا توقفت' `
             -Action $action -Trigger $watchdogTrigger -Settings $settings -Principal $principal -Force | Out-Null
     } catch {
-        Set-ControlText $script:SetupHintLabel 'المزامنة شغالة من الأيقونة واختصار بدء التشغيل، بس مهمة الويندوز المجدولة ما اتعملتش.'
+        Set-ControlText $script:SetupHintLabel 'تعمل المزامنة من الأيقونة ومن اختصار بدء التشغيل، لكن لم تُنشأ مهمة نظام التشغيل المجدولة.'
     }
 }
 
 # ---------- Setup window ----------
 function Set-SetupStep([int]$Step, [string]$Message) {
-    Set-ControlText $script:SetupStepLabel ('خطوة ' + $Step + ' من 6: ' + $Message)
-    if ($script:SetupProgress) { try { $script:SetupProgress.Value = [Math]::Min(100, [Math]::Max(0, $Step * 16)) } catch { } }
-    if ($script:SetupForm -and -not $script:SetupForm.IsDisposed) { try { $script:SetupForm.Refresh() } catch { } }
+    Set-ControlText $script:SetupStepLabel ('الخطوة ' + $Step + ' من 6: ' + $Message)
+    Set-ProgressValueSafely $script:SetupProgress ($Step * 16)
+    Refresh-ControlSafely $script:SetupForm
 }
 
 function Set-SetupError([string]$Message, [bool]$ShowRetry = $true) {
-    [void](Ensure-DaemonRescue)
-    Restore-EnvBackup
-    Set-ControlText $script:SetupErrorLabel ($Message)
-    if ($script:SetupRetryButton) { try { $script:SetupRetryButton.Visible = $ShowRetry } catch { } }
-    if ($script:SetupForm -and -not $script:SetupForm.IsDisposed) { try { $script:SetupForm.Refresh() } catch { } }
+    if ($script:PairSucceeded -or $script:EnvCommitted -or $script:SetupSucceeded) {
+        # Accepted pairing / committed address: rescue only. An
+        # older env backup must never invalidate either one.
+        [void](Ensure-DaemonRescue $true)
+    } else {
+        Restore-EnvBackup
+        [void](Ensure-DaemonRescue $true)
+    }
+    $displayMessage = Get-ArabicDisplayText $Message 'حدث خطأ أثناء التثبيت. اضغط «إعادة المحاولة».'
+    Set-ControlText $script:SetupErrorLabel ($displayMessage)
+    Set-ControlVisible $script:SetupRetryButton $ShowRetry
+    Refresh-ControlSafely $script:SetupForm
+}
+
+function Ensure-PairTimer {
+    $localTimer = $script:PairTimer
+    $timerAlive = $false
+    try { $timerAlive = $localTimer -and -not $localTimer.IsDisposed } catch { }
+    if ($timerAlive) { return $localTimer }
+    Stop-ScriptTimer 'PairTimer' $true
+    $localTimer = New-Object System.Windows.Forms.Timer
+    $localTimer.Interval = 500
+    $localTimer.Add_Tick({
+        param($sender, $eventArgs)
+        $localSender = $sender
+        if (-not $localSender) { return }
+        try {
+            Poll-Pairing
+        } catch {
+            [void](Ensure-DaemonRescue $true)
+            Write-TechnicalDiagnostic 'متابعة الربط' $_.Exception
+            Set-ControlText $script:SetupErrorLabel ((ConvertTo-ArabicErrorMessage $_.Exception 'حدث خطأ أثناء متابعة الربط.') + ' لم تتوقف خدمة المزامنة؛ اضغط «إعادة المحاولة» للمتابعة من الخطوة الحالية.')
+            Set-ControlVisible $script:SetupRetryButton $true
+            Refresh-ControlSafely $script:SetupForm
+        }
+    })
+    $script:PairTimer = $localTimer
+    return $localTimer
 }
 
 function Start-PairingProcess {
     if (-not (Test-IPv4 $script:DeviceIp) -or -not $script:DevicePass) {
-        if ($script:DevicePanel) { $script:DevicePanel.Visible = $true; if ($script:SetupForm -and $script:ContinueButton) { $script:SetupForm.AcceptButton = $script:ContinueButton } }
-        Set-SetupError 'اكتب عنوان جهاز البصمة وكلمة سره الأول.' $false
+        Set-ControlVisible $script:DevicePanel $true
+        Set-FormAcceptButtonSafely $script:SetupForm $script:ContinueButton
+        Set-SetupError 'أدخل عنوان جهاز البصمة وكلمة سره أولًا.' $false
         return
     }
     if ($script:PairProcess -and -not $script:PairProcess.HasExited) {
@@ -1045,7 +1408,7 @@ function Start-PairingProcess {
     $script:CodeExpiresAt = $null
     $script:PairSucceeded = $false
     Set-ControlText $script:SetupErrorLabel ('')
-    if ($script:SetupRetryButton) { $script:SetupRetryButton.Visible = $false }
+    Set-ControlVisible $script:SetupRetryButton $false
     Set-ControlText $script:SetupCodeLabel ('------')
     $script:PairTokenPath = Join-Path $InstallDir '.pairing-token.tmp'
     $script:PairOutputPath = Join-Path $InstallDir ('pairing-output-' + $PID + '-' + (Get-Random -Maximum 99999) + '.log')
@@ -1056,7 +1419,7 @@ function Start-PairingProcess {
     try {
         [System.IO.File]::WriteAllText((Join-Path $InstallDir '.pairing-token.meta'), ($script:DeviceIp + '|' + $script:DeviceUser + '|' + (Get-Date).ToString('o')))
     } catch { }
-    Set-SetupStep 4 'بنطلب كود الربط من كيلاني...'
+    Set-SetupStep 4 'جارٍ طلب رمز الربط من كيلاني...'
     $args = @(
         ('"' + (Join-Path $InstallDir 'sync.mjs') + '"'), '--pair', '--events',
         '--kelany-url', $KelanyUrl,
@@ -1065,20 +1428,22 @@ function Start-PairingProcess {
     $script:PairProcess = Start-Process -FilePath $script:NodePath -ArgumentList $args `
         -WorkingDirectory $InstallDir -WindowStyle Hidden -PassThru `
         -RedirectStandardOutput $script:PairOutputPath -RedirectStandardError $script:PairErrorPath
-    if ($script:PairTimer) { $script:PairTimer.Start() }
+    [void](Start-TimerSafely (Ensure-PairTimer))
 }
 
 function Finish-SetupSuccess {
-    if ($script:DeviceAutoRetryTimer) { try { $script:DeviceAutoRetryTimer.Stop() } catch { } }
+    Stop-ScriptTimer 'DeviceAutoRetryTimer' $true
     $script:SetupSucceeded = $true
     $script:SyncWanted = $true
     try { if ($script:EnvBackupPath -and (Test-Path $script:EnvBackupPath)) { Remove-Item $script:EnvBackupPath -Force -ErrorAction SilentlyContinue } } catch { }
-    Set-SetupStep 6 'بنشغّل أيقونة المزامنة في شريط المهام...'
-    try { Create-ShortcutsAndTask } catch { Set-ControlText $script:SetupHintLabel 'المزامنة هتشتغل من الأيقونة، بس اختصار سطح المكتب أو مهمة التشغيل ما اتعملوش.' }
-    Stop-SyncChild
+    Set-SetupStep 6 'جارٍ تشغيل أيقونة المزامنة في شريط المهام...'
+    try { Create-ShortcutsAndTask; $script:WatcherEnsured = $true } catch { Write-TechnicalDiagnostic 'إنشاء الاختصارات والمهمة' $_.Exception; Set-ControlText $script:SetupHintLabel 'ستعمل المزامنة من الأيقونة، لكن تعذر إنشاء اختصار سطح المكتب أو مهمة التشغيل.' }
+    # Never stop a healthy daemon merely to prove it is healthy.
+    # Rescue restarts only a child with stale settings.
+    [void](Ensure-DaemonRescue $true)
     $daemonOk = Start-DaemonAndVerify 45
     if (-not $daemonOk) {
-        Set-SetupError 'الربط واختبار الجهاز نجحوا، بس عملية المزامنة الدائمة ما ثبتتش إنها شغالة. دوس إعادة المحاولة وهنصلحها لوحدنا.'
+        Set-SetupError 'نجح الربط واختبار الجهاز، لكن لم يثبت بعد أن عملية المزامنة الدائمة تعمل. اضغط «إعادة المحاولة» وسيُصلح البرنامج الأمر تلقائيًا.'
         return
     }
     try {
@@ -1086,35 +1451,51 @@ function Finish-SetupSuccess {
             ForEach-Object { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue }
         Remove-Item (Join-Path $InstallDir '.pairing-token.meta') -Force -ErrorAction SilentlyContinue
     } catch { }
-    Set-ControlText $script:SetupStepLabel ('خلصنا — المزامنة شغالة من أيقونة شريط المهام جنب الساعة.')
-    if ($script:SetupProgress) { try { $script:SetupProgress.Value = 100 } catch { } }
+    Set-ControlText $script:SetupStepLabel ('اكتمل التثبيت — تعمل المزامنة من أيقونة شريط المهام بجوار الساعة.')
+    Set-ProgressValueSafely $script:SetupProgress 100
     Set-ControlText $script:SetupCodeLabel ('تم')
-    Set-ControlText $script:SetupHintLabel ('بصم على الجهاز دلوقتي، وبصمتك المفروض تظهر في كيلاني بعد أقل من دقيقة. النافذة دي هتقفل لوحدها والأيقونة هتفضل شغالة.')
-    if ($script:SetupForm -and -not $script:SetupForm.IsDisposed) { try { $script:SetupForm.Refresh() } catch { } }
-    $script:SetupCloseTimer = New-Object System.Windows.Forms.Timer
-    $script:SetupCloseTimer.Interval = 5000
-    $script:SetupCloseTimer.Add_Tick({
-        $script:SetupCloseTimer.Stop()
-        if ($script:SetupForm -and -not $script:SetupForm.IsDisposed) { $script:SetupForm.Hide() }
+    Set-ControlText $script:SetupHintLabel ('سجّل بصمتك على الجهاز الآن، وينبغي أن تظهر في كيلاني خلال أقل من دقيقة. ستُغلق هذه النافذة تلقائيًا وستبقى الأيقونة عاملة.')
+    Refresh-ControlSafely $script:SetupForm
+    Stop-ScriptTimer 'SetupCloseTimer' $true
+    $localCloseTimer = New-Object System.Windows.Forms.Timer
+    $localCloseTimer.Interval = 5000
+    $localCloseTimer.Add_Tick({
+        param($sender, $eventArgs)
+        Complete-OneShotTimer $sender 'SetupCloseTimer'
+        Hide-ControlSafely $script:SetupForm
         Show-StatusForm
     })
-    $script:SetupCloseTimer.Start()
+    $script:SetupCloseTimer = $localCloseTimer
+    [void](Start-TimerSafely $localCloseTimer)
 }
 
 function Complete-Pairing {
-    if (-not (Test-Path $script:PairTokenPath)) {
-        Set-SetupError 'الربط ما كملش وما وصلش رمز. دوس إعادة المحاولة، هيطلع كود جديد لوحده.'
+    if (-not $script:PairTokenPath -or -not (Test-Path $script:PairTokenPath)) {
+        Set-SetupError 'لم يكتمل الربط ولم يصل رمز الجهاز. اضغط «إعادة المحاولة» وسيُنشأ رمز جديد تلقائيًا.'
         return
     }
     $token = ([System.IO.File]::ReadAllText($script:PairTokenPath, [System.Text.Encoding]::UTF8)).Trim()
     if ($token -notmatch '^kdev_[A-Za-z0-9_-]{43}$') {
-        Set-ControlText $script:SetupHintLabel ('الرمز المحفوظ مش سليم، هنطلع كود ربط جديد لوحدنا...')
+        Write-TechnicalDiagnostic 'رمز الربط المحفوظ' 'وصل رمز جهاز غير صالح الشكل.'
+        $script:PairSucceeded = $false
+        $script:EnvCommitted = $false
+        Set-ControlText $script:SetupHintLabel ('الرمز المحفوظ غير صالح؛ سيُنشأ رمز ربط جديد تلقائيًا...')
         Start-PairingProcess
         return
     }
+    # The code has been accepted. Commit the token and address
+    # before verification, then ensure watcher/icon/daemon before
+    # any next check. No later UI error may undo this binding.
+    $script:PairSucceeded = $true
+    $script:EnvCommitted = $true
+    if (Test-IPv4 $script:DeviceIp) {
+        $script:CommittedDeviceIp = $script:DeviceIp
+        Set-ControlText $script:DeviceIpBox $script:DeviceIp
+    }
     Write-EnvFile $token
     $token = $null
-    Set-SetupStep 6 'بنتأكد إن المصادقة وجهاز البصمة شغالين...'
+    [void](Ensure-DaemonRescue $true)
+    Set-SetupStep 6 'جارٍ التحقق من المصادقة ومن عمل جهاز البصمة...'
     $verify = Invoke-NodeMode '--verify-auth' 120
     if ($verify.Output -match 'المصادقة ناجحة') {
         Remove-Item $script:PairTokenPath -Force -ErrorAction SilentlyContinue
@@ -1122,17 +1503,24 @@ function Complete-Pairing {
     if ($verify.Output -notmatch 'المصادقة ناجحة') {
         $auth = Get-DeviceMarker ([string]$verify.Output) '@@AUTH@@'
         if (-not $auth -or [string]$auth.kind -ne 'auth') {
-            [void](Ensure-DaemonRescue)
-            Set-SetupError ('الربط وصل، بس الشبكة قطعت أثناء التأكيد. مش هنعيد الربط ولا نولد كود تاني؛ الخدمة شغالة وهتحاول كل 30 ثانية. ' + [string]$verify.Output)
+            Write-TechnicalDiagnostic 'التحقق من المصادقة بعد قبول الرمز' ([string]$verify.Output)
+            [void](Ensure-DaemonRescue $true)
+            Set-SetupError 'وصل الربط، لكن انقطعت الشبكة أثناء التحقق. لن يُعاد الربط ولن يُنشأ رمز آخر؛ الخدمة تعمل وستحاول كل 30 ثانية.'
             return
         }
+        # Kelany explicitly rejected this token, so it is not a
+        # healthy binding. Only then may one fresh pairing run.
+        Write-TechnicalDiagnostic 'رفض رمز الجهاز بعد الربط' ([string]$verify.Output)
         if ($script:PairAttempt -lt 1) {
             $script:PairAttempt += 1
-            Set-ControlText $script:SetupHintLabel ('الرمز ما اتأكدش، هنعيد الربط مرة واحدة بكود جديد لوحدنا...')
+            $script:PairSucceeded = $false
+            $script:EnvCommitted = $false
+            $script:CommittedDeviceIp = ''
+            Set-ControlText $script:SetupHintLabel ('لم يُقبل الرمز؛ ستتم إعادة الربط مرة واحدة برمز جديد تلقائيًا...')
             Start-PairingProcess
             return
         }
-        Set-SetupError ('المصادقة لسه رافضة بعد إعادة الربط. دي مشكلة نظام، ابعت لقطة الشاشة دي بس. ' + $verify.Output)
+        Set-SetupError 'ما تزال المصادقة مرفوضة بعد إعادة الربط. هذه مشكلة في النظام؛ أرسل لقطة هذه الشاشة فقط.'
         return
     }
     Test-DeviceAndFinish
@@ -1148,90 +1536,116 @@ function Get-DeviceMarker([string]$Output, [string]$Marker) {
 }
 
 function Show-DevicePasswordPrompt([string]$Ip, [string]$Message) {
-    if ($Ip) {
+    if (Test-IPv4 $Ip) {
         $script:DeviceIp = $Ip
-        if ($script:DeviceIpBox) { Set-ControlText $script:DeviceIpBox $Ip }
+        Set-ControlText $script:DeviceIpBox $Ip
     }
     Set-ControlText $script:SetupErrorLabel ('')
-    Set-ControlText $script:SetupHintLabel $Message
-    if ($script:DevicePanel) { $script:DevicePanel.Visible = $true
-        if ($script:SetupForm -and $script:ContinueButton) { $script:SetupForm.AcceptButton = $script:ContinueButton }
-    }
+    Set-ControlText $script:SetupHintLabel (Get-ArabicDisplayText $Message 'يستجيب جهاز البصمة ويطلب المصادقة، لكن كلمة السر المحفوظة مرفوضة. أدخل كلمة السر الجديدة مرة واحدة ثم اضغط «متابعة».')
+    Set-ControlVisible $script:DevicePanel $true
+    Set-FormAcceptButtonSafely $script:SetupForm $script:ContinueButton
     Set-ControlText $script:DevicePassBox ('')
-    if ($script:DevicePassBox) { try { $script:DevicePassBox.Focus() | Out-Null } catch { } }
+    Focus-ControlSafely $script:DevicePassBox
     $script:AfterDeviceData = 'retry-test'
 }
 
 function Show-HttpEnableGuidance([string]$Detail) {
-    # One clear illustrated step, then we keep testing by ourselves.
-    # DS-K1T321 manual paths: mobile web Configuration -> System ->
-    # Security -> Enable HTTP; PC web Configuration -> Network ->
-    # Network Service -> HTTP(S). Hik-Connect attendance alone does
-    # not give Kelany a punch feed, so it is not presented as a fix.
-    $ip = if ($script:DeviceIp) { $script:DeviceIp } else { '192.168.1.162' }
-    $guide = 'خطوة واحدة بس لو HTTP مقفولة: افتح صفحة الجهاز من الموبايل/المتصفح على https://' + $ip + ' أو http://' + $ip + '، سجّل دخول، وبعدين: Configuration ← System ← Security ← علّم ☑ Enable جنب HTTP ← Save. لو القائمة دي مش ظاهرة: Configuration ← Network ← Network Service ← HTTP(S) ← فعّل HTTP وخلي المنفذ 80 وDigest ← Save. سيب النافذة دي مفتوحة؛ هنعيد اختبار HTTP وHTTPS وSDK 8000 لوحدنا كل 15 ثانية ونكمل أول ما يرد.'
+    # One clear step, then testing continues automatically.
+    $ip = if (Test-IPv4 $script:DeviceIp) { $script:DeviceIp } else { '192.168.1.162' }
+    $guide = 'خطوة واحدة فقط إذا كانت خدمة الويب في الجهاز متوقفة: افتح صفحة الجهاز في المتصفح على العنوان ' + $ip + '، وسجّل الدخول، ثم انتقل إلى الإعدادات، ثم النظام، ثم الأمان، وفعّل خدمة الويب، ثم احفظ. إذا لم تظهر هذه القائمة، فانتقل إلى الإعدادات، ثم الشبكة، ثم خدمات الشبكة، وفعّل خدمة الويب على المنفذ 80 مع المصادقة، ثم احفظ. اترك هذه النافذة مفتوحة؛ سيُعاد اختبار الجهاز تلقائيًا كل 15 ثانية وسيستمر التثبيت فور استجابته.'
     Set-ControlText $script:SetupErrorLabel ('')
-    Set-ControlText $script:SetupHintLabel ($Detail + ' ' + $guide)
-    if ($script:SetupRetryButton) { try { $script:SetupRetryButton.Visible = $true } catch { } }
+    $safeDetail = Get-ArabicDisplayText $Detail 'لم يستجب جهاز البصمة لاختبار الاتصال بعد.'
+    Set-ControlText $script:SetupHintLabel ($safeDetail + ' ' + $guide)
+    Set-ControlVisible $script:SetupRetryButton $true
     if ($script:DeviceAutoRetryCount -ge 40) { return }
-    if (-not $script:DeviceAutoRetryTimer) {
-        $script:DeviceAutoRetryTimer = New-Object System.Windows.Forms.Timer
-        $script:DeviceAutoRetryTimer.Interval = 15000
-        $script:DeviceAutoRetryTimer.Add_Tick({
-            $script:DeviceAutoRetryTimer.Stop()
+    $localTimer = $script:DeviceAutoRetryTimer
+    $timerAlive = $false
+    try { $timerAlive = $localTimer -and -not $localTimer.IsDisposed } catch { }
+    if (-not $timerAlive) {
+        Stop-ScriptTimer 'DeviceAutoRetryTimer' $true
+        $localTimer = New-Object System.Windows.Forms.Timer
+        $localTimer.Interval = 15000
+        $localTimer.Add_Tick({
+            param($sender, $eventArgs)
+            Complete-OneShotTimer $sender 'DeviceAutoRetryTimer'
             if ($script:SetupSucceeded) { return }
-            $script:DeviceAutoRetryCount += 1
-            $script:DeviceTestAttempts = 0
-            Test-DeviceAndFinish
+            try {
+                $script:DeviceAutoRetryCount += 1
+                $script:DeviceTestAttempts = 0
+                Test-DeviceAndFinish
+            } catch {
+                [void](Ensure-DaemonRescue $true)
+                Write-TechnicalDiagnostic 'إعادة اختبار جهاز البصمة تلقائيًا' $_.Exception
+                Set-ControlText $script:SetupErrorLabel ((ConvertTo-ArabicErrorMessage $_.Exception 'حدث خطأ أثناء إعادة اختبار جهاز البصمة.') + ' لم تتوقف خدمة المزامنة؛ اضغط «إعادة المحاولة».')
+                Set-ControlVisible $script:SetupRetryButton $true
+                Refresh-ControlSafely $script:SetupForm
+            }
         })
+        $script:DeviceAutoRetryTimer = $localTimer
     }
-    $script:DeviceAutoRetryTimer.Stop()
-    $script:DeviceAutoRetryTimer.Start()
+    try { $localTimer.Stop() } catch { }
+    [void](Start-TimerSafely $localTimer)
 }
 
 function Test-DeviceAndFinish {
-    Set-SetupStep 6 'بنتأكد إن المصادقة وجهاز البصمة شغالين...'
+    Set-SetupStep 6 'جارٍ التحقق من المصادقة ومن عمل جهاز البصمة...'
     $probe = Invoke-NodeMode '--test-device' 60
     $device = Get-DeviceMarker ([string]$probe.Output) '@@DEVICE@@'
     if ($device -and $device.kind -eq 'ok') {
+        $okIp = ''
+        try { $okIp = [string]$device.ip } catch { }
+        if ((Test-IPv4 $okIp) -and $okIp -ne $script:DeviceIp) {
+            # New address + working password: save it, update the
+            # field, and ensure watcher/icon/daemon before --once.
+            [void](Save-DiscoveredDeviceAddress $okIp $true)
+        } elseif (Test-IPv4 $script:DeviceIp) {
+            Set-ControlText $script:DeviceIpBox $script:DeviceIp
+        }
         $test = Invoke-NodeMode '--once' 180
         if ($test.Output -match 'كيلاني: جديد') {
             Finish-SetupSuccess
             return
         }
         if ($test.Output -match 'رفض رمز الجهاز|كيلاني رفض رمز الجهاز') {
+            Write-TechnicalDiagnostic 'رفض رمز الجهاز أثناء مزامنة الاختبار' ([string]$test.Output)
             if ($script:PairAttempt -lt 1) {
                 $script:PairAttempt += 1
-                Set-ControlText $script:SetupHintLabel ('الرمز اترفض، هنعيد الربط مرة واحدة بكود جديد لوحدنا...')
+                $script:PairSucceeded = $false
+                $script:EnvCommitted = $false
+                $script:CommittedDeviceIp = ''
+                Set-ControlText $script:SetupHintLabel ('رُفض الرمز؛ ستتم إعادة الربط مرة واحدة برمز جديد تلقائيًا...')
                 Start-PairingProcess
                 return
             }
         }
         if ($test.Output -match 'الجهاز رفض الدخول|قافل الدخول') {
-            Show-DevicePasswordPrompt $script:DeviceIp 'جهاز البصمة بيرد وطلب مصادقة، بس كلمة السر المحفوظة مرفوضة. اكتب كلمة السر الجديدة مرة واحدة ودوس متابعة.'
+            Show-DevicePasswordPrompt $script:DeviceIp 'يستجيب جهاز البصمة ويطلب المصادقة، لكن كلمة السر المحفوظة مرفوضة. أدخل كلمة السر الجديدة مرة واحدة ثم اضغط «متابعة».'
             return
         }
-        [void](Ensure-DaemonRescue)
-        Set-SetupError ('جهاز البصمة وكلمة السر شغالين، بس مزامنة التجربة ما كملتش. ما وقفناش الخدمة: هي شغالة وهتحاول كل 30 ثانية وتبعت البصمات المحفوظة على الجهاز أول ما الاتصال يرجع. ' + $test.Output)
+        Write-TechnicalDiagnostic 'مزامنة الاختبار بعد نجاح الجهاز' ([string]$test.Output)
+        [void](Ensure-DaemonRescue $true)
+        Set-SetupError 'يعمل جهاز البصمة وكلمة السر، لكن لم تكتمل مزامنة الاختبار. لم تُوقف الخدمة؛ فهي تعمل وستحاول كل 30 ثانية وسترسل البصمات المحفوظة على الجهاز فور عودة الاتصال.'
         return
     }
-    # Any Digest/auth response proves the terminal is reachable.
-    # Ask for the new password immediately; never scan first and
-    # never call this "device not answering".
+    # Any authentication response proves the terminal is reachable.
     if ($device -and ($device.kind -eq 'auth' -or $device.kind -eq 'locked')) {
-        Show-DevicePasswordPrompt ([string]$device.ip) ([string]$device.messageAr + ' اكتبها في الخانة اللي ظهرت ودوس متابعة.')
+        $deviceMessage = ''
+        try { $deviceMessage = [string]$device.messageAr } catch { }
+        $safeMessage = Get-ArabicDisplayText $deviceMessage 'يستجيب جهاز البصمة ويطلب المصادقة، لكن كلمة السر المحفوظة مرفوضة.'
+        Show-DevicePasswordPrompt ([string]$device.ip) ($safeMessage + ' أدخل كلمة السر في الخانة الظاهرة ثم اضغط «متابعة».')
         return
     }
     if ($probe.Output -match 'الجهاز رفض الدخول|قافل الدخول') {
-        Show-DevicePasswordPrompt $script:DeviceIp 'جهاز البصمة بيرد وطلب مصادقة، بس كلمة السر المحفوظة مرفوضة. اكتب كلمة السر الجديدة مرة واحدة ودوس متابعة.'
+        Show-DevicePasswordPrompt $script:DeviceIp 'يستجيب جهاز البصمة ويطلب المصادقة، لكن كلمة السر المحفوظة مرفوضة. أدخل كلمة السر الجديدة مرة واحدة ثم اضغط «متابعة».'
         return
     }
-    # Only a non-auth failure earns a LAN scan: timeout, refused
-    # HTTP/ISAPI, unreachable, or an HTTP/path error.
+    # Only a non-authentication failure earns a local-network scan.
     if ($script:DeviceTestAttempts -lt 1) {
         $script:DeviceTestAttempts += 1
-        $reason = if ($device -and $device.messageAr) { [string]$device.messageAr } else { 'اختبار الجهاز ما كملش.' }
-        Set-ControlText $script:SetupHintLabel ($reason + ' بندور على الجهاز في الشبكة لوحدنا...')
+        $deviceMessage = ''
+        try { if ($device) { $deviceMessage = [string]$device.messageAr } } catch { }
+        $reason = Get-ArabicDisplayText $deviceMessage 'لم يكتمل اختبار الجهاز.'
+        Set-ControlText $script:SetupHintLabel ($reason + ' جارٍ البحث عن الجهاز في الشبكة تلقائيًا...')
         $scan = Invoke-NodeMode '--find-device' 180
         $scanResult = Get-DeviceMarker ([string]$scan.Output) '@@DEVICE_SCAN@@'
         $foundIp = ''
@@ -1240,49 +1654,56 @@ function Test-DeviceAndFinish {
         elseif ($scan.Output -match 'DEVICE_FOUND=(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})') { $foundIp = $Matches[1] }
         if ($scanResult -and $scanResult.authHost) { $authIp = [string]$scanResult.authHost }
         elseif ($scan.Output -match 'DEVICE_AUTH_HOST=(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})') { $authIp = $Matches[1] }
-        if ($foundIp) {
-            $script:DeviceIp = $foundIp
-            $envMap = Read-EnvFile $EnvPath
-            if ([string]$envMap['DEVICE_TOKEN']) { Write-EnvFile ([string]$envMap['DEVICE_TOKEN']) }
-            Set-ControlText $script:SetupHintLabel ('لقينا جهاز البصمة على عنوان (' + $foundIp + ') وكلمة السر شغالة، بنتأكد تاني...')
+        if (Test-IPv4 $foundIp) {
+            # Incident path (2026-12-30): save the newly found
+            # address immediately, update the address field, and
+            # start rescue/icon/watcher BEFORE verifying again.
+            [void](Save-DiscoveredDeviceAddress $foundIp $true)
+            Set-ControlText $script:SetupHintLabel ('وُجد جهاز البصمة على العنوان (' + $foundIp + ') وكلمة السر تعمل؛ جارٍ التحقق من جديد...')
             Test-DeviceAndFinish
             return
         }
-        if ($authIp) {
-            Show-DevicePasswordPrompt $authIp 'لقينا جهاز البصمة بيرد وبيطلب مصادقة على العنوان ده، بس كلمة السر المحفوظة مرفوضة. اكتب كلمة السر الجديدة مرة واحدة ودوس متابعة.'
+        if (Test-IPv4 $authIp) {
+            Show-DevicePasswordPrompt $authIp 'وُجد جهاز البصمة مستجيبًا ويطلب المصادقة على هذا العنوان، لكن كلمة السر المحفوظة مرفوضة. أدخل كلمة السر الجديدة مرة واحدة ثم اضغط «متابعة».'
             return
         }
+        Write-TechnicalDiagnostic 'البحث عن جهاز البصمة في الشبكة' ([string]$scan.Output)
     }
-    # Another saved candidate may live on a different subnet. Try it
-    # only after the current address and LAN scan gave no auth reply.
-    if ($script:CandidateIndex + 1 -lt @($script:Candidates).Count) {
+    # Another saved candidate may be tried only before a pairing
+    # has been accepted/committed; never replace a valid binding.
+    if (-not $script:PairSucceeded -and -not $script:EnvCommitted -and
+        $script:CandidateIndex + 1 -lt @($script:Candidates).Count) {
         $script:CandidateIndex += 1
         $next = @($script:Candidates)[$script:CandidateIndex]
         $script:Candidate = $next
         $script:DeviceIp = [string]$next['DEVICE_IP']
+        Set-ControlText $script:DeviceIpBox $script:DeviceIp
         if ([string]$next['DEVICE_USER']) { $script:DeviceUser = [string]$next['DEVICE_USER'] }
         $script:DevicePass = [string]$next['DEVICE_PASS']
         $script:DeviceTestAttempts = 0
-$script:DeviceAutoRetryTimer = $null
-$script:DeviceAutoRetryCount = 0
+        Stop-ScriptTimer 'DeviceAutoRetryTimer' $true
+        $script:DeviceAutoRetryCount = 0
         $envMap = Read-EnvFile $EnvPath
         if ([string]$envMap['DEVICE_TOKEN']) { Write-EnvFile ([string]$envMap['DEVICE_TOKEN']) }
-        Set-ControlText $script:SetupHintLabel ('العنوان الحالي ما ردش بمصادقة، بنجرب بيانات محفوظة تانية لوحدنا...')
+        Set-ControlText $script:SetupHintLabel ('لم يستجب العنوان الحالي بطلب مصادقة؛ جارٍ تجربة بيانات محفوظة أخرى تلقائيًا...')
         Test-DeviceAndFinish
         return
     }
-    $detail = if ($device -and $device.messageAr) { [string]$device.messageAr } else { [string]$probe.Output }
+    $deviceMessage = ''
+    try { if ($device) { $deviceMessage = [string]$device.messageAr } } catch { }
+    Write-TechnicalDiagnostic 'اختبار جهاز البصمة' ([string]$probe.Output)
+    $detail = Get-ArabicDisplayText $deviceMessage 'لم يستجب جهاز البصمة لاختبار الاتصال.'
     if ($device -and $device.kind -in @('http-closed','timeout','http','unreachable','sdk','sdk-missing')) {
-        Show-HttpEnableGuidance ('تجربة جهاز البصمة ما نجحتش لسه، فمش هنقول إن المزامنة شغالة. ' + $detail + ' سجل التشخيص العربي محفوظ في device-diagnostics.log من غير كلمات سر.')
+        Show-HttpEnableGuidance ('لم ينجح اختبار جهاز البصمة بعد، لذلك لن يُقال إن المزامنة تعمل. ' + $detail + ' حُفظ سجل التشخيص من دون كلمات سر.')
         return
     }
-    Set-SetupError ('تجربة جهاز البصمة ما نجحتش، فمش هنقول إن المزامنة شغالة. ' + $detail + ' سجل التشخيص العربي محفوظ في device-diagnostics.log من غير كلمات سر. دوس إعادة المحاولة بعد ما تتأكد من الشبكة وخدمة HTTP/ISAPI.')
+    Set-SetupError ('لم ينجح اختبار جهاز البصمة، لذلك لن يُقال إن المزامنة تعمل. ' + $detail + ' حُفظ سجل التشخيص من دون كلمات سر. اضغط «إعادة المحاولة» بعد التأكد من الشبكة ومن خدمة الويب في الجهاز.')
 }
 
 function Poll-Pairing {
     if ($script:CodeExpiresAt) {
         $left = [int]([Math]::Max(0, ($script:CodeExpiresAt - (Get-Date)).TotalSeconds))
-        Set-ControlText $script:SetupCountdownLabel ('الكود صالح ' + [Math]::Floor($left / 60) + ':' + ($left % 60).ToString('00') + ' دقيقة')
+        Set-ControlText $script:SetupCountdownLabel ('الرمز صالح لمدة ' + [Math]::Floor($left / 60) + ':' + ($left % 60).ToString('00') + ' دقيقة')
     }
     if (Test-Path $script:PairOutputPath) {
         try {
@@ -1312,17 +1733,19 @@ function Poll-Pairing {
                             $script:CodeExpiresAt = (Get-Date).AddSeconds([int]$event.expiresInSeconds)
                             $script:PairStartedAt = Get-Date
                         }
-                        if ($script:SetupForm) { try { $script:SetupForm.TopMost = $false } catch { } }
-                        Set-SetupStep 5 'اكتب الكود الكبير ده في كيلاني: الحضور والانصراف، أجهزة الحضور، ربط بكود قصير.'
+                        if (Test-ControlAlive $script:SetupForm) { try { $script:SetupForm.TopMost = $false } catch { } }
+                        Set-SetupStep 5 'أدخل الرمز الكبير في كيلاني ضمن الحضور والانصراف، ثم أجهزة الحضور، ثم الربط برمز قصير.'
                     } elseif ($event.type -eq 'retry') {
-                        Set-ControlText $script:SetupHintLabel ([string]$event.messageAr)
+                        Write-TechnicalDiagnostic 'إعادة محاولة الربط' ([string]$event.messageAr)
+                        Set-ControlText $script:SetupHintLabel (Get-ArabicDisplayText ([string]$event.messageAr) 'تعذر إتمام الربط في هذه المحاولة؛ ستتم إعادة المحاولة تلقائيًا.')
                     } elseif ($event.type -eq 'error') {
-                        Set-SetupError ([string]$event.messageAr)
+                        Write-TechnicalDiagnostic 'خطأ أثناء الربط' ([string]$event.messageAr)
+                        Set-SetupError (Get-ArabicDisplayText ([string]$event.messageAr) 'حدث خطأ أثناء الربط. اضغط «إعادة المحاولة».')
                     } elseif ($event.type -eq 'paired') {
                         $script:PairSucceeded = $true
                         Set-ControlText $script:SetupCodeLabel ('تم')
-                        Set-ControlText $script:SetupCountdownLabel ('الكود اتقبل واتستخدم خلاص — ما تدخلوش تاني')
-                        Set-SetupStep 6 'تم الربط، بنتأكد إن كل حاجة شغالة...'
+                        Set-ControlText $script:SetupCountdownLabel ('قُبل الرمز واستُخدم — لا تُدخله مرة أخرى')
+                        Set-SetupStep 6 'اكتمل الربط؛ جارٍ التحقق من عمل كل شيء...'
                     }
                 }
             }
@@ -1330,12 +1753,14 @@ function Poll-Pairing {
     }
     if ($script:PairProcess -and -not $script:PairProcess.HasExited -and $script:PairStartedAt -and ((Get-Date) - $script:PairStartedAt).TotalSeconds -gt 720) {
         try { Stop-Process -Id $script:PairProcess.Id -Force; $script:PairProcess.WaitForExit(5000) | Out-Null } catch { }
-        if ($script:PairTimer) { $script:PairTimer.Stop() }
-        Set-SetupError 'الربط طول أكثر من اللازم ووقفناه بدل التعليق. دوس إعادة المحاولة، هيطلع كود جديد لوحده.'
+        $localPairTimer = $script:PairTimer
+        Stop-TimerSafely $localPairTimer $false
+        Set-SetupError 'استغرق الربط وقتًا أطول من اللازم فأُوقف بدلًا من بقائه معلقًا. اضغط «إعادة المحاولة» وسيُنشأ رمز جديد تلقائيًا.'
         return
     }
     if ($script:PairProcess -and $script:PairProcess.HasExited) {
-        if ($script:PairTimer) { $script:PairTimer.Stop() }
+        $localPairTimer = $script:PairTimer
+        Stop-TimerSafely $localPairTimer $false
         # Flush redirected output/exit code before judging: ExitCode
         # read too early is $null and $null -eq 0 is false, which on
         # 2026-12-29 turned a server-confirmed pairing (device showed
@@ -1352,15 +1777,15 @@ function Poll-Pairing {
             if (Test-Path $script:PairErrorPath) {
                 $detail = ([System.IO.File]::ReadAllText($script:PairErrorPath, [System.Text.Encoding]::UTF8)).Trim()
             }
-            if (-not $detail) { $detail = 'البرنامج وقف من غير رسالة (رمز الخروج ' + $exitCode + ').' }
+            Write-TechnicalDiagnostic 'توقف عملية الربط' $detail
             if ($script:PairAutoRetries -lt 3) {
                 $script:PairAutoRetries += 1
                 Set-ControlText $script:SetupErrorLabel ('')
-                Set-ControlText $script:SetupHintLabel ('الربط وقف (' + $detail + ') — بنعيد المحاولة لوحدنا بكود جديد، محاولة ' + ($script:PairAutoRetries + 1) + ' من 4...')
+                Set-ControlText $script:SetupHintLabel ('توقف الربط؛ ستتم إعادة المحاولة تلقائيًا برمز جديد، المحاولة ' + ($script:PairAutoRetries + 1) + ' من 4...')
                 Start-Sleep -Seconds (3 * $script:PairAutoRetries)
                 Start-PairingProcess
             } elseif (-not (Get-ControlText $script:SetupErrorLabel)) {
-                Set-SetupError ('الربط وقف بعد 4 محاولات تلقائية: ' + $detail + ' اتأكد إن النت شغال ودوس إعادة المحاولة.')
+                Set-SetupError 'توقف الربط بعد أربع محاولات تلقائية. تأكد من عمل الاتصال بالإنترنت ثم اضغط «إعادة المحاولة».'
             }
         }
     }
@@ -1368,14 +1793,31 @@ function Poll-Pairing {
 
 function Begin-SetupWork {
     try {
+        Stop-ScriptTimer 'DeviceAutoRetryTimer' $true
+        if (-not $Reconfigure -and ($script:PairSucceeded -or $script:EnvCommitted)) {
+            # Resume an accepted binding; never mint a new code,
+            # restore an old env, or kill the healthy daemon.
+            $committedEnv = Read-EnvFile $EnvPath
+            if ([string]$committedEnv['DEVICE_TOKEN'] -match '^kdev_[A-Za-z0-9_-]{43}$') {
+                if (Test-IPv4 ([string]$committedEnv['DEVICE_IP'])) {
+                    $script:DeviceIp = [string]$committedEnv['DEVICE_IP']
+                    $script:CommittedDeviceIp = $script:DeviceIp
+                    Set-ControlText $script:DeviceIpBox $script:DeviceIp
+                }
+                if ([string]$committedEnv['DEVICE_USER']) { $script:DeviceUser = [string]$committedEnv['DEVICE_USER'] }
+                if ([string]$committedEnv['DEVICE_PASS']) { $script:DevicePass = [string]$committedEnv['DEVICE_PASS'] }
+                [void](Ensure-DaemonRescue $true)
+                $script:DeviceTestAttempts = 0
+                Test-DeviceAndFinish
+                return
+            }
+        }
         $script:PairAutoRetries = 0
         $script:DeviceTestAttempts = 0
-$script:DeviceAutoRetryTimer = $null
-$script:DeviceAutoRetryCount = 0
+        $script:DeviceAutoRetryCount = 0
         $script:CandidateIndex = 0
         $script:ExistingHealthy = $false
-        $script:RescueStarted = $false
-        Set-SetupStep 1 'بنفحص الربط الحالي قبل ما نوقف أي حاجة...'
+        Set-SetupStep 1 'جارٍ فحص الربط الحالي قبل إيقاف أي شيء...'
         Backup-EnvFile
         if (-not $script:NodePath -or -not (Test-Path $script:NodePath)) { $script:NodePath = Find-NodePath }
         if (-not $Reconfigure) { $script:Candidates = @(Find-CandidateEnvs) } else { $script:Candidates = @() }
@@ -1399,13 +1841,13 @@ $script:DeviceAutoRetryCount = 0
                 }
                 if ($freshDaemon -or ($preflight -and $preflight.Output -match 'كيلاني: جديد')) {
                     $script:ExistingHealthy = $true
-                    Write-ReceptionDiagnostic 'الربط الحالي سليم وقرأ الجهاز قبل التحديث؛ مش هنولد كود ولا نبطل الربط.'
+                    Write-ReceptionDiagnostic 'الربط الحالي سليم وقرأ الجهاز قبل التحديث؛ لن يُنشأ رمز جديد ولن يُبطل الربط.'
                 } else {
-                    Write-ReceptionDiagnostic ('فحص الربط الحالي قبل التحديث ما نجحش: ' + $(if ($preflight) { [string]$preflight.Output } else { 'حالة قديمة' }))
+                    Write-ReceptionDiagnostic ('لم ينجح فحص الربط الحالي قبل التحديث: ' + $(if ($preflight) { [string]$preflight.Output } else { 'حالة قديمة' }))
                 }
             }
         }
-        Set-SetupStep 1 'بنوقف النسخ القديمة لحظة التحديث بس...'
+        Set-SetupStep 1 'جارٍ إيقاف النسخ القديمة لحظة التحديث فقط...'
         $remaining = Stop-OldCopies
         if (-not $script:OwnsMutex -and $script:Mutex) {
             for ($i = 0; $i -lt 60 -and -not $script:OwnsMutex; $i++) {
@@ -1414,11 +1856,11 @@ $script:DeviceAutoRetryCount = 0
                 if (-not $script:OwnsMutex) {
                     if ($i -eq 20 -or $i -eq 40) { $remaining = Stop-OldCopies }
                     Start-Sleep -Milliseconds 250
-                    if ($script:SetupForm -and -not $script:SetupForm.IsDisposed) { $script:SetupForm.Refresh() }
+                    Refresh-ControlSafely $script:SetupForm
                 }
             }
             if (-not $script:OwnsMutex) {
-                Set-SetupError 'لسه في عملية مزامنة قديمة مش راضية تقفل رغم محاولاتنا التلقائية، غالبًا شغالة من حساب ويندوز تاني. دوس إعادة المحاولة وهنحاول تاني لوحدنا.'
+                Set-SetupError 'ما تزال عملية مزامنة قديمة مفتوحة رغم المحاولات التلقائية؛ فقد تكون عاملة من حساب آخر في نظام التشغيل. اضغط «إعادة المحاولة» وستتم المحاولة تلقائيًا من جديد.'
                 return
             }
         }
@@ -1426,24 +1868,28 @@ $script:DeviceAutoRetryCount = 0
             $script:NodePath = Find-NodePath
         }
         if (-not $script:NodePath) {
-            $seen = if ($script:NodeVersionSeen) { ' النسخة الموجودة: ' + $script:NodeVersionSeen + '.' } else { '' }
-            Set-SetupError ('Node.js مش متثبت أو نسخته قديمة والمزامنة محتاجة نسخة 18 أو أحدث.' + $seen + ' ثبّت نسخة LTS من nodejs.org وبعدين دوس إعادة المحاولة هنا.')
+            $seen = ''
+            Set-SetupError 'برنامج تشغيل المزامنة غير مثبت أو نسخته قديمة؛ تحتاج المزامنة إلى الإصدار 18 أو أحدث. ثبّت الإصدار المستقر الأحدث ثم اضغط «إعادة المحاولة» هنا.'
             return
         }
-        Set-SetupStep 2 'بنثبت نسخة واحدة في مكان ثابت...'
+        Set-SetupStep 2 'جارٍ تثبيت نسخة واحدة في مكان ثابت...'
         Install-FixedCopy
         [void](Repair-ReceptionPc)
-        Set-SetupStep 3 'بندور على بيانات جهاز البصمة المحفوظة...'
+        Set-SetupStep 3 'جارٍ البحث عن بيانات جهاز البصمة المحفوظة...'
         if (@($script:Candidates).Count -eq 0 -and -not $Reconfigure) { $script:Candidates = @(Find-CandidateEnvs) }
         if ($script:ExistingHealthy -and @($script:Candidates).Count -gt 0) {
             $script:Candidate = @($script:Candidates)[0]
             $script:DeviceIp = [string]$script:Candidate['DEVICE_IP']
             if ([string]$script:Candidate['DEVICE_USER']) { $script:DeviceUser = [string]$script:Candidate['DEVICE_USER'] }
             $script:DevicePass = [string]$script:Candidate['DEVICE_PASS']
+            $script:EnvCommitted = $true
+            $script:CommittedDeviceIp = $script:DeviceIp
+            Set-ControlText $script:DeviceIpBox $script:DeviceIp
             Write-EnvFile ([string]$script:Candidate['DEVICE_TOKEN'])
+            [void](Ensure-DaemonRescue $true)
             Set-ControlText $script:SetupCodeLabel ('تم')
-            Set-ControlText $script:SetupCountdownLabel ('الربط الحالي سليم — مفيش كود جديد')
-            Set-ControlText $script:SetupHintLabel ('الربط الحالي كان شغال وقرأ الجهاز، فحدثنا البرنامج وهنشغل الخدمة بنفس الربط من غير كود.')
+            Set-ControlText $script:SetupCountdownLabel ('الربط الحالي سليم — لا يوجد رمز جديد')
+            Set-ControlText $script:SetupHintLabel ('كان الربط الحالي عاملًا وقرأ الجهاز؛ حُدّث البرنامج وستعمل الخدمة بالربط نفسه من دون رمز جديد.')
             Finish-SetupSuccess
             return
         }
@@ -1452,7 +1898,8 @@ $script:DeviceAutoRetryCount = 0
             $script:DeviceIp = [string]$script:Candidate['DEVICE_IP']
             if ([string]$script:Candidate['DEVICE_USER']) { $script:DeviceUser = [string]$script:Candidate['DEVICE_USER'] }
             $script:DevicePass = [string]$script:Candidate['DEVICE_PASS']
-            Set-ControlText $script:SetupHintLabel ('لقينا بيانات الجهاز (' + $script:DeviceIp + ')، هنكمل لوحدنا من غير أسئلة.')
+            Set-ControlText $script:DeviceIpBox $script:DeviceIp
+            Set-ControlText $script:SetupHintLabel ('وُجدت بيانات الجهاز (' + $script:DeviceIp + ')؛ سيستمر التثبيت تلقائيًا من دون أسئلة.')
             $leftoverToken = Join-Path $InstallDir '.pairing-token.tmp'
             $leftoverMeta = Join-Path $InstallDir '.pairing-token.meta'
             $leftoverMatches = $false
@@ -1467,7 +1914,7 @@ $script:DeviceAutoRetryCount = 0
             }
             if (Test-Path $leftoverToken) {
                 $script:PairTokenPath = $leftoverToken
-                Set-SetupStep 6 'لقينا ربط سابق معتمد، بنتأكد إن كل حاجة شغالة...'
+                Set-SetupStep 6 'وُجد ربط سابق معتمد؛ جارٍ التحقق من عمل كل شيء...'
                 Complete-Pairing
                 return
             }
@@ -1483,19 +1930,27 @@ $script:DeviceAutoRetryCount = 0
                 if ([string]$cand['DEVICE_USER']) { $script:DeviceUser = [string]$cand['DEVICE_USER'] }
                 $script:DevicePass = [string]$cand['DEVICE_PASS']
                 Write-EnvFile $savedToken
-                Set-SetupStep 6 'لقينا ربط محفوظ، بنتأكد إن المصادقة وجهاز البصمة شغالين...'
+                Set-SetupStep 6 'وُجد ربط محفوظ؛ جارٍ التحقق من المصادقة ومن عمل جهاز البصمة...'
                 $verify = Invoke-NodeMode '--verify-auth' 120
                 if ($verify.Output -match 'المصادقة ناجحة') {
+                    $script:EnvCommitted = $true
+                    $script:CommittedDeviceIp = $script:DeviceIp
+                    Set-ControlText $script:DeviceIpBox $script:DeviceIp
+                    Write-EnvFile $savedToken
+                    [void](Ensure-DaemonRescue $true)
                     Test-DeviceAndFinish
                     return
                 }
                 $auth = Get-DeviceMarker ([string]$verify.Output) '@@AUTH@@'
                 if (-not $auth -or [string]$auth.kind -ne 'auth') {
                     $diagnose = Invoke-NodeMode '--diagnose' 60
-                    Write-ReceptionDiagnostic ('تعذر تأكيد الربط من غير رفض 401: ' + [string]$verify.Output + ' | ' + [string]$diagnose.Output)
-                    [void](Ensure-DaemonRescue)
-                    $repair = if ($script:ReceptionRepairSummary) { ' إصلاحات الاستقبال: ' + $script:ReceptionRepairSummary + '.' } else { '' }
-                    Set-SetupError ('ما قدرناش نوصل لكيلاني من كمبيوتر الاستقبال، فمش هنولد كود ولا نبطل الربط المحفوظ. الخدمة شغالة وهتحاول كل 30 ثانية وتبعت البصمات المحفوظة أول ما الشبكة ترجع.' + $repair + ' ' + [string]$diagnose.Output)
+                    Write-ReceptionDiagnostic ('تعذر تأكيد الربط من دون رفض صريح للمصادقة: ' + [string]$verify.Output + ' | ' + [string]$diagnose.Output)
+                    $script:EnvCommitted = $true
+                    $script:CommittedDeviceIp = $script:DeviceIp
+                    [void](Ensure-DaemonRescue $true)
+                    $repair = if ($script:ReceptionRepairSummary) { ' إصلاحات حاسوب الاستقبال: ' + $script:ReceptionRepairSummary + '.' } else { '' }
+                    Write-TechnicalDiagnostic 'تعذر الوصول إلى كيلاني من حاسوب الاستقبال' ([string]$diagnose.Output)
+                    Set-SetupError ('تعذر الوصول إلى كيلاني من حاسوب الاستقبال؛ لذلك لن يُنشأ رمز جديد ولن يُبطل الربط المحفوظ. الخدمة تعمل وستحاول كل 30 ثانية وسترسل البصمات المحفوظة فور عودة الشبكة.' + $repair)
                     return
                 }
             }
@@ -1504,26 +1959,28 @@ $script:DeviceAutoRetryCount = 0
             $script:DeviceIp = [string]$script:Candidate['DEVICE_IP']
             if ([string]$script:Candidate['DEVICE_USER']) { $script:DeviceUser = [string]$script:Candidate['DEVICE_USER'] }
             $script:DevicePass = [string]$script:Candidate['DEVICE_PASS']
-            Set-ControlText $script:SetupHintLabel ('الربط المحفوظ ما بقاش شغال، هنطلع كود ربط جديد لوحدنا...')
+            Set-ControlText $script:SetupHintLabel ('لم يعد الربط المحفوظ صالحًا؛ سيُنشأ رمز ربط جديد تلقائيًا...')
             Start-PairingProcess
         } else {
-            Set-ControlText $script:SetupHintLabel ('اكتب بيانات جهاز البصمة مرة واحدة، وبعدها الربط هيبدأ لوحده.')
-            if ($script:DevicePanel) { $script:DevicePanel.Visible = $true; if ($script:SetupForm -and $script:ContinueButton) { $script:SetupForm.AcceptButton = $script:ContinueButton } }
+            Set-ControlText $script:SetupHintLabel ('أدخل بيانات جهاز البصمة مرة واحدة، وبعدها سيبدأ الربط تلقائيًا.')
+            Set-ControlVisible $script:DevicePanel $true
+            Set-FormAcceptButtonSafely $script:SetupForm $script:ContinueButton
             $script:AfterDeviceData = 'pair'
         }
     } catch {
-        Set-SetupError ('حصل خطأ أثناء التثبيت: ' + $_.Exception.Message + ' دوس إعادة المحاولة، ولو اتكرر ابعت لقطة الشاشة دي بس.')
+        [void](Ensure-DaemonRescue $true)
+        Write-TechnicalDiagnostic 'خطأ أثناء التثبيت' $_.Exception
+        Set-SetupError ((ConvertTo-ArabicErrorMessage $_.Exception 'حدث خطأ أثناء التثبيت.') + ' اضغط «إعادة المحاولة»، وإذا تكرر الخطأ فأرسل لقطة هذه الشاشة فقط.')
     }
 }
 
 function Show-SetupForm {
-    if ($script:SetupForm -and -not $script:SetupForm.IsDisposed) {
-        $script:SetupForm.Show()
-        $script:SetupForm.WindowState = [System.Windows.Forms.FormWindowState]::Normal
-        $script:SetupForm.Activate()
+    if (Test-ControlAlive $script:SetupForm) {
+        [void](Show-ControlSafely $script:SetupForm)
         Begin-SetupWork
         return
     }
+    try {
     $form = New-Object System.Windows.Forms.Form
     $form.Text = 'تثبيت مزامنة بصمة كيلاني'
     $form.ClientSize = New-Object System.Drawing.Size(640, 620)
@@ -1549,7 +2006,7 @@ function Show-SetupForm {
     $form.Controls.Add($versionLabel)
 
     $script:SetupStepLabel = New-Object System.Windows.Forms.Label
-    Set-ControlText $script:SetupStepLabel ('خطوة 1 من 6: بنبدأ...')
+    Set-ControlText $script:SetupStepLabel ('الخطوة 1 من 6: جارٍ البدء...')
     $script:SetupStepLabel.Font = New-ArabicFont 15 $true
     $script:SetupStepLabel.AutoSize = $false
     $script:SetupStepLabel.Size = New-Object System.Drawing.Size(580, 55)
@@ -1565,7 +2022,7 @@ function Show-SetupForm {
     $form.Controls.Add($script:SetupProgress)
 
     $codeTitle = New-Object System.Windows.Forms.Label
-    $codeTitle.Text = 'كود الربط'
+    $codeTitle.Text = 'رمز الربط'
     $codeTitle.Font = New-ArabicFont 15 $true
     $codeTitle.AutoSize = $true
     $codeTitle.Location = New-Object System.Drawing.Point(20, 195)
@@ -1591,7 +2048,7 @@ function Show-SetupForm {
     $form.Controls.Add($script:SetupCountdownLabel)
 
     $script:SetupHintLabel = New-Object System.Windows.Forms.Label
-    Set-ControlText $script:SetupHintLabel ('الربط هيبدأ لوحده، من غير Enter ومن غير أسئلة.')
+    Set-ControlText $script:SetupHintLabel ('سيبدأ الربط تلقائيًا، من دون ضغط مفتاح الإدخال ومن دون أسئلة.')
     $script:SetupHintLabel.AutoSize = $false
     $script:SetupHintLabel.Size = New-Object System.Drawing.Size(580, 65)
     $script:SetupHintLabel.Location = New-Object System.Drawing.Point(20, 342)
@@ -1633,20 +2090,38 @@ function Show-SetupForm {
     $continueButton.Size = New-Object System.Drawing.Size(130, 38)
     $continueButton.Location = New-Object System.Drawing.Point(420, 30)
     $continueButton.Add_Click({
-        $ip = $script:DeviceIpBox.Text.Trim()
-        $pass = $script:DevicePassBox.Text
-        if (-not (Test-IPv4 $ip)) { Set-SetupError 'عنوان الجهاز مش مظبوط، المفروض 4 أرقام بينهم نقط زي 192.168.1.162.' $false; return }
-        if (-not $pass) { Set-SetupError 'اكتب كلمة سر الجهاز مرة واحدة.' $false; return }
-        $script:DeviceIp = $ip
-        $script:DevicePass = $pass
-        if ($script:DevicePanel) { $script:DevicePanel.Visible = $false; if ($script:SetupForm) { $script:SetupForm.AcceptButton = $null } }
-        Set-ControlText $script:SetupErrorLabel ('')
-        if ($script:AfterDeviceData -eq 'retry-test') {
-            $envMap = Read-EnvFile $EnvPath
-            Write-EnvFile ([string]$envMap['DEVICE_TOKEN'])
-            Test-DeviceAndFinish
-        } else {
-            Start-PairingProcess
+        param($sender, $eventArgs)
+        try {
+            $ip = (Get-ControlText $script:DeviceIpBox).Trim()
+            $pass = Get-ControlText $script:DevicePassBox
+            if (-not (Test-IPv4 $ip)) { Set-SetupError 'عنوان الجهاز غير صحيح؛ ينبغي أن يتكون من أربعة أرقام تفصل بينها نقاط، مثل 192.168.1.162.' $false; return }
+            if (-not $pass) { Set-SetupError 'أدخل كلمة سر الجهاز مرة واحدة.' $false; return }
+            $script:DeviceIp = $ip
+            $script:DevicePass = $pass
+            Set-ControlVisible $script:DevicePanel $false
+            Set-FormAcceptButtonSafely $script:SetupForm $null
+            Set-ControlText $script:SetupErrorLabel ('')
+            if ($script:AfterDeviceData -eq 'retry-test') {
+                $envMap = Read-EnvFile $EnvPath
+                $savedToken = [string]$envMap['DEVICE_TOKEN']
+                if ($savedToken -notmatch '^kdev_[A-Za-z0-9_-]{43}$') {
+                    Set-SetupError 'لا يوجد ربط صالح محفوظ لاستكمال الاختبار. اضغط «إعادة المحاولة».'
+                    return
+                }
+                $script:EnvCommitted = $true
+                $script:CommittedDeviceIp = $ip
+                Write-EnvFile $savedToken
+                [void](Ensure-DaemonRescue $true)
+                Test-DeviceAndFinish
+            } else {
+                Start-PairingProcess
+            }
+        } catch {
+            [void](Ensure-DaemonRescue $true)
+            Write-TechnicalDiagnostic 'زر متابعة بيانات الجهاز' $_.Exception
+            Set-ControlText $script:SetupErrorLabel ((ConvertTo-ArabicErrorMessage $_.Exception 'حدث خطأ أثناء حفظ بيانات الجهاز.') + ' اضغط «إعادة المحاولة».')
+            Set-ControlVisible $script:SetupRetryButton $true
+            Refresh-ControlSafely $script:SetupForm
         }
     })
     $script:DeviceIpBox.RightToLeft = [System.Windows.Forms.RightToLeft]::No
@@ -1668,10 +2143,19 @@ function Show-SetupForm {
     $script:SetupRetryButton.Location = New-Object System.Drawing.Point(20, 555)
     $script:SetupRetryButton.Visible = $false
     $script:SetupRetryButton.Add_Click({
-        $script:PairAttempt = 0
-        Set-ControlText $script:SetupErrorLabel ('')
-        $script:SetupRetryButton.Visible = $false
-        Begin-SetupWork
+        param($sender, $eventArgs)
+        try {
+            if (-not $script:PairSucceeded -and -not $script:EnvCommitted) { $script:PairAttempt = 0 }
+            Set-ControlText $script:SetupErrorLabel ('')
+            Set-ControlVisible $sender $false
+            Begin-SetupWork
+        } catch {
+            [void](Ensure-DaemonRescue $true)
+            Write-TechnicalDiagnostic 'زر إعادة محاولة التثبيت' $_.Exception
+            Set-ControlText $script:SetupErrorLabel ((ConvertTo-ArabicErrorMessage $_.Exception 'حدث خطأ أثناء إعادة المحاولة.') + ' لم تتوقف خدمة المزامنة.')
+            Set-ControlVisible $script:SetupRetryButton $true
+            Refresh-ControlSafely $script:SetupForm
+        }
     })
     $form.Controls.Add($script:SetupRetryButton)
 
@@ -1680,47 +2164,80 @@ function Show-SetupForm {
     $closeButton.Size = New-Object System.Drawing.Size(130, 42)
     $closeButton.Location = New-Object System.Drawing.Point(470, 555)
     $closeButton.Add_Click({
-        if ($script:PairProcess -and -not $script:PairProcess.HasExited) {
-            try { Stop-Process -Id $script:PairProcess.Id -Force } catch { }
-        }
-        $script:SetupForm.Hide()
-        if (-not $script:NotifyIcon) { [System.Windows.Forms.Application]::Exit() }
+        param($sender, $eventArgs)
+        try {
+            if ($script:PairSucceeded -or $script:EnvCommitted) {
+                [void](Ensure-DaemonRescue $true)
+                Hide-ControlSafely $script:SetupForm
+                return
+            }
+            if ($script:PairProcess -and -not $script:PairProcess.HasExited) {
+                try { Stop-Process -Id $script:PairProcess.Id -Force -ErrorAction SilentlyContinue } catch { }
+            }
+            $localPairTimer = $script:PairTimer
+            Stop-TimerSafely $localPairTimer $false
+            Hide-ControlSafely $script:SetupForm
+            if (-not (Test-ControlAlive $script:NotifyIcon)) { [System.Windows.Forms.Application]::Exit() }
+        } catch { Write-TechnicalDiagnostic 'زر إغلاق نافذة التثبيت' $_.Exception }
     })
     $form.Controls.Add($closeButton)
 
     $form.Add_FormClosing({
         param($sender, $e)
-        if (-not $script:Exiting -and -not $script:NotifyIcon) {
+        try {
+            if ($script:Exiting) { return }
             $e.Cancel = $true
-            if ($script:PairProcess -and -not $script:PairProcess.HasExited) {
-                try { Stop-Process -Id $script:PairProcess.Id -Force } catch { }
+            if ($script:PairSucceeded -or $script:EnvCommitted) {
+                [void](Ensure-DaemonRescue $true)
+                Hide-ControlSafely $sender
+                return
             }
-            if ($script:PairTimer) { $script:PairTimer.Stop() }
-            $script:SetupForm.Hide()
-            [System.Windows.Forms.Application]::Exit()
-        } elseif (-not $script:Exiting) {
-            $e.Cancel = $true
-            $script:SetupForm.Hide()
-        }
+            if (-not (Test-ControlAlive $script:NotifyIcon)) {
+                if ($script:PairProcess -and -not $script:PairProcess.HasExited) {
+                    try { Stop-Process -Id $script:PairProcess.Id -Force -ErrorAction SilentlyContinue } catch { }
+                }
+                $localPairTimer = $script:PairTimer
+                Stop-TimerSafely $localPairTimer $false
+                Hide-ControlSafely $sender
+                [System.Windows.Forms.Application]::Exit()
+            } else {
+                Hide-ControlSafely $sender
+            }
+        } catch { Write-TechnicalDiagnostic 'إغلاق نافذة التثبيت' $_.Exception }
     })
 
-    $script:PairTimer = New-Object System.Windows.Forms.Timer
-    $script:PairTimer.Interval = 500
-    $script:PairTimer.Add_Tick({ Poll-Pairing })
-
+    [void](Ensure-PairTimer)
     $script:SetupForm = $form
     $form.Add_Shown({
+        param($sender, $eventArgs)
         try { [System.IO.File]::WriteAllText((Join-Path $InstallDir 'ready.flag'), (Get-Date).ToString('o')) } catch { }
-        $script:SetupStartTimer = New-Object System.Windows.Forms.Timer
-        $script:SetupStartTimer.Interval = 300
-        $script:SetupStartTimer.Add_Tick({
-            $script:SetupStartTimer.Stop()
-            Begin-SetupWork
+        Stop-ScriptTimer 'SetupStartTimer' $true
+        $localTimer = New-Object System.Windows.Forms.Timer
+        $localTimer.Interval = 300
+        $localTimer.Add_Tick({
+            param($timerSender, $timerEventArgs)
+            Complete-OneShotTimer $timerSender 'SetupStartTimer'
+            try {
+                Begin-SetupWork
+            } catch {
+                [void](Ensure-DaemonRescue $true)
+                Write-TechnicalDiagnostic 'بدء عمل التثبيت' $_.Exception
+                Set-ControlText $script:SetupErrorLabel ((ConvertTo-ArabicErrorMessage $_.Exception 'حدث خطأ أثناء بدء التثبيت.') + ' اضغط «إعادة المحاولة».')
+                Set-ControlVisible $script:SetupRetryButton $true
+                Refresh-ControlSafely $script:SetupForm
+            }
         })
-        $script:SetupStartTimer.Start()
+        $script:SetupStartTimer = $localTimer
+        [void](Start-TimerSafely $localTimer)
     })
-    $form.Show()
-    $form.Activate()
+    [void](Show-ControlSafely $form)
+    } catch {
+        [void](Ensure-DaemonRescue $true)
+        Write-TechnicalDiagnostic 'إنشاء نافذة التثبيت' $_.Exception
+        try {
+            [System.Windows.Forms.MessageBox]::Show(((ConvertTo-ArabicErrorMessage $_.Exception 'تعذر فتح نافذة التثبيت.') + ' لم تتوقف خدمة المزامنة إن كانت عاملة؛ شغّل ملف بدء التثبيت مرة واحدة.'), 'مزامنة بصمة كيلاني') | Out-Null
+        } catch { }
+    }
 }
 
 try {
@@ -1740,15 +2257,35 @@ try {
     try { [Environment]::SetEnvironmentVariable('KELANY_SYNC_HOME', $InstallDir, 'Process') } catch { }
     $script:NodePath = Find-NodePath
     try {
+        try { [System.Windows.Forms.Application]::SetUnhandledExceptionMode([System.Windows.Forms.UnhandledExceptionMode]::CatchException) } catch { }
         [System.Windows.Forms.Application]::add_ThreadException({
             param($sender, $e)
+            $localException = $null
+            try { $localException = $e.Exception } catch { }
+            # Rescue first: watcher/icon/daemon are ensured before
+            # logging or displaying anything, and a display error
+            # must never kill installation or synchronization.
+            try { [void](Ensure-DaemonRescue $true) } catch { }
+            Write-TechnicalDiagnostic 'خطأ في واجهة مزامنة بصمة كيلاني' $localException
+            if ($script:UiErrorHandling) { return }
+            $script:UiErrorHandling = $true
             try {
-                if ($script:SetupForm -and -not $script:SetupForm.IsDisposed) {
-                    Set-SetupError ('حصل خطأ في الواجهة: ' + $e.Exception.Message + ' دوس إعادة المحاولة.')
+                $reason = ConvertTo-ArabicErrorMessage $localException 'حدث خطأ غير متوقع في واجهة مزامنة بصمة كيلاني.'
+                $message = $reason + ' لم تتوقف خدمة المزامنة، ولم يُلغَ الربط المقبول. اضغط «إعادة المحاولة» للمتابعة من الخطوة الحالية.'
+                if (Test-ControlAlive $script:SetupForm) {
+                    Set-ControlText $script:SetupErrorLabel $message
+                    Set-ControlVisible $script:SetupRetryButton $true
+                    Refresh-ControlSafely $script:SetupForm
+                } elseif (Test-ControlAlive $script:NotifyIcon) {
+                    try { $script:NotifyIcon.ShowBalloonTip(7000, 'مزامنة بصمة كيلاني', $message, [System.Windows.Forms.ToolTipIcon]::Warning) } catch { }
                 } else {
-                    [System.Windows.Forms.MessageBox]::Show('حصل خطأ في مزامنة بصمة كيلاني: ' + $e.Exception.Message + ' شغّل setup.bat مرة واحدة.', 'مزامنة بصمة كيلاني') | Out-Null
+                    try { [System.Windows.Forms.MessageBox]::Show($message, 'مزامنة بصمة كيلاني') | Out-Null } catch { }
                 }
-            } catch { }
+            } catch {
+                Write-TechnicalDiagnostic 'عرض خطأ الواجهة' $_.Exception
+            } finally {
+                $script:UiErrorHandling = $false
+            }
         })
     } catch { }
 
@@ -1772,8 +2309,17 @@ try {
     }
     [System.Windows.Forms.Application]::Run()
 } catch {
+    $localException = $_.Exception
+    try { [void](Ensure-DaemonRescue $true) } catch { }
+    Write-TechnicalDiagnostic 'خطأ عام في مزامنة بصمة كيلاني' $localException
     try {
-        [System.Windows.Forms.MessageBox]::Show('حصل خطأ في مزامنة بصمة كيلاني: ' + $_.Exception.Message + ' ابعت لقطة الشاشة دي بس.', 'مزامنة بصمة كيلاني') | Out-Null
+        $message = (ConvertTo-ArabicErrorMessage $localException 'حدث خطأ غير متوقع في مزامنة بصمة كيلاني.') + ' أرسل لقطة هذه الشاشة فقط إذا تكرر الخطأ.'
+        [System.Windows.Forms.MessageBox]::Show($message, 'مزامنة بصمة كيلاني') | Out-Null
     } catch { }
+    # If rescue started the tray in this process, keep the message
+    # loop alive instead of exiting and killing the daemon with it.
+    if (Test-ControlAlive $script:NotifyIcon) {
+        try { [System.Windows.Forms.Application]::Run() } catch { }
+    }
     exit 1
 }

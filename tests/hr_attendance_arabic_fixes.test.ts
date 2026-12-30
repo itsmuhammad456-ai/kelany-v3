@@ -87,7 +87,7 @@ test('Arabic labels never fall back to a raw enum; EGP reads ج.م', () => {
 
 test('sync agent translates common network errors to Arabic', () => {
   const refused = Object.assign(new Error('fetch failed'), { cause: { code: 'ECONNREFUSED' } });
-  assert.match(arabicErrorMessage(refused), /الاتصال اترفض/);
+  assert.match(arabicErrorMessage(refused), /رُفض الاتصال/);
   assert.match(arabicErrorMessage(new Error('fetch failed')), /فشل الاتصال/);
   const timeout = new Error('The operation was aborted due to timeout');
   timeout.name = 'TimeoutError';

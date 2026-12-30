@@ -94,7 +94,7 @@ test('pairing start retries bounded times then fails with explicit Arabic error'
       fetchImpl, pollMs: 1, retryDelayMs: 0, requestTimeoutMs: 100,
       log: () => {}, onEvent: (e: Record<string, unknown>) => events.push(e)
     }),
-    /مش قادرين نوصل لكيلاني لطلب كود الربط بعد 5 محاولات/
+    /تعذر الوصول إلى كيلاني لطلب كود الربط بعد 5 محاولات/
   );
   assert.equal(attempts, 5);
   assert.ok(events.some((e) => e.type === 'retry'));
@@ -170,7 +170,7 @@ test('pairing start 400 is not retried and does not blame the network', async ()
     pairWithKelany('https://kelany-v3.vercel.app', {
       fetchImpl, pollMs: 1, retryDelayMs: 0, log: () => {}
     }),
-    /كيلاني رفض بدء الربط: طلب الربط مش سليم/
+    /رفض كيلاني بدء الربط/
   );
   assert.equal(attempts, 1);
 });

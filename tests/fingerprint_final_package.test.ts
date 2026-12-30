@@ -18,6 +18,7 @@ import { subnetHosts, isHikvisionResponse, decodeB64Config, normalizeKelanyUrl, 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const syncDir = path.join(here, '..', 'tools', 'hikvision-sync');
 const tray = fs.readFileSync(path.join(syncDir, 'tray.ps1'), 'utf8');
+const setup = fs.readFileSync(path.join(syncDir, 'setup.ps1'), 'utf8');
 const bat = fs.readFileSync(path.join(syncDir, 'setup.bat'), 'utf8');
 const sync = fs.readFileSync(path.join(syncDir, 'sync.mjs'), 'utf8');
 
@@ -36,7 +37,7 @@ test('orphan/hidden tray: old copies in ANY folder are killed and verified, mana
   assert.ok(stopBody.indexOf('Remove-OldTasksAndShortcuts') < stopBody.indexOf('Get-OldSyncProcesses'));
   assert.match(tray, /Disable-ScheduledTask/);
   assert.match(tray, /Unregister-ScheduledTask/);
-  assert.match(tray, /حساب ويندوز تاني/);
+  assert.match(tray, /حساب آخر في نظام التشغيل/);
 });
 
 test('locked files, permissions, AV, execution policy, Arabic paths', () => {
@@ -45,7 +46,7 @@ test('locked files, permissions, AV, execution policy, Arabic paths', () => {
   assert.match(tray, /Get-FileHash \$from -Algorithm SHA256/);
   assert.match(tray, /\.old-/);
   assert.match(tray, /Unblock-File/);
-  assert.match(tray, /مضاد الفيروسات/);
+  assert.match(setup + tray + sync, /مضاد الفيروسات/);
   assert.match(bat, /-ExecutionPolicy Bypass/);
   assert.match(bat, /chcp 65001/);
   assert.match(tray, /-ExecutionPolicy Bypass/);
@@ -63,19 +64,19 @@ test('locked files, permissions, AV, execution policy, Arabic paths', () => {
 test('Node missing/old: searched in common installs, one Arabic retry message', () => {
   assert.match(tray, /function Find-NodePath/);
   assert.match(tray, /nodejs\\node\.exe/);
-  assert.match(tray, /Node\.js مش متثبت أو نسخته قديمة/);
-  assert.match(tray, /دوس إعادة المحاولة هنا/);
+  assert.match(tray, /برنامج تشغيل المزامنة غير مثبت أو نسخته قديمة/);
+  assert.match(tray, /اضغط «إعادة المحاولة» هنا/);
 });
 
 test('network/server/code/token failures self-retry, no silent hang, no false success', () => {
   assert.match(sync, /startAttempts = options\.startAttempts \|\| 5/);
   assert.match(sync, /requestJsonWithDeadline/);
   assert.match(tray, /PairAutoRetries -lt 3/);
-  assert.match(tray, /بنعيد المحاولة لوحدنا بكود جديد/);
+  assert.match(tray, /ستتم إعادة المحاولة تلقائيًا برمز جديد/);
   assert.match(tray, /auth-error/);
   assert.match(tray, /AutoRepairAt/);
   assert.match(tray, /Show-SetupForm/);
-  assert.match(tray, /لقينا ربط محفوظ/);
+  assert.match(tray, /وُجد ربط محفوظ|جارٍ التحقق من الربط المحفوظ/);
   assert.doesNotMatch(tray, /Read-Host/);
   assert.equal(normalizeKelanyUrl('https://kelany.vercel.app'), 'https://kelany-v3.vercel.app');
   assert.equal(normalizeKelanyUrl('https://kelany-v3.vercel.app/'), 'https://kelany-v3.vercel.app');
@@ -179,8 +180,8 @@ test('review round: stop button respected, env backup, narrow kill, no credentia
   assert.match(tray, /function Restore-EnvBackup/);
   assert.match(tray, /-SyncHome/);
   assert.match(tray, /IconCache/);
-  assert.match(sync, /Never spray credentials/);
+  assert.match(sync, /Never spray saved credentials/);
   assert.match(sync, /deviceSerial/);
   assert.match(sync, /DEVICE_AUTH/);
-  assert.match(sync, /Hourly chunks/);
+  assert.match(sync, /Daily windows|syncChunkMs/);
 });

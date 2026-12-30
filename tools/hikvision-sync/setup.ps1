@@ -10,7 +10,7 @@ $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $trayPath = Join-Path $here 'tray.ps1'
 try { Unblock-File -Path $trayPath -ErrorAction SilentlyContinue } catch { }
 if (-not (Test-Path $trayPath) -or -not (Test-Path (Join-Path $here 'sync.mjs'))) {
-    try { [System.Windows.Forms.MessageBox]::Show('ملفات مزامنة بصمة كيلاني ناقصة، غالبًا مضاد الفيروسات حجز ملفًا أو فك الضغط ما كملش. نزّل الحزمة من جديد وفكها كاملة وبعدين شغّل setup.bat مرة واحدة.', 'مزامنة بصمة كيلاني') | Out-Null } catch { }
+    try { [System.Windows.Forms.MessageBox]::Show('ملفات مزامنة بصمة كيلاني ناقصة؛ غالبًا حجز مضاد الفيروسات ملفًا أو لم يكتمل فك الضغط. نزّل الحزمة من جديد وفكّ ضغطها كاملة، ثم شغّل setup.bat مرة واحدة.', 'مزامنة بصمة كيلاني') | Out-Null } catch { }
     exit 1
 }
 $launchArgs = @('-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', ('"' + $trayPath + '"'), '-Setup')
@@ -30,10 +30,23 @@ try {
         Start-Sleep -Milliseconds 500
     }
     if ($proc.HasExited -or -not $ready) {
-        [System.Windows.Forms.MessageBox]::Show('نافذة تثبيت مزامنة بصمة كيلاني ما فتحتش، غالبًا مضاد الفيروسات أو سياسة الويندوز منعها. اسمح للبرنامج في مضاد الفيروسات وبعدين شغّل setup.bat مرة واحدة.', 'مزامنة بصمة كيلاني') | Out-Null
+        [System.Windows.Forms.MessageBox]::Show('لم تُفتح نافذة تثبيت مزامنة بصمة كيلاني؛ غالبًا منعها مضاد الفيروسات أو إعدادات أمان ويندوز. اسمح للبرنامج في مضاد الفيروسات، ثم شغّل setup.bat مرة واحدة.', 'مزامنة بصمة كيلاني') | Out-Null
         exit 1
     }
 } catch {
-    try { [System.Windows.Forms.MessageBox]::Show('مش قادرين نشغّل تثبيت مزامنة بصمة كيلاني: ' + $_.Exception.Message + ' اسمح للبرنامج في مضاد الفيروسات وبعدين شغّل setup.bat مرة واحدة.', 'مزامنة بصمة كيلاني') | Out-Null } catch { }
+    # The raw exception (often English) goes to the setup log only;
+    # the user sees a specific Arabic reason, never the raw text.
+    $reasonAr = 'حدث خطأ أثناء تشغيل نافذة التثبيت.'
+    try {
+        $exType = $_.Exception.GetType().FullName
+        if ($exType -match 'UnauthorizedAccess') { $reasonAr = 'رفض نظام التشغيل منح الإذن اللازم لتشغيل التثبيت؛ قد يكون مضاد الفيروسات أو إعدادات الأمان مانعًا للبرنامج.' }
+        elseif ($exType -match 'FileNotFound|DirectoryNotFound') { $reasonAr = 'لم يُعثر على ملف مطلوب لتشغيل التثبيت؛ قد تكون الحزمة ناقصة.' }
+        elseif ($exType -match 'IOException') { $reasonAr = 'تعذر قراءة ملف من ملفات التثبيت أو كتابته؛ قد يكون الملف مقفلًا أو القرص ممتلئًا.' }
+        elseif ($exType -match 'Win32Exception') { $reasonAr = 'تعذر تشغيل نافذة التثبيت في نظام ويندوز؛ قد يكون مضاد الفيروسات مانعًا لها.' }
+        $logDir = Join-Path $env:LOCALAPPDATA 'KelanyFingerprintSync'
+        New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+        Add-Content -LiteralPath (Join-Path $logDir 'setup.log') -Encoding UTF8 -Value ((Get-Date -Format 'yyyy-MM-ddTHH:mm:ss') + ' ' + $exType + ': ' + $_.Exception.Message)
+    } catch { }
+    try { [System.Windows.Forms.MessageBox]::Show('تعذر تشغيل تثبيت مزامنة بصمة كيلاني. ' + $reasonAr + ' اسمح للبرنامج في مضاد الفيروسات، ثم شغّل setup.bat مرة واحدة.', 'مزامنة بصمة كيلاني') | Out-Null } catch { }
     exit 1
 }

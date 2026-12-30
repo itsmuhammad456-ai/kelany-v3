@@ -55,7 +55,7 @@ test('401 Digest then wrong saved password = auth immediately, AcsEvent never tr
   assert.equal(result.ok, false);
   assert.equal(result.kind, 'auth');
   assert.equal(result.ip, '192.168.1.162');
-  assert.match(result.messageAr, /بيرد على الشبكة وطلب مصادقة/);
+  assert.match(result.messageAr, /يستجيب على الشبكة وطلب المصادقة/);
   assert.match(result.messageAr, /كلمة السر الجديدة/);
   assert.ok(!calls.some((c) => c.includes('AcsEvent')), calls.join('\n'));
 });
@@ -83,7 +83,7 @@ test('SDK 8000 open + HTTP 80 refused = http-closed, not auth and not absent', a
   const result = await probeDevice(cfg, { fetchImpl, tcpProbeImpl });
   assert.equal(result.kind, 'http-closed');
   assert.match(result.messageAr, /8000 مفتوح/);
-  assert.match(result.messageAr, /مش كلمة سر غلط/);
+  assert.match(result.messageAr, /ليست هذه كلمة سر غير صحيحة/);
 });
 
 test('timeout is timeout; HTTP path error is http, neither asks password', async () => {
@@ -127,8 +127,8 @@ test('diagnostic log is Arabic and carries no password or token', () => {
 });
 
 test('tray prompts password on auth marker before any LAN scan', () => {
-  assert.match(tray, /2026-12-29\.8/);
-  assert.match(sync, /2026-12-29\.8/);
+  assert.match(tray, /2026-12-30\.1/);
+  assert.match(sync, /2026-12-30\.1/);
   assert.match(tray, /--test-device/);
   assert.match(tray, /@@DEVICE@@/);
   assert.match(tray, /DEVICE_AUTH_HOST=/);
@@ -196,9 +196,9 @@ test('SDK login password refusal is auth, not unreachable', async () => {
 
 test('tray installs SDK bridge and auto-retries after one HTTP-enable step', () => {
   assert.match(tray, /sdk-bridge\.ps1/);
-  assert.match(tray, /Configuration ← System ← Security/);
-  assert.match(tray, /Enable HTTP/);
-  assert.match(tray, /DeviceAutoRetryTimer\.Interval = 15000/);
+  assert.match(tray, /الإعدادات، ثم النظام، ثم الأمان/);
+  assert.match(tray, /فعّل خدمة الويب/);
+  assert.match(tray, /DeviceAutoRetryTimer[\s\S]{0,300}15000|15000[\s\S]{0,300}DeviceAutoRetryTimer/);
   assert.match(sync, /deviceHealthError/);
   assert.match(sync, /PAIRING_ONLY/);
 });
