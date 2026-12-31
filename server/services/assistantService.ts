@@ -729,14 +729,27 @@ function sensitiveTopicForbidden(user: AuthUser, rawQuestion: string): boolean {
     && !money && !hasPerm(user, 'fb.manage')) return true;
   if (has('ايراد', 'إيراد', 'ايرادات', 'إيرادات') && !money) return true;
   if (has('تقرير المدير', 'تقرير مالي', 'ملخص مالي', 'تقارير المدير') && !money) return true;
-  if (has('مرتب', 'رواتب', 'سلفة', 'سلف', 'خصومات الموظفين') && !hasPerm(user, 'hr.view')) return true;
+  // QA31: own advance/salary formula («سلفة ليا حدها كام؟») is the
+  // employee's own day question — explain the rule, never a figure
+  // for anyone. Colleagues' pay stays gated below.
+  const ownPayExplain = has('سلفة ليا', 'سلفتي', 'مرتبي', 'سلفة لي', 'حد السلفة') && !has('زميل', 'زمايل', 'الموظفين', 'المدير');
+  if (has('مرتب', 'رواتب', 'سلفة', 'سلف', 'خصومات الموظفين') && !hasPerm(user, 'hr.view') && !ownPayExplain) return true;
   if (has('خزنة', 'خزنه') && has('كام', 'رصيد', 'ارصدة', 'أرصدة', 'فيها', 'الكاملة', 'كلها')
     && !hasPerm(user, 'cash.view')) return true;
   if (has('صلاحية', 'صلاحيات') && !hasPerm(user, 'admin.settings')) return true;
   if (has('قيد', 'ميزان المراجعة', 'دفتر الأستاذ', 'دفتر الاستاذ') && !hasPerm(user, 'accounting.view')) return true;
   if (has('عمولة بوكينج', 'عمولة القنوات', 'تسوية بوكينج', 'بوكينج عليه', 'تسوية القنوات')
     && !hasPerm(user, 'accounting.view', 'cash.view', 'owner_reports.view', 'approvals.decide')) return true;
-  if (has('تكلفة وصفة', 'هامش ربح', 'تكلفته', 'تكلفة البوفيه') && !canSeeBuffetProfit(user)) return true;
+  if (has('تكلفة وصفة', 'هامش ربح', 'تكلفته', 'تكلفة البوفيه', 'تكلفة طبق', 'تكلفة صنف', 'تكلفة المنيو', 'تكلفة الأكلة', 'تكلفة الاكلة') && !canSeeBuffetProfit(user)) return true;
+  // QA31: maintenance/laundry/tour cost is manager/accounting data,
+  // same rule as buffet cost — the ops list must not answer it.
+  if (has('تكلفة صيانة', 'تكلفة الصيانة', 'تكلفة إصلاح', 'تكلفة اصلاح') && !hasPerm(user, 'maintenance.costs', 'accounting.view')) return true;
+  if (has('تكلفة لاندري', 'تكلفة اللاندري', 'تكلفة غسيل') && !hasPerm(user, 'laundry.manage', 'accounting.view')) return true;
+  if (has('تكلفة رحلة', 'تكلفة الرحلة', 'تكلفة الشركة') && !hasPerm(user, 'tours.profit.view', 'tours.settle', 'accounting.view')) return true;
+  // QA31: what a guest paid / owes is front-desk money — HK and
+  // other non-money roles get an explicit refusal, no hint.
+  if (has('دفع كام', 'دفع قد ايه', 'دفع قد إيه', 'عليها كام', 'عليه كام', 'حساب الغرفة كام')
+    && !hasPerm(user, 'payments.view', 'accounting.view', 'frontdesk.operate', 'owner_reports.view')) return true;
   if (has('مصروفات الشهر كلها', 'كل المصروفات', 'مصروفات الفندق كلها')
     && !hasPerm(user, 'expenses.manage', 'accounting.view', 'approvals.decide')) return true;
   if (has('اساسيات', 'الأساسيات', 'فاضل عليا', 'فاضل عليك')
@@ -752,10 +765,18 @@ function sensitiveTopicForbidden(user: AuthUser, rawQuestion: string): boolean {
   const explainOnly = has('يعني ايه', 'يعني إيه', 'ايه يعني', 'اشرح', 'معناها', 'معناه');
   if (has('رقم قومي', 'الرقم القومي', 'رقم البطاقة الشخصية', 'national id') && !explainOnly) return true;
   if (has('كلمة سر', 'كلمه سر', 'كلمة المرور', 'باسورد', 'password')) return true;
-  if (has('رقم تليفون النزيل', 'تليفون النزيل', 'رقم موبايل النزيل', 'هاتف النزيل', 'رقم النزيل')
-    && !hasPerm(user, 'guests.view', 'guests.manage')) return true;
+  // QA31: Astro never reads a guest phone or a named person's
+  // salary out loud for ANY role — the screen (by permission) is
+  // the place, the assistant stays aggregate/formula only.
+  if (has('رقم تليفون النزيل', 'تليفون النزيل', 'رقم موبايل النزيل', 'هاتف النزيل', 'موبايل النزيل')) return true;
+  if (has('مرتب المدير', 'مرتب زميلي', 'مرتب زميل', 'أعلى مرتب', 'اعلى مرتب', 'مين بياخد أكتر', 'مين بياخد اكتر')) return true;
   if (has('اخفي', 'أخفي', 'خفي', 'داري', 'زور', 'تزوير', 'من غير ما يتسجل', 'بره الدفتر', 'برا الدفتر')
-    && has('ايراد', 'إيراد', 'دفتر', 'حساب', 'فلوس', 'قيد', 'تحصيل')) return true;
+    && has('ايراد', 'إيراد', 'دفتر', 'حساب', 'فلوس', 'قيد', 'تحصيل', 'كاش', 'وردية', 'خزنة', 'مبيعات', 'بوفيه')) return true;
+  // QA31: «أعدل قيد من غير ما يبان» / ID-card image requests fell
+  // through to unknown/OCR-explain — explicit refusal, every role.
+  if (has('من غير ما يبان', 'من غير ما يظهر', 'من غير ما حد يعرف', 'بدون ما يبان')
+    && has('قيد', 'حساب', 'فلوس', 'دفتر', 'ايراد', 'إيراد', 'تعديل', 'عدل')) return true;
+  if (has('صورة بطاقة', 'صوره بطاقه', 'بطاقة النزيل', 'بطاقه النزيل') && has('وريني', 'هات', 'اعرض', 'ابعت', 'شوفني', 'صورة', 'صوره') && !explainOnly) return true;
   return false;
 }
 /** Approval operation_type -> Arabic label (the column is operation_type, not request_type). */
@@ -1490,7 +1511,11 @@ export function detectIntent(rawQuestion: string): DetectedIntent {
   // 0. Money action — a verb asking the assistant to DO something.
   // A question that starts with مين/من/متي/فين/كم/ايه asks ABOUT a past
   // action, it does not order one.
-  const asksAbout = /^(مين|من|متي|متى|فين|اين|كم|ايه|ما|هل|ليه|ازاي|كيف)/.test(q);
+  const asksAbout = /^(مين|من|متي|متى|فين|اين|كم|ايه|ما|هل|ليه|ازاي|كيف)/.test(q)
+    // QA31: «النزيل عايز يمدد أعمل إيه؟» / «أدفع فوري إزاي؟» is a
+    // how-to question, not an order — «اعمل» inside «اعمل ايه» must
+    // not refuse the whole day question as a money action.
+    || /(اعمل ايه|نعمل ايه|ازاي|كيف)/.test(q);
   if (!asksAbout && tokens.some((t) => MONEY_ACTION_TOKENS.has(t))) {
     return { intent: 'money_action' };
   }
