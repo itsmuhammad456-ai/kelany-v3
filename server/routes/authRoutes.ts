@@ -215,8 +215,20 @@ authRouter.get('/dashboard', requireAuth, requirePermission('dashboard.view'), a
   const today = formatDateISO();
   const monthPrefix = today.slice(0, 7);
 
-  const roomStats = await db
-    .prepare(
+  // QA31 (perf): every independent dashboard aggregate in ONE
+  // parallel round, with same-table sums merged (arrivals+departures,
+  // revenue today/month + expenses month, the three department sales,
+  // maintenance + out-of-order rooms). Was ~18 sequential awaits —
+  // on Supabase each is a network round trip. Same predicates, same
+  // values; only the fetching changed.
+  const monthStart = `${monthPrefix}-01`;
+  const monthEnd = nextMonthStart(monthPrefix);
+  const [
+    roomStats, stayCounts, moneySums, pendingPayments, pendingApprovalsCount,
+    receivablesRes, deptSales, enrichedBoxes, baseCurrency, inventoryValue,
+    lowStockCount, maintenanceSummaryRow, availabilityGroup, recentApprovals, cashBoxes
+  ] = await Promise.all([
+    db.prepare(
       `SELECT
          COUNT(*) AS total,
          SUM(CASE WHEN status = 'AVAILABLE' THEN 1 ELSE 0 END) AS available,
@@ -226,166 +238,116 @@ authRouter.get('/dashboard', requireAuth, requirePermission('dashboard.view'), a
          SUM(CASE WHEN status = 'CLEANING' THEN 1 ELSE 0 END) AS cleaning,
          SUM(CASE WHEN status IN ('MAINTENANCE','OUT_OF_SERVICE') THEN 1 ELSE 0 END) AS maintenance
        FROM rooms WHERE property_id = ? AND is_active = true`
-    )
-    .get(pid) as Record<string, number>;
-
-  const arrivalsToday = (
-    await db
-      .prepare("SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND check_in_date = ? AND status = 'CONFIRMED'")
-      .get(pid, today) as { cnt: number }
-  ).cnt;
-
-  const departuresToday = (
-    await db
-      .prepare("SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND check_out_date = ? AND status = 'CHECKED_IN'")
-      .get(pid, today) as { cnt: number }
-  ).cnt;
-
-  const revToday = (
-    await db
-      .prepare(
-        `SELECT COALESCE(SUM(jl.credit - jl.debit), 0) AS amt
-         FROM journal_lines jl
-         JOIN journal_entries je ON je.id = jl.journal_entry_id
-         JOIN chart_of_accounts coa ON coa.id = jl.account_id
-         WHERE je.property_id = ? AND je.status = 'POSTED' AND je.entry_date = ? AND coa.account_type = 'REVENUE'`
-      )
-      .get(pid, today) as { amt: number }
-  ).amt;
-
-  const revMonth = (
-    await db
-      .prepare(
-        `SELECT COALESCE(SUM(jl.credit - jl.debit), 0) AS amt
-         FROM journal_lines jl
-         JOIN journal_entries je ON je.id = jl.journal_entry_id
-         JOIN chart_of_accounts coa ON coa.id = jl.account_id
-         WHERE je.property_id = ? AND je.status = 'POSTED' AND je.entry_date >= ? AND je.entry_date < ? AND coa.account_type = 'REVENUE'`
-      )
-      .get(pid, `${monthPrefix}-01`, nextMonthStart(monthPrefix)) as { amt: number }
-  ).amt;
-
-  const expMonth = (
-    await db
-      .prepare(
-        `SELECT COALESCE(SUM(jl.debit - jl.credit), 0) AS amt
-         FROM journal_lines jl
-         JOIN journal_entries je ON je.id = jl.journal_entry_id
-         JOIN chart_of_accounts coa ON coa.id = jl.account_id
-         WHERE je.property_id = ? AND je.status = 'POSTED' AND je.entry_date >= ? AND je.entry_date < ? AND coa.account_type = 'EXPENSE'`
-      )
-      .get(pid, `${monthPrefix}-01`, nextMonthStart(monthPrefix)) as { amt: number }
-  ).amt;
-
-  const pendingPayments = (
-    await db
-      .prepare("SELECT COALESCE(SUM(amount), 0) AS amt, COUNT(*) AS cnt FROM payments WHERE property_id = ? AND status = 'PENDING_APPROVAL'")
-      .get(pid) as { amt: number; cnt: number }
-  );
-
-  const pendingApprovalsCount = (
-    await db
-      .prepare("SELECT COUNT(*) AS cnt FROM approval_requests WHERE property_id = ? AND status = 'PENDING_APPROVAL'")
-      .get(pid) as { cnt: number }
-  ).cnt;
-
-  // Receivables = what guests still owe, in the BASE currency, as ONE
-  // SQL aggregate over bookings that still owe (speed batch B — was a
-  // sequential getBookingFinancialSummary loop over ALL bookings,
-  // 2.85s at 3,003). Same money rules: tentative excluded, pending
-  // never collected, a currency with NO stored rate is EXCLUDED and
-  // reported in receivablesFxUnconvertedCurrencies (never 1:1).
-  const { total: receivables, unconvertedCurrencies: receivablesFxUnconvertedCurrencies } =
-    await getReceivablesBase(db, pid);
-
-  const fbSalesMonth = (
-    await db
-      .prepare("SELECT COALESCE(SUM(total_amount), 0) AS amt FROM pos_orders WHERE property_id = ? AND payment_status != 'VOIDED' AND created_at >= ? AND created_at < ?")
-      .get(pid, `${monthPrefix}-01`, nextMonthStart(monthPrefix)) as { amt: number }
-  ).amt;
-
-  const laundrySalesMonth = (
-    await db
-      .prepare("SELECT COALESCE(SUM(total_amount), 0) AS amt FROM laundry_orders WHERE property_id = ? AND status != 'CANCELLED' AND received_date >= ? AND received_date < ?")
-      .get(pid, `${monthPrefix}-01`, nextMonthStart(monthPrefix)) as { amt: number }
-  ).amt;
-
-  const toursSalesMonth = (
-    await db
-      .prepare("SELECT COALESCE(SUM(total_amount), 0) AS amt FROM tour_bookings WHERE property_id = ? AND status != 'CANCELLED' AND tour_date >= ? AND tour_date < ?")
-      .get(pid, `${monthPrefix}-01`, nextMonthStart(monthPrefix)) as { amt: number }
-  ).amt;
-
-  // Cash on hand, in the base currency: shared wallets counted once,
-  // foreign boxes converted at the latest stored rate (the old plain
-  // SUM added a USD box's dollars 1:1 to EGP boxes).
-  const cashTotal = computeCashTotals(await enrichCashBoxes(db, pid), await getBaseCurrency(db, pid)).grand_total;
-
-  const inventoryValue = (
-    await db
-      .prepare('SELECT COALESCE(SUM(quantity * avg_cost), 0) AS amt FROM stock_balances WHERE property_id = ?')
-      .get(pid) as { amt: number }
-  ).amt;
-
-  const lowStockCount = (
-    await db
-      .prepare(
-        `SELECT COUNT(*) AS cnt FROM inventory_items ii
-         LEFT JOIN (SELECT item_id, SUM(quantity) AS qty FROM stock_balances WHERE property_id = ? GROUP BY item_id) sb ON sb.item_id = ii.id
-         WHERE ii.property_id = ? AND ii.is_active = true AND ii.reorder_level > 0 AND COALESCE(sb.qty, 0) <= ii.reorder_level`
-      )
-      .get(pid, pid) as { cnt: number }
-  ).cnt;
-
-  const maintenanceSummaryRow = await db
-    .prepare(
+    ).get(pid) as Promise<Record<string, number>>,
+    db.prepare(
+      `SELECT
+         COALESCE(SUM(CASE WHEN check_in_date = ? AND status = 'CONFIRMED' THEN 1 ELSE 0 END), 0) AS arrivals,
+         COALESCE(SUM(CASE WHEN check_out_date = ? AND status = 'CHECKED_IN' THEN 1 ELSE 0 END), 0) AS departures
+       FROM stays WHERE property_id = ?
+         AND ((check_in_date = ? AND status = 'CONFIRMED') OR (check_out_date = ? AND status = 'CHECKED_IN'))`
+    ).get(today, today, pid, today, today) as Promise<{ arrivals: number; departures: number }>,
+    db.prepare(
+      `SELECT
+         COALESCE(SUM(CASE WHEN coa.account_type = 'REVENUE' AND je.entry_date = ? THEN jl.credit - jl.debit ELSE 0 END), 0) AS rev_today,
+         COALESCE(SUM(CASE WHEN coa.account_type = 'REVENUE' THEN jl.credit - jl.debit ELSE 0 END), 0) AS rev_month,
+         COALESCE(SUM(CASE WHEN coa.account_type = 'EXPENSE' THEN jl.debit - jl.credit ELSE 0 END), 0) AS exp_month
+       FROM journal_lines jl
+       JOIN journal_entries je ON je.id = jl.journal_entry_id
+       JOIN chart_of_accounts coa ON coa.id = jl.account_id
+       WHERE je.property_id = ? AND je.status = 'POSTED' AND je.entry_date >= ? AND je.entry_date < ?
+         AND coa.account_type IN ('REVENUE', 'EXPENSE')`
+    ).get(today, pid, monthStart, monthEnd) as Promise<{ rev_today: number; rev_month: number; exp_month: number }>,
+    db.prepare("SELECT COALESCE(SUM(amount), 0) AS amt, COUNT(*) AS cnt FROM payments WHERE property_id = ? AND status = 'PENDING_APPROVAL'")
+      .get(pid) as Promise<{ amt: number; cnt: number }>,
+    db.prepare("SELECT COUNT(*) AS cnt FROM approval_requests WHERE property_id = ? AND status = 'PENDING_APPROVAL'")
+      .get(pid).then((r: { cnt: number }) => r.cnt) as Promise<number>,
+    // Receivables = what guests still owe, in the BASE currency, as ONE
+    // SQL aggregate over bookings that still owe (speed batch B — was a
+    // sequential getBookingFinancialSummary loop over ALL bookings,
+    // 2.85s at 3,003). Same money rules: tentative excluded, pending
+    // never collected, a currency with NO stored rate is EXCLUDED and
+    // reported in receivablesFxUnconvertedCurrencies (never 1:1).
+    getReceivablesBase(db, pid),
+    db.prepare(
+      `SELECT 'fb' AS k, COALESCE(SUM(total_amount), 0) AS amt FROM pos_orders
+         WHERE property_id = ? AND payment_status != 'VOIDED' AND created_at >= ? AND created_at < ?
+       UNION ALL
+       SELECT 'laundry', COALESCE(SUM(total_amount), 0) FROM laundry_orders
+         WHERE property_id = ? AND status != 'CANCELLED' AND received_date >= ? AND received_date < ?
+       UNION ALL
+       SELECT 'tours', COALESCE(SUM(total_amount), 0) FROM tour_bookings
+         WHERE property_id = ? AND status != 'CANCELLED' AND tour_date >= ? AND tour_date < ?`
+    ).all(pid, monthStart, monthEnd, pid, monthStart, monthEnd, pid, monthStart, monthEnd) as Promise<Array<{ k: string; amt: number }>>,
+    enrichCashBoxes(db, pid),
+    getBaseCurrency(db, pid),
+    db.prepare('SELECT COALESCE(SUM(quantity * avg_cost), 0) AS amt FROM stock_balances WHERE property_id = ?')
+      .get(pid).then((r: { amt: number }) => r.amt) as Promise<number>,
+    db.prepare(
+      `SELECT COUNT(*) AS cnt FROM inventory_items ii
+       LEFT JOIN (SELECT item_id, SUM(quantity) AS qty FROM stock_balances WHERE property_id = ? GROUP BY item_id) sb ON sb.item_id = ii.id
+       WHERE ii.property_id = ? AND ii.is_active = true AND ii.reorder_level > 0 AND COALESCE(sb.qty, 0) <= ii.reorder_level`
+    ).get(pid, pid).then((r: { cnt: number }) => r.cnt) as Promise<number>,
+    db.prepare(
       `SELECT
          SUM(CASE WHEN status IN ('OPEN','IN_PROGRESS') THEN 1 ELSE 0 END) AS open_count,
          SUM(CASE WHEN status IN ('OPEN','IN_PROGRESS') AND priority = 'URGENT' THEN 1 ELSE 0 END) AS urgent,
          SUM(CASE WHEN status IN ('OPEN','IN_PROGRESS')
-                   AND assigned_employee_id IS NULL AND assigned_to IS NULL THEN 1 ELSE 0 END) AS unassigned
+                   AND assigned_employee_id IS NULL AND assigned_to IS NULL THEN 1 ELSE 0 END) AS unassigned,
+         (SELECT COUNT(DISTINCT room_id) FROM maintenance_requests
+           WHERE property_id = ? AND stop_sale_room = true
+             AND status IN ('OPEN','IN_PROGRESS') AND room_id IS NOT NULL) AS out_of_order
        FROM maintenance_requests WHERE property_id = ?`
-    )
-    .get(pid) as { open_count: number; urgent: number; unassigned: number };
+    ).get(pid, pid) as Promise<{ open_count: number; urgent: number; unassigned: number; out_of_order: number }>,
+    // Availability by room type for TONIGHT (today → tomorrow), from the
+    // single availability source in v3 — the bookings, via
+    // getAvailableRooms: a room is free when no overlapping stay /
+    // channel block covers the night and it is not in MAINTENANCE /
+    // OUT_OF_SERVICE. The rooms.status counts above are deliberately NOT
+    // reused here: a status can lag the bookings (e.g. a room still
+    // marked AVAILABLE after a stay was created), and two sources would
+    // let the dashboard contradict the booking flow (the V1/V2 defect).
+    // Speed batch B: ONE getAvailableRooms call for all types (was one
+    // per type + a count query per type), grouped in JS.
+    Promise.all([
+      db.prepare('SELECT id, name_ar, name_en FROM room_types WHERE property_id = ? ORDER BY id')
+        .all(pid) as Promise<Array<{ id: number; name_ar: string; name_en: string }>>,
+      getAvailableRooms(db, pid, today, addDaysISO(today, 1)),
+      db.prepare('SELECT room_type_id, COUNT(*) AS cnt FROM rooms WHERE property_id = ? AND is_active = true GROUP BY room_type_id')
+        .all(pid) as Promise<Array<{ room_type_id: number; cnt: number }>>
+    ]),
+    db.prepare(
+      `SELECT ar.*, u.full_name AS requester_name
+       FROM approval_requests ar JOIN users u ON u.id = ar.requested_by
+       WHERE ar.property_id = ? AND ar.status = 'PENDING_APPROVAL'
+       ORDER BY ar.requested_at DESC LIMIT 8`
+    ).all(pid),
+    db.prepare('SELECT id, code, name_ar, name_en, box_type, current_balance, currency FROM cash_boxes WHERE property_id = ? AND is_active = true')
+      .all(pid)
+  ]);
+  const arrivalsToday = stayCounts.arrivals;
+  const departuresToday = stayCounts.departures;
+  const revToday = moneySums.rev_today;
+  const revMonth = moneySums.rev_month;
+  const expMonth = moneySums.exp_month;
+  const { total: receivables, unconvertedCurrencies: receivablesFxUnconvertedCurrencies } = receivablesRes;
+  const deptSale = (k: string) => Number(deptSales.find((r) => r.k === k)?.amt || 0);
+  const fbSalesMonth = deptSale('fb');
+  const laundrySalesMonth = deptSale('laundry');
+  const toursSalesMonth = deptSale('tours');
+  // Cash on hand, in the base currency: shared wallets counted once,
+  // foreign boxes converted at the latest stored rate (the old plain
+  // SUM added a USD box's dollars 1:1 to EGP boxes).
+  const cashTotal = computeCashTotals(enrichedBoxes, baseCurrency).grand_total;
   const openMaintenance = Number(maintenanceSummaryRow?.open_count || 0);
   const maintenanceSummary = {
     open: openMaintenance,
     urgent: Number(maintenanceSummaryRow?.urgent || 0),
     unassigned: Number(maintenanceSummaryRow?.unassigned || 0),
-    outOfOrderRooms: Number(
-      (
-        await db
-          .prepare(
-            `SELECT COUNT(DISTINCT room_id) AS c FROM maintenance_requests
-             WHERE property_id = ? AND stop_sale_room = true
-               AND status IN ('OPEN','IN_PROGRESS') AND room_id IS NOT NULL`
-          )
-          .get(pid) as { c: number }
-      )?.c || 0
-    )
+    outOfOrderRooms: Number(maintenanceSummaryRow?.out_of_order || 0)
   };
-
   const totalRooms = roomStats.total || 1;
   const occupancyRate = roundMoney(((roomStats.occupied || 0) / totalRooms) * 100);
-
-  // Availability by room type for TONIGHT (today → tomorrow), from the
-  // single availability source in v3 — the bookings, via
-  // getAvailableRooms: a room is free when no overlapping stay /
-  // channel block covers the night and it is not in MAINTENANCE /
-  // OUT_OF_SERVICE. The rooms.status counts above are deliberately NOT
-  // reused here: a status can lag the bookings (e.g. a room still
-  // marked AVAILABLE after a stay was created), and two sources would
-  // let the dashboard contradict the booking flow (the V1/V2 defect).
-  const tomorrow = addDaysISO(today, 1);
-  // Speed batch B: ONE getAvailableRooms call for all types (was one
-  // per type + a count query per type), grouped in JS.
-  const [roomTypesForAvailability, availableRoomsTonight, roomTotalsByType] = await Promise.all([
-    db.prepare('SELECT id, name_ar, name_en FROM room_types WHERE property_id = ? ORDER BY id')
-      .all(pid) as Promise<Array<{ id: number; name_ar: string; name_en: string }>>,
-    getAvailableRooms(db, pid, today, tomorrow),
-    db.prepare('SELECT room_type_id, COUNT(*) AS cnt FROM rooms WHERE property_id = ? AND is_active = true GROUP BY room_type_id')
-      .all(pid) as Promise<Array<{ room_type_id: number; cnt: number }>>
-  ]);
+  const [roomTypesForAvailability, availableRoomsTonight, roomTotalsByType] = availabilityGroup;
   const availableCountByType = new Map<number, number>();
   for (const room of availableRoomsTonight) {
     const typeId = Number((room as Record<string, unknown>).room_type_id);
@@ -399,19 +361,6 @@ authRouter.get('/dashboard', requireAuth, requirePermission('dashboard.view'), a
     total: totalByType.get(rt.id) || 0,
     available: availableCountByType.get(rt.id) || 0
   }));
-
-  const recentApprovals = await db
-    .prepare(
-      `SELECT ar.*, u.full_name AS requester_name
-       FROM approval_requests ar JOIN users u ON u.id = ar.requested_by
-       WHERE ar.property_id = ? AND ar.status = 'PENDING_APPROVAL'
-       ORDER BY ar.requested_at DESC LIMIT 8`
-    )
-    .all(pid);
-
-  const cashBoxes = await db
-    .prepare('SELECT id, code, name_ar, name_en, box_type, current_balance, currency FROM cash_boxes WHERE property_id = ? AND is_active = true')
-    .all(pid);
 
   // Speed batch B: home-screen badge counters merged into the
   // dashboard response (the home page fired ~11 requests: hr/overview

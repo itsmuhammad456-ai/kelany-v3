@@ -6096,21 +6096,49 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
     if (checkedOutWithBalance.length >= 20) break;
   }
 
-  // ---- KPIs ----
-  const arrivalsDone = (
-    await db.prepare("SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND check_in_date = ? AND status = 'CHECKED_IN'").get(pid, today) as {
-      cnt: number;
-    }
-  ).cnt;
-  const departuresDone = (
-    await db.prepare("SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND check_out_date = ? AND status = 'CHECKED_OUT'").get(pid, today) as {
-      cnt: number;
-    }
-  ).cnt;
-
-  // Same roomStats query as /dashboard (active rooms only).
-  const roomStats = await db
-    .prepare(
+  // ---- KPIs + payments + housekeeping + handovers ----
+  // QA31 (perf): one parallel round with same-table sums merged
+  // (the four stay counters, revenue+expenses today). Was ~15
+  // sequential awaits after the board lists — each a network round
+  // trip on Supabase. Same predicates, same values.
+  // Payments are FX-safe: one row per payment with everything needed
+  // to convert it and derive its collection method (booking currency
+  // migration 007, container kind migration 016). created_at is
+  // datetime('now'), so a half-open range is the UTC calendar day,
+  // matching formatDateISO (also UTC-based).
+  // Housekeeping summary (migration 029): blocking arrivals = arrival
+  // today whose room is not ready; the full board lives at
+  // GET /api/housekeeping/board.
+  // Custody handovers today (program item 18): same single source as
+  // the custody ledger in the Shifts page (listHandoversToday).
+  // True totals behind the capped lists (track E): the UI can surface
+  // «+N» instead of the cap silently hiding stale rows.
+  const paymentCols = `
+    SELECT p.id, p.amount, p.currency, p.amount_booking_currency, p.payment_method,
+           p.container_id, p.created_at,
+           bk.currency AS booking_currency, cc.kind AS container_kind
+    FROM payments p
+    LEFT JOIN bookings bk ON bk.id = p.booking_id
+    LEFT JOIN cash_containers cc ON cc.id = p.container_id
+  `;
+  const [
+    stayCounts, roomStats, moneyToday, approvedToday, pendingRows,
+    pendingApprovalsCount, hkStats, hkBlocking, hkTasksToday, hkSlaDue, handoversToday
+  ] = await Promise.all([
+    db.prepare(
+      `SELECT
+         COALESCE(SUM(CASE WHEN check_in_date = ? AND status = 'CHECKED_IN' THEN 1 ELSE 0 END), 0) AS arrivals_done,
+         COALESCE(SUM(CASE WHEN check_out_date = ? AND status = 'CHECKED_OUT' THEN 1 ELSE 0 END), 0) AS departures_done,
+         COALESCE(SUM(CASE WHEN (check_in_date < ? AND status = 'CONFIRMED')
+                                OR (check_out_date < ? AND status = 'CHECKED_IN') THEN 1 ELSE 0 END), 0) AS overdue_total,
+         COALESCE(SUM(CASE WHEN status = 'CHECKED_IN' THEN 1 ELSE 0 END), 0) AS inhouse_total
+       FROM stays WHERE property_id = ?
+         AND (status = 'CHECKED_IN'
+              OR (check_out_date = ? AND status = 'CHECKED_OUT')
+              OR (check_in_date < ? AND status = 'CONFIRMED'))`
+    ).get(today, today, today, today, pid, today, today) as Promise<{ arrivals_done: number; departures_done: number; overdue_total: number; inhouse_total: number }>,
+    // Same roomStats query as /dashboard (active rooms only).
+    db.prepare(
       `SELECT
          COUNT(*) AS total,
          SUM(CASE WHEN status = 'AVAILABLE' THEN 1 ELSE 0 END) AS available,
@@ -6120,56 +6148,65 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
          SUM(CASE WHEN status = 'CLEANING' THEN 1 ELSE 0 END) AS cleaning,
          SUM(CASE WHEN status IN ('MAINTENANCE','OUT_OF_SERVICE') THEN 1 ELSE 0 END) AS maintenance
        FROM rooms WHERE property_id = ? AND is_active = true`
-    )
-    .get(pid) as Record<string, number>;
-
-  // POSTED revenue JE lines today (same query as /dashboard revToday).
-  // JE lines are already in the base currency — no FX conversion here.
-  const revenueToday = (
-    await db
-      .prepare(
-        `SELECT COALESCE(SUM(jl.credit - jl.debit), 0) AS amt
-         FROM journal_lines jl
-         JOIN journal_entries je ON je.id = jl.journal_entry_id
-         JOIN chart_of_accounts coa ON coa.id = jl.account_id
-         WHERE je.property_id = ? AND je.status = 'POSTED' AND je.entry_date = ? AND coa.account_type = 'REVENUE'`
-      )
-      .get(pid, today) as { amt: number }
-  ).amt;
-  // POSTED expense JE lines today (same pattern as /dashboard expMonth).
-  const expensesToday = (
-    await db
-      .prepare(
-        `SELECT COALESCE(SUM(jl.debit - jl.credit), 0) AS amt
-         FROM journal_lines jl
-         JOIN journal_entries je ON je.id = jl.journal_entry_id
-         JOIN chart_of_accounts coa ON coa.id = jl.account_id
-         WHERE je.property_id = ? AND je.status = 'POSTED' AND je.entry_date = ? AND coa.account_type = 'EXPENSE'`
-      )
-      .get(pid, today) as { amt: number }
-  ).amt;
-
-  // ---- Payments, FX-safe ----
-  // One row per payment with everything needed to convert it and to
-  // derive its collection method: the amount in the booking's currency
-  // (migration 007), the booking's currency, the payment's own currency
-  // and the container kind (migration 016). created_at is
-  // datetime('now') — 'YYYY-MM-DD HH:MM:SS' — so a half-open range on
-  // created_at is the UTC calendar day, matching formatDateISO (also UTC-based).
-  const paymentCols = `
-    SELECT p.id, p.amount, p.currency, p.amount_booking_currency, p.payment_method,
-           p.container_id, p.created_at,
-           bk.currency AS booking_currency, cc.kind AS container_kind
-    FROM payments p
-    LEFT JOIN bookings bk ON bk.id = p.booking_id
-    LEFT JOIN cash_containers cc ON cc.id = p.container_id
-  `;
-  const approvedToday = await db
-    .prepare(`${paymentCols} WHERE p.property_id = ? AND p.status = 'APPROVED' AND p.direction = 'INBOUND' AND p.created_at >= ? AND p.created_at < ?`)
-    .all(pid, today + ' 00:00:00', addDaysISO(today, 1) + ' 00:00:00') as any[];
-  const pendingRows = await db
-    .prepare(`${paymentCols} WHERE p.property_id = ? AND p.status = 'PENDING_APPROVAL' AND p.direction = 'INBOUND'`)
-    .all(pid) as any[];
+    ).get(pid) as Promise<Record<string, number>>,
+    // POSTED revenue/expense JE lines today. JE lines are already in
+    // the base currency — no FX conversion here.
+    db.prepare(
+      `SELECT
+         COALESCE(SUM(CASE WHEN coa.account_type = 'REVENUE' THEN jl.credit - jl.debit ELSE 0 END), 0) AS rev,
+         COALESCE(SUM(CASE WHEN coa.account_type = 'EXPENSE' THEN jl.debit - jl.credit ELSE 0 END), 0) AS exp
+       FROM journal_lines jl
+       JOIN journal_entries je ON je.id = jl.journal_entry_id
+       JOIN chart_of_accounts coa ON coa.id = jl.account_id
+       WHERE je.property_id = ? AND je.status = 'POSTED' AND je.entry_date = ?
+         AND coa.account_type IN ('REVENUE', 'EXPENSE')`
+    ).get(pid, today) as Promise<{ rev: number; exp: number }>,
+    db.prepare(`${paymentCols} WHERE p.property_id = ? AND p.status = 'APPROVED' AND p.direction = 'INBOUND' AND p.created_at >= ? AND p.created_at < ?`)
+      .all(pid, today + ' 00:00:00', addDaysISO(today, 1) + ' 00:00:00') as Promise<any[]>,
+    db.prepare(`${paymentCols} WHERE p.property_id = ? AND p.status = 'PENDING_APPROVAL' AND p.direction = 'INBOUND'`)
+      .all(pid) as Promise<any[]>,
+    db.prepare("SELECT COUNT(*) AS cnt FROM approval_requests WHERE property_id = ? AND status = 'PENDING_APPROVAL'")
+      .get(pid).then((r: { cnt: number }) => r.cnt) as Promise<number>,
+    db.prepare(
+      `SELECT
+         SUM(CASE WHEN hk_status = 'DIRTY' THEN 1 ELSE 0 END) AS dirty,
+         SUM(CASE WHEN hk_status = 'CLEANING' THEN 1 ELSE 0 END) AS cleaning,
+         SUM(CASE WHEN hk_status IN ('CLEAN','READY') THEN 1 ELSE 0 END) AS ready,
+         SUM(CASE WHEN hk_status = 'INSPECTED' THEN 1 ELSE 0 END) AS inspected
+       FROM rooms WHERE property_id = ? AND is_active = true`
+    ).get(pid) as Promise<Record<string, number>>,
+    db.prepare(
+      `SELECT s.id AS stay_id, s.room_id, r.room_number, r.hk_status, g.full_name_ar AS guest_name,
+              s.early_check_in_requested, s.early_check_in_time,
+              ht.id AS task_id, ht.status AS task_status, u.full_name AS assigned_name, ht.due_at
+       FROM stays s
+       JOIN rooms r ON r.id = s.room_id
+       JOIN bookings b ON b.id = s.booking_id
+       JOIN guests g ON g.id = b.primary_guest_id
+       LEFT JOIN housekeeping_tasks ht ON ht.room_id = s.room_id AND ht.work_date = ?
+         AND ht.status IN ('PENDING','IN_PROGRESS','SUBMITTED','NEEDS_RECLEAN','ON_HOLD')
+       LEFT JOIN users u ON u.id = ht.assigned_to
+       WHERE s.property_id = ? AND s.check_in_date = ? AND s.status = 'CONFIRMED'
+         AND r.hk_status IN ('DIRTY','CLEANING','INSPECTED')
+       ORDER BY r.room_number LIMIT 5`
+    ).all(today, pid, today) as Promise<Array<Record<string, unknown>>>,
+    db.prepare(
+      `SELECT COUNT(*) AS total, SUM(CASE WHEN status = 'READY' THEN 1 ELSE 0 END) AS ready
+       FROM housekeeping_tasks WHERE property_id = ? AND work_date = ?`
+    ).get(pid, today) as Promise<{ total: number; ready: number }>,
+    db.prepare(
+      `SELECT COUNT(*) AS c FROM housekeeping_tasks
+       WHERE property_id = ? AND work_date = ? AND due_at IS NOT NULL
+         AND due_at <= ? AND status IN ('PENDING','IN_PROGRESS','SUBMITTED','NEEDS_RECLEAN','ON_HOLD')`
+    ).get(pid, today, new Date().toISOString().slice(0, 16).replace('T', ' ')) as Promise<{ c: number }>,
+    listHandoversToday(db, pid, today)
+  ]);
+  const arrivalsDone = stayCounts.arrivals_done;
+  const departuresDone = stayCounts.departures_done;
+  const overdueTotal = stayCounts.overdue_total;
+  const inHouseTotal = stayCounts.inhouse_total;
+  const revenueToday = moneyToday.rev;
+  const expensesToday = moneyToday.exp;
 
   // Express a payment as { amount, currency } for sumInBaseCurrency.
   // Prefer amount_booking_currency + booking currency (migration 007);
@@ -6274,54 +6311,6 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
     .filter((m) => m.count > 0)
     .sort((a, b) => b.amount - a.amount);
 
-  const pendingApprovalsCount = (
-    await db.prepare("SELECT COUNT(*) AS cnt FROM approval_requests WHERE property_id = ? AND status = 'PENDING_APPROVAL'").get(pid) as { cnt: number }
-  ).cnt;
-
-  // ---- Housekeeping summary (migration 029) ----
-  // Blocking arrivals = arrival today whose room is not ready (hk DIRTY /
-  // CLEANING / INSPECTED). One compact object for the dashboard strip;
-  // the full board lives at GET /api/housekeeping/board.
-  const hkStats = await db
-    .prepare(
-      `SELECT
-         SUM(CASE WHEN hk_status = 'DIRTY' THEN 1 ELSE 0 END) AS dirty,
-         SUM(CASE WHEN hk_status = 'CLEANING' THEN 1 ELSE 0 END) AS cleaning,
-         SUM(CASE WHEN hk_status IN ('CLEAN','READY') THEN 1 ELSE 0 END) AS ready,
-         SUM(CASE WHEN hk_status = 'INSPECTED' THEN 1 ELSE 0 END) AS inspected
-       FROM rooms WHERE property_id = ? AND is_active = true`
-    )
-    .get(pid) as Record<string, number>;
-  const hkBlocking = await db
-    .prepare(
-      `SELECT s.id AS stay_id, s.room_id, r.room_number, r.hk_status, g.full_name_ar AS guest_name,
-              s.early_check_in_requested, s.early_check_in_time,
-              ht.id AS task_id, ht.status AS task_status, u.full_name AS assigned_name, ht.due_at
-       FROM stays s
-       JOIN rooms r ON r.id = s.room_id
-       JOIN bookings b ON b.id = s.booking_id
-       JOIN guests g ON g.id = b.primary_guest_id
-       LEFT JOIN housekeeping_tasks ht ON ht.room_id = s.room_id AND ht.work_date = ?
-         AND ht.status IN ('PENDING','IN_PROGRESS','SUBMITTED','NEEDS_RECLEAN','ON_HOLD')
-       LEFT JOIN users u ON u.id = ht.assigned_to
-       WHERE s.property_id = ? AND s.check_in_date = ? AND s.status = 'CONFIRMED'
-         AND r.hk_status IN ('DIRTY','CLEANING','INSPECTED')
-       ORDER BY r.room_number LIMIT 5`
-    )
-    .all(today, pid, today) as Array<Record<string, unknown>>;
-  const hkTasksToday = await db
-    .prepare(
-      `SELECT COUNT(*) AS total, SUM(CASE WHEN status = 'READY' THEN 1 ELSE 0 END) AS ready
-       FROM housekeeping_tasks WHERE property_id = ? AND work_date = ?`
-    )
-    .get(pid, today) as { total: number; ready: number };
-  const hkSlaDue = await db
-    .prepare(
-      `SELECT COUNT(*) AS c FROM housekeeping_tasks
-       WHERE property_id = ? AND work_date = ? AND due_at IS NOT NULL
-         AND due_at <= ? AND status IN ('PENDING','IN_PROGRESS','SUBMITTED','NEEDS_RECLEAN','ON_HOLD')`
-    )
-    .get(pid, today, new Date().toISOString().slice(0, 16).replace('T', ' ')) as { c: number };
   const housekeeping = {
     dirty: hkStats.dirty || 0,
     cleaning: hkStats.cleaning || 0,
@@ -6338,29 +6327,6 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
 
   const totalRooms = roomStats.total || 1;
   const occupancyPct = roundMoney(((roomStats.occupied || 0) / totalRooms) * 100);
-
-  // Custody handovers today (program item 18, GAP §18): the "تسليم"
-  // counter next to arrivals/departures. Same single source as the
-  // custody ledger in the Shifts page (custody_handovers, via
-  // listHandoversToday) — created today only, completed vs pending
-  // distinguished. No money moves: handovers are operational records.
-  const handoversToday = await listHandoversToday(db, pid, today);
-
-  // True totals behind the capped lists above (track E): the UI
-  // can surface «+N» instead of the cap silently hiding stale rows.
-  const overdueTotal = (
-    await db
-      .prepare(
-        `SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ?
-         AND ((check_in_date < ? AND status = 'CONFIRMED') OR (check_out_date < ? AND status = 'CHECKED_IN'))`
-      )
-      .get(pid, today, today) as { cnt: number }
-  ).cnt;
-  const inHouseTotal = (
-    await db
-      .prepare("SELECT COUNT(*) AS cnt FROM stays WHERE property_id = ? AND status = 'CHECKED_IN'")
-      .get(pid) as { cnt: number }
-  ).cnt;
 
   res.json({
     today,
