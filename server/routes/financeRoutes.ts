@@ -2486,14 +2486,6 @@ function cashBoxKind(row: { box_type: string; provider: string }): string {
   return row.provider ? 'WALLET' : row.box_type;
 }
 
-async function getBoxDepartments(db: Db, propertyId: number, boxId: number, fallbackDept: string) {
-  const links = await db
-    .prepare('SELECT department, is_default FROM cash_box_departments WHERE property_id = ? AND cash_box_id = ? ORDER BY is_default DESC, department ASC')
-    .all(propertyId, boxId) as Array<{ department: string; is_default: number }>;
-  if (links.length > 0) return links.map((l) => ({ department: l.department, is_default: l.is_default }));
-  return fallbackDept ? [{ department: fallbackDept, is_default: 1 }] : [];
-}
-
 async function setBoxDepartments(db: Db, propertyId: number, boxId: number, departments: string[], defaultDept: string) {
   await db.prepare('DELETE FROM cash_box_departments WHERE property_id = ? AND cash_box_id = ?').run(propertyId, boxId);
   for (const dept of departments) {
@@ -2586,7 +2578,25 @@ export async function enrichCashBoxes(db: Db, propertyId: number) {
     )
     .all(propertyId) as CashBoxRow[];
   const base = await getBaseCurrency(db, propertyId);
-  return await Promise.all(boxes.map(async (b) => {
+  // QA31 (perf): departments for every box in ONE query and one FX
+  // lookup per distinct foreign currency (was 1 + 1-2 queries PER
+  // box). Same rows, same per-box order (is_default DESC, department
+  // ASC), same fallback when a box has no department links.
+  const deptLinks = await db
+    .prepare('SELECT cash_box_id, department, is_default FROM cash_box_departments WHERE property_id = ? ORDER BY cash_box_id ASC, is_default DESC, department ASC')
+    .all(propertyId) as Array<{ cash_box_id: number; department: string; is_default: number }>;
+  const deptsByBox = new Map<number, Array<{ department: string; is_default: number }>>();
+  for (const l of deptLinks) {
+    const list = deptsByBox.get(Number(l.cash_box_id)) ?? [];
+    list.push({ department: l.department, is_default: l.is_default });
+    deptsByBox.set(Number(l.cash_box_id), list);
+  }
+  const fxByCurrency = new Map<string, number | null>();
+  for (const cur of new Set(boxes.map((b) => String(b.currency || '').toUpperCase()).filter((c) => c && c !== base.toUpperCase()))) {
+    const stored = await getStoredRate(db, propertyId, cur, base);
+    fxByCurrency.set(cur, stored ? stored.rate : null);
+  }
+  return boxes.map((b) => {
     // Totals are always expressed in the hotel base currency. A box in
     // another currency is converted at the latest stored rate; summing
     // raw balances 1:1 (e.g. 100 USD as 100 EGP) is the same mixing bug
@@ -2596,18 +2606,21 @@ export async function enrichCashBoxes(db: Db, propertyId: number) {
     let balanceBase = roundMoney(b.current_balance);
     let fxUnconverted = false;
     if (b.currency && b.currency.toUpperCase() !== base.toUpperCase()) {
-      const stored = await getStoredRate(db, propertyId, b.currency, base);
-      if (stored) balanceBase = roundMoney(b.current_balance * stored.rate);
+      const rate = fxByCurrency.get(b.currency.toUpperCase());
+      if (rate != null) balanceBase = roundMoney(b.current_balance * rate);
       else fxUnconverted = true;
     }
+    const departments = deptsByBox.get(Number(b.id));
     return {
       ...b,
       kind: cashBoxKind(b),
-      departments: await getBoxDepartments(db, propertyId, b.id, b.department),
+      departments: departments && departments.length > 0
+        ? departments
+        : b.department ? [{ department: b.department, is_default: 1 }] : [],
       current_balance_base: balanceBase,
       fx_unconverted: fxUnconverted ? 1 : 0
     };
-  }));
+  });
 }
 
 /** Next free 11xx GL code for an auto-created cash-box account. */
@@ -3191,17 +3204,6 @@ type EnrichedContainer = ContainerRow & {
   total: number;
 };
 
-async function getContainerBoxes(db: Db, propertyId: number, containerId: number, primaryBoxId: number | null) {
-  const links = await db
-    .prepare(
-      `SELECT cbc.cash_box_id AS box_id, cb.code AS box_code, cb.name_ar AS box_name_ar
-       FROM cash_box_containers cbc JOIN cash_boxes cb ON cb.id = cbc.cash_box_id
-       WHERE cbc.property_id = ? AND cbc.container_id = ? ORDER BY cb.id ASC`
-    )
-    .all(propertyId, containerId) as Array<{ box_id: number; box_code: string; box_name_ar: string }>;
-  return links.map((l) => ({ ...l, is_primary: primaryBoxId === l.box_id ? 1 : 0 }));
-}
-
 async function enrichContainers(db: Db, propertyId: number): Promise<EnrichedContainer[]> {
   const base = await getBaseCurrency(db, propertyId);
   const rows = await db
@@ -3212,22 +3214,51 @@ async function enrichContainers(db: Db, propertyId: number): Promise<EnrichedCon
        WHERE cc.property_id = ? ORDER BY cc.id ASC`
     )
     .all(propertyId) as ContainerRow[];
-  return await Promise.all(rows.map(async (c) => {
+  // QA31 (perf): portions AND boxes for every container come from
+  // the same join — one query total (was two queries PER container),
+  // plus one FX lookup per distinct foreign currency. Same rows,
+  // same per-container order (box id ASC), same rounding.
+  const linkRows = await db
+    .prepare(
+      `SELECT cbc.container_id, cbc.cash_box_id AS box_id, cb.code AS box_code,
+              cb.name_ar AS box_name_ar, COALESCE(cbc.balance, 0) AS balance
+       FROM cash_box_containers cbc JOIN cash_boxes cb ON cb.id = cbc.cash_box_id
+       WHERE cbc.property_id = ? ORDER BY cb.id ASC`
+    )
+    .all(propertyId) as Array<{ container_id: number; box_id: number; box_code: string; box_name_ar: string; balance: number }>;
+  const linksByContainer = new Map<number, typeof linkRows>();
+  for (const l of linkRows) {
+    const list = linksByContainer.get(Number(l.container_id)) ?? [];
+    list.push(l);
+    linksByContainer.set(Number(l.container_id), list);
+  }
+  const fxByCurrency = new Map<string, number | null>();
+  for (const cur of new Set(rows.map((c) => String(c.currency || '').toUpperCase()).filter((c) => c && c !== base.toUpperCase()))) {
+    const stored = await getStoredRate(db, propertyId, cur, base);
+    fxByCurrency.set(cur, stored ? stored.rate : null);
+  }
+  return rows.map((c) => {
     // Migration 023: the container total is the sum of its per-box
     // portions (cash_box_containers.balance). The old mirror rule
     // (read the primary box's balance) is retired: the box balance
     // is now the box's OWN total, which for a shared container is
     // not the container total. A container with no links falls back
     // to its stored current_balance.
-    const portions = await getContainerPortions(db, propertyId, c.id);
-    let balance = portions.length > 0
+    const links = linksByContainer.get(Number(c.id)) ?? [];
+    const portions = links.map((l) => ({
+      box_id: l.box_id,
+      box_code: l.box_code,
+      box_name_ar: l.box_name_ar,
+      balance: roundMoneyDecimals(l.balance, 3)
+    }));
+    const balance = portions.length > 0
       ? roundMoney(portions.reduce((s, p) => s + p.balance, 0))
       : roundMoney(c.current_balance);
     let balanceBase = balance;
     let fxUnconverted = 0;
     if (c.currency && c.currency.toUpperCase() !== base.toUpperCase()) {
-      const stored = await getStoredRate(db, propertyId, c.currency, base);
-      if (stored) balanceBase = roundMoney(balance * stored.rate);
+      const rate = fxByCurrency.get(c.currency.toUpperCase());
+      if (rate != null) balanceBase = roundMoney(balance * rate);
       else fxUnconverted = 1;
     }
     return {
@@ -3236,10 +3267,15 @@ async function enrichContainers(db: Db, propertyId: number): Promise<EnrichedCon
       total: balance,
       balance_base: balanceBase,
       fx_unconverted: fxUnconverted,
-      boxes: await getContainerBoxes(db, propertyId, c.id, c.primary_box_id),
+      boxes: links.map((l) => ({
+        box_id: l.box_id,
+        box_code: l.box_code,
+        box_name_ar: l.box_name_ar,
+        is_primary: c.primary_box_id === l.box_id ? 1 : 0
+      })),
       portions
     };
-  }));
+  });
 }
 
 export function computeContainerTotals(containers: EnrichedContainer[], baseCurrency: string) {
