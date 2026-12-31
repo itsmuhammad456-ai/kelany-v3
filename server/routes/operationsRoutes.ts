@@ -89,7 +89,7 @@ const isManagerRole = (u: { roleCode?: string }) => u.roleCode === 'HOTEL_MANAGE
 // QA28 roles round: cost fields (total_cost/unit_cost/cost_price) are
 // manager/accounting data — an operator selling the item never needs
 // what it cost the hotel. Strip them server-side for everyone else.
-const COST_FIELDS = ['total_cost', 'unit_cost', 'cost_price', 'totalCost', 'unitCost', 'cost_estimate', 'costEstimate'];
+const COST_FIELDS = ['total_cost', 'unit_cost', 'cost_price', 'totalCost', 'unitCost', 'cost_estimate', 'costEstimate', 'cost', 'recipe_cost', 'margin', 'profit', 'avg_cost'];
 function stripCosts<T extends Record<string, unknown>>(row: T): T {
   const c = { ...row } as Record<string, unknown>;
   for (const k of COST_FIELDS) delete c[k];
@@ -557,7 +557,15 @@ opsRouter.get('/fb/manage', requireAuth, requirePermission('fb.view'), async (re
   const employees = await db
     .prepare('SELECT id, employee_code, full_name, department, job_title, is_active FROM employees WHERE property_id = ? ORDER BY full_name')
     .all(pid);
-  res.json({ menuItems, stockItems, warehouses, employees });
+  // QA31 roles: /fb/manage is fb.view (reception/buffet sell), so
+  // cost/profit/margin/avg_cost strip server-side exactly like
+  // /fb/menu — a seller never needs what the item cost the hotel.
+  if (canSeeCosts(req, 'fb.manage')) { res.json({ menuItems, stockItems, warehouses, employees }); return; }
+  res.json({
+    menuItems: menuItems.map((it) => ({ ...stripCosts(it as unknown as Record<string, unknown>), ingredients: (it.ingredients || []).map((ing) => stripCosts(ing as unknown as Record<string, unknown>)) })),
+    stockItems: stockItems.map((it) => stripCosts(it as unknown as Record<string, unknown>)),
+    warehouses, employees
+  });
 });
 
 // Edit a menu item (popup): name, category, meal period, prices, type,

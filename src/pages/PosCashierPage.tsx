@@ -2648,8 +2648,8 @@ export const FbPage: React.FC<{
             <table className="w-full text-xs">
               <thead><tr className="text-start text-slate-500 border-b">
                 <th className="p-2 text-start">{ar ? 'الصنف' : 'Item'}</th><th className="p-2 text-start">{ar ? 'النوع' : 'Type'}</th>
-                <th className="p-2 text-end">{ar ? 'سعر البيع' : 'Sale'}</th><th className="p-2 text-end">{ar ? 'التكلفة' : 'Cost'}</th>
-                <th className="p-2 text-end">{ar ? 'الربح' : 'Profit'}</th><th className="p-2 text-end">{ar ? 'الهامش' : 'Margin'}</th>
+                <th className="p-2 text-end">{ar ? 'سعر البيع' : 'Sale'}</th>{manageItems[0]?.cost !== undefined && <><th className="p-2 text-end">{ar ? 'التكلفة' : 'Cost'}</th>
+                <th className="p-2 text-end">{ar ? 'الربح' : 'Profit'}</th><th className="p-2 text-end">{ar ? 'الهامش' : 'Margin'}</th></>}
                 <th className="p-2 text-end">{ar ? 'المتاح' : 'Available'}</th><th className="p-2 text-start">{ar ? 'الوصفة / الربط' : 'Recipe / Link'}</th>
                 <th className="p-2"></th>
               </tr></thead>
@@ -2661,9 +2661,9 @@ export const FbPage: React.FC<{
                       {m.item_type === 'RECIPE' ? (ar ? 'وصفة' : 'Recipe') : m.item_type === 'STOCK' ? (ar ? 'مخزني' : 'Stocked') : (ar ? 'غير مخزني' : 'Non-stock')}
                     </span></td>
                     <td className="p-2 text-end font-bold">{fmtMoney(m.sale_price, cur)}</td>
-                    <td className="p-2 text-end">{fmtMoney(m.cost, cur)}</td>
+                    {m.cost !== undefined && <><td className="p-2 text-end">{fmtMoney(m.cost, cur)}</td>
                     <td className={`p-2 text-end font-bold ${m.profit < 0 ? 'text-red-600' : 'text-emerald-600'}`}>{fmtMoney(m.profit, cur)}{m.profit < 0 && (ar ? ' ⚠️ خسارة' : ' ⚠️ loss')}</td>
-                    <td className="p-2 text-end">{m.margin}%</td>
+                    <td className="p-2 text-end">{m.margin}%</td></>}
                     <td className="p-2 text-end font-bold">{m.stock_available === null ? '—' : m.stock_available}{m.low_stock && m.stock_available !== null && <span className="text-red-600"> ⚠️</span>}</td>
                     <td className="p-2 text-slate-500">
                       {m.item_type === 'RECIPE' ? (m.ingredients.map((g) => `${g.name_ar} ${g.quantity} ${g.uom}`).join(' + ') || (ar ? 'بدون وصفة بعد' : 'No recipe yet'))
