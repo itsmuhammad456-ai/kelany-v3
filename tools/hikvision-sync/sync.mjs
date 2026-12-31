@@ -174,7 +174,7 @@ export function isValidDeviceToken(token) {
   return /^kdev_[A-Za-z0-9_-]{43}$/.test(String(token || '').trim());
 }
 
-export const SYNC_VERSION = '2026-12-30.4';
+export const SYNC_VERSION = '2026-12-31.1';
 export const DEFAULT_KELANY_URL = 'https://kelany-v3.vercel.app';
 
 export const DEFAULT_GRANTED_MINORS = [1, 38, 40, 43, 46, 54, 63, 66, 69, 72, 75, 77];
@@ -2341,8 +2341,8 @@ export function startIsupReceiver(cfg, options = {}) {
     return controller;
   }
 
-  const maxRestarts = Number(options.maxRestarts ?? 20);
-  const restartDelayMs = Number(options.restartDelayMs ?? 5000);
+  const maxRestarts = Number(options.maxRestarts ?? 5);
+  const restartDelayMs = Number(options.restartDelayMs ?? 30000);
   const spawnBridge = () => {
     if (controller.stopped) return;
     let child;
@@ -2389,7 +2389,7 @@ export function startIsupReceiver(cfg, options = {}) {
       );
       if (controller.restarts < maxRestarts) {
         controller.restarts += 1;
-        const delay = Math.min(60000, restartDelayMs * 2 ** Math.min(controller.restarts - 1, 4));
+        const delay = Math.min(300000, restartDelayMs * 2 ** Math.min(controller.restarts - 1, 4));
         const timer = setTimeout(spawnBridge, delay);
         timer.unref?.();
       }

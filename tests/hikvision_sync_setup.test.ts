@@ -86,7 +86,7 @@ test('30-second sync lives behind a tray icon with status and start/stop', () =>
   assert.match(tray, /GetFolderPath\('Desktop'\)/);
   assert.match(tray, /GetFolderPath\('Startup'\)/);
   assert.match(tray, /New-ScheduledTaskTrigger -AtLogOn/);
-  assert.match(tray, /-RestartCount 10/);
+  assert.match(tray, /-RestartCount 3/);
   assert.doesNotMatch(tray, /-RestartCount 999/);
   assert.match(sync, /writeSyncStatus/);
   assert.match(sync, /status\.json/);
@@ -173,7 +173,7 @@ test('successful pairing is not read as failure (live 2026-12-29 step 6)', () =>
 test('version label does not overwrite the version string (case-insensitive vars)', () => {
   // PowerShell variables are case-insensitive: $version label assigned
   // before 'إصدار ' + $Version printed the Label object itself.
-  assert.match(tray, /\$script:AppVersion = '2026-12-30\.4'/);
+  assert.match(tray, /\$script:AppVersion = '2026-12-31.1'/);
   assert.doesNotMatch(tray, /\$version\s*=/);
   assert.doesNotMatch(tray, /\+\s*\$Version\b/);
   assert.match(tray, /\$versionLabel\.Text = 'إصدار ' \+ \$script:AppVersion/);
@@ -191,7 +191,7 @@ test('setup never kills a healthy pairing or leaves reception dead (live 2026-12
   assert.match(tray, /Get-NetConnectionProfile/);
   assert.match(tray, /New-NetFirewallRule/);
   assert.match(tray, /standby-timeout-ac 0/);
-  assert.match(tray, /مراقبة.*كل دقيقة|RepetitionInterval \(New-TimeSpan -Minutes 1\)/);
+  assert.doesNotMatch(tray, /RepetitionInterval/); assert.match(tray, /hidden-launcher\.vbs/); assert.match(tray, /Unregister-ScheduledTask -TaskName \(\$TaskName \+ ' - مراقبة'\)/);
   assert.match(tray, /@@AUTH@@/);
   assert.match(sync, /Only a real 401 means the saved pairing is dead/);
   assert.match(tray, /قُبل الرمز واستُخدم/);

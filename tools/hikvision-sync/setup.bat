@@ -9,8 +9,8 @@ if not exist "%~dp0setup.ps1" (
   exit /b 1
 )
 if /i "%~1"=="reconfigure" (
-  start "" "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File "%~dp0setup.ps1" -Reconfigure
+  start "" "%SystemRoot%\System32\wscript.exe" "%~dp0hidden-launcher.vbs" "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File "%~dp0setup.ps1" -Reconfigure
 ) else (
-  start "" "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File "%~dp0setup.ps1"
+  start "" "%SystemRoot%\System32\wscript.exe" "%~dp0hidden-launcher.vbs" "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File "%~dp0setup.ps1"
 )
 exit /b 0

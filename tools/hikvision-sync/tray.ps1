@@ -13,7 +13,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$script:AppVersion = '2026-12-30.4'
+$script:AppVersion = '2026-12-31.1'
 $KelanyUrl = 'https://kelany-v3.vercel.app'
 $InstallBase = $env:LOCALAPPDATA
 if (-not $InstallBase) { $InstallBase = $env:USERPROFILE }
@@ -22,6 +22,8 @@ $InstallDir = if ($SyncHome) { $SyncHome } else { Join-Path $InstallBase 'Kelany
 $EnvPath = Join-Path $InstallDir '.env'
 $StatusPath = Join-Path $InstallDir 'status.json'
 $ShowFlagPath = Join-Path $InstallDir 'show-status.flag'
+$StopFlagPath = Join-Path $InstallDir 'stop.flag'
+$StopShortcutName = 'إيقاف مزامنة بصمة كيلاني.lnk'
 $TaskName = 'مزامنة بصمة كيلاني'
 $ShortcutName = 'مزامنة بصمة كيلاني.lnk'
 $StrayNames = @('DEVICE_IP', 'DEVICE_USER', 'DEVICE_PASS', 'DEVICE_TOKEN', 'KELANY_URL', 'POLL_SECONDS', 'KELANY_SYNC_HOME', 'NODE_OPTIONS', 'NODE_PATH')
@@ -60,6 +62,7 @@ $script:SetupCloseTimer = $null
 $script:PairStartedAt = $null
 $script:SyncRestartCount = 0
 $script:SyncRestartAfter = $null
+$script:SyncRestartWindowStart = $null
 $script:LastTrayState = ''
 $script:LastGoodStatus = $null
 $script:OwnsMutex = $false
@@ -714,11 +717,11 @@ function Install-FixedCopy {
     if (-not (Ensure-InstallDirWritable)) {
         throw 'تعذرت الكتابة في مجلد التثبيت. تأكد من توفر مساحة على القرص ومن أن برنامج الحماية لا يمنع البرنامج.'
     }
-    foreach ($file in @('sync.mjs', 'sdk-bridge.ps1', 'isup-bridge.ps1', 'setup.ps1', 'setup.bat', 'tray.ps1', 'README.md', '.env.example')) {
+    foreach ($file in @('sync.mjs', 'sdk-bridge.ps1', 'isup-bridge.ps1', 'setup.ps1', 'setup.bat', 'tray.ps1', 'hidden-launcher.vbs', 'stop-sync.ps1', 'stop-sync.bat', 'README.md', '.env.example')) {
         $from = Join-Path $SourceDir $file
         $to = Join-Path $InstallDir $file
         if (-not (Test-Path $from)) {
-            if ($file -in @('sync.mjs', 'sdk-bridge.ps1', 'isup-bridge.ps1', 'tray.ps1')) {
+            if ($file -in @('sync.mjs', 'sdk-bridge.ps1', 'isup-bridge.ps1', 'tray.ps1', 'hidden-launcher.vbs', 'stop-sync.ps1')) {
                 throw 'ملفات البرنامج ناقصة؛ فقد يكون برنامج الحماية قد حجز ملفًا أو لم يكتمل فك الحزمة. نزّل الحزمة من جديد وفكها كاملة.'
             }
             continue
@@ -989,6 +992,15 @@ function Stop-SyncChild {
 }
 
 function Update-StatusForm {
+    if (Test-Path $StopFlagPath) {
+        $script:SyncWanted = $false
+        $script:Exiting = $true
+        Stop-SyncChild
+        Stop-ScriptTimer 'TrayTimer' $true
+        if (Test-ControlAlive $script:NotifyIcon) { Set-ControlVisible $script:NotifyIcon $false }
+        [System.Windows.Forms.Application]::Exit()
+        return
+    }
     $status = Read-SyncStatus
     $running = $script:SyncProcess -and -not $script:SyncProcess.HasExited
     $statusFresh = $true
@@ -1016,10 +1028,22 @@ function Update-StatusForm {
     }
     if ($script:SyncWanted -and -not $running -and (Test-Path $EnvPath) -and -not $script:Exiting -and -not ($status -and $status.state -in @('auth-error','device-auth'))) {
         if (-not $script:SyncRestartAfter -or (Get-Date) -ge $script:SyncRestartAfter) {
-            $script:SyncRestartCount += 1
-            $script:SyncRestartAfter = (Get-Date).AddSeconds([Math]::Min(300, 5 * $script:SyncRestartCount))
-            [void](Start-SyncChild)
-            $running = $script:SyncProcess -and -not $script:SyncProcess.HasExited
+            # Hard cap: at most 5 restarts per 30 minutes, with
+            # 30s/60s/120s/240s/300s backoff. A crashing child must
+            # never blink windows or spin on the reception PC.
+            if (-not $script:SyncRestartWindowStart -or ((Get-Date) - $script:SyncRestartWindowStart).TotalMinutes -ge 30) {
+                $script:SyncRestartWindowStart = Get-Date
+                $script:SyncRestartCount = 0
+            }
+            if ($script:SyncRestartCount -lt 5) {
+                $script:SyncRestartCount += 1
+                $backoff = @(30, 60, 120, 240, 300)[$script:SyncRestartCount - 1]
+                $script:SyncRestartAfter = (Get-Date).AddSeconds($backoff)
+                [void](Start-SyncChild)
+                $running = $script:SyncProcess -and -not $script:SyncProcess.HasExited
+            } else {
+                $script:SyncRestartAfter = $script:SyncRestartWindowStart.AddMinutes(30)
+            }
         }
     }
     $stale = $false
@@ -1341,6 +1365,8 @@ function Start-Tray {
             $startItem.Add_Click({ param($sender, $eventArgs); try { $script:SyncWanted = $true; [void](Start-SyncChild); Update-StatusForm } catch { Write-TechnicalDiagnostic 'تشغيل المزامنة من الأيقونة' $_.Exception; [void](Ensure-DaemonRescue $true) } })
             $stopItem = $menu.Items.Add('إيقاف المزامنة')
             $stopItem.Add_Click({ param($sender, $eventArgs); try { $script:SyncWanted = $false; Stop-SyncChild; Update-StatusForm } catch { Write-TechnicalDiagnostic 'إيقاف المزامنة من الأيقونة' $_.Exception } })
+            $immediateStopItem = $menu.Items.Add('إيقاف فوري دون حذف البيانات')
+            $immediateStopItem.Add_Click({ param($sender, $eventArgs); try { [System.IO.File]::WriteAllText($StopFlagPath, (Get-Date).ToString('o')); foreach ($taskName in @($TaskName, ($TaskName + ' - مراقبة'))) { try { Disable-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue | Out-Null } catch { }; try { Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue } catch { } }; $script:SyncWanted = $false; $script:Exiting = $true; Stop-SyncChild; [System.Windows.Forms.Application]::Exit() } catch { Write-TechnicalDiagnostic 'الإيقاف الفوري من الأيقونة' $_.Exception } })
             $exitItem = $menu.Items.Add('خروج')
             $exitItem.Add_Click({
                 param($sender, $eventArgs)
@@ -1417,7 +1443,10 @@ function Start-Tray {
 }
 
 function Create-ShortcutsAndTask {
+    if (Test-Path $StopFlagPath) { try { Remove-Item $StopFlagPath -Force -ErrorAction SilentlyContinue } catch { } }
     $psPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $wscriptPath = Join-Path $env:SystemRoot 'System32\wscript.exe'
+    $launcherPath = Join-Path $InstallDir 'hidden-launcher.vbs'
     $trayPath = Join-Path $InstallDir 'tray.ps1'
     $homeArg = ' -SyncHome "' + $InstallDir + '"'
     try {
@@ -1429,8 +1458,8 @@ function Create-ShortcutsAndTask {
             try {
                 if (-not $entry.Folder) { continue }
                 $shortcut = $shell.CreateShortcut((Join-Path $entry.Folder $ShortcutName))
-                $shortcut.TargetPath = $psPath
-                $shortcut.Arguments = '-NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $trayPath + '" ' + $entry.Mode + $homeArg
+                $shortcut.TargetPath = $wscriptPath
+                $shortcut.Arguments = '"' + $launcherPath + '" "' + $psPath + '" -NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $trayPath + '" ' + $entry.Mode + $homeArg
                 $shortcut.WorkingDirectory = $InstallDir
                 $shortcut.WindowStyle = 7
                 $shortcut.IconLocation = $script:NodePath + ',0'
@@ -1438,15 +1467,25 @@ function Create-ShortcutsAndTask {
                 $shortcut.Save()
             } catch { }
         }
+        $desktop = [Environment]::GetFolderPath('Desktop')
+        if ($desktop) {
+            $stopShortcut = $shell.CreateShortcut((Join-Path $desktop $StopShortcutName))
+            $stopShortcut.TargetPath = $wscriptPath
+            $stopShortcut.Arguments = '"' + $launcherPath + '" "' + $psPath + '" -NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + (Join-Path $InstallDir 'stop-sync.ps1') + '" -SyncHome "' + $InstallDir + '"'
+            $stopShortcut.WorkingDirectory = $InstallDir
+            $stopShortcut.WindowStyle = 7
+            $stopShortcut.Description = 'إيقاف فوري لمزامنة بصمة كيلاني دون حذف البيانات'
+            $stopShortcut.Save()
+        }
     } catch { }
     try {
-        $action = New-ScheduledTaskAction -Execute $psPath `
-            -Argument ('-NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $trayPath + '" -Tray' + $homeArg) `
+        $action = New-ScheduledTaskAction -Execute $wscriptPath `
+            -Argument ('"' + $launcherPath + '" "' + $psPath + '" -NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $trayPath + '" -Tray' + $homeArg) `
             -WorkingDirectory $InstallDir
         $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
         $trigger = New-ScheduledTaskTrigger -AtLogOn -User $currentUser
-        $settings = New-ScheduledTaskSettingsSet -RestartCount 10 `
-            -RestartInterval (New-TimeSpan -Minutes 1) `
+        $settings = New-ScheduledTaskSettingsSet -RestartCount 3 `
+            -RestartInterval (New-TimeSpan -Minutes 5) `
             -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
             -StartWhenAvailable -MultipleInstances IgnoreNew `
             -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
@@ -1457,13 +1496,14 @@ function Create-ShortcutsAndTask {
             -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
         $verifyTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop
         if (-not $verifyTask) { throw 'لم توجد مهمة المراقبة بعد إنشائها.' }
-        # Independent watchdog: every minute, start tray if it died.
-        # The tray mutex makes the duplicate exit harmlessly.
-        $watchdogName = $TaskName + ' - مراقبة'
-        $watchdogTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Days 3650)
-        Register-ScheduledTask -TaskName $watchdogName `
-            -Description 'مراقبة مزامنة بصمة كيلاني كل دقيقة وإعادة تشغيلها إذا توقفت' `
-            -Action $action -Trigger $watchdogTrigger -Settings $settings -Principal $principal -Force | Out-Null
+        # No per-minute watchdog task: launching PowerShell every
+        # minute flashed a blue console on the reception PC even
+        # with -WindowStyle Hidden. Remove the old task; the tray
+        # timer and the logon task (3 restarts, 5-minute interval,
+        # via wscript) are the only supervisors.
+        try { Disable-ScheduledTask -TaskName ($TaskName + ' - مراقبة') -ErrorAction SilentlyContinue | Out-Null } catch { }
+        try { Stop-ScheduledTask -TaskName ($TaskName + ' - مراقبة') -ErrorAction SilentlyContinue } catch { }
+        try { Unregister-ScheduledTask -TaskName ($TaskName + ' - مراقبة') -Confirm:$false -ErrorAction SilentlyContinue } catch { }
     } catch {
         Set-ControlText $script:SetupHintLabel 'تعمل المزامنة من الأيقونة ومن اختصار بدء التشغيل، لكن لم تُنشأ مهمة نظام التشغيل المجدولة.'
     }
@@ -2460,6 +2500,7 @@ try {
     } catch { }
 
 
+    if (-not $Setup -and -not $Reconfigure -and (Test-Path $StopFlagPath)) { exit 0 }
     if ($Setup -or $Reconfigure -or -not $script:NodePath) {
         Show-SetupForm
     } elseif ($Tray -or $ShowStatus) {

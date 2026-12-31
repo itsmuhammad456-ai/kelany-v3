@@ -19,7 +19,12 @@ try {
     $readyFlag = Join-Path $env:LOCALAPPDATA 'KelanyFingerprintSync\ready.flag'
     $readyBefore = $null
     if (Test-Path $readyFlag) { $readyBefore = (Get-Item $readyFlag).LastWriteTime }
-    $proc = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -ArgumentList $launchArgs -WindowStyle Hidden -PassThru
+    $stopFlag = Join-Path $env:LOCALAPPDATA 'KelanyFingerprintSync\stop.flag'
+    if (Test-Path $stopFlag) { Remove-Item $stopFlag -Force -ErrorAction SilentlyContinue }
+    $wscriptPath = Join-Path $env:SystemRoot 'System32\wscript.exe'
+    $launcherPath = Join-Path $here 'hidden-launcher.vbs'
+    $psPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $proc = Start-Process -FilePath $wscriptPath -ArgumentList (@(('"' + $launcherPath + '"'), ('"' + $psPath + '"')) + $launchArgs) -WindowStyle Hidden -PassThru
     $ready = $false
     for ($i = 0; $i -lt 120; $i++) {
         if ($proc.HasExited) { break }
