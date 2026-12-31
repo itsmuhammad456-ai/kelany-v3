@@ -465,9 +465,17 @@ export async function reverseJournalEntry(
   // timezone — Jan 1 00:30 Cairo is January, not closed December.
   // (Merge QA27: single transaction — dept C's outer wrapper already
   // covers dept A's reversal body; no nested withTransaction.)
+  // QA31 (SIM-10D year-end): a reversal must never predate its
+  // original. Reversing a journal dated in the new year (Jan 2028)
+  // after the Dec 2027 close dated the mirror at real "today"
+  // (Dec 2026), which the closed period rightly locked — the
+  // correction path the lock message itself promises was impossible.
+  // Date the mirror at max(today, original date): past journals keep
+  // today's date, future-dated ones reverse on their own date.
+  const today = await propertyToday(db, propertyId);
   const rev = await postJournalEntry(db, {
     propertyId,
-    entryDate: await propertyToday(db, propertyId),
+    entryDate: orig.entry_date > today ? orig.entry_date : today,
     sourceModule: orig.source_module,
     sourceId: orig.source_id,
     referenceNumber: `REV-${orig.entry_number}`,
