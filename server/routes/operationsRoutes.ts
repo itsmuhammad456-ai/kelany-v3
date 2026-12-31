@@ -1053,6 +1053,22 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), async (req
     };
   });
 
+  // QA31 (perf): ?compact=1 drops the fields that merely repeat
+  // `orders` — openOrders/archivedOrders are the same order objects
+  // split by is_archived, buffetLines is their lines flattened, and
+  // lastOrder is the final order reshaped. At 3,200 orders the card
+  // list was 7.06MB, over half of it those repeats; the POS page
+  // derives them client-side from `orders` exactly. The default
+  // response is unchanged for every other caller.
+  if (String(req.query.compact || '') === '1') {
+    const compactCards = cards.map((c) => {
+      const { openOrders, archivedOrders, buffetLines, lastOrder, ...rest } = c;
+      void openOrders; void archivedOrders; void buffetLines; void lastOrder;
+      return rest;
+    });
+    res.json({ cards: compactCards, walkInOrders: walkInWithLines, creditCards });
+    return;
+  }
   res.json({ cards, walkInOrders: walkInWithLines, creditCards });
 });
 

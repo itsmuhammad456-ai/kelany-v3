@@ -516,7 +516,46 @@ export const FbPage: React.FC<{
   const load = async () => {
     const [mRes, cRes, bRes] = await Promise.all([
       apiFetch<{ categories: MenuCategory[]; items: MenuItem[] }>('/api/fb/menu'),
-      apiFetch<{ cards: PosCard[]; walkInOrders: PosOrder[]; creditCards?: CreditCard[] }>('/api/fb/cards'),
+      // QA31 (perf): compact cards — open/archived/buffetLines/lastOrder
+      // repeat `orders` on the wire (7MB at 3.2k orders); derive them
+      // here with the server's exact definitions instead.
+      apiFetch<{ cards: Array<Omit<PosCard, 'openOrders' | 'archivedOrders' | 'buffetLines' | 'lastOrder'>>; walkInOrders: PosOrder[]; creditCards?: CreditCard[] }>('/api/fb/cards?compact=1').then((r) => ({
+        ...r,
+        cards: r.cards.map((c): PosCard => {
+          const last = c.orders.length > 0 ? c.orders[c.orders.length - 1] : null;
+          return {
+            ...c,
+            openOrders: c.orders.filter((o) => !o.is_archived),
+            archivedOrders: c.orders.filter((o) => o.is_archived),
+            lastOrder: last
+              ? {
+                  orderNumber: last.order_number,
+                  totalAmount: Number(last.total_amount || 0),
+                  createdAt: last.created_at,
+                  lines: last.lines.map((l) => ({
+                    menuItemId: l.menu_item_id,
+                    nameAr: l.name_ar,
+                    nameEn: l.name_en,
+                    quantity: Number(l.quantity || 0)
+                  }))
+                }
+              : null,
+            buffetLines: c.orders.flatMap((o) =>
+              o.lines.map((l) => ({
+                orderNumber: o.order_number,
+                orderId: o.id,
+                orderDate: o.created_at,
+                itemNameAr: l.name_ar,
+                itemNameEn: l.name_en,
+                quantity: l.quantity,
+                unitPrice: l.unit_price,
+                lineTotal: l.line_total,
+                archived: !!o.is_archived
+              }))
+            )
+          };
+        })
+      })),
       apiFetch<{ boxes: CashBoxLite[] }>('/api/cash/boxes').catch(() => ({ boxes: [] as CashBoxLite[] }))
     ]);
     setMenu(mRes.items);
