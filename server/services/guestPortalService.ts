@@ -1165,7 +1165,7 @@ export async function createPortalRequest(
       .prepare(
         `INSERT INTO housekeeping_tasks
            (property_id, room_id, stay_id, task_type, status, notes, work_date, priority, due_at)
-         SELECT ?, ?, ?, 'STAYOVER', 'PENDING', ?, date('now'), 'MEDIUM', ?
+         SELECT ?, ?, ?, 'STAYOVER', 'PENDING', ?, ?, 'MEDIUM', ?
          WHERE NOT EXISTS (
            SELECT 1 FROM housekeeping_tasks
            WHERE property_id = ? AND room_id = ?
@@ -1177,6 +1177,10 @@ export async function createPortalRequest(
         ctx.stay.room_id,
         ctx.stay.id,
         `طلب تنظيف من بوابة النزيل #${requestId}${scheduledAt ? ` — الوقت المطلوب ${scheduledAt}` : ''}`,
+        // QA31: was date('now') = UTC day — a cleaning request at
+        // 00:30 Cairo Jan 1 landed on Dec 31's board and vanished
+        // from «غرفي النهاردة». Work date is the Cairo hotel day.
+        await propertyToday(db, ctx.propertyId),
         scheduledAt,
         ctx.propertyId,
         ctx.stay.room_id

@@ -148,14 +148,19 @@ async function shapeExpense(db: Db, propertyId: number, expenseId: number): Prom
 
 function isValidDate(s: string): boolean {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  // QA31: year 0001/9999 expenses inserted pending rows whose journal
+  // could never post (isRealEntryDate window 2000-2100).
+  const y = Number(s.slice(0, 4));
+  if (y < 2000 || y > 2100) return false;
   const d = new Date(`${s}T00:00:00Z`);
   return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
 }
 
 function isValidMonth(s: string): boolean {
   if (!/^\d{4}-\d{2}$/.test(s)) return false;
+  const y = Number(s.slice(0, 4));
   const m = Number(s.slice(5, 7));
-  return m >= 1 && m <= 12;
+  return y >= 2000 && y <= 2100 && m >= 1 && m <= 12;
 }
 
 /** Shared record-time validation + insert (no money moves here).
@@ -271,7 +276,7 @@ export async function insertExpenseRecord(
   }
 
   const duplicateWarning = await findDuplicate(db, propertyId, input.categoryId, amount, input.date);
-  const voucher = await nextVoucherNumber(db, propertyId);
+  const voucher = await nextVoucherNumber(db, propertyId, input.date);
   const ins = await db
     .prepare(
       `INSERT INTO expenses (

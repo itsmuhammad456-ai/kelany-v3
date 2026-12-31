@@ -139,8 +139,17 @@ export async function getReceiptThreshold(db: Db, propertyId: number): Promise<n
  * concurrent records can never take the same number. A gap after a
  * rolled-back transaction is an exception, never reused.
  */
-export async function nextVoucherNumber(db: Db, propertyId: number): Promise<string> {
-  const year = new Date().getFullYear();
+export async function nextVoucherNumber(db: Db, propertyId: number, documentDate?: string): Promise<string> {
+  // QA31 2026-12-31: the voucher year followed the SERVER clock
+  // (new Date().getFullYear() = UTC on Vercel), so an expense dated
+  // 2027-01-01 recorded 00:30 Cairo Jan 1 took EXP-2026-#### — and a
+  // backdated December expense recorded in January took the new
+  // year's sequence. Numbering follows the document date, like every
+  // other sequence (QA27); default is the Cairo year, never server.
+  const docYear = /^\d{4}-\d{2}-\d{2}$/.test(String(documentDate || ''))
+    ? Number(String(documentDate).slice(0, 4)) : Number.NaN;
+  const year = Number.isInteger(docYear) && docYear >= 2000 && docYear <= 2100
+    ? docYear : Number(formatDateISO().slice(0, 4));
   const prefix = `EXP-${year}-`;
   const rows = await db
     .prepare('SELECT voucher_number FROM expenses WHERE property_id = ? AND voucher_number LIKE ?')

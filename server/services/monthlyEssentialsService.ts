@@ -61,8 +61,11 @@ export const DUE_SOON_DAYS = 3;
 
 export function isValidMonth(s: string): boolean {
   if (!/^\d{4}-\d{2}$/.test(s)) return false;
+  // QA31 2026-12-31: month=9999-12 (or 0001-01) passed and the lazy
+  // rollover CREATED entries for that absurd month on a plain GET.
+  const y = Number(s.slice(0, 4));
   const m = Number(s.slice(5, 7));
-  return m >= 1 && m <= 12;
+  return y >= 2000 && y <= 2100 && m >= 1 && m <= 12;
 }
 
 export function dueDateFor(month: string, dueDay: number): string {
