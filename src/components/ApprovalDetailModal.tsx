@@ -221,8 +221,8 @@ const KIND_LABEL: Record<ApprovalDetailKind, string> = {
 };
 
 export const METHOD_LABEL: Record<string, string> = {
-  CASH: 'نقدي', CARD: 'بطاقة', BANK_TRANSFER: 'تحويل بنكي', WALLET: 'محفظة إلكترونية',
-  CHEQUE: 'شيك', CORPORATE_AR: 'حساب شركة', INSTAPAY: 'إنستا باي', VODAFONE: 'فودافون كاش', FAWRY: 'فوري', BANK: 'بنكي'
+  CASH: 'نقدي', CARD: 'بطاقة', BANK_TRANSFER: 'تحويل بنكي / إنستاباي', BANK_INSTAPAY: 'تحويل بنكي / إنستاباي', WALLET: 'محفظة إلكترونية',
+  CHEQUE: 'شيك', CORPORATE_AR: 'حساب شركة', INSTAPAY: 'تحويل بنكي / إنستاباي', VODAFONE: 'محفظة إلكترونية', FAWRY: 'فوري', BANK: 'بنكي', FOLIO: 'على الفوليو'
 };
 
 function methodLabel(m?: string): string {
@@ -265,21 +265,16 @@ function fmtDate(s?: string): string {
   return Number.isNaN(d.getTime()) ? s : d.toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit', year: 'numeric' });
 }
 
-/* Payment methods the system actually stores (payments CHECK, mig. 003 + 018),
-   plus the wallet providers, which v3 distinguishes by CONTAINER type, not by
-   stored method (all three store as WALLET). The backend correct-method and
-   filter endpoints accept these display keys (§8): INSTAPAY = WALLET +
-   InstaPay container, VODAFONE = WALLET + Vodafone container, FAWRY = WALLET
-   + Fawry container. There is deliberately NO generic "wallet" button — the
-   old one silently resolved to the only WALLET-kind container (Vodafone).
-   Big coloured buttons, like the payment window. */
+/* QA 2027-01-01: bank transfer + InstaPay are ONE method
+   (BANK_INSTAPAY) into the bank account carrying InstaPay — the old
+   separate INSTAPAY button resolved to a deactivated container and
+   always failed. Wallet is the e-wallet (Etisalat), Fawry its own. */
 const METHOD_OPTIONS: { code: string; ar: string; btn: string }[] = [
   { code: 'CASH', ar: 'نقدي', btn: 'bg-emerald-600 hover:bg-emerald-500 text-white' },
-  { code: 'CARD', ar: 'بطاقة', btn: 'bg-indigo-600 hover:bg-indigo-500 text-white' },
-  { code: 'BANK_TRANSFER', ar: 'تحويل بنكي', btn: 'bg-sky-600 hover:bg-sky-500 text-white' },
-  { code: 'INSTAPAY', ar: 'إنستا باي', btn: 'bg-rose-600 hover:bg-rose-500 text-white' },
-  { code: 'VODAFONE', ar: 'فودافون كاش', btn: 'bg-red-600 hover:bg-red-500 text-white' },
+  { code: 'BANK_INSTAPAY', ar: 'تحويل بنكي / إنستاباي', btn: 'bg-rose-600 hover:bg-rose-500 text-white' },
   { code: 'FAWRY', ar: 'فوري', btn: 'bg-orange-600 hover:bg-orange-500 text-white' },
+  { code: 'WALLET', ar: 'محفظة إلكترونية', btn: 'bg-red-600 hover:bg-red-500 text-white' },
+  { code: 'CARD', ar: 'بطاقة', btn: 'bg-indigo-600 hover:bg-indigo-500 text-white' },
   { code: 'CHEQUE', ar: 'شيك', btn: 'bg-slate-600 hover:bg-slate-500 text-white' },
   { code: 'CORPORATE_AR', ar: 'حساب شركة', btn: 'bg-amber-600 hover:bg-amber-500 text-white' }
 ];

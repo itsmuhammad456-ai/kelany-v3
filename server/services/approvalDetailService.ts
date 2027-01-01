@@ -5,7 +5,6 @@ import { type AuthUser, writeArabicAuditLog, writeAuditLog } from '../middleware
 import { ApprovalError } from './approvalService.ts';
 import {
   AccountingError,
-  getAccountIdByRole,
   postJournalEntry,
   reverseJournalEntry
 } from './accountingService.ts';
@@ -18,6 +17,7 @@ import {
   type ContainerRow
 } from './cashContainerService.ts';
 import { getBaseCurrency, getStoredRate } from './fxService.ts';
+import { resolvePaymentContainer } from './paymentMethodService.ts';
 import { getBookingFinancialSummary } from './reservationService.ts';
 import { getExchangeOrThrow, resolveExchangeContainers, exchangeSides } from './currencyExchangeService.ts';
 import { getExpenseOrThrow } from './expenseService.ts';
@@ -711,45 +711,57 @@ export async function getApprovalDetail(db: Db, propertyId: number, approvalId: 
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
-// §7.1/§8 — payment-method display keys.
+// §7.1/§8 — payment-method display keys (QA 2027-01-01 root fix).
 //
-// There is NO `INSTAPAY` payment_method in Kelany (verified:
-// `src/components/payments/MethodButtons.tsx` — "There is NO INSTAPAY
-// payment_method", `settingsService.ALL_PAYMENT_METHODS`, and the
-// shift/assistant bucket code). InstaPay vs Vodafone Cash vs Fawry is
-// distinguished by CONTAINER KIND, and every recording UI maps the
-// app-level button to method `WALLET` + the container of that kind:
-//   INSTAPAY  = method WALLET + container kind INSTAPAY (CNT-CB-INSTAPAY)
-//   VODAFONE  = method WALLET + container kind WALLET
-//   FAWRY     = method WALLET + container kind FAWRY
-//   CARD      = method CARD   + card-clearing container (account 1120)
-//   CHEQUE    = method CHEQUE + bank container (MethodButtons pre-selects BANK)
-// The correction endpoint and the list `method` filter therefore accept
-// these DISPLAY keys and translate them to (server method, container).
-// `payment_method` stored on the row is always the server method;
-// `method_display` / fromMethod / toMethod carry the display key.
+// Muhammad 2026-12-29: bank transfer + InstaPay are ONE method
+// (BANK_INSTAPAY) collecting into the bank account that carries
+// InstaPay — migration 100 merged/deactivated every separate INSTAPAY
+// container. This service still resolved the INSTAPAY display key to a
+// kind='INSTAPAY' container, so correcting any payment TO InstaPay
+// always died NO_CONTAINER_FOR_METHOD. Correction now resolves through
+// the same engine as collection (resolvePaymentContainer): method +
+// department + currency -> the ONE linked container, so the hierarchy
+// rules hold here too — InstaPay EGP-only, USD transfer into the
+// accommodation (FRONT_DESK) bank account only, a currency/method with
+// no linked container refuses instead of landing in another currency's
+// till, and two competing bank accounts/wallets ask instead of
+// silently picking the first. Legacy keys INSTAPAY / BANK_TRANSFER /
+// VODAFONE stay accepted as aliases; the canonical display key is
+// BANK_INSTAPAY (wallet = WALLET, Fawry = FAWRY).
 // ---------------------------------------------------------------------------
 
 export const DISPLAY_METHODS = [
   'CASH',
-  'CARD',
+  'FOLIO',
+  'BANK_INSTAPAY',
+  'FAWRY',
   'WALLET',
+  'CARD',
   'INSTAPAY',
   'VODAFONE',
-  'FAWRY',
   'BANK_TRANSFER',
   'CHEQUE',
   'CORPORATE_AR'
 ] as const;
 export type DisplayMethodKey = (typeof DISPLAY_METHODS)[number];
 
-/** Display key for a stored (method, container kind) pair — mirrors frontend `optionFor`. */
+/** Canonical method code for a display key (aliases collapse). */
+export function canonicalMethodKey(displayKey: string): string {
+  const key = String(displayKey || '').trim().toUpperCase();
+  if (key === 'INSTAPAY' || key === 'BANK_TRANSFER') return 'BANK_INSTAPAY';
+  if (key === 'VODAFONE') return 'WALLET';
+  return key;
+}
+
+/** Display key for a stored (method, container kind) pair. */
 export function displayKeyFor(method: string, containerKind: string | null): string {
   const m = String(method || '').toUpperCase();
   const k = containerKind ? String(containerKind).toUpperCase() : null;
-  if (m === 'WALLET' && k === 'INSTAPAY') return 'INSTAPAY';
-  if (m === 'WALLET' && k === 'WALLET') return 'VODAFONE';
+  if (m === 'BANK_TRANSFER') return 'BANK_INSTAPAY';
+  // Legacy rows: InstaPay used to store WALLET + INSTAPAY/BANK container.
+  if (m === 'WALLET' && (k === 'INSTAPAY' || k === 'BANK')) return 'BANK_INSTAPAY';
   if (m === 'WALLET' && k === 'FAWRY') return 'FAWRY';
+  if (m === 'WALLET' && k === 'WALLET') return 'WALLET';
   return m;
 }
 
@@ -762,105 +774,106 @@ function serverMethodForKind(kind: string): string {
   return 'CASH';
 }
 
-async function containerByKind(db: Db, propertyId: number, kind: string, currency?: string): Promise<ContainerRow | null> {
-  // QA29: active containers only — correcting into a deactivated
-  // container stranded the money where no collection may land.
-  const cur = currency ? String(currency).toUpperCase() : '';
-  if (cur) {
-    const exact = await db
-      .prepare(`SELECT * FROM cash_containers WHERE property_id = ? AND kind = ? AND UPPER(currency) = ? AND is_active = true ORDER BY id LIMIT 1`)
-      .get(propertyId, kind, cur) as ContainerRow | undefined;
-    if (exact) return exact;
-  }
-  return (
-    (await db.prepare(`SELECT * FROM cash_containers WHERE property_id = ? AND kind = ? AND is_active = true ORDER BY id LIMIT 1`).get(propertyId, kind) as
-      | ContainerRow
-      | undefined) || null
-  );
-}
+const STORED_METHOD_FOR_CODE: Record<string, string> = {
+  CASH: 'CASH',
+  BANK_INSTAPAY: 'BANK_TRANSFER',
+  FAWRY: 'WALLET',
+  WALLET: 'WALLET',
+  CARD: 'CARD',
+  CHEQUE: 'CHEQUE'
+};
 
-/** Translate a display key to the (server method, container) it lands in. */
+/**
+ * Translate a display key to the (server method, container) it lands
+ * in, via the collection engine. `department` is the money's own
+ * department (buffet payment -> FB, booking payment -> FRONT_DESK,
+ * expense -> FB/GENERAL) so a USD correction out of the buffet can
+ * never reach the accommodation-only dollar account.
+ */
 export async function resolveDisplayMethod(
   db: Db,
   propertyId: number,
   displayKey: string,
-  currency?: string
+  currency?: string,
+  department?: string
 ): Promise<{ method: string; container: ContainerRow }> {
-  const key = String(displayKey || '').trim().toUpperCase();
-  let method: string;
-  let container: ContainerRow | null = null;
-  switch (key) {
-    case 'CASH':
-      method = 'CASH';
-      container = await containerByKind(db, propertyId, 'CASH', currency);
-      break;
-    case 'CARD': {
-      method = 'CARD';
-      const clearingId = await getAccountIdByRole(db, propertyId, 'CARD_CLEARING');
-      container =
-        (await db.prepare(`SELECT * FROM cash_containers WHERE property_id = ? AND account_id = ? ORDER BY id LIMIT 1`).get(propertyId, clearingId) as
-          | ContainerRow
-          | undefined) || null;
-      break;
-    }
-    case 'WALLET':
-    case 'VODAFONE':
-      method = 'WALLET';
-      container = await containerByKind(db, propertyId, 'WALLET', currency);
-      break;
-    case 'INSTAPAY':
-      method = 'WALLET';
-      container = await containerByKind(db, propertyId, 'INSTAPAY', currency);
-      break;
-    case 'FAWRY':
-      method = 'WALLET';
-      container = await containerByKind(db, propertyId, 'FAWRY', currency);
-      break;
-    case 'BANK_TRANSFER':
-      method = 'BANK_TRANSFER';
-      container = await containerByKind(db, propertyId, 'BANK', currency);
-      break;
-    case 'CHEQUE':
-      method = 'CHEQUE';
-      container = await containerByKind(db, propertyId, 'BANK', currency);
-      break;
-    case 'CORPORATE_AR':
-      throw new ApprovalError(
-        'NO_CONTAINER_FOR_METHOD',
-        'طريقة "آجل شركات" بلا حاوية — لا يمكن تصحيح دفعة إليها',
-        400
-      );
-    default:
-      throw new ApprovalError('INVALID_METHOD', `طريقة الدفع غير صالحة — المسموح: ${DISPLAY_METHODS.join('، ')}`, 400);
-  }
-  if (!container) {
+  const rawKey = String(displayKey || '').trim().toUpperCase();
+  const key = canonicalMethodKey(rawKey);
+  const cur = String(currency || '').trim().toUpperCase();
+  if (key === 'FOLIO') {
     throw new ApprovalError(
       'NO_CONTAINER_FOR_METHOD',
-      `لا توجد حاوية في النظام لطريقة ${key} — صحّح إلى طريقة لها حاوية (نقدي / إنستا باي / محفظة / بنكي / بطاقة)`,
+      '«على الفوليو» مش طريقة تحصيل — الفلوس ما دخلتش خزنة أصلًا، فتصحيح دفعة محصّلة إليها يعني إلغاء التحصيل. اعكس الدفعة الأول وبعدين حمّل المبلغ على فوليو النزيل',
       400
     );
   }
-  return { method, container };
+  if (key === 'CORPORATE_AR') {
+    throw new ApprovalError(
+      'NO_CONTAINER_FOR_METHOD',
+      'طريقة "آجل شركات" بلا حاوية — لا يمكن تصحيح دفعة إليها',
+      400
+    );
+  }
+  if (!STORED_METHOD_FOR_CODE[key]) {
+    throw new ApprovalError('INVALID_METHOD', `طريقة الدفع غير صالحة — المسموح: ${DISPLAY_METHODS.join('، ')}`, 400);
+  }
+  // InstaPay itself is EGP-only: an explicit INSTAPAY correction of a
+  // USD payment is a category error, not a bank transfer.
+  if (rawKey === 'INSTAPAY' && cur && cur !== 'EGP') {
+    throw new ApprovalError(
+      'INSTAPAY_EGP_ONLY',
+      `إنستاباي بالجنيه المصري بس — الدفعة دي بعملة ${cur}، فصحّحها إلى «تحويل بنكي / إنستاباي» لو دخلت الحساب البنكي فعلًا`,
+      400
+    );
+  }
+  if (key === 'CHEQUE') {
+    // Only reachable when a manager explicitly created an active
+    // CHEQUE method (gate in correctPaymentMethod); the collection
+    // engine refuses cheques outright, so resolve its bank container
+    // directly — exact currency, active only, no cross-currency fall.
+    const container = (await db
+      .prepare(
+        `SELECT * FROM cash_containers WHERE property_id = ? AND kind = 'BANK'
+          AND is_active = true ${cur ? 'AND UPPER(currency) = ?' : ''} ORDER BY id LIMIT 1`
+      )
+      .get(...(cur ? [propertyId, cur] : [propertyId])) as ContainerRow | undefined) || null;
+    if (!container) {
+      throw new ApprovalError('NO_CONTAINER_FOR_METHOD', `لا توجد حاوية بنكية بعملة ${cur || 'الدفعة'} لتصحيح الشيك إليها`, 400);
+    }
+    return { method: 'CHEQUE', container };
+  }
+  const resolved = await resolvePaymentContainer(db, propertyId, {
+    methodCode: key,
+    department: department || 'FRONT_DESK',
+    currency: cur || undefined
+  });
+  if (!resolved.container) {
+    throw new ApprovalError(
+      'NO_CONTAINER_FOR_METHOD',
+      `لا توجد حاوية مرتبطة بطريقة ${key} بعملة ${cur || 'الدفعة'} — صحّح إلى طريقة لها حاوية بنفس العملة`,
+      400
+    );
+  }
+  const container = await getContainerOrThrow(db, propertyId, resolved.container.container_id);
+  return { method: STORED_METHOD_FOR_CODE[key], container };
 }
 
-/** List-filter translation for one `method` value: server method + optional container kind. */
-export function translateMethodFilter(displayKey: string): { method: string; containerKind: string | null } {
-  const key = String(displayKey || '').trim().toUpperCase();
+/** List-filter translation: stored methods + container kinds a display key covers (legacy rows included). */
+export function translateMethodFilter(displayKey: string): { methods: string[]; containerKinds: string[] | null } {
+  const key = canonicalMethodKey(displayKey);
   switch (key) {
-    case 'INSTAPAY':
-      return { method: 'WALLET', containerKind: 'INSTAPAY' };
-    case 'VODAFONE':
-      return { method: 'WALLET', containerKind: 'WALLET' };
+    case 'BANK_INSTAPAY':
+      // New rows BANK_TRANSFER+BANK, legacy WALLET+INSTAPAY/BANK.
+      return { methods: ['BANK_TRANSFER', 'WALLET'], containerKinds: ['BANK', 'INSTAPAY'] };
     case 'FAWRY':
-      return { method: 'WALLET', containerKind: 'FAWRY' };
+      return { methods: ['WALLET'], containerKinds: ['FAWRY'] };
     case 'WALLET':
-      return { method: 'WALLET', containerKind: null };
+      return { methods: ['WALLET'], containerKinds: ['WALLET'] };
     case 'CASH':
     case 'CARD':
-    case 'BANK_TRANSFER':
     case 'CHEQUE':
     case 'CORPORATE_AR':
-      return { method: key, containerKind: null };
+      return { methods: [key], containerKinds: null };
     default:
       throw new ApprovalError('INVALID_METHOD', `طريقة الدفع غير صالحة — المسموح: ${DISPLAY_METHODS.join('، ')}`, 400);
   }
@@ -904,6 +917,18 @@ async function convertBetweenContainers(db: Db, propertyId: number, from: Contai
   return roundMoney(amount * stored.rate);
 }
 
+/** Reason is free text stored verbatim (parameterised everywhere) — but it must BE text, bounded. */
+function strictReason(reasonRaw: unknown): string {
+  if (reasonRaw !== undefined && reasonRaw !== null && typeof reasonRaw !== 'string') {
+    throw new ApprovalError('INVALID_REASON', 'سبب التصحيح/العكس لازم يكون نصًا مكتوبًا', 400);
+  }
+  const reason = String(reasonRaw || '').trim();
+  if (reason.length > 1000) {
+    throw new ApprovalError('REASON_TOO_LONG', 'السبب طويل جدًا — اكتبه مختصرًا في 1000 حرف كحد أقصى', 400);
+  }
+  return reason;
+}
+
 export async function correctPaymentMethod(
   db: Db,
   propertyId: number,
@@ -914,6 +939,9 @@ export async function correctPaymentMethod(
 ) {
   if (!isManagerRole(user)) {
     throw new ApprovalError('FORBIDDEN', 'تصحيح طريقة الدفع مقصور على مدير النظام ومدير الفندق', 403);
+  }
+  if (newMethodRaw !== undefined && newMethodRaw !== null && typeof newMethodRaw !== 'string') {
+    throw new ApprovalError('INVALID_METHOD', 'طريقة الدفع لازم تكون نصًا من القائمة — حدّث الصفحة واختر الطريقة من جديد', 400);
   }
   const newDisplayKey = String(newMethodRaw || '').trim().toUpperCase();
   if (!(DISPLAY_METHODS as readonly string[]).includes(newDisplayKey)) {
@@ -929,7 +957,7 @@ export async function correctPaymentMethod(
       throw new ApprovalError('PAYMENT_METHOD_DISABLED', 'الشيك مش من طرق الدفع عندنا — لو المدير عايز يفعّله ينشئه صراحة من إعدادات طرق الدفع', 400);
     }
   }
-  const reason = String(reasonRaw || '').trim();
+  const reason = strictReason(reasonRaw);
   const row = await getApprovalRequestOrThrow(db, propertyId, approvalId);
   if (row.status === 'REVERSED') {
     throw new ApprovalError('ALREADY_REVERSED', 'لا يمكن تصحيح طريقة طلب معكوس', 409);
@@ -937,8 +965,8 @@ export async function correctPaymentMethod(
 
   // ---- entity with a payment method: a PAYMENT row, or an EXPENSE
   // (its method is its container's kind). Anything else has no method.
-  // Methods are compared as DISPLAY keys (INSTAPAY = WALLET + INSTAPAY
-  // container), never as raw stored methods.
+  // Methods are compared as canonical DISPLAY keys (BANK_INSTAPAY =
+  // transfer/InstaPay on the bank container), never raw stored methods.
   let oldDisplayKey: string;
   let oldServerMethod: string;
   let oldContainer: ContainerRow | null = null;
@@ -948,6 +976,7 @@ export async function correctPaymentMethod(
   let destBoxId: number | null;
   let isExpense = false;
   let expenseId = 0;
+  let department = 'FRONT_DESK';
 
   if (row.entity_type === 'PAYMENT') {
     const payment = await getPaymentRow(db, propertyId, Number(row.entity_id));
@@ -966,6 +995,9 @@ export async function correctPaymentMethod(
     paymentCurrency = String(payment.currency || await getBaseCurrency(db, propertyId));
     sourceBoxId = payment.cash_box_id;
     destBoxId = payment.cash_box_id;
+    // Buffet money corrects inside FB rules (no USD bank there);
+    // booking money is accommodation (FRONT_DESK).
+    department = payment.pos_order_id ? 'FB' : 'FRONT_DESK';
   } else if (row.entity_type === 'EXPENSE' && row.operation_type === 'EXPENSE_PAYMENT') {
     const exp = await getExpenseOrThrow(db, propertyId, Number(row.entity_id));
     isExpense = true;
@@ -980,6 +1012,7 @@ export async function correctPaymentMethod(
     paymentCurrency = String(exp.currency || await getBaseCurrency(db, propertyId));
     sourceBoxId = await resolvePortionBoxId(db, propertyId, oldContainer, null);
     destBoxId = null; // destination uses the new container's primary box
+    department = String(exp.section || '').toUpperCase() === 'BUFFET' ? 'FB' : 'GENERAL';
   } else {
     throw new ApprovalError(
       'NO_PAYMENT_METHOD',
@@ -988,7 +1021,7 @@ export async function correctPaymentMethod(
     );
   }
 
-  const { method: newServerMethod, container: newContainer } = await resolveDisplayMethod(db, propertyId, newDisplayKey, paymentCurrency);
+  const { method: newServerMethod, container: newContainer } = await resolveDisplayMethod(db, propertyId, newDisplayKey, paymentCurrency, department);
   const newDisplayResolved = displayKeyFor(newServerMethod, newContainer.kind);
   if (newDisplayResolved === oldDisplayKey) {
     throw new ApprovalError('SAME_METHOD', 'الطريقة الجديدة هي نفس الطريقة الحالية', 400);
@@ -1063,9 +1096,19 @@ export async function correctPaymentMethod(
   }
 
   // Persist the correction on the request + the underlying entity.
-  // The STORED method is the server method (WALLET for InstaPay);
+  // The STORED method is the server method (BANK_TRANSFER for transfer/InstaPay);
   // the display key lives in the audit trail, not on the row.
-  await db.prepare('UPDATE approval_requests SET payment_method = ? WHERE id = ?').run(newServerMethod, row.id);
+  // QA 2027-01-01 concurrency claim: two simultaneous corrections both
+  // read the old method and both moved the money (double transfer on
+  // Postgres). The CAS on the approval row's stored method + status
+  // makes exactly one win; the loser rolls its journal/container
+  // moves back with the transaction.
+  const claim = await db
+    .prepare('UPDATE approval_requests SET payment_method = ? WHERE id = ? AND payment_method = ? AND status = ?')
+    .run(newServerMethod, row.id, row.payment_method, row.status);
+  if (claim.changes !== 1) {
+    throw new ApprovalError('CONCURRENT_CORRECTION', 'تغيّرت طريقة الدفعة أو حالة الطلب أثناء التصحيح — حدّث الصفحة وراجع الطريقة الحالية قبل أي تصحيح تاني', 409);
+  }
   if (row.entity_type === 'PAYMENT') {
     const gatewayStatus = !isExecuted && newServerMethod === 'CARD' ? 'PENDING_GATEWAY' : !isExecuted ? 'NOT_APPLICABLE' : undefined;
     if (gatewayStatus !== undefined) {
@@ -1306,7 +1349,7 @@ export async function reverseApproval(
   if (!isManagerRole(user)) {
     throw new ApprovalError('FORBIDDEN', 'عكس المعاملات مقصور على مدير النظام ومدير الفندق', 403);
   }
-  const reason = String(reasonRaw || '').trim();
+  const reason = strictReason(reasonRaw);
   if (reason.length < 10) {
     throw new ApprovalError('REASON_TOO_SHORT', 'سبب العكس إجباري — اكتب سببًا لا يقل عن 10 أحرف', 400);
   }

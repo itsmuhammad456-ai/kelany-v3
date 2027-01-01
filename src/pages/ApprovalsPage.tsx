@@ -117,22 +117,18 @@ const TYPE_LABEL: Record<string, { ar: string; en: string }> = {
 };
 
 const METHOD_LABEL: Record<string, string> = {
-  CASH: 'نقدي', CARD: 'بطاقة', BANK_TRANSFER: 'تحويل بنكي', CHEQUE: 'شيك', CORPORATE_AR: 'حساب شركة',
-  WALLET: 'محفظة إلكترونية', INSTAPAY: 'إنستا باي', VODAFONE: 'فودافون كاش', FAWRY: 'فوري', BANK: 'بنكي'
+  CASH: 'نقدي', CARD: 'بطاقة', BANK_TRANSFER: 'تحويل بنكي / إنستاباي', BANK_INSTAPAY: 'تحويل بنكي / إنستاباي', CHEQUE: 'شيك', CORPORATE_AR: 'حساب شركة',
+  WALLET: 'محفظة إلكترونية', INSTAPAY: 'تحويل بنكي / إنستاباي', VODAFONE: 'محفظة إلكترونية', FAWRY: 'فوري', BANK: 'بنكي', FOLIO: 'على الفوليو'
 };
 
-/* Payment methods the system actually stores (payments CHECK, mig. 003 + 018),
-   plus the wallet provider display keys (§8): INSTAPAY / VODAFONE / FAWRY map
-   to stored WALLET + the matching container type. The generic "محفظة" option
-   matches all wallet rows; the three provider options narrow to one. */
+/* QA 2027-01-01: transfer + InstaPay are one method (BANK_INSTAPAY)
+   on the bank container; the server still accepts the legacy aliases. */
 const METHOD_FILTER_OPTIONS: { code: string; ar: string }[] = [
   { code: 'CASH', ar: 'نقدي' },
-  { code: 'CARD', ar: 'بطاقة' },
-  { code: 'BANK_TRANSFER', ar: 'تحويل بنكي' },
-  { code: 'WALLET', ar: 'محفظة إلكترونية' },
-  { code: 'INSTAPAY', ar: 'إنستا باي' },
-  { code: 'VODAFONE', ar: 'فودافون كاش' },
+  { code: 'BANK_INSTAPAY', ar: 'تحويل بنكي / إنستاباي' },
   { code: 'FAWRY', ar: 'فوري' },
+  { code: 'WALLET', ar: 'محفظة إلكترونية' },
+  { code: 'CARD', ar: 'بطاقة' },
   { code: 'CHEQUE', ar: 'شيك' },
   { code: 'CORPORATE_AR', ar: 'حساب شركة' }
 ];

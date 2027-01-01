@@ -186,7 +186,7 @@ async function createEmployee(api: Api, hrToken: string): Promise<number> {
   return Number((res.json.employee as { id: number }).id);
 }
 
-test('correct-method pending: CASH → INSTAPAY updates payment + approval, audit + §8 last_correction fields', async () => {
+test('correct-method pending: CASH → INSTAPAY (one transfer/InstaPay method on the bank container) updates payment + approval, audit + §8 last_correction fields', async () => {
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
@@ -197,32 +197,37 @@ test('correct-method pending: CASH → INSTAPAY updates payment + approval, audi
     assert.equal(res.status, 200, JSON.stringify(res.json));
     assert.equal(res.json.executed, false);
     assert.equal(res.json.fromMethod, 'CASH');
-    assert.equal(res.json.toMethod, 'INSTAPAY');
+    // QA 2027-01-01: INSTAPAY alias canonicalises to BANK_INSTAPAY.
+    assert.equal(res.json.toMethod, 'BANK_INSTAPAY');
     assert.equal(res.json.journalEntryId, null, 'pending correction posts no journal');
-    // Stored method is WALLET (there is no INSTAPAY payment_method);
-    // the container is the InstaPay container (kind INSTAPAY).
+    // Stored method is BANK_TRANSFER and the money lands in the bank
+    // account carrying InstaPay (kind BANK) — migration 100 merged
+    // the separate INSTAPAY container away.
     const pay = paymentRow(approvalId);
-    assert.equal(pay.payment_method, 'WALLET');
-    assert.equal(pay.container_id, containerIdByKind('INSTAPAY'));
-    assert.equal(approvalRow(approvalId).payment_method, 'WALLET');
+    assert.equal(pay.payment_method, 'BANK_TRANSFER');
+    assert.equal(pay.container_id, containerIdByKind('BANK'));
+    assert.equal(approvalRow(approvalId).payment_method, 'BANK_TRANSFER');
     // §8 last_correction exact field names in the detail response.
     const det = await api(`/api/approvals/${approvalId}/detail`, { token: mgr });
     assert.equal(det.status, 200, JSON.stringify(det.json));
     const lc = (det.json.request as Record<string, unknown>).last_correction as Record<string, unknown>;
     assert.equal(lc.from_method, 'CASH');
-    assert.equal(lc.to_method, 'INSTAPAY');
+    assert.equal(lc.to_method, 'BANK_INSTAPAY');
     assert.equal(lc.corrected_by_name, 'طارق منصور (مدير الفندق)');
     assert.ok(typeof lc.corrected_at === 'string' && (lc.corrected_at as string).length > 0);
     assert.equal(lc.reason, 'الضيف دفع إنستا باي لا نقدي');
     // The detail payment block shows the display method too.
-    assert.equal(((det.json.detail as Record<string, Record<string, unknown>>).payment as Record<string, unknown>).method_display, 'INSTAPAY');
-    // List: method_display + method filter INSTAPAY find it; WALLET (bare) matches too.
-    const list = await api('/api/approvals?method=INSTAPAY', { token: mgr });
+    assert.equal(((det.json.detail as Record<string, Record<string, unknown>>).payment as Record<string, unknown>).method_display, 'BANK_INSTAPAY');
+    // List: method filter BANK_INSTAPAY (and legacy INSTAPAY alias)
+    // finds it; WALLET no longer matches a bank transfer.
+    const list = await api('/api/approvals?method=BANK_INSTAPAY', { token: mgr });
     const rows = list.json.approvals as Array<Record<string, unknown>>;
     assert.equal(rows.length, 1);
-    assert.equal(rows[0].method_display, 'INSTAPAY');
+    assert.equal(rows[0].method_display, 'BANK_INSTAPAY');
+    const listAlias = await api('/api/approvals?method=INSTAPAY', { token: mgr });
+    assert.equal((listAlias.json.approvals as Array<unknown>).length, 1);
     const listWallet = await api('/api/approvals?method=WALLET', { token: mgr });
-    assert.equal((listWallet.json.approvals as Array<unknown>).length, 1);
+    assert.equal((listWallet.json.approvals as Array<unknown>).length, 0);
     const listCash = await api('/api/approvals?method=CASH', { token: mgr });
     assert.equal((listCash.json.approvals as Array<unknown>).length, 1, 'only the seeded CASH deposit remains under CASH');
   } finally {
@@ -230,14 +235,14 @@ test('correct-method pending: CASH → INSTAPAY updates payment + approval, audi
   }
 });
 
-test('correct-method executed: CASH → INSTAPAY moves the balance between containers, trial balance stays balanced', async () => {
+test('correct-method executed: CASH → BANK_INSTAPAY moves the balance cash→bank, trial balance stays balanced', async () => {
   const { baseUrl, close } = await bootFresh();
   try {
     const api = makeApi(baseUrl);
     const admin = await loginAs(api, 'admin');
     const rec = await loginAs(api, 'reception');
     const cashId = containerIdByKind('CASH');
-    const instaId = containerIdByKind('INSTAPAY');
+    const instaId = containerIdByKind('BANK');
     const approvalId = await recordPayment(api, rec, 1000, 'corr-exec-1');
     const dec = await decide(api, admin, approvalId, 'APPROVED', 'verified');
     assert.equal(dec.status, 200, JSON.stringify(dec.json));
@@ -248,10 +253,10 @@ test('correct-method executed: CASH → INSTAPAY moves the balance between conta
     assert.equal(res.json.executed, true);
     assert.ok(res.json.journalEntryId, 'executed correction must post a transfer journal');
     assert.equal(portionBalance(cashId, 2), cashBefore - 1000, 'old container portion must drop by 1000');
-    assert.equal(portionBalance(instaId, 2), instaBefore + 1000, 'InstaPay portion must rise by 1000');
+    assert.equal(portionBalance(instaId, 2), instaBefore + 1000, 'bank (InstaPay) portion must rise by 1000');
     assert.ok(trialBalanceBalanced(), 'trial balance must stay balanced after correction');
     const pay = paymentRow(approvalId);
-    assert.equal(pay.payment_method, 'WALLET');
+    assert.equal(pay.payment_method, 'BANK_TRANSFER');
     assert.equal(pay.container_id, instaId);
     // Correcting back works the same way.
     const back = await correctMethod(api, admin, approvalId, 'CASH', 'رجوع للنقدي');

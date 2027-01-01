@@ -1090,14 +1090,15 @@ financeRouter.get('/approvals', requireAuth, requirePermission('approvals.view')
     params.push(direction);
   }
   if (method) {
-    // §8: the filter accepts DISPLAY keys — INSTAPAY = WALLET method +
-    // INSTAPAY-kind container (there is no INSTAPAY payment_method).
+    // §8/QA0101: display keys — BANK_INSTAPAY (aliases INSTAPAY /
+    // BANK_TRANSFER) is the one transfer/InstaPay method on the bank
+    // container; legacy WALLET+INSTAPAY rows still match the filter.
     const translated = translateMethodFilter(method);
-    where.push('ar.payment_method = ?');
-    params.push(translated.method);
-    if (translated.containerKind) {
-      where.push('cc.kind = ?');
-      params.push(translated.containerKind);
+    where.push(`ar.payment_method IN (${translated.methods.map(() => '?').join(', ')})`);
+    params.push(...translated.methods);
+    if (translated.containerKinds) {
+      where.push(`cc.kind IN (${translated.containerKinds.map(() => '?').join(', ')})`);
+      params.push(...translated.containerKinds);
     }
   }
   if (source) {
@@ -1211,7 +1212,7 @@ financeRouter.get('/approvals', requireAuth, requirePermission('approvals.view')
   const enriched = rows.map((r) => ({
     ...r,
     // §8: reversed_amount is the request amount once it is REVERSED;
-    // method_display resolves WALLET + INSTAPAY-kind to INSTAPAY.
+    // method_display resolves transfer/InstaPay to BANK_INSTAPAY.
     reversed_amount: r.status === 'REVERSED' ? r.amount : undefined,
     method_display: displayKeyFor(r.payment_method, r.container_kind ?? null),
     last_correction: corrections.get(r.id),
