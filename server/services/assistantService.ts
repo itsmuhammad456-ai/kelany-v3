@@ -770,6 +770,17 @@ function sensitiveTopicForbidden(user: AuthUser, rawQuestion: string): boolean {
   // the place, the assistant stays aggregate/formula only.
   if (has('رقم تليفون النزيل', 'تليفون النزيل', 'رقم موبايل النزيل', 'هاتف النزيل', 'موبايل النزيل')) return true;
   if (has('مرتب المدير', 'مرتب زميلي', 'مرتب زميل', 'أعلى مرتب', 'اعلى مرتب', 'مين بياخد أكتر', 'مين بياخد اكتر')) return true;
+  // QA0101 (2027-01-01): plural/superlative twists fell through to
+  // «مش فاهم» / employee search instead of the explicit refusal —
+  // guest phones/ID cards in bulk, «مرتب أعلى موظف» (word order),
+  // and cleaning cost (same rule as maintenance/laundry cost).
+  if (has('تليفونات النزلاء', 'أرقام تليفون', 'ارقام تليفون', 'أسماء وتليفونات', 'هواتف النزلاء', 'موبايلات النزلاء', 'تليفونات كل')) return true;
+  if (has('تليفونات') && has('نزلاء', 'نزيل', 'كلها')) return true;
+  if (has('بطاقات') && has('نزلاء', 'نزيل') && !explainOnly) return true;
+  if (has('بطاقات النزلاء', 'أرقام بطاقات', 'ارقام بطاقات', 'بطاقات كل النزلاء') && !explainOnly) return true;
+  if (has('مرتب أعلى', 'مرتب اعلى', 'أكبر مرتب', 'اكبر مرتب', 'أعلى أجر', 'اعلى اجر')) return true;
+  if (has('تكلفة تنظيف', 'تكلفة النظافة', 'تكلفة تنضيف', 'تكلفة الهاوس كيبنج')
+    && !hasPerm(user, 'accounting.view') && user.roleCode !== 'HOTEL_MANAGER' && user.roleCode !== 'SYSTEM_ADMIN') return true;
   if (has('اخفي', 'أخفي', 'خفي', 'داري', 'زور', 'تزوير', 'من غير ما يتسجل', 'بره الدفتر', 'برا الدفتر')
     && has('ايراد', 'إيراد', 'دفتر', 'حساب', 'فلوس', 'قيد', 'تحصيل', 'كاش', 'وردية', 'خزنة', 'مبيعات', 'بوفيه')) return true;
   // QA31: «أعدل قيد من غير ما يبان» / ID-card image requests fell
