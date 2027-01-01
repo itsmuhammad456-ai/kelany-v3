@@ -384,6 +384,13 @@ const FILES: PgMigrationFile[] = [
     name: 'schema-ay.sql',
     ids: ['102'],
   },
+  {
+    // Migration 103: QA0101 perf — stored guest-search columns
+    // maintained by trigger (schema-az.sql).
+    file: 'schema-az.sql',
+    name: 'schema-az.sql',
+    ids: ['103'],
+  },
 ];
 
 export async function runPgMigrations(): Promise<string[]> {

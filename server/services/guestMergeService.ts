@@ -57,6 +57,12 @@ export function maskGuestRow<T extends Record<string, unknown>>(
   // compatibility; it no longer unmasks list/detail payloads.
   void permissions;
   const out: Record<string, unknown> = { ...row, national_id_masked: true };
+  // QA0101: internal stored-search columns (migration 103) never
+  // leave the server — search_digits contains the full national-ID
+  // digits, which would undo the masking below.
+  delete out.search_text;
+  delete out.search_digits;
+  delete out.search_code_digits;
   if ('id_number' in out) out.id_number = maskNationalId(out.id_number);
   if ('spouse_id_number' in out) out.spouse_id_number = maskNationalId(out.spouse_id_number);
   return out as T & { national_id_masked: boolean };

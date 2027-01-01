@@ -1619,32 +1619,6 @@ pmsRouter.delete('/rooms/suites/:id/rooms/:roomId', requireAuth, requirePermissi
 // is mirrored as a replace() chain so SQLite and Postgres match the
 // same spellings (ة/ه، ي/ى، أإآ/ا، diacritics, Eastern digits, +20
 // phone folding); only the requested page's rows leave the server.
-const GUEST_NORM_REPLACEMENTS: Array<[string, string]> = [
-  ...'٠١٢٣٤٥٦٧٨٩'.split('').map((d, i) => [d, String(i)] as [string, string]),
-  ...'۰۱۲۳۴۵۶۷۸۹'.split('').map((d, i) => [d, String(i)] as [string, string]),
-  ...'ًٌٍَُِّْٰـ'.split('').map((d) => [d, ''] as [string, string]),
-  ['أ', 'ا'], ['إ', 'ا'], ['آ', 'ا'], ['ٱ', 'ا'],
-  ['ة', 'ه'], ['ى', 'ي'], ['ؤ', 'و'], ['ئ', 'ي']
-];
-function guestNormExpr(col: string): string {
-  let expr = `lower(COALESCE(${col}, ''))`;
-  for (const [from, to] of GUEST_NORM_REPLACEMENTS) {
-    expr = `replace(${expr}, '${from}', '${to}')`;
-  }
-  // Collapse runs of spaces (normalizeSearchText collapses whitespace).
-  expr = `replace(replace(${expr}, '  ', ' '), '  ', ' ')`;
-  return expr;
-}
-function guestDigitsExpr(col: string): string {
-  let expr = `COALESCE(${col}, '')`;
-  for (const [from, to] of GUEST_NORM_REPLACEMENTS.slice(0, 20)) {
-    expr = `replace(${expr}, '${from}', '${to}')`;
-  }
-  for (const ch of ['+', '-', ' ', '(', ')', '.', '/']) {
-    expr = `replace(${expr}, '${ch}', '')`;
-  }
-  return expr;
-}
 const GUEST_DOC_STATUS_EXPR = `(CASE
   WHEN EXISTS (SELECT 1 FROM ocr_documents o WHERE o.guest_id = g.id AND o.property_id = g.property_id AND o.status = 'PENDING_REVIEW') THEN 'NEEDS_REVIEW'
   WHEN EXISTS (SELECT 1 FROM ocr_documents o WHERE o.guest_id = g.id AND o.property_id = g.property_id AND o.status = 'APPROVED') THEN 'HAS_DOC'
@@ -1671,30 +1645,28 @@ pmsRouter.get('/guests', requireAuth, requirePermission('guests.view'), async (r
   };
 
   // Search predicate in SQL, mirroring matchesGuestSearch.
+  // QA0101 (perf): the normalised forms are stored columns now
+  // (migration 103, trigger-maintained — see guestSearchColumns.ts)
+  // instead of re-running the ~40-replace chain over every guest
+  // per query. Same predicates, same result set: search_text holds
+  // the four normalised text fields separated by char(1), which is
+  // stripped from the query so a match can never span fields;
+  // search_digits holds id digits / canonical phone / phone digits
+  // (digit-only patterns cannot span the separator either).
   const searchParams: string[] = [];
   let searchSql = '';
   if (q) {
-    const qNorm = normalizeSearchText(q);
-    const like = `%${escapeLike(qNorm)}%`;
-    const parts: string[] = [];
-    for (const col of ['g.full_name', 'g.full_name_ar', 'g.guest_code', 'g.email']) {
-      parts.push(`${guestNormExpr(col)} LIKE ? ESCAPE '\\'`);
-      searchParams.push(like);
-    }
+    const qNorm = normalizeSearchText(q).replace(/\u0001/g, '');
+    const parts: string[] = [`COALESCE(g.search_text, '') LIKE ? ESCAPE '\\'`];
+    searchParams.push(`%${escapeLike(qNorm)}%`);
     const qDigits = digitsOnly(q);
     if (qDigits.length >= 3) {
-      parts.push(`${guestDigitsExpr('g.id_number')} LIKE ? ESCAPE '\\'`);
+      parts.push(`COALESCE(g.search_digits, '') LIKE ? ESCAPE '\\'`);
       searchParams.push(`%${qDigits}%`);
-      const phoneDigits = guestDigitsExpr('g.phone');
-      const phoneCanon = `(CASE WHEN ${phoneDigits} LIKE '0020%' AND length(${phoneDigits}) > 4 THEN '0' || substr(${phoneDigits}, 5)
-                                WHEN ${phoneDigits} LIKE '20%' AND length(${phoneDigits}) = 12 THEN '0' || substr(${phoneDigits}, 3)
-                                ELSE ${phoneDigits} END)`;
-      parts.push(`${phoneCanon} LIKE ? ESCAPE '\\'`);
+      parts.push(`COALESCE(g.search_digits, '') LIKE ? ESCAPE '\\'`);
       searchParams.push(`%${canonicalPhoneDigits(q)}%`);
-      parts.push(`${phoneDigits} LIKE ? ESCAPE '\\'`);
-      searchParams.push(`%${qDigits}%`);
       if (/gst/i.test(q)) {
-        parts.push(`${guestDigitsExpr('g.guest_code')} LIKE ? ESCAPE '\\'`);
+        parts.push(`COALESCE(g.search_code_digits, '') LIKE ? ESCAPE '\\'`);
         searchParams.push(`%${qDigits}%`);
       }
     }
