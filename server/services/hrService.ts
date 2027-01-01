@@ -421,7 +421,12 @@ export function parseCairoTimestamp(value: string, timeZone: string = DEFAULT_TI
 }
 
 export function isValidPeriodMonth(v: string): boolean {
-  return /^\d{4}-(0[1-9]|1[0-2])$/.test(v);
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(v)) return false;
+  // QA 2027-01-01: 0001-01 passed and a payroll run / month close for
+  // year 1 was creatable (9999-12 was caught only by future checks).
+  // Same 2000-2100 window as every other date guard (QA31).
+  const y = Number(v.slice(0, 4));
+  return y >= 2000 && y <= 2100;
 }
 
 /** Real calendar date 'YYYY-MM-DD' (2026-02-31 is not a date). */
