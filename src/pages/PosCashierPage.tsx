@@ -321,6 +321,12 @@ export const FbPage: React.FC<{
   const [cardDetails, setCardDetails] = useState<null | PosCard>(null);
   // Credit-customer cards (migration 013).
   const [creditCards, setCreditCards] = useState<CreditCard[]>([]);
+  // QA0101 (perf): the archive (closed room cards + closed credit
+  // cards) grows forever — load only the most recent 100 of each by
+  // default and let the archive tab load more on demand. Open and
+  // in-house cards are never capped server-side.
+  const archiveLimitRef = useRef(100);
+  const [archiveTotals, setArchiveTotals] = useState<{ archived: number; closedCredit: number } | null>(null);
   const [creditModal, setCreditModal] = useState(false);
   const [creditForm, setCreditForm] = useState({ name: '', phone: '', notes: '', creditLimit: '' });
   const [creditPayModal, setCreditPayModal] = useState<null | { card: CreditCard; order?: PosOrder }>(null);
@@ -519,7 +525,7 @@ export const FbPage: React.FC<{
       // QA31 (perf): compact cards — open/archived/buffetLines/lastOrder
       // repeat `orders` on the wire (7MB at 3.2k orders); derive them
       // here with the server's exact definitions instead.
-      apiFetch<{ cards: Array<Omit<PosCard, 'openOrders' | 'archivedOrders' | 'buffetLines' | 'lastOrder'>>; walkInOrders: PosOrder[]; creditCards?: CreditCard[] }>('/api/fb/cards?compact=1').then((r) => ({
+      apiFetch<{ cards: Array<Omit<PosCard, 'openOrders' | 'archivedOrders' | 'buffetLines' | 'lastOrder'>>; walkInOrders: PosOrder[]; creditCards?: CreditCard[]; archivedCardsTotal?: number; closedCreditTotal?: number }>(`/api/fb/cards?compact=1&archiveLimit=${archiveLimitRef.current}`).then((r) => ({
         ...r,
         cards: r.cards.map((c): PosCard => {
           const last = c.orders.length > 0 ? c.orders[c.orders.length - 1] : null;
@@ -563,6 +569,9 @@ export const FbPage: React.FC<{
     setCards(cRes.cards);
     setWalkInOrders(cRes.walkInOrders);
     setCreditCards(cRes.creditCards || []);
+    if (typeof cRes.archivedCardsTotal === 'number' && typeof cRes.closedCreditTotal === 'number') {
+      setArchiveTotals({ archived: cRes.archivedCardsTotal, closedCredit: cRes.closedCreditTotal });
+    }
     if (bRes.boxes.length > 0) {
       setCashBoxes(bRes.boxes);
       setCashBoxId((prev) => {
@@ -1693,7 +1702,7 @@ export const FbPage: React.FC<{
           onClick={() => setTab('archive')}
           className={`px-3 py-1.5 rounded-full border flex items-center gap-1 ${tab === 'archive' ? 'bg-amber-500 text-slate-950 border-amber-500' : 'bg-white dark:bg-slate-900'}`}
         >
-          <Archive className="w-3.5 h-3.5" /> {ar ? 'الأرشيف' : 'Archive'} ({archivedCards.length + walkInOrders.length + creditCards.filter((c) => c.status === 'CLOSED').length})
+          <Archive className="w-3.5 h-3.5" /> {ar ? 'الأرشيف' : 'Archive'} ({(archiveTotals?.archived ?? archivedCards.length) + walkInOrders.length + (archiveTotals?.closedCredit ?? creditCards.filter((c) => c.status === 'CLOSED').length)})
         </button>
         <div className="relative">
           <button
@@ -3152,7 +3161,7 @@ export const FbPage: React.FC<{
               onClick={() => setArchiveView('rooms')}
               className={`px-3 py-1.5 rounded-full border ${archiveView === 'rooms' ? 'bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950' : 'bg-white dark:bg-slate-900'}`}
             >
-              {ar ? 'بطاقات الغرف' : 'Room cards'} ({archivedCards.length})
+              {ar ? 'بطاقات الغرف' : 'Room cards'} ({archiveTotals?.archived ?? archivedCards.length})
             </button>
             <button
               onClick={() => setArchiveView('walkin')}
@@ -3164,9 +3173,24 @@ export const FbPage: React.FC<{
               onClick={() => setArchiveView('credit')}
               className={`px-3 py-1.5 rounded-full border ${archiveView === 'credit' ? 'bg-teal-600 text-white border-teal-600' : 'bg-white dark:bg-slate-900'}`}
             >
-              {ar ? 'عملاء آجلون' : 'Credit'} ({closedCreditCards.length})
+              {ar ? 'عملاء آجلون' : 'Credit'} ({archiveTotals?.closedCredit ?? closedCreditCards.length})
             </button>
           </div>
+          {archiveTotals && (archivedCards.length < archiveTotals.archived || closedCreditCards.length < archiveTotals.closedCredit) && (
+            <div className="flex items-center gap-2 text-xs">
+              <span className="text-slate-500">
+                {ar
+                  ? `المعروض أحدث ${archivedCards.length} من ${archiveTotals.archived} بطاقة غرف مؤرشفة، و${closedCreditCards.length} من ${archiveTotals.closedCredit} كارت آجل مغلق`
+                  : `Showing latest ${archivedCards.length} of ${archiveTotals.archived} archived room cards, ${closedCreditCards.length} of ${archiveTotals.closedCredit} closed credit cards`}
+              </span>
+              <button
+                onClick={() => { archiveLimitRef.current += 100; load(); }}
+                className="px-3 py-1.5 rounded-full border font-bold bg-white dark:bg-slate-900"
+              >
+                {ar ? 'تحميل 100 أقدم' : 'Load 100 older'}
+              </button>
+            </div>
+          )}
           {archiveView === 'rooms' && (<>
           {archivedCards.length === 0 && (
             <div className="p-4 text-center text-slate-500 text-xs bg-white dark:bg-slate-900 rounded-xl border">

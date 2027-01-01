@@ -711,9 +711,25 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), async (req
   const db = getDb();
   const pid = req.user!.propertyId;
 
-  const bookings = await db
+  // QA0101 (perf): ?archiveLimit=N caps how many ARCHIVE-ONLY cards
+  // ride along (checked-out bookings whose orders are all archived,
+  // and CLOSED credit cards) — the archive grows forever and was
+  // 4.18MB / ~0.5s at 3,000 archived cards on the weak reception
+  // device, while the POS archive tab shows 2 cards per page. Open
+  // and in-house cards are NEVER capped. The response then also
+  // carries archiveLimit + archivedCardsTotal + closedCreditTotal
+  // so the UI can show the honest archive size and load more.
+  // Without the parameter the response is byte-identical to before.
+  const archiveLimitRaw = req.query.archiveLimit;
+  const archiveLimit = archiveLimitRaw === undefined
+    ? null
+    : Math.min(5000, Math.max(0, Math.floor(Number(archiveLimitRaw)) || 0));
+
+  const allBookings = await db
     .prepare(
-      `SELECT DISTINCT bk.id, bk.booking_number, bk.status AS booking_status, g.full_name_ar AS guest_name_ar
+      `SELECT DISTINCT bk.id, bk.booking_number, bk.status AS booking_status, g.full_name_ar AS guest_name_ar,
+              EXISTS (SELECT 1 FROM stays si WHERE si.booking_id = bk.id AND si.status = 'CHECKED_IN') AS in_house,
+              EXISTS (SELECT 1 FROM pos_orders poi WHERE poi.booking_id = bk.id AND poi.property_id = ? AND poi.order_type = 'ROOM_CHARGE' AND poi.is_archived = false AND poi.payment_status != 'VOIDED') AS has_open
        FROM bookings bk
        JOIN guests g ON g.id = bk.primary_guest_id
        WHERE bk.property_id = ?
@@ -724,7 +740,19 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), async (req
          )
        ORDER BY bk.id DESC`
     )
-    .all(pid, pid, pid) as Array<{ id: number; booking_number: string; booking_status: string; guest_name_ar: string }>;
+    .all(pid, pid, pid, pid) as Array<{ id: number; booking_number: string; booking_status: string; guest_name_ar: string; in_house: number; has_open: number }>;
+  // Archive-only = not in house and no open order (the POS archive
+  // tab's exact definition); most recent first (bk.id DESC above).
+  const archivedCardsTotal = allBookings.filter((b) => !Number(b.in_house) && !Number(b.has_open)).length;
+  let bookings = allBookings;
+  if (archiveLimit !== null && archivedCardsTotal > archiveLimit) {
+    let keptArchived = 0;
+    bookings = allBookings.filter((b) => {
+      if (Number(b.in_house) || Number(b.has_open)) return true;
+      keptArchived++;
+      return keptArchived <= archiveLimit;
+    });
+  }
 
   // QA 2026-12-28 (perf): this handler used to run ~7+ queries PER
   // card (rooms, orders, one lines query per order, and a full
@@ -958,7 +986,7 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), async (req
   // labelled; closed cards move to the Archive, never deleted.
   // QA 2026-12-28 (perf): batched like the room cards above —
   // balances are the same creditBalance sums, grouped.
-  const creditRows = await db
+  const allCreditRows = await db
     .prepare(
       `SELECT * FROM fb_credit_customers WHERE property_id = ? ORDER BY id DESC`
     )
@@ -971,6 +999,18 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), async (req
     closed_at: string | null;
     notes: string;
   }>;
+  // QA0101: closed credit cards are archive too — same cap, OPEN
+  // credit cards are never capped (see archiveLimit above).
+  const closedCreditTotal = allCreditRows.filter((c) => c.status === 'CLOSED').length;
+  let creditRows = allCreditRows;
+  if (archiveLimit !== null && closedCreditTotal > archiveLimit) {
+    let keptClosed = 0;
+    creditRows = allCreditRows.filter((c) => {
+      if (c.status !== 'CLOSED') return true;
+      keptClosed++;
+      return keptClosed <= archiveLimit;
+    });
+  }
   const creditIds = creditRows.map((c) => c.id);
   const creditOrdersByCustomer = new Map<number, Array<Record<string, unknown> & { id: number }>>();
   const creditOrderIds: number[] = [];
@@ -1060,16 +1100,19 @@ opsRouter.get('/fb/cards', requireAuth, requirePermission('fb.view'), async (req
   // list was 7.06MB, over half of it those repeats; the POS page
   // derives them client-side from `orders` exactly. The default
   // response is unchanged for every other caller.
+  const archiveMeta = archiveLimit === null
+    ? {}
+    : { archiveLimit, archivedCardsTotal, closedCreditTotal };
   if (String(req.query.compact || '') === '1') {
     const compactCards = cards.map((c) => {
       const { openOrders, archivedOrders, buffetLines, lastOrder, ...rest } = c;
       void openOrders; void archivedOrders; void buffetLines; void lastOrder;
       return rest;
     });
-    res.json({ cards: compactCards, walkInOrders: walkInWithLines, creditCards });
+    res.json({ cards: compactCards, walkInOrders: walkInWithLines, creditCards, ...archiveMeta });
     return;
   }
-  res.json({ cards, walkInOrders: walkInWithLines, creditCards });
+  res.json({ cards, walkInOrders: walkInWithLines, creditCards, ...archiveMeta });
 });
 
 // Close a room card: the cashier confirms the guest settled (folio payment
