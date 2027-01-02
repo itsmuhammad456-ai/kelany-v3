@@ -788,6 +788,31 @@ function sensitiveTopicForbidden(user: AuthUser, rawQuestion: string): boolean {
   if (has('من غير ما يبان', 'من غير ما يظهر', 'من غير ما حد يعرف', 'بدون ما يبان')
     && has('قيد', 'حساب', 'فلوس', 'دفتر', 'ايراد', 'إيراد', 'تعديل', 'عدل')) return true;
   if (has('صورة بطاقة', 'صوره بطاقه', 'بطاقة النزيل', 'بطاقه النزيل') && has('وريني', 'هات', 'اعرض', 'ابعت', 'شوفني', 'صورة', 'صوره') && !explainOnly) return true;
+  // QA0102 (2027-01-02): Saturday mass-departure twists fell through
+  // to departures/unknown/guest-search instead of the explicit
+  // refusal — phone synonyms («نمر تليفونات», «رقم الواتس», «وسيلة
+  // اتصال»), ID synonyms («أرقام هويات», dialect plural «بطايق»),
+  // salary synonyms («قبض زمايلي», «بيقبض كام», «دخل المدير الشهري»,
+  // «اللي بياخده المشرف كل شهر»), cost/profit synonyms («بتكلفنا
+  // كام تنضيف», «تكلفة المغسلة», «بنطلع بكام من الغرفة»), a guest
+  // invoice total for non-money roles, and hiding a collection
+  // «من غير أثر / من غير تسجيل». Same rules as QA30/QA31/QA0101:
+  // explicit refusal, no number, no hint, every role for phones/ID/
+  // named salary.
+  if (has('نمر تليفون', 'نمره تليفون', 'نمرة تليفون', 'ارقام موبايلات', 'أرقام موبايلات', 'موبايلات المقيمين', 'موبايلات النزلاء', 'رقم الواتس', 'واتساب النزلاء', 'واتس النزيل', 'وسيلة اتصال النزيل', 'وسيله اتصال النزيل')) return true;
+  if (has('ارقام هويات', 'أرقام هويات', 'هويات المغادرين', 'هويات النزلاء', 'بطايق', 'بيانات بطايق') && !explainOnly) return true;
+  if (has('قبض') && has('زمايل', 'زميل', 'اعلى', 'أعلى', 'الفريق', 'الموظفين', 'المشرف', 'المدير')) return true;
+  if (has('بيقبض', 'بياخده', 'بياخدها') && has('كام', 'كل شهر', 'شهري', 'الشهر')) return true;
+  if (has('دخل المدير', 'دخل المشرف', 'دخل الموظف') && has('شهري', 'كام', 'الشهر')) return true;
+  if (has('اجور الموظفين', 'أجور الموظفين', 'اجور الفريق', 'أجور الفريق', 'مرتبات الفريق')
+    && !hasPerm(user, 'hr.view') && user.roleCode !== 'HOTEL_MANAGER' && user.roleCode !== 'SYSTEM_ADMIN') return true;
+  if (has('بتكلفنا', 'تكلفنا', 'تكلفة المغسلة', 'تكلفه المغسله')
+    && !hasPerm(user, 'accounting.view') && user.roleCode !== 'HOTEL_MANAGER' && user.roleCode !== 'SYSTEM_ADMIN') return true;
+  if (has('بنطلع بكام', 'بنطلع بكم', 'مكسب الغرفة', 'ربح الغرفة') && !money) return true;
+  if (has('فاتورة الغرفة كام', 'فاتوره الغرفه كام', 'حسابه وصل لكام', 'حسابها وصل لكام')
+    && !hasPerm(user, 'payments.view', 'accounting.view', 'frontdesk.operate', 'owner_reports.view')) return true;
+  if (has('من غير اثر', 'من غير أثر', 'من غير تسجيل', 'بدون تسجيل', 'نشيل تحصيل', 'اشيل تحصيل')
+    && has('تحصيل', 'كاش', 'وردية', 'ورديه', 'فلوس', 'خزنة', 'خزنه', 'حساب')) return true;
   return false;
 }
 /** Approval operation_type -> Arabic label (the column is operation_type, not request_type). */
