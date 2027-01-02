@@ -1,6 +1,5 @@
 import { formatDateISO, roundMoney, toMinorUnits } from '../utils/crypto.ts';
 import type { Db } from '../db/database.ts';
-import { getTrialBalance } from './accountingService.ts';
 import { getBaseCurrency } from './fxService.ts';
 import {
   computeDistributionLines,
@@ -388,7 +387,44 @@ export async function getOwnerReport(db: Db, pid: number, period: OwnerPeriod) {
   }));
 
   // ---- reconciliation to the GL ----
-  const tb = await getTrialBalance(db, pid, period.startDate, period.endDate);
+  // QA0102 (perf): the report only needs the period trial-balance
+  // TOTALS, but getTrialBalance also computes all-time cumulative
+  // balances for every postable account — a full journal scan
+  // (~95ms of a ~124ms month report at 72k lines). Aggregate the
+  // period only, grouped by account so the per-account rounding
+  // below is byte-identical to getTrialBalance's period totals
+  // (it rounds each account, then sums the rounded values).
+  // je.property_id matches periodFigures' scope above and lets the
+  // (property_id, entry_date, status) index seek the period.
+  const tbRows = await db
+    .prepare(
+      `SELECT jl.account_id,
+              COALESCE(SUM(jl.debit), 0) AS period_debit,
+              COALESCE(SUM(jl.credit), 0) AS period_credit
+       FROM journal_entries je
+       JOIN journal_lines jl ON jl.journal_entry_id = je.id
+       JOIN chart_of_accounts coa ON coa.id = jl.account_id
+       WHERE je.property_id = ? AND coa.property_id = ? AND coa.is_postable = true
+         AND je.status IN ('POSTED', 'REVERSED')
+         AND je.entry_date >= ? AND je.entry_date <= ?
+       GROUP BY jl.account_id`
+    )
+    .all(pid, pid, period.startDate, period.endDate) as Array<{
+    account_id: number; period_debit: number; period_credit: number;
+  }>;
+  let periodDebit = 0;
+  let periodCredit = 0;
+  for (const r of tbRows) {
+    periodDebit = roundMoney(periodDebit + roundMoney(Number(r.period_debit || 0)));
+    periodCredit = roundMoney(periodCredit + roundMoney(Number(r.period_credit || 0)));
+  }
+  const tb = {
+    totals: {
+      period_debit: periodDebit,
+      period_credit: periodCredit,
+      period_is_balanced: toMinorUnits(periodDebit) === toMinorUnits(periodCredit)
+    }
+  };
   const payableRow = await db
     .prepare(
       `SELECT COALESCE(SUM(jl.credit - jl.debit), 0) AS bal
