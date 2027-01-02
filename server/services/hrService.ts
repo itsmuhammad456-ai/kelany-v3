@@ -128,6 +128,7 @@ export interface HrSettings {
   noRestStreakDays: number;
   standardShiftHours: number;
   deviceOpenSessionMaxHours: number;
+  devicePushStaleHours: number;
   extraShiftDetectMinHours: number;
   extraShiftWindowBeforeMinutes: number;
   extraShiftWindowAfterMinutes: number;
@@ -258,6 +259,7 @@ export async function getHrSettings(db: Db, propertyId: number): Promise<HrSetti
     noRestStreakDays: Math.max(1, Math.round(await num('hr_no_rest_streak_days', 7))),
     standardShiftHours: Math.max(1, await num('hr_standard_shift_hours', 8)),
     deviceOpenSessionMaxHours: Math.max(1, await num('hr_device_open_session_max_hours', 18)),
+    devicePushStaleHours: Math.min(168, Math.max(1, await num('hr_device_push_stale_hours', 26))),
     extraShiftDetectMinHours: Math.max(0, await num('hr_extra_shift_detect_min_hours', 2)),
     extraShiftWindowBeforeMinutes: Math.max(0, await num('hr_extra_shift_window_before_minutes', 45)),
     extraShiftWindowAfterMinutes: Math.max(0, await num('hr_extra_shift_window_after_minutes', 120)),

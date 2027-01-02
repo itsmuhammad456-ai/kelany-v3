@@ -259,6 +259,7 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
       settings.hr_advance_earned_cap_enabled = form.hr_advance_earned_cap_enabled ? '1' : '0';
       settings.hr_advance_earned_day_divisor = String(Number(form.hr_advance_earned_day_divisor ?? 30));
       settings.hr_scan_duplicate_window_minutes = String(Number(form.hr_scan_duplicate_window_minutes ?? 15));
+      settings.hr_device_push_stale_hours = String(Number(form.hr_device_push_stale_hours ?? 26));
       settings.hr_auto_checkout_time = String(form.hr_auto_checkout_time || '23:59');
       settings.hr_buffet_settle_default = String(form.hr_buffet_settle_default || 'payroll');
       settings.hr_employee_sees_own_salary = form.hr_employee_sees_own_salary ? '1' : '0';
@@ -561,6 +562,7 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
           {row(ar ? 'أقصى أقساط للسلفة' : 'Max advance installments', `${Number(s.hr_advance_max_installments ?? 3)}`)}
           {row(ar ? 'سلف مفتوحة متعددة للموظف' : 'Multiple open advances per employee', boolBadge(s.hr_advance_allow_multiple === '1'))}
           {row(ar ? 'نافذة تكرار البصمة (دقيقة)' : 'Duplicate punch window (minutes)', `${Number(s.hr_scan_duplicate_window_minutes ?? 15)}`)}
+          {row(ar ? 'تنبيه انقطاع الدفع المباشر بعد (ساعة)' : 'Direct-push silence alert after (hours)', `${Number(s.hr_device_push_stale_hours ?? 26)}`)}
           {row(ar ? 'حد السلفة بأيام الحضور المستحقة' : 'Earned-days advance cap', boolBadge(s.hr_advance_earned_cap_enabled !== '0'))}
           {row(ar ? 'مقسوم أجر اليوم للسلفة' : 'Advance daily-rate divisor', `${Number(s.hr_advance_earned_day_divisor ?? 30)}`)}
           {row(ar ? 'نافذة تكرار المسح (دقيقة)' : 'Scan duplicate window (minutes)', `${Number(s.hr_scan_duplicate_window_minutes ?? 15)}`)}
@@ -740,6 +742,7 @@ export const SettingsPage: React.FC<{ lang: Lang; property: HotelProperty | null
                   {field(ar ? 'أقصى سلفة (× الراتب)' : 'Max advance (× salary)', <input type="number" min={0} max={12} step="0.5" className={inputCls} value={Number(form.hr_advance_max_months ?? 1)} onChange={(e) => set('hr_advance_max_months', Number(e.target.value))} />)}
                   {field(ar ? 'أقصى أقساط للسلفة' : 'Max advance installments', <input type="number" min={1} max={12} className={inputCls} value={Number(form.hr_advance_max_installments ?? 3)} onChange={(e) => set('hr_advance_max_installments', Number(e.target.value))} />)}
                   {field(ar ? 'نافذة تكرار البصمة (دقيقة)' : 'Duplicate punch window (min)', <input type="number" min={1} max={60} className={inputCls} value={Number(form.hr_scan_duplicate_window_minutes ?? 15)} onChange={(e) => set('hr_scan_duplicate_window_minutes', Number(e.target.value))} />)}
+                  {field(ar ? 'تنبيه انقطاع الدفع المباشر بعد (ساعة)' : 'Direct-push silence alert after (hours)', <input type="number" min={1} max={168} className={inputCls} value={Number(form.hr_device_push_stale_hours ?? 26)} onChange={(e) => set('hr_device_push_stale_hours', Number(e.target.value))} />)}
                   {field(ar ? 'مقسوم أجر اليوم للسلفة' : 'Advance daily-rate divisor', <input type="number" min={1} max={31} className={inputCls} value={Number(form.hr_advance_earned_day_divisor ?? 30)} onChange={(e) => set('hr_advance_earned_day_divisor', Number(e.target.value))} />)}
                   {field(ar ? 'نافذة تكرار المسح (دقيقة)' : 'Scan duplicate window (min)', <input type="number" min={1} max={60} className={inputCls} value={Number(form.hr_scan_duplicate_window_minutes ?? 15)} onChange={(e) => set('hr_scan_duplicate_window_minutes', Number(e.target.value))} />)}
                   {field(ar ? 'وقت الخروج التلقائي' : 'Auto check-out time', <input type="time" className={inputCls} value={String(form.hr_auto_checkout_time || '23:59')} onChange={(e) => set('hr_auto_checkout_time', e.target.value)} />)}

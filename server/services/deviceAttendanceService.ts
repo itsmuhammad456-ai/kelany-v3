@@ -103,11 +103,14 @@ function isFresh(value: string | null, nowMs = Date.now()): boolean {
 }
 
 /**
- * Two honest states, never one misleading «متصل» (Muhammad,
- * 2026-12-29): the sync program can be alive and paired while the
- * fingerprint terminal itself does not answer HTTP/HTTPS/SDK.
+ * Direct HTTP Listening push is the primary, adopted transport
+ * (Muhammad, 2027-01-02: اعتماد بدون حزم). Device status therefore
+ * derives from the last direct push and its result — never from the
+ * legacy sync-agent heartbeat, so stopping the old package does not
+ * mark the terminal «واقف». The agent fields remain for history and
+ * optional backlog only; nothing is deleted.
  */
-function publicDevice(row: AttendanceDeviceRow): Record<string, unknown> {
+function publicDevice(row: AttendanceDeviceRow, pushStaleHours = 26): Record<string, unknown> {
   const agentLastSeenAt = isoOrNull(row.agent_last_seen_at || row.last_seen_at);
   const deviceLastReadAt = isoOrNull(row.device_last_read_at);
   const lastDeviceErrorAt = isoOrNull(row.device_last_error_at);
@@ -116,6 +119,13 @@ function publicDevice(row: AttendanceDeviceRow): Record<string, unknown> {
     lastDeviceErrorAt && (!deviceLastReadAt || new Date(lastDeviceErrorAt).getTime() >= new Date(deviceLastReadAt).getTime())
   );
   const deviceReading = agentConnected && isFresh(deviceLastReadAt) && !errorAfterRead;
+  const pushConfigured = Boolean(String(row.push_secret_hash || ''));
+  const pushLastAt = isoOrNull(row.push_last_at);
+  const pushAgeMs = pushLastAt ? Date.now() - new Date(pushLastAt).getTime() : null;
+  const pushStale = pushConfigured && (pushAgeMs === null || pushAgeMs > pushStaleHours * 3600000);
+  const pushStatus = !pushConfigured ? 'not-configured'
+    : !pushLastAt ? 'waiting-first-push'
+    : pushStale ? 'stale' : 'receiving';
   return {
     id: row.id,
     name: row.name,
@@ -138,9 +148,15 @@ function publicDevice(row: AttendanceDeviceRow): Record<string, unknown> {
     agentVersion: String(row.agent_version || ''),
     // Direct push (migration 105): configured/last-arrival only —
     // the secret itself never leaves the server after generation.
-    pushConfigured: Boolean(String(row.push_secret_hash || '')),
-    pushLastAt: isoOrNull(row.push_last_at),
+    pushConfigured,
+    pushLastAt,
     pushLastResult: String(row.push_last_result || ''),
+    primaryTransport: 'direct-push',
+    pushStatus,
+    pushStale,
+    pushStaleHours,
+    pushAgeHours: pushAgeMs === null ? null : Math.max(0, Math.round((pushAgeMs / 3600000) * 10) / 10),
+    legacyAgentOptional: true,
     createdAt: row.created_at
   };
 }
@@ -174,8 +190,11 @@ export async function recordDeviceHealth(
   // Build the SET list in JS: binding JS booleans / nulls into CASE
   // expressions poisoned the Postgres transaction live (25P02 on
   // 2026-12-29) while SQLite accepted them. Only strings are bound.
-  const sets: string[] = ['last_seen_at = ?', 'agent_last_seen_at = ?'];
-  const params: unknown[] = [now, now];
+  // Direct push is not the legacy agent: a terminal push must not
+  // fake an agent heartbeat (adoption without package, 2027-01-02).
+  const isDirectPush = transport === 'push';
+  const sets: string[] = isDirectPush ? [] : ['last_seen_at = ?', 'agent_last_seen_at = ?'];
+  const params: unknown[] = isDirectPush ? [] : [now, now];
   if (deviceOk) {
     sets.push('device_last_read_at = ?', 'device_last_error_at = NULL',
       "device_last_error_code = ''", "device_last_error_ar = ''");
@@ -190,6 +209,7 @@ export async function recordDeviceHealth(
   }
   if (transport) { sets.push('device_transport = ?'); params.push(transport); }
   if (agentVersion) { sets.push('agent_version = ?'); params.push(agentVersion); }
+  if (!sets.length) return;
   params.push(device.id);
   await db.prepare(`UPDATE attendance_devices SET ${sets.join(', ')} WHERE id = ?`).run(...params);
 }
@@ -198,7 +218,8 @@ export async function listDevices(db: Db, propertyId: number): Promise<Array<Rec
   const rows = await db
     .prepare('SELECT * FROM attendance_devices WHERE property_id = ? ORDER BY id ASC')
     .all(propertyId) as AttendanceDeviceRow[];
-  return rows.map(publicDevice);
+  const settings = await getHrSettings(db, propertyId);
+  return rows.map((row) => publicDevice(row, settings.devicePushStaleHours));
 }
 
 export async function createDevice(

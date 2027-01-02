@@ -118,6 +118,13 @@ test('hikvision push endpoint: secret gate, ingest, dedupe, unmapped kept', asyn
     const after = await api('/api/hr/attendance-devices', { token: mgr });
     assert.ok(after.json.devices[0].pushLastAt, 'push diagnostic stamp recorded');
     assert.ok(String(after.json.devices[0].pushLastResult).includes('وصل'));
+    // Adoption without package: status derives from direct push,
+    // not the legacy agent heartbeat (agent never connected here).
+    assert.equal(after.json.devices[0].primaryTransport, 'direct-push');
+    assert.equal(after.json.devices[0].pushStatus, 'receiving');
+    assert.equal(after.json.devices[0].pushStale, false);
+    assert.equal(after.json.devices[0].legacyAgentOptional, true);
+    assert.equal(after.json.devices[0].agentConnected, false);
   } finally {
     server.close();
     closeDatabase();

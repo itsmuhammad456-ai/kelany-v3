@@ -1164,6 +1164,8 @@ interface AttendanceDevice {
   lastDeviceErrorAt?: string | null; lastDeviceErrorCode?: string;
   lastDeviceErrorAr?: string; deviceTransport?: string; agentVersion?: string;
   pushConfigured?: boolean; pushLastAt?: string | null; pushLastResult?: string;
+  primaryTransport?: string; pushStatus?: 'not-configured' | 'waiting-first-push' | 'receiving' | 'stale';
+  pushStale?: boolean; pushStaleHours?: number; pushAgeHours?: number | null; legacyAgentOptional?: boolean;
 }
 interface UnmappedPunch { personId: string; count: number; lastAt: string }
 
@@ -1315,8 +1317,8 @@ function DevicesView({ lang, employees, onMapped }: {
       <div className="flex items-center justify-between shrink-0">
         <span className="text-xs font-bold text-slate-500">
           {ar
-            ? 'جهاز البصمة على شبكة الفندق، ووكيل مزامنة صغير على كمبيوتر الفندق يرسل البصمات إلى كيلاني — تظهر هنا وفي حضور اليوم تلقائيًا.'
-            : 'The fingerprint terminal sits on the hotel network; a small sync agent on the hotel PC sends punches to Kelany — they appear here and in Today automatically.'}
+            ? 'الطريق المعتمد: يرسل جهاز البصمة كل حدث مباشرة إلى كيلاني عبر HTTP Listening، دون أي برنامج أو حزمة على حاسوب الاستقبال. برنامج المزامنة القديم اختياري للمتأخرات فقط، وإيقافه لا يعني توقف الجهاز.'
+            : 'Adopted path: the terminal pushes each event directly to Kelany via HTTP Listening, with no program on the reception PC. The old sync package is optional backlog only; stopping it does not mean the terminal stopped.'}
         </span>
         <div className="flex gap-1.5 shrink-0">
           <button onClick={load} className={btnGhost}>{ar ? 'تحديث' : 'Refresh'}</button>
@@ -1329,7 +1331,7 @@ function DevicesView({ lang, employees, onMapped }: {
 
       {!loading && devices.length === 0 && (
         <div className="rounded-xl border bg-white dark:bg-slate-900 px-3 py-3 text-sm text-slate-500">
-          {ar ? 'لا توجد أجهزة مسجلة بعد — اضغط «إضافة جهاز» وسجّل جهاز البصمة، وانسخ الرمز الذي سيظهر مرة واحدة إلى وكيل المزامنة على كمبيوتر الفندق.' : 'No devices registered yet — press "Add device", register the terminal, and copy the one-time token into the sync agent on the hotel PC.'}
+          {ar ? 'لا توجد أجهزة مسجلة بعد. اضغط «إضافة جهاز»، ثم «الدفع المباشر من الجهاز»، وأدخل القيم في صفحة الجهاز مرة واحدة.' : 'No devices registered yet — press "Add device", register the terminal, and copy the one-time token into the sync agent on the hotel PC.'}
         </div>
       )}
       {devices.map((d) => {
@@ -1348,48 +1350,57 @@ function DevicesView({ lang, employees, onMapped }: {
               <div className="text-sm font-extrabold truncate">{d.name}</div>
               <div className="text-[11px] text-slate-500 truncate" dir="ltr">{[d.model, d.serial].filter(Boolean).join(' • ') || '—'}</div>
             </div>
-            <Chip cls={agentOk ? 'bg-emerald-100 text-emerald-800 border-emerald-200' : 'bg-amber-100 text-amber-800 border-amber-200'}>
+            <Chip cls={d.pushStatus === 'receiving' ? 'bg-emerald-100 text-emerald-800 border-emerald-200' : d.pushStatus === 'stale' ? 'bg-rose-100 text-rose-800 border-rose-200' : 'bg-amber-100 text-amber-800 border-amber-200'}>
               {ar
-                ? (agentOk ? 'برنامج المزامنة متصل' : agentAt ? 'برنامج المزامنة غير متصل' : 'برنامج المزامنة لم يتصل بعد')
-                : (agentOk ? 'Sync program connected' : agentAt ? 'Sync program disconnected' : 'Sync program never connected')}
+                ? (d.pushStatus === 'receiving' ? 'الدفع المباشر يعمل — آخر حدث وصل'
+                  : d.pushStatus === 'stale' ? 'تنبيه: لم يصل دفع مباشر منذ مدة'
+                  : d.pushStatus === 'waiting-first-push' ? 'الدفع المباشر مهيأ — بانتظار أول بصمة'
+                  : 'الدفع المباشر غير مهيأ بعد')
+                : (d.pushStatus === 'receiving' ? 'Direct push receiving'
+                  : d.pushStatus === 'stale' ? 'Alert: no direct push for a while'
+                  : d.pushStatus === 'waiting-first-push' ? 'Direct push ready — waiting first punch'
+                  : 'Direct push not configured')}
             </Chip>
-            <Chip cls={deviceOk ? 'bg-emerald-100 text-emerald-800 border-emerald-200' : 'bg-rose-100 text-rose-800 border-rose-200'}>
+            <Chip cls="bg-slate-100 text-slate-600 border-slate-200">
               {ar
-                ? (deviceOk ? 'جهاز البصمة يقرأ البصمات' : 'جهاز البصمة لا يقرأ البصمات')
-                : (deviceOk ? 'Fingerprint terminal reading' : 'Fingerprint terminal not reading')}
+                ? `الحزمة القديمة اختيارية${agentOk ? ' — تعمل الآن' : ' — متوقفة، ولا تؤثر في الاعتماد'}`
+                : `Legacy package optional${agentOk ? ' — running' : ' — stopped, adoption unaffected'}`}
             </Chip>
-            <button disabled={busy} onClick={() => { setPairDevice(d); setPairCode(''); setPairErr(''); }} className={btnGold}>{ar ? 'ربط بكود قصير' : 'Pair with short code'}</button>
+            <button disabled={busy} onClick={() => { setPairDevice(d); setPairCode(''); setPairErr(''); }} className={btnGold}>{ar ? 'ربط الحزمة القديمة (اختياري)' : 'Pair legacy package (optional)'}</button>
             <button disabled={busy} onClick={() => generatePush(d)} className={btnGold}>{ar ? 'الدفع المباشر من الجهاز' : 'Direct device push'}</button>
             <button disabled={busy} onClick={() => regenerate(d)} className={btnGhost}>{ar ? 'تجديد الرمز' : 'Regenerate token'}</button>
             <button disabled={busy} onClick={() => deleteDevice(d)} className="px-2.5 py-1.5 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 text-xs font-bold hover:bg-rose-100 disabled:opacity-50 shrink-0">{ar ? 'حذف الجهاز' : 'Delete device'}</button>
           </div>
           <div className="mt-2 grid grid-cols-2 lg:grid-cols-4 gap-2 text-[11px]">
             <div className="rounded-lg bg-slate-50 dark:bg-slate-800 px-2 py-1.5">
-              <div className="text-slate-500 font-bold">{ar ? 'آخر نبضة من برنامج المزامنة' : 'Last sync-program heartbeat'}</div>
-              <div className="font-bold" dir="ltr">{stamp(agentAt)}</div>
+              <div className="text-slate-500 font-bold">{ar ? 'آخر دفع مباشر وصل من الجهاز' : 'Last direct push from terminal'}</div>
+              <div className="font-bold" dir="ltr">{stamp(d.pushLastAt)}</div>
             </div>
             <div className="rounded-lg bg-slate-50 dark:bg-slate-800 px-2 py-1.5">
-              <div className="text-slate-500 font-bold">{ar ? 'آخر قراءة ناجحة من جهاز البصمة' : 'Last successful terminal read'}{transportAr ? ` • ${transportAr}` : ''}</div>
-              <div className="font-bold" dir="ltr">{stamp(d.deviceLastReadAt)}</div>
+              <div className="text-slate-500 font-bold">{ar ? 'نتيجة آخر دفع مباشر' : 'Last direct-push result'}</div>
+              <div className="font-semibold">{d.pushLastResult || (ar ? 'لم يصل دفع بعد' : 'No push yet')}</div>
             </div>
             <div className="rounded-lg bg-slate-50 dark:bg-slate-800 px-2 py-1.5">
               <div className="text-slate-500 font-bold">{ar ? 'آخر بصمة وصلت' : 'Last punch received'}</div>
               <div className="font-bold" dir="ltr">{stamp(d.lastPunchAt)}</div>
             </div>
             <div className={`rounded-lg px-2 py-1.5 ${d.lastDeviceErrorAr ? 'bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-200' : 'bg-slate-50 dark:bg-slate-800'}`}>
-              <div className="font-bold">{ar ? 'آخر خطأ من جهاز البصمة' : 'Last terminal error'}</div>
+              <div className="font-bold">{ar ? 'آخر خطأ مسجل من القراءة القديمة (اختياري)' : 'Last legacy-read error (optional)'}</div>
               <div className="font-semibold">{d.lastDeviceErrorAr || (ar ? 'لا يوجد خطأ مسجل' : 'No recorded error')}</div>
               {d.lastDeviceErrorAt && <div dir="ltr">{stamp(d.lastDeviceErrorAt)}</div>}
             </div>
           </div>
+          {d.pushStale && (
+            <div className="mt-2 rounded-lg bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-200 px-2 py-1.5 text-[11px] font-bold">
+              {ar
+                ? `تنبيه: لم يصل أي دفع مباشر ${d.pushLastAt ? `منذ ${d.pushAgeHours ?? '—'} ساعة` : 'حتى الآن'}، والحد المضبوط ${d.pushStaleHours ?? 26} ساعة (قابل للتعديل في الإعدادات). تحقق من اتصال الجهاز بالشبكة ومن قيم HTTP Listening.`
+                : `Alert: no direct push ${d.pushLastAt ? `for ${d.pushAgeHours ?? '—'} hours` : 'yet'}; threshold ${d.pushStaleHours ?? 26}h (editable in Settings). Check terminal network and HTTP Listening values.`}
+            </div>
+          )}
           <div className="mt-1 text-[11px] font-semibold text-slate-500">
             {ar
-              ? (d.pushConfigured
-                ? `الدفع المباشر مهيأ — آخر دفع وصل: ${d.pushLastAt ? stamp(d.pushLastAt) : 'لسه ما وصلش'}${d.pushLastResult ? ` (${d.pushLastResult})` : ''}`
-                : 'الدفع المباشر لسه مش مهيأ — اضغط «الدفع المباشر من الجهاز» وادخل القيم في صفحة الجهاز مرة واحدة.')
-              : (d.pushConfigured
-                ? `Direct push configured — last push: ${d.pushLastAt ? stamp(d.pushLastAt) : 'none yet'}${d.pushLastResult ? ` (${d.pushLastResult})` : ''}`
-                : 'Direct push not configured yet — press "Direct device push" and enter the values on the terminal once.')}
+              ? 'إعداد الجهاز المطلوب مرة واحدة بالفصحى: الشبكة ← خدمة الشبكة ← HTTP(S) ← استماع HTTP، ثم إدخال اسم المجال والرابط السري والمنفذ 443 واختيار HTTPS وحفظ. يلزم اتصال الجهاز بالإنترنت وساعة صحيحة ومنطقة زمنية GMT+02. إعادة إرسال الجهاز للحدث نفسه آمنة ولا تنشئ بصمة ثانية.'
+              : 'One-time terminal setup: Network → Network Service → HTTP(S) → HTTP Listening; enter domain, secret URL, port 443, HTTPS, Save. Terminal needs internet, correct clock and GMT+02. Device retries are safe and never create a second punch.'}
           </div>
           {deleteErr[d.id] && <div className="mt-1 text-[11px] font-semibold text-rose-700">{deleteErr[d.id]}</div>}
         </div>
@@ -1466,7 +1477,7 @@ function DevicesView({ lang, employees, onMapped }: {
           <div className="space-y-3">
             <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-900/30 text-amber-800 dark:text-amber-200 text-xs font-bold">
               {ar
-                ? 'ادخل القيم دي مرة واحدة في صفحة جهاز البصمة: الشبكة ← خدمة الشبكة ← HTTP(S) ← استماع HTTP، واضغط حفظ. الرابط فيه سر الجهاز وبيظهر هنا مرة واحدة بس — متشاركوش مع حد ولا تبعته في شات.'
+                ? 'أدخل هذه القيم مرة واحدة في صفحة جهاز البصمة: الشبكة ← خدمة الشبكة ← HTTP(S) ← استماع HTTP، ثم اضغط حفظ. يحتوي الرابط على سر الجهاز ويظهر هنا مرة واحدة فقط؛ لا تشاركه مع أحد ولا ترسله في محادثة.'
                 : 'Enter these once on the terminal page: Network → Network Service → HTTP(S) → HTTP Listening, then Save. The URL carries the device secret and is shown only here once — do not share it.'}
             </div>
             {[

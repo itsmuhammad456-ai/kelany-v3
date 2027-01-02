@@ -371,6 +371,7 @@ export async function getEffectiveSettings(db: Db, propertyId: number) {
       hr_advance_earned_cap_enabled: settings.hr_advance_earned_cap_enabled ?? '1',
       hr_advance_earned_day_divisor: settings.hr_advance_earned_day_divisor ?? '30',
       hr_scan_duplicate_window_minutes: settings.hr_scan_duplicate_window_minutes ?? '15',
+      hr_device_push_stale_hours: settings.hr_device_push_stale_hours ?? '26',
       hr_auto_checkout_time: settings.hr_auto_checkout_time ?? '23:59',
       hr_buffet_settle_default: settings.hr_buffet_settle_default ?? 'payroll',
       hr_shift_start_MORNING: settings.hr_shift_start_MORNING ?? '08:00',
@@ -478,7 +479,7 @@ export const KV_FIELDS = ['tax_default_on', 'half_day_percent', 'extra_bed_price
   'hr_late_deduction_per_minute', 'hr_late_deduction_per_hour', 'hr_late_flat_amount', 'hr_late_max_per_day',
   'hr_absence_deduction_per_day', 'hr_overtime_enabled', 'hr_overtime_rate_per_hour',
   'hr_advance_max_months', 'hr_advance_max_installments', 'hr_advance_allow_multiple',
-  'hr_scan_duplicate_window_minutes', 'hr_auto_checkout_time', 'hr_buffet_settle_default',
+  'hr_scan_duplicate_window_minutes', 'hr_device_push_stale_hours', 'hr_auto_checkout_time', 'hr_buffet_settle_default',
   'hr_advance_max_months', 'hr_advance_max_installments', 'hr_advance_allow_multiple', 'hr_advance_earned_cap_enabled', 'hr_advance_earned_day_divisor',
   'hr_buffet_settle_default',
   'hr_shift_start_MORNING', 'hr_shift_start_DAY', 'hr_shift_start_EVENING', 'hr_shift_start_NIGHT',
@@ -781,6 +782,7 @@ export async function updateEffectiveSettings(
   if (kv.hr_advance_max_installments !== undefined) kv.hr_advance_max_installments = String(Math.round(strictSettingNumber(kv.hr_advance_max_installments, 1, 12, 'hr_advance_max_installments')));
   if (kv.hr_advance_earned_day_divisor !== undefined) kv.hr_advance_earned_day_divisor = String(Math.round(strictSettingNumber(kv.hr_advance_earned_day_divisor, 1, 31, 'hr_advance_earned_day_divisor')));
   if (kv.hr_scan_duplicate_window_minutes !== undefined) kv.hr_scan_duplicate_window_minutes = String(Math.round(strictSettingNumber(kv.hr_scan_duplicate_window_minutes, 0, 60, 'hr_scan_duplicate_window_minutes')));
+  if (kv.hr_device_push_stale_hours !== undefined) kv.hr_device_push_stale_hours = String(Math.round(strictSettingNumber(kv.hr_device_push_stale_hours, 1, 168, 'hr_device_push_stale_hours')));
   if (kv.hr_buffet_settle_default !== undefined && !['payroll', 'cash'].includes(kv.hr_buffet_settle_default)) throw new Error('INVALID_SETTING_hr_buffet_settle_default');
   if (kv.hr_auto_checkout_time !== undefined) kv.hr_auto_checkout_time = validateTime(kv.hr_auto_checkout_time, 'hr_auto_checkout_time');
   for (const k of ['hr_shift_start_MORNING', 'hr_shift_start_DAY', 'hr_shift_start_EVENING', 'hr_shift_start_NIGHT', 'hr_shift_end_MORNING', 'hr_shift_end_DAY', 'hr_shift_end_EVENING', 'hr_shift_end_NIGHT', 'hr_shift_start_SAHAR', 'hr_shift_end_SAHAR', 'hr_shift_start_SPLIT', 'hr_shift_end_SPLIT', 'hr_shift_start2_SPLIT', 'hr_shift_end2_SPLIT']) {
