@@ -1163,6 +1163,7 @@ interface AttendanceDevice {
   lastPunchAt?: string | null;
   lastDeviceErrorAt?: string | null; lastDeviceErrorCode?: string;
   lastDeviceErrorAr?: string; deviceTransport?: string; agentVersion?: string;
+  pushConfigured?: boolean; pushLastAt?: string | null; pushLastResult?: string;
 }
 interface UnmappedPunch { personId: string; count: number; lastAt: string }
 
@@ -1181,6 +1182,7 @@ function DevicesView({ lang, employees, onMapped }: {
   const [busy, setBusy] = useState(false);
   const [deleteErr, setDeleteErr] = useState<Record<number, string>>({});
   const [pairDevice, setPairDevice] = useState<AttendanceDevice | null>(null);
+  const [pushOnce, setPushOnce] = useState<{ deviceName: string; domain: string; url: string; port: number; protocol: string } | null>(null);
   const [pairCode, setPairCode] = useState('');
   const [pairErr, setPairErr] = useState('');
 
@@ -1211,6 +1213,24 @@ function DevicesView({ lang, employees, onMapped }: {
     try {
       const r = await apiFetch<{ token: string }>(`/api/hr/attendance-devices/${device.id}/regenerate-token`, { method: 'POST', body: JSON.stringify({}) });
       setTokenOnce({ deviceName: device.name, token: r.token });
+      load();
+    } catch (e) {
+      setErr(errMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const generatePush = async (device: AttendanceDevice) => {
+    if (!window.confirm(ar
+      ? `إنشاء قيم الدفع المباشر لجهاز «${device.name}»؟ الجهاز نفسه هيدفع كل بصمة لكيلاني لحظة حدوثها من غير كمبيوتر الاستقبال. لو كان في رابط دفع قديم هيتوقف فورًا.`
+      : `Create direct-push values for "${device.name}"? The terminal itself will push each punch to Kelany instantly, no reception PC. Any old push URL stops immediately.`)) return;
+    setBusy(true);
+    setErr('');
+    try {
+      const r = await apiFetch<{ push: { domain: string; url: string; port: number; protocol: string } }>(
+        `/api/hr/attendance-devices/${device.id}/push-secret`, { method: 'POST', body: JSON.stringify({}) });
+      setPushOnce({ deviceName: device.name, ...r.push });
       load();
     } catch (e) {
       setErr(errMessage(e));
@@ -1339,6 +1359,7 @@ function DevicesView({ lang, employees, onMapped }: {
                 : (deviceOk ? 'Fingerprint terminal reading' : 'Fingerprint terminal not reading')}
             </Chip>
             <button disabled={busy} onClick={() => { setPairDevice(d); setPairCode(''); setPairErr(''); }} className={btnGold}>{ar ? 'ربط بكود قصير' : 'Pair with short code'}</button>
+            <button disabled={busy} onClick={() => generatePush(d)} className={btnGold}>{ar ? 'الدفع المباشر من الجهاز' : 'Direct device push'}</button>
             <button disabled={busy} onClick={() => regenerate(d)} className={btnGhost}>{ar ? 'تجديد الرمز' : 'Regenerate token'}</button>
             <button disabled={busy} onClick={() => deleteDevice(d)} className="px-2.5 py-1.5 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 text-xs font-bold hover:bg-rose-100 disabled:opacity-50 shrink-0">{ar ? 'حذف الجهاز' : 'Delete device'}</button>
           </div>
@@ -1360,6 +1381,15 @@ function DevicesView({ lang, employees, onMapped }: {
               <div className="font-semibold">{d.lastDeviceErrorAr || (ar ? 'لا يوجد خطأ مسجل' : 'No recorded error')}</div>
               {d.lastDeviceErrorAt && <div dir="ltr">{stamp(d.lastDeviceErrorAt)}</div>}
             </div>
+          </div>
+          <div className="mt-1 text-[11px] font-semibold text-slate-500">
+            {ar
+              ? (d.pushConfigured
+                ? `الدفع المباشر مهيأ — آخر دفع وصل: ${d.pushLastAt ? stamp(d.pushLastAt) : 'لسه ما وصلش'}${d.pushLastResult ? ` (${d.pushLastResult})` : ''}`
+                : 'الدفع المباشر لسه مش مهيأ — اضغط «الدفع المباشر من الجهاز» وادخل القيم في صفحة الجهاز مرة واحدة.')
+              : (d.pushConfigured
+                ? `Direct push configured — last push: ${d.pushLastAt ? stamp(d.pushLastAt) : 'none yet'}${d.pushLastResult ? ` (${d.pushLastResult})` : ''}`
+                : 'Direct push not configured yet — press "Direct device push" and enter the values on the terminal once.')}
           </div>
           {deleteErr[d.id] && <div className="mt-1 text-[11px] font-semibold text-rose-700">{deleteErr[d.id]}</div>}
         </div>
@@ -1427,6 +1457,37 @@ function DevicesView({ lang, employees, onMapped }: {
             <div className="flex justify-end gap-2">
               <button onClick={() => setPairDevice(null)} className={btnGhost}>{ar ? 'إلغاء' : 'Cancel'}</button>
               <button disabled={busy || pairCode.length !== 6} onClick={submitPair} className={btnGold}>{busy ? '…' : ar ? 'ربط' : 'Pair'}</button>
+            </div>
+          </div>
+        </ModalShell>
+      )}
+      {pushOnce && (
+        <ModalShell title={ar ? `قيم الدفع المباشر — ${pushOnce.deviceName}` : `Direct-push values — ${pushOnce.deviceName}`} onClose={() => setPushOnce(null)}>
+          <div className="space-y-3">
+            <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-900/30 text-amber-800 dark:text-amber-200 text-xs font-bold">
+              {ar
+                ? 'ادخل القيم دي مرة واحدة في صفحة جهاز البصمة: الشبكة ← خدمة الشبكة ← HTTP(S) ← استماع HTTP، واضغط حفظ. الرابط فيه سر الجهاز وبيظهر هنا مرة واحدة بس — متشاركوش مع حد ولا تبعته في شات.'
+                : 'Enter these once on the terminal page: Network → Network Service → HTTP(S) → HTTP Listening, then Save. The URL carries the device secret and is shown only here once — do not share it.'}
+            </div>
+            {[
+              [ar ? 'اسم مجال تنبيه الحدث / عنوان IP' : 'Event alert domain / IP', pushOnce.domain],
+              ['URL', pushOnce.url],
+              [ar ? 'منفذ' : 'Port', String(pushOnce.port)],
+              [ar ? 'البروتوكول' : 'Protocol', pushOnce.protocol]
+            ].map(([label, value]) => (
+              <div key={label}>
+                <div className="text-[11px] font-bold text-slate-500 mb-1">{label}</div>
+                <div className="flex gap-2">
+                  <input readOnly value={value} dir="ltr" className={inputCls + ' font-mono text-xs'} onFocus={(e) => e.target.select()} />
+                  <button className={btnGold} onClick={async () => {
+                    try { await navigator.clipboard.writeText(value); setMsg(ar ? 'تم النسخ.' : 'Copied.'); }
+                    catch { setErr(ar ? 'تعذر النسخ التلقائي — حدّد القيمة وانسخها يدويًا.' : 'Copy failed — select and copy manually.'); }
+                  }}>{ar ? 'نسخ' : 'Copy'}</button>
+                </div>
+              </div>
+            ))}
+            <div className="flex justify-end">
+              <button onClick={() => setPushOnce(null)} className={btnGhost}>{ar ? 'أدخلتها — إغلاق' : 'Entered — close'}</button>
             </div>
           </div>
         </ModalShell>

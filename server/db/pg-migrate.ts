@@ -397,6 +397,12 @@ const FILES: PgMigrationFile[] = [
     name: 'schema-ba.sql',
     ids: ['104'],
   },
+  {
+    // Migration 105: direct device HTTP Listening push (schema-bb.sql).
+    file: 'schema-bb.sql',
+    name: 'schema-bb.sql',
+    ids: ['105'],
+  },
 ];
 
 export async function runPgMigrations(): Promise<string[]> {

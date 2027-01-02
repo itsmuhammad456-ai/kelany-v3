@@ -98,6 +98,7 @@ import { migration101 } from './101_usd_bank_front_desk_only.ts';
 import { migration102 } from './102_device_health_status.ts';
 import { migration103 } from './103_guest_search_columns.ts';
 import { migration104 } from './104_owner_decisions_0102.ts';
+import { migration105 } from './105_device_push_secret.ts';
 
 export const ALL_MIGRATIONS = [
   migration001,
@@ -199,5 +200,6 @@ export const ALL_MIGRATIONS = [
   migration101,
   migration102,
   migration103,
-  migration104
+  migration104,
+  migration105
 ];

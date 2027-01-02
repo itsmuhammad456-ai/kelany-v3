@@ -50,6 +50,9 @@ export interface AttendanceDeviceRow {
   device_last_error_ar?: string | null;
   device_transport?: string | null;
   agent_version?: string | null;
+  push_secret_hash?: string | null;
+  push_last_at?: string | null;
+  push_last_result?: string | null;
   created_at: string;
 }
 
@@ -133,11 +136,16 @@ function publicDevice(row: AttendanceDeviceRow): Record<string, unknown> {
     lastDeviceErrorAr: String(row.device_last_error_ar || ''),
     deviceTransport: String(row.device_transport || ''),
     agentVersion: String(row.agent_version || ''),
+    // Direct push (migration 105): configured/last-arrival only —
+    // the secret itself never leaves the server after generation.
+    pushConfigured: Boolean(String(row.push_secret_hash || '')),
+    pushLastAt: isoOrNull(row.push_last_at),
+    pushLastResult: String(row.push_last_result || ''),
     createdAt: row.created_at
   };
 }
 
-const DEVICE_TRANSPORTS = new Set(['http', 'https', 'sdk', 'unknown']);
+const DEVICE_TRANSPORTS = new Set(['http', 'https', 'sdk', 'push', 'unknown']);
 
 /**
  * Record one agent heartbeat + terminal-health report. An empty
@@ -314,6 +322,69 @@ export async function authenticateDevice(db: Db, token: string): Promise<Attenda
   const b = Buffer.from(String(row.token_hash || ''), 'utf8');
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
   return row;
+}
+
+
+/**
+ * Direct push secret (migration 105): the terminal pushes each
+ * punch to /api/devices/hikvision-push/<deviceId>/<secret> over
+ * HTTPS. The secret is shown to the manager exactly once (to type
+ * into the terminal's HTTP Listening URL); only its hash is stored.
+ * Regenerating kills the old URL immediately.
+ */
+export async function generateDevicePushSecret(
+  db: Db,
+  propertyId: number,
+  deviceId: number,
+  actor: AuthUser
+): Promise<{ device: Record<string, unknown>; push: { domain: string; url: string; port: number; protocol: string } }> {
+  const row = await db
+    .prepare('SELECT * FROM attendance_devices WHERE id = ? AND property_id = ?')
+    .get(deviceId, propertyId) as AttendanceDeviceRow | undefined;
+  if (!row) throw devError('NOT_FOUND', 'الجهاز غير موجود', 404);
+  const secret = crypto.randomBytes(24).toString('base64url');
+  await db.prepare('UPDATE attendance_devices SET push_secret_hash = ? WHERE id = ?')
+    .run(hashDeviceToken(secret), deviceId);
+  await writeAuditLog(db, {
+    propertyId, userId: actor.id, username: actor.username,
+    action: 'ATTENDANCE_DEVICE_PUSH_SECRET_GENERATED', entityType: 'ATTENDANCE_DEVICE', entityId: deviceId,
+    after: { name: row.name }
+  });
+  const domain = String(process.env.KELANY_PUBLIC_DOMAIN || 'kelany-v3.vercel.app').trim();
+  return {
+    device: publicDevice({ ...row, push_secret_hash: 'set' }),
+    push: { domain, url: `/api/devices/hikvision-push/${deviceId}/${secret}`, port: 443, protocol: 'HTTPS' }
+  };
+}
+
+/** Resolve a push URL (deviceId + secret) to its device, or null. */
+export async function authenticateDevicePush(
+  db: Db,
+  deviceId: number,
+  secret: string
+): Promise<AttendanceDeviceRow | null> {
+  const presented = String(secret || '').trim();
+  if (!presented || !Number.isInteger(deviceId) || deviceId <= 0) return null;
+  const row = await db
+    .prepare('SELECT * FROM attendance_devices WHERE id = ?')
+    .get(deviceId) as AttendanceDeviceRow | undefined;
+  if (!row || !String(row.push_secret_hash || '')) return null;
+  const a = Buffer.from(hashDeviceToken(presented), 'utf8');
+  const b = Buffer.from(String(row.push_secret_hash), 'utf8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  return row;
+}
+
+/** Safe diagnostic stamp for one push arrival — counts only. */
+export async function recordDevicePushResult(
+  db: Db,
+  deviceId: number,
+  counts: IngestCounts,
+  ignored: number
+): Promise<void> {
+  const result = `وصل ${counts.received}، دخل ${counts.inserted}، مكرر ${counts.duplicates}، غير مرتبط ${counts.unmapped}، فاشل ${counts.failed}، متجاهل ${ignored}`;
+  await db.prepare('UPDATE attendance_devices SET push_last_at = ?, push_last_result = ? WHERE id = ?')
+    .run(new Date().toISOString(), result.slice(0, 300), deviceId);
 }
 
 const AUTH_LABEL_AR: Record<string, string> = {

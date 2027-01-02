@@ -73,6 +73,9 @@ import { getBaseCurrency } from '../services/fxService.ts';
 import {
   approveDevicePairing,
   authenticateDevice,
+  authenticateDevicePush,
+  generateDevicePushSecret,
+  recordDevicePushResult,
   createDevice,
   deleteDevice,
   ingestDevicePunches,
@@ -84,6 +87,7 @@ import {
   startDevicePairing
 } from '../services/deviceAttendanceService.ts';
 import { checkRateLimit } from '../services/guestReviewService.ts';
+import { parseHikvisionPushBody } from '../services/hikvisionPushService.ts';
 
 export const hrRouter = Router();
 
@@ -953,6 +957,62 @@ hrRouter.delete('/hr/attendance-devices/:id', requireAuth, requirePermission('hr
     return await deleteDevice(db, req.user!.propertyId, Number(req.params.id), req.user!);
   });
   res.json(out);
+});
+
+
+// Direct push values for the terminal's HTTP Listening screen
+// (migration 105). The secret URL is returned exactly once, here;
+// no idempotency cache may persist it.
+hrRouter.post('/hr/attendance-devices/:id/push-secret', requireAuth, requirePermission('hr.devices.manage', 'hr.manage'), async (req: AuthedRequest, res) => {
+  const out = await withTransaction(async () =>
+    generateDevicePushSecret(getDb(), req.user!.propertyId, Number(req.params.id), req.user!));
+  res.json(out);
+});
+
+// Terminal -> Kelany direct push. No user session: the per-device
+// secret in the URL path IS the credential (the terminal cannot
+// send headers). Never log the path. Always 200 on a valid secret
+// — even for heartbeats/ignored events — so the terminal does not
+// retry non-punches forever; dedupe makes punch retries safe.
+hrRouter.post('/devices/hikvision-push/:deviceId/:secret', async (req, res) => {
+  const xff = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  const ip = xff || req.ip || req.socket?.remoteAddress || 'unknown';
+  const rl = checkRateLimit('device-hikvision-push', ip, 600, 10 * 60 * 1000);
+  if (!rl.allowed) {
+    res.setHeader('Retry-After', String(rl.retryAfterSec));
+    res.status(429).json({ error: 'PUSH_RATE_LIMITED', message: 'طلبات دفع كتير من نفس الشبكة — استنى شوية' });
+    return;
+  }
+  const db = getDb();
+  const device = await authenticateDevicePush(db, Number(req.params.deviceId), String(req.params.secret || ''));
+  if (!device) {
+    res.status(401).json({ error: 'DEVICE_UNAUTHORIZED', message: 'رابط دفع الجهاز غير صحيح' });
+    return;
+  }
+  let raw = '';
+  if (req.body && typeof req.body === 'object' && Object.keys(req.body).length) {
+    raw = JSON.stringify(req.body);
+  } else {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const chunk of req) {
+      size += (chunk as Buffer).length;
+      if (size > 2 * 1024 * 1024) {
+        res.status(413).json({ error: 'PUSH_TOO_LARGE', message: 'حجم حدث الجهاز كبير جدًا' });
+        return;
+      }
+      chunks.push(chunk as Buffer);
+    }
+    raw = Buffer.concat(chunks).toString('utf8');
+  }
+  const events = parseHikvisionPushBody(raw, String(req.headers['content-type'] || ''));
+  const counts = await withTransaction(async () => {
+    const txDb = getDb();
+    const out = await ingestDevicePunches(txDb, device, events, { deviceOk: true, transport: 'push' });
+    await recordDevicePushResult(txDb, device.id, out, events.length ? 0 : 1);
+    return out;
+  });
+  res.json({ ok: true, ...counts });
 });
 
 // Short-code pairing (migration 087): the sync agent requests a
