@@ -157,16 +157,26 @@ export async function buildHandoverPreview(
     .get(propertyId, shiftId) as { id: number } | undefined;
 
   // --- containers: FD portions + pending net in the shift window.
+  // QA0102: an INACTIVE container (e.g. the separate InstaPay
+  // container migration 100 merged into the bank account and
+  // deactivated) can still carry a pending payment or a residual
+  // portion from before the merge. Filtering to active containers
+  // made that money vanish from `expected` while the same pending
+  // payment still appeared in pendingPayments/pendingTotal — the
+  // handover totals disagreed with each other. Inactive containers
+  // therefore stay visible whenever they hold a portion or pending
+  // activity (filtered in the loop below); empty inactive ones and
+  // the always-shown drawer-cash line keep the old behaviour.
   const portionRows = await db
     .prepare(
       `SELECT cc.id, cc.code, cc.name_ar, cc.kind, cc.currency, cc.primary_box_id,
-              COALESCE(cbc.balance, 0) AS portion_balance
+              cc.is_active, cbc.balance AS portion_balance
        FROM cash_containers cc
-       JOIN cash_box_containers cbc ON cbc.container_id = cc.id AND cbc.cash_box_id = ? AND cbc.property_id = ?
-       WHERE cc.property_id = ? AND cc.is_active = ?
+       LEFT JOIN cash_box_containers cbc ON cbc.container_id = cc.id AND cbc.cash_box_id = ? AND cbc.property_id = ?
+       WHERE cc.property_id = ?
        ORDER BY cc.kind ASC, cc.code ASC`
     )
-    .all(fdBoxId, propertyId, propertyId, true) as Array<Record<string, unknown>>;
+    .all(fdBoxId, propertyId, propertyId) as Array<Record<string, unknown>>;
 
   const pendingPayRows = await db
     .prepare(
@@ -192,6 +202,12 @@ export async function buildHandoverPreview(
     .all(propertyId, openedAt) as Array<Record<string, unknown>>;
 
   const pendingNetBy = new Map<number, number>();
+  // Pending PAYMENTS recorded at this FD box, tracked separately:
+  // they are the drawer money that must stay visible even on an
+  // inactive/unlinked container (QA0102). A pending expense of
+  // another department must not pull its container into this
+  // handover, so expenses alone never force a line to appear.
+  const pendingPayNetBy = new Map<number, number>();
   const addPending = (containerId: number, delta: number) =>
     pendingNetBy.set(containerId, roundMoney((pendingNetBy.get(containerId) || 0) + delta));
   for (const p of pendingPayRows) {
@@ -200,7 +216,12 @@ export async function buildHandoverPreview(
       String(p.currency || '').toUpperCase() === containerCurrency
         ? roundMoney(Number(p.original_amount ?? p.amount ?? 0))
         : roundMoney(Number(p.amount || 0));
-    addPending(Number(p.container_id), String(p.direction) === 'INBOUND' ? value : -value);
+    const signed = String(p.direction) === 'INBOUND' ? value : -value;
+    addPending(Number(p.container_id), signed);
+    pendingPayNetBy.set(
+      Number(p.container_id),
+      roundMoney((pendingPayNetBy.get(Number(p.container_id)) || 0) + signed)
+    );
   }
   for (const e of pendingExpRows) addPending(Number(e.container_id), -roundMoney(Number(e.amount || 0)));
   for (const e of approvedExpRows) {
@@ -212,11 +233,18 @@ export async function buildHandoverPreview(
 
   const containers: HandoverContainerLine[] = [];
   for (const c of portionRows) {
+    const linked = c.portion_balance !== null && c.portion_balance !== undefined;
     const portion = roundMoney(Number(c.portion_balance || 0));
     const pendingNet = roundMoney(pendingNetBy.get(Number(c.id)) || 0);
-    const isDrawerCash =
-      String(c.kind).toUpperCase() === 'CASH' && String(c.currency).toUpperCase() === base.toUpperCase();
-    if (portion === 0 && pendingNet === 0 && !isDrawerCash) continue;
+    const isDrawerCash = isActive(c.is_active) && linked
+      && String(c.kind).toUpperCase() === 'CASH' && String(c.currency).toUpperCase() === base.toUpperCase();
+    const pendingPayNet = roundMoney(pendingPayNetBy.get(Number(c.id)) || 0);
+    // Visible: FD-linked with money/pending, the drawer-cash line,
+    // or ANY container (inactive/unlinked included) holding a
+    // portion or pending drawer payments — money never vanishes.
+    const visible = isDrawerCash || portion !== 0 || pendingPayNet !== 0
+      || (linked && isActive(c.is_active) && pendingNet !== 0);
+    if (!visible) continue;
     containers.push({
       containerId: Number(c.id),
       code: String(c.code),
