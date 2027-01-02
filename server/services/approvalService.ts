@@ -1132,9 +1132,53 @@ async function executeApprovedOperation(
     // The payment was recorded against a CONTAINER (the box is derived
     // from it). Settlement moves the container's balance and posts the
     // journal on the container's own GL account.
-    const container = payment.container_id
+    let container = payment.container_id
       ? await getContainerOrThrow(db, propertyId, payment.container_id)
       : null;
+    // QA0102: a payment recorded BEFORE migration 100 merged the
+    // separate InstaPay container into the bank account can still be
+    // pending against that now-inactive container. Approving it used
+    // to land the money back in the inactive container (resurrected
+    // balance outside the method hierarchy, invisible to staff).
+    // InstaPay IS the bank account (Muhammad's design), so a legacy
+    // INSTAPAY-kind pending repoints to the same-currency active
+    // bank container at execution, audited; any other inactive
+    // container refuses until a manager corrects the method first.
+    if (container && !((container.is_active as unknown) === true || Number(container.is_active) === 1)) {
+      const bank = String(container.kind || '').toUpperCase() === 'INSTAPAY'
+        ? await db.prepare(
+            `SELECT * FROM cash_containers
+             WHERE property_id = ? AND kind = 'BANK' AND UPPER(currency) = UPPER(?) AND is_active = true
+             ORDER BY CASE WHEN code = 'CNT-CB-BANK' THEN 0 ELSE 1 END, id ASC LIMIT 1`
+          ).get(propertyId, container.currency) as typeof container | undefined
+        : undefined;
+      if (!bank) {
+        throw new ApprovalError(
+          'CONTAINER_INACTIVE',
+          `لا يمكن اعتماد الدفعة ${payment.payment_number} — الحاوية المسجلة عليها (${container.name_ar}) غير مفعّلة. صحّح طريقة الدفع أولًا من مركز الاعتمادات ثم اعتمدها`,
+          409
+        );
+      }
+      await db.prepare('UPDATE payments SET container_id = ?, payment_method = ? WHERE id = ?')
+        .run(bank.id, 'BANK_TRANSFER', payment.id);
+      await db.prepare('UPDATE approval_requests SET payment_method = ? WHERE id = ?')
+        .run('BANK_TRANSFER', reqRow.id);
+      await writeArabicAuditLog(db, {
+        propertyId,
+        userId: approver.id,
+        username: approver.username,
+        action: 'PAYMENT_CONTAINER_REPOINTED',
+        entityType: 'PAYMENT',
+        entityId: payment.id,
+        entityLabel: payment.payment_number,
+        messageAr: `دفعة ${payment.payment_number} كانت معلّقة على حاوية إنستاباي المنفصلة المدمجة (${container.name_ar}) — عند الاعتماد نُقلت إلى الحساب البنكي (${bank.name_ar}) لأن الإنستاباي على الحساب البنكي نفسه`,
+        before: { containerId: container.id, containerCode: container.code },
+        after: { containerId: bank.id, containerCode: bank.code, paymentMethod: 'BANK_TRANSFER' }
+      });
+      payment.container_id = bank.id;
+      payment.payment_method = 'BANK_TRANSFER';
+      container = bank;
+    }
     const cashAccountId = container ? container.account_id : cashBox.account_id;
 
     // Gateway policy frozen at payment recording (payload snapshot,

@@ -907,6 +907,32 @@ test('QA0102-8 handover preview never hides pending money on an inactive (merged
       { before: before.totalExpected, after: after.totalExpected });
     control('pending list and container lines agree',
       (after.pendingPayments as Array<Record<string, any>>).some((p) => p.payment_number === 'PAY-QA0102-INSTA'));
+
+    // Approving that legacy pending must land in the BANK account
+    // (InstaPay lives there), never resurrect the inactive container.
+    const admin = await loginAs(api, 'admin');
+    const bank = containerByCode('CNT-CB-BANK');
+    const bank0 = containerTotal(bank.id);
+    const pay = db.prepare(`SELECT id FROM payments WHERE payment_number = 'PAY-QA0102-INSTA'`).get() as { id: number };
+    const { createApprovalRequest } = await import('../server/services/approvalService.ts');
+    const appr = await createApprovalRequest(db as never, {
+      propertyId: pid(), operationType: 'PAYMENT_RECEIPT', entityType: 'PAYMENT', entityId: pay.id,
+      amount: 300, currency: 'EGP', reason: 'QA0102 دفعة إنستاباي قديمة معلقة', payload: {}, requestedBy: recUser.id
+    });
+    db.prepare('UPDATE payments SET approval_request_id = ? WHERE id = ?').run(appr.id, pay.id);
+    const dec = await decide(api, admin, appr.id);
+    control('legacy InstaPay pending approves', dec.status === 200, dec.json);
+    control('money landed in bank container (+300), inactive stays 0',
+      Math.abs(containerTotal(bank.id) - bank0 - 300) < 0.005 && containerTotal(insta.id) === 0,
+      { bank0, bankNow: containerTotal(bank.id), insta: containerTotal(insta.id) });
+    const prow = db.prepare('SELECT container_id, payment_method, status FROM payments WHERE id = ?')
+      .get(pay.id) as { container_id: number; payment_method: string; status: string };
+    control('payment repointed to bank as BANK_TRANSFER',
+      prow.container_id === bank.id && prow.payment_method === 'BANK_TRANSFER' && prow.status === 'APPROVED', prow);
+    control('repoint is audit-logged in Arabic', countRows(
+      `SELECT COUNT(*) n FROM audit_logs WHERE action = 'PAYMENT_CONTAINER_REPOINTED' AND entity_id = ?`,
+      String(pay.id)) >= 1);
+    control('trial balanced after legacy approval', trialBalanced());
     console.log(`QA0102 handover cumulative attacks=${attacks} controls=${controls}`);
   } finally { await close(); }
 });
