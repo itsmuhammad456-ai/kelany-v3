@@ -276,11 +276,19 @@ test('4. Points leader matches /api/housekeeping/leaderboard (day); receptionist
     assert.ok(a.answer.includes('25'), `Answer must show 25 points: ${a.answer}`);
     assert.ok(a.sources[0].includes('النظافة وتجهيز الغرف'));
 
-    // فاطمة herself (view_team + assign) sees the full board too.
+    // QA0102: this assertion was stale. Migration 069 split the
+    // supervisor role out — HOUSEKEEPING_STAFF is worker-only and
+    // lost housekeeping.assign/inspect/view_team, so فاطمة (seed
+    // user `housekeeping`, HOUSEKEEPING_STAFF) now sees ONLY her
+    // own row, exactly like the leaderboard endpoint scopes her.
+    // The full board belongs to HOUSEKEEPING_SUPERVISOR / manager
+    // (asserted above). Her own 25 points must still show, and
+    // مصطفى's row must not leak into her answer.
     const aHk = await ask(api, hk, 'مين الأول في النقاط؟');
     assert.equal(aHk.intent, 'hk_points_leader');
-    assert.ok(aHk.answer.includes('فاطمة'));
-    assert.ok(aHk.answer.includes('25'));
+    assert.equal(aHk.refused, false);
+    assert.ok(aHk.answer.includes('25'), `Worker must see her own 25 points: ${aHk.answer}`);
+    assert.ok(!aHk.answer.includes('مصطفى'), `Worker must not see colleagues' rows: ${aHk.answer}`);
 
     // Receptionist has housekeeping.view but NOT view_team/assign: the
     // page shows her only her own row — the assistant must do the same
