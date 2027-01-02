@@ -99,6 +99,7 @@ import { migration102 } from './102_device_health_status.ts';
 import { migration103 } from './103_guest_search_columns.ts';
 import { migration104 } from './104_owner_decisions_0102.ts';
 import { migration105 } from './105_device_push_secret.ts';
+import { migration106 } from './106_clean_test_punches.ts';
 
 export const ALL_MIGRATIONS = [
   migration001,
@@ -201,5 +202,6 @@ export const ALL_MIGRATIONS = [
   migration102,
   migration103,
   migration104,
-  migration105
+  migration105,
+  migration106
 ];

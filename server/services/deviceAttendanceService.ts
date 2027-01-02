@@ -141,16 +141,20 @@ function publicDevice(row: AttendanceDeviceRow, pushStaleHours = 26): Record<str
     deviceReading,
     deviceStatus: deviceReading ? 'reading' : (deviceLastReadAt || lastDeviceErrorAt ? 'not-reading' : 'never'),
     lastPunchAt: isoOrNull(row.last_punch_at),
-    lastDeviceErrorAt,
-    lastDeviceErrorCode: String(row.device_last_error_code || ''),
-    lastDeviceErrorAr: String(row.device_last_error_ar || ''),
+    // When direct push is receiving, legacy-package errors are
+    // noise that frightens staff — hide them entirely.
+    lastDeviceErrorAt: pushStatus === 'receiving' ? null : lastDeviceErrorAt,
+    lastDeviceErrorCode: pushStatus === 'receiving' ? '' : String(row.device_last_error_code || ''),
+    lastDeviceErrorAr: pushStatus === 'receiving' ? '' : String(row.device_last_error_ar || ''),
     deviceTransport: String(row.device_transport || ''),
     agentVersion: String(row.agent_version || ''),
     // Direct push (migration 105): configured/last-arrival only —
     // the secret itself never leaves the server after generation.
     pushConfigured,
     pushLastAt,
-    pushLastResult: String(row.push_last_result || ''),
+    // Plain Arabic only: strip the technical diagnostic tail.
+    pushLastResult: String(row.push_last_result || '').split('|')[0].trim()
+      .replace('متجاهل', 'حدث باب لا يُحسب بصمة'),
     primaryTransport: 'direct-push',
     pushStatus,
     pushStale,
@@ -718,6 +722,8 @@ export async function listUnmappedPunches(
       `SELECT person_id, COUNT(*) AS c, MAX(event_at) AS last_at
        FROM device_punch_inbox
        WHERE property_id = ? AND status = 'UNMAPPED'
+         AND person_id NOT LIKE 'TEST-%'
+         AND NOT (person_id = '1' AND event_at < '2027-01-01')
        GROUP BY person_id
        ORDER BY MAX(event_at) DESC`
     )

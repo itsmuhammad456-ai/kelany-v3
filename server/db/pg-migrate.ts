@@ -403,6 +403,12 @@ const FILES: PgMigrationFile[] = [
     name: 'schema-bb.sql',
     ids: ['105'],
   },
+  {
+    // Migration 106: delete test unmapped punches (schema-bc.sql).
+    file: 'schema-bc.sql',
+    name: 'schema-bc.sql',
+    ids: ['106'],
+  },
 ];
 
 export async function runPgMigrations(): Promise<string[]> {
