@@ -391,6 +391,12 @@ const FILES: PgMigrationFile[] = [
     name: 'schema-az.sql',
     ids: ['103'],
   },
+  {
+    // Migration 104: Muhammad decisions 2027-01-02 (schema-ba.sql).
+    file: 'schema-ba.sql',
+    name: 'schema-ba.sql',
+    ids: ['104'],
+  },
 ];
 
 export async function runPgMigrations(): Promise<string[]> {
