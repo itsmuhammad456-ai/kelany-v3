@@ -87,7 +87,7 @@ import {
   startDevicePairing
 } from '../services/deviceAttendanceService.ts';
 import { checkRateLimit } from '../services/guestReviewService.ts';
-import { parseHikvisionPushBody } from '../services/hikvisionPushService.ts';
+import { diagnoseHikvisionPushBody, parseHikvisionPushBody } from '../services/hikvisionPushService.ts';
 
 export const hrRouter = Router();
 
@@ -1009,7 +1009,7 @@ hrRouter.post('/devices/hikvision-push/:deviceId/:secret', async (req, res) => {
   const counts = await withTransaction(async () => {
     const txDb = getDb();
     const out = await ingestDevicePunches(txDb, device, events, { deviceOk: true, transport: 'push' });
-    await recordDevicePushResult(txDb, device.id, out, events.length ? 0 : 1);
+    await recordDevicePushResult(txDb, device.id, out, events.length ? 0 : 1, diagnoseHikvisionPushBody(raw, String(req.headers['content-type'] || '')));
     return out;
   });
   res.json({ ok: true, ...counts });

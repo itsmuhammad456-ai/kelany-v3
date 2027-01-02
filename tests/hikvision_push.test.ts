@@ -123,3 +123,25 @@ test('hikvision push endpoint: secret gate, ingest, dedupe, unmapped kept', asyn
     closeDatabase();
   }
 });
+
+test('hikvision push parser: attendanceStatus, multipart JSON event_log, safe diagnostic', async () => {
+  const { diagnoseHikvisionPushBody } = await import('../server/services/hikvisionPushService.ts');
+  const boundary = '----KelanyJsonBoundary';
+  const payload = JSON.stringify({
+    dateTime: '2027-01-02T14:34:31+02:00', eventType: 'AccessControllerEvent',
+    AccessControllerEvent: {
+      majorEventType: 5, subEventType: 999, employeeNoString: '8',
+      attendanceStatus: 'checkIn', name: 'SECRET-NAME', cardNo: 'SECRET-CARD'
+    }
+  });
+  const multipart = `--${boundary}\r\nContent-Disposition: form-data; name="picture"; filename="x.jpg"\r\n\r\n{not-json}\r\n--${boundary}\r\nContent-Disposition: form-data; name="event_log"\r\nContent-Type: application/json\r\n\r\n${payload}\r\n--${boundary}--\r\n`;
+  const parsed = parseHikvisionPushBody(multipart, `multipart/form-data; boundary=${boundary}`);
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].personId, '8');
+  const diag = diagnoseHikvisionPushBody(multipart, `multipart/form-data; boundary=${boundary}`);
+  assert.match(diag, /major=5/);
+  assert.match(diag, /minor=999/);
+  assert.match(diag, /attendance=checkIn/);
+  assert.match(diag, /موظف=موجود/);
+  assert.ok(!diag.includes('SECRET-NAME') && !diag.includes('SECRET-CARD'));
+});

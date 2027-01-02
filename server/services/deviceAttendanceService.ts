@@ -380,11 +380,13 @@ export async function recordDevicePushResult(
   db: Db,
   deviceId: number,
   counts: IngestCounts,
-  ignored: number
+  ignored: number,
+  diagnostic = ''
 ): Promise<void> {
-  const result = `وصل ${counts.received}، دخل ${counts.inserted}، مكرر ${counts.duplicates}، غير مرتبط ${counts.unmapped}، فاشل ${counts.failed}، متجاهل ${ignored}`;
+  const result = `وصل ${counts.received}، دخل ${counts.inserted}، مكرر ${counts.duplicates}، غير مرتبط ${counts.unmapped}، فاشل ${counts.failed}، متجاهل ${ignored}`
+    + (diagnostic ? ` | ${diagnostic}` : '');
   await db.prepare('UPDATE attendance_devices SET push_last_at = ?, push_last_result = ? WHERE id = ?')
-    .run(new Date().toISOString(), result.slice(0, 300), deviceId);
+    .run(new Date().toISOString(), result.slice(0, 1200), deviceId);
 }
 
 const AUTH_LABEL_AR: Record<string, string> = {
