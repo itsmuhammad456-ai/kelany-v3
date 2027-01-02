@@ -340,7 +340,7 @@ export async function seedPgDatabase(): Promise<void> {
       { username: 'laundry', fullName: 'نادية إبراهيم (مسؤولة اللاندري)', role: 'LAUNDRY_STAFF', dept: 'laundry' },
       { username: 'tours', fullName: 'رامي سعيد (مسؤول الرحلات)', role: 'TOURS_STAFF', dept: 'tours' },
       { username: 'maintenance', fullName: 'مصطفى بدر (فني الصيانة)', role: 'MAINTENANCE_STAFF', dept: 'maintenance' },
-      { username: 'housekeeping', fullName: 'فاطمة السيد (مشرفة النظافة)', role: 'HOUSEKEEPING_STAFF', dept: 'housekeeping' },
+      { username: 'housekeeping', fullName: 'فاطمة السيد (عاملة نظافة تجريبية)', role: 'HOUSEKEEPING_STAFF', dept: 'housekeeping' },
       { username: 'hr', fullName: 'دينا شوقي (الموارد البشرية)', role: 'HR_STAFF', dept: 'hr' }
     ];
 
@@ -1177,7 +1177,7 @@ export async function seedPgSkeleton(): Promise<void> {
       { username: 'laundry', fullName: 'نادية إبراهيم (مسؤولة اللاندري)', role: 'LAUNDRY_STAFF', dept: 'laundry' },
       { username: 'tours', fullName: 'رامي سعيد (مسؤول الرحلات)', role: 'TOURS_STAFF', dept: 'tours' },
       { username: 'maintenance', fullName: 'مصطفى بدر (فني الصيانة)', role: 'MAINTENANCE_STAFF', dept: 'maintenance' },
-      { username: 'housekeeping', fullName: 'فاطمة السيد (مشرفة النظافة)', role: 'HOUSEKEEPING_STAFF', dept: 'housekeeping' },
+      { username: 'housekeeping', fullName: 'فاطمة السيد (عاملة نظافة تجريبية)', role: 'HOUSEKEEPING_STAFF', dept: 'housekeeping' },
       { username: 'hr', fullName: 'دينا شوقي (الموارد البشرية)', role: 'HR_STAFF', dept: 'hr' }
     ];
 

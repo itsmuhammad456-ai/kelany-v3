@@ -53,9 +53,10 @@ import {
 export const monthlyEssentialsRouter = Router();
 
 const guard = [requireAuth, requirePermission('monthly_essentials.manage')] as const;
+const viewGuard = [requireAuth, requirePermission('monthly_essentials.manage', 'monthly_essentials.view')] as const;
 
 // ===== Month dashboard («فاضل عليك كام الشهر ده») =====
-monthlyEssentialsRouter.get('/monthly-essentials', ...guard, async (req: AuthedRequest, res) => {
+monthlyEssentialsRouter.get('/monthly-essentials', ...viewGuard, async (req: AuthedRequest, res) => {
   const month = req.query.month ? String(req.query.month) : formatDateISO().slice(0, 7);
   if (!isValidMonth(month)) {
     res.status(400).json({ error: 'VALIDATION_ERROR', message: 'الشهر غير صحيح — الصيغة YYYY-MM' });
@@ -71,7 +72,7 @@ monthlyEssentialsRouter.get('/monthly-essentials', ...guard, async (req: AuthedR
 });
 
 // ===== Items (recurring definitions) =====
-monthlyEssentialsRouter.get('/monthly-essentials/items', ...guard, async (req: AuthedRequest, res) => {
+monthlyEssentialsRouter.get('/monthly-essentials/items', ...viewGuard, async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   await withTransaction(async () => {
@@ -309,7 +310,7 @@ monthlyEssentialsRouter.post('/monthly-essentials/payments/:id/reverse', ...guar
 });
 
 // ===== Simple year report =====
-monthlyEssentialsRouter.get('/monthly-essentials/report', ...guard, async (req: AuthedRequest, res) => {
+monthlyEssentialsRouter.get('/monthly-essentials/report', ...viewGuard, async (req: AuthedRequest, res) => {
   const year = Number(req.query.year || formatDateISO().slice(0, 4));
   if (!Number.isInteger(year) || year < 2000 || year > 2100) {
     res.status(400).json({ error: 'VALIDATION_ERROR', message: 'السنة غير صحيحة' });

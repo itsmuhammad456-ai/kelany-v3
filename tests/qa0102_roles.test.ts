@@ -99,7 +99,7 @@ test('qa0102 roles Saturday mass-departure day audit + assistant', async () => {
       '/api/cash/boxes': { manager: 200, owner: 200, reception: 403, accountant: 200, 'hk-sup': 403, 'hk-worker': 403 },
       '/api/accounting/journals': { manager: 200, owner: 200, reception: 403, accountant: 200, 'hk-sup': 403, 'hk-worker': 403 },
       '/api/owner-reports?month=2027-01': { manager: 200, owner: 200, reception: 403, accountant: 403, 'hk-sup': 403, 'hk-worker': 403 },
-      '/api/monthly-essentials?month=2027-01': { manager: 200, owner: 403, reception: 403, accountant: 403, 'hk-sup': 403, 'hk-worker': 403 },
+      '/api/monthly-essentials?month=2027-01': { manager: 200, owner: 200, reception: 403, accountant: 403, 'hk-sup': 403, 'hk-worker': 403 },
       '/api/hr/employees': { manager: 200, owner: 403, reception: 403, accountant: 200, 'hk-sup': 403, 'hk-worker': 403 },
       '/api/hr/payroll/runs': { manager: 200, owner: 403, reception: 403, accountant: 200, 'hk-sup': 403, 'hk-worker': 403 },
       '/api/hr/attendance-devices': { manager: 200, owner: 403, reception: 403, accountant: 200, 'hk-sup': 403, 'hk-worker': 403 },
@@ -110,7 +110,7 @@ test('qa0102 roles Saturday mass-departure day audit + assistant', async () => {
       '/api/reports/summary': { manager: 200, owner: 200, reception: 403, accountant: 200, 'hk-sup': 403, 'hk-worker': 403 },
       '/api/night-audit/review': { manager: 200, owner: 403, reception: 403, accountant: 200, 'hk-sup': 403, 'hk-worker': 403 },
       '/api/housekeeping/tasks': { manager: 200, owner: 200, reception: 200, accountant: 403, 'hk-sup': 200, 'hk-worker': 200 },
-      '/api/guest-portal/requests': { manager: 200, owner: 403, reception: 200, accountant: 403, 'hk-sup': 200, 'hk-worker': 200 }
+      '/api/guest-portal/requests': { manager: 200, owner: 200, reception: 200, accountant: 403, 'hk-sup': 200, 'hk-worker': 200 }
     };
     for (const [p, expect] of Object.entries(matrix)) {
       for (const [role, status] of Object.entries(expect)) {
@@ -134,9 +134,10 @@ test('qa0102 roles Saturday mass-departure day audit + assistant', async () => {
     counted('reception', fb.status === 200 && !/"(cost|profit|unit_cost|cost_price)[^"]*"\s*:/i.test(fb.text), 'fb/manage no cost/profit for reception');
     // PENDING DECISIONS pinned as current behaviour (see header)
     const ownBoard = await api('/api/frontdesk/board', { token: T.owner });
-    counted('owner', ownBoard.text.includes('01099998888'), 'PENDING: owner board currently shows guest phone (decision for Muhammad)');
+    counted('owner', !ownBoard.text.includes('01099998888'), 'DECIDED 2027-01-02: owner board guest phone masked');
     counted('reception', (await api('/api/expenses', { token: T.reception })).status === 200, 'PENDING: reception expense list currently 200');
-    counted('accountant', (await api('/api/collections/today', { token: T.accountant })).status === 403, 'PENDING: accountant collections/today currently 403');
+    const accMon = await api('/api/collections/monitor', { token: T.accountant });
+    counted('accountant', accMon.status === 200 && accMon.json.aggregateOnly === true && !accMon.text.includes('01099998888'), 'DECIDED 2027-01-02: accountant aggregate collections, no phones');
     counted('manager', (await api('/api/board/me', { token: T.manager })).status === 404, 'PENDING: manager board/me currently 404');
     // owner read-only on Saturday writes
     counted('owner', (await api('/api/housekeeping/tasks', { method: 'POST', token: T.owner, body: { roomId: freeRooms[2].id, taskType: 'CHECKOUT_CLEAN', workDate: '2027-01-02' } })).status === 403, 'owner cannot create HK task');

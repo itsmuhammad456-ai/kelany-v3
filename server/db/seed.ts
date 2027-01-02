@@ -66,7 +66,8 @@ export const PERMISSIONS_SEED = [
   { code: 'expenses.view', module: 'expenses', name_ar: 'عرض المصروفات', name_en: 'View Expenses' },
   { code: 'expenses.record', module: 'expenses', name_ar: 'تسجيل مصروف', name_en: 'Record Expense' },
   { code: 'expenses.manage', module: 'expenses', name_ar: 'إدارة فئات وقوالب المصروفات', name_en: 'Manage Expense Categories & Templates' },
-  { code: 'monthly_essentials.manage', module: 'expenses', name_ar: 'المصروفات الأساسية الشهرية', name_en: 'Monthly Essentials' },
+  { code: 'monthly_essentials.view', module: 'expenses', name_ar: 'عرض المصروفات الأساسية الشهرية', name_en: 'View Monthly Essentials' },
+    { code: 'monthly_essentials.manage', module: 'expenses', name_ar: 'المصروفات الأساسية الشهرية', name_en: 'Monthly Essentials' },
   // F&B, Laundry, Tours
   { code: 'fb.view', module: 'fb', name_ar: 'عرض البوفيه والمطعم', name_en: 'View F&B' },
   { code: 'fb.operate', module: 'fb', name_ar: 'تشغيل البوفيه ونقطة البيع', name_en: 'Operate F&B POS' },
@@ -223,7 +224,7 @@ const ROLE_PERMISSION_MAP: Record<string, string[]> = {
   OWNER: [
     'board.view', 'dashboard.view', 'rooms.view', 'reservations.view', 'reports.view', 'reports.export',
     'accounting.view', 'invoices.view', 'expenses.view', 'cash.view', 'profit_distribution.view',
-    'owner_reports.view', 'fb.view', 'laundry.view', 'tours.view', 'housekeeping.view',
+    'owner_reports.view', 'monthly_essentials.view', 'guest_portal.view', 'fb.view', 'laundry.view', 'tours.view', 'housekeeping.view',
     'maintenance.view', 'inventory.view'
   ],
   HR_STAFF: [
@@ -319,7 +320,7 @@ export function seedDatabase(db: DatabaseSync): void {
       { username: 'laundry', fullName: 'نادية إبراهيم (مسؤولة اللاندري)', role: 'LAUNDRY_STAFF', dept: 'laundry' },
       { username: 'tours', fullName: 'رامي سعيد (مسؤول الرحلات)', role: 'TOURS_STAFF', dept: 'tours' },
       { username: 'maintenance', fullName: 'مصطفى بدر (فني الصيانة)', role: 'MAINTENANCE_STAFF', dept: 'maintenance' },
-      { username: 'housekeeping', fullName: 'فاطمة السيد (مشرفة النظافة)', role: 'HOUSEKEEPING_STAFF', dept: 'housekeeping' },
+      { username: 'housekeeping', fullName: 'فاطمة السيد (عاملة نظافة تجريبية)', role: 'HOUSEKEEPING_STAFF', dept: 'housekeeping' },
       { username: 'hr', fullName: 'دينا شوقي (الموارد البشرية)', role: 'HR_STAFF', dept: 'hr' }
     ];
 

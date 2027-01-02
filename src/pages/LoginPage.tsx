@@ -18,7 +18,6 @@ const DEMO_ACCOUNTS = [
   { u: 'fd_manager', labelAr: 'مدير الاستقبال', labelEn: 'Front Desk Mgr' },
   { u: 'acc_manager', labelAr: 'مدير الحسابات', labelEn: 'Accounting Mgr' },
   { u: 'accountant', labelAr: 'محاسب', labelEn: 'Accountant' },
-  { u: 'sim_owner', labelAr: 'صاحب الفندق', labelEn: 'Owner' },
   { u: 'treasurer', labelAr: 'أمين الخزنة', labelEn: 'Treasurer' },
   { u: 'storekeeper', labelAr: 'أمين المخزن', labelEn: 'Storekeeper' },
   { u: 'buffet', labelAr: 'موظف البوفيه', labelEn: 'Buffet Staff' },

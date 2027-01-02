@@ -103,6 +103,8 @@ import { emitNotification } from '../services/notificationService.ts';
 import { createPaymentRecord, resolvePaymentFx } from './financeRoutes.ts';
 import { getGuestCreditBalance } from '../services/guestCreditService.ts';
 import { listHandoversToday } from '../services/custodyService.ts';
+const maskPhoneTail = (v: unknown) => { const s = String(v ?? ''); return s.length <= 3 ? (s ? '***' : s) : '***' + s.slice(-3); };
+const ownerMaskPhone = (role: string, v: unknown) => role === 'OWNER' ? maskPhoneTail(v) : v;
 import { buildGuestMergePreview, executeGuestMerge, GuestMergeError, maskGuestRow, maskNationalId, canViewFullNationalId } from '../services/guestMergeService.ts';
 import { canonicalPhoneDigits, digitsOnly, escapeLike, normalizeSearchText } from '../../src/lib/guestSearch.ts';
 import {
@@ -4261,6 +4263,7 @@ pmsRouter.get('/reservations/bookings', requireAuth, requirePermission('reservat
     const list = methodsByBooking.get(Number(b.id));
     return {
       ...b,
+      phone: ownerMaskPhone(req.user!.roleCode, (b as Record<string, unknown>).phone),
       payment_methods: list && list.length > 0 ? list.join(',') : null,
       stays: extras[i].stays,
       financials: financialsById.get(Number(b.id)),
@@ -4317,6 +4320,7 @@ pmsRouter.get('/reservations/bookings/:id', requireAuth, requirePermission('rese
       )
       .all(st.id)
   })));
+  if (req.user!.roleCode === 'OWNER') for (const st of staysWithGuests) for (const g of st.guests as Array<Record<string, unknown>>) g.phone = maskPhoneTail(g.phone);
   const extra = await enrichBookingPayload(db, pid, bookingId, staysWithGuests as Array<Record<string, unknown>>);
 
   const charges = await db
@@ -4342,7 +4346,7 @@ pmsRouter.get('/reservations/bookings/:id', requireAuth, requirePermission('rese
   const guestCredit = await getGuestCreditBalance(db, pid, (booking as { primary_guest_id: number }).primary_guest_id);
   // Batch A: booking payloads carry the primary guest's national ID —
   // same masking rule as the guest file (full only for guests.manage).
-  const bookingOut = { ...(booking as Record<string, unknown>), id_number: maskNationalId((booking as Record<string, unknown>).id_number), national_id_masked: true };
+  const bookingOut = { ...(booking as Record<string, unknown>), phone: ownerMaskPhone(req.user!.roleCode, (booking as Record<string, unknown>).phone), id_number: maskNationalId((booking as Record<string, unknown>).id_number), national_id_masked: true };
 
   res.json({ booking: bookingOut, stays: extra.stays, charges, payments, history, financials, guestCredit, channel: extra.channel, pendingRateRequests: extra.pendingRateRequests, dailySchedule: extra.dailySchedule });
 });
@@ -5955,6 +5959,7 @@ pmsRouter.get('/frontdesk/board', requireAuth, requirePermission('frontdesk.oper
       const stayBadge = (badge.stays as Record<number, { settlementStatus?: string | null; channelNightlyRate?: number | null; directNightlyRate?: number | null; channelReceived?: number; channelOutstanding?: number }>)[Number((row as Record<string, unknown>).id)];
       return {
         ...rest,
+        phone: ownerMaskPhone(req.user!.roleCode, rest.phone),
         balance_due: fin.balanceDue,
         guest_due: fin.guestDue,
         pending_amount: fin.pendingAmount,
@@ -6407,23 +6412,25 @@ pmsRouter.get('/collections/today', requireAuth, requirePermission('frontdesk.op
   });
 });
 
-pmsRouter.get('/collections/monitor', requireAuth, requirePermission('frontdesk.operate', 'reservations.view'), async (req: AuthedRequest, res) => {
+pmsRouter.get('/collections/monitor', requireAuth, requirePermission('frontdesk.operate', 'reservations.view', 'payments.view', 'accounting.view'), async (req: AuthedRequest, res) => {
   const db = getDb();
   const pid = req.user!.propertyId;
   const roleCode = req.user!.roleCode;
   const canSeeMonitor = roleCode === 'HOTEL_MANAGER' || roleCode === 'SYSTEM_ADMIN' || roleCode === 'FRONT_DESK_MANAGER';
+  const aggregateOnly = !canSeeMonitor && (roleCode === 'ACCOUNTANT' || roleCode === 'ACCOUNTING_MANAGER');
   // QA28 roles: canSeeMonitor:false still shipped every row + monitor
   // total. A receptionist now gets only bookings HE created (rows and
   // totals scoped together in computeCollections).
-  const result = await computeCollections(db, pid, undefined, canSeeMonitor ? undefined : { createdBy: req.user!.id });
+  const result = await computeCollections(db, pid, undefined, canSeeMonitor || aggregateOnly ? undefined : { createdBy: req.user!.id });
   res.json({
     date: result.date,
     baseCurrency: result.baseCurrency,
-    canSeeMonitor,
-    rows: result.rows,
-    overdueRows: result.overdueRows,
-    pendingRows: result.pendingRows,
-    followUpRows: result.followUpRows,
+    canSeeMonitor: canSeeMonitor || aggregateOnly,
+    aggregateOnly,
+    rows: aggregateOnly ? [] : result.rows,
+    overdueRows: aggregateOnly ? [] : result.overdueRows,
+    pendingRows: aggregateOnly ? [] : result.pendingRows,
+    followUpRows: aggregateOnly ? [] : result.followUpRows,
     monitor: result.monitor,
     frequency: result.frequency,
     frequencyOptions: COLLECTION_FREQUENCY_OPTIONS,

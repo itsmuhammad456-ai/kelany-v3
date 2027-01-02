@@ -288,7 +288,7 @@ test('2. Assignment matches GET /api/housekeeping/tasks per worker, with an unas
     const rows = tasks.json.tasks as Array<{ room_number: string; assigned_name: string | null; status: string }>;
     assert.equal(rows.length, 4, 'Seed 2 + سارة 1 + unassigned 1 = 4 tasks today');
     const byRoom = new Map(rows.map((t) => [t.room_number, t]));
-    assert.equal(byRoom.get('103')?.assigned_name, 'فاطمة السيد (مشرفة النظافة)');
+    assert.equal(byRoom.get('103')?.assigned_name, 'فاطمة السيد (عاملة نظافة تجريبية)');
     assert.ok(byRoom.get('101')?.assigned_name?.includes('سارة'), 'Room 101 must be سارة');
     assert.equal(byRoom.get('104')?.assigned_name, null, 'Room 104 must be unassigned');
 

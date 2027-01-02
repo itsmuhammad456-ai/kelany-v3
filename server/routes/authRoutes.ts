@@ -1030,7 +1030,7 @@ authRouter.get('/admin/roles', requireAuth, requirePermission('roles.view', 'rol
     .all() as Array<{ role_id: number; c: number }>;
   const memberCount: Record<number, number> = {};
   for (const c of counts) memberCount[c.role_id] = Number(c.c);
-  res.json({ roles: roles.map((r) => ({ ...r, permissionIds: byRole[r.id] || [], memberCount: memberCount[r.id] || 0 })), permissions });
+  res.json({ roles: roles.filter((r) => r.code !== 'OWNER').map((r) => ({ ...r, permissionIds: byRole[r.id] || [], memberCount: memberCount[r.id] || 0 })), permissions });
 });
 
 // Permission catalog grouped by module (for the roles matrix).
