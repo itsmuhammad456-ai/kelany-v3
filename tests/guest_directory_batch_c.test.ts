@@ -215,13 +215,23 @@ test('API: >100 guests paginate honestly, filters combine with Arabic search, ma
     assert.equal(arabic.json.guests[0].marital_status, 'متزوجة');
     assert.equal(arabic.json.guests[0].spouse_full_name, 'زوج اختبار');
 
-    // Masking (Batch A) in the new paginated payload: buffet sees last-4 only.
+    // Masking (Batch A) in the new paginated payload. QA0102: this
+    // used to log in as buffet, but migration 069 (role-team
+    // scoping, after Batch C) deliberately revoked guests.view from
+    // BUFFET_STAFF — buffet now gets 403, which is stronger than
+    // masking. The masked-but-visible case is a role with
+    // guests.view and without guests.manage: ACCOUNTING_MANAGER
+    // (acc_manager) sees last-4 only.
     const buffet = await loginAs(api, 'buffet');
-    const masked = await api(`/api/guests?q=${encodeURIComponent('فاطمه')}`, { token: buffet });
+    const buffetDenied = await api(`/api/guests?q=${encodeURIComponent('فاطمه')}`, { token: buffet });
+    assert.equal(buffetDenied.status, 403, 'buffet lost guests.view in migration 069');
+    assert.ok(!JSON.stringify(buffetDenied.json).includes('29901010000001'), 'full ID never leaves for buffet');
+    const accManager = await loginAs(api, 'acc_manager');
+    const masked = await api(`/api/guests?q=${encodeURIComponent('فاطمه')}`, { token: accManager });
     assert.equal(masked.status, 200);
-    assert.ok(!JSON.stringify(masked.json).includes('29901010000001'), 'full ID never leaves for buffet');
+    assert.ok(!JSON.stringify(masked.json).includes('29901010000001'), 'full ID never leaves without guests.manage');
     assert.ok(String(masked.json.guests[0].id_number).endsWith('0001'));
-    const maskedDetail = await api(`/api/guests/${guestIds[0]}`, { token: buffet });
+    const maskedDetail = await api(`/api/guests/${guestIds[0]}`, { token: accManager });
     assert.ok(!JSON.stringify(maskedDetail.json).includes('29901010000001'), 'detail + money payload masked too');
     assert.equal(maskedDetail.json.guest.marital_status, 'متزوجة');
   } finally {
